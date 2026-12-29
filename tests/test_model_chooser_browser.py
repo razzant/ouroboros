@@ -330,7 +330,7 @@ def vendor_consumer(ui, consumer):
             local.uncheck()
         row.locator('[data-model-role-source]').select_option('subscription:opaque-source')
         return row.locator('[data-model-role-model]')
-    row = roles.open_agent(ui, 'worker0' if consumer == 'Reviewer' else 'worker1', fresh=False)
+    row = roles.open_agent(ui, 'worker0' if consumer == 'Reviewer' else 'worker1', fresh=False, settled=True)
     return row.locator('[data-subagent-field="model"]')
 
 

@@ -101,8 +101,8 @@ def test_a_note_is_answered_at_once_and_told_once_when_the_late_lane_delivers_it
 
     [event] = desk.lane
     assert answer == (f'Queued for delivery to "Catalogue the moths" ({TARGET}); relay_id={event["relay_id"]}. '
-                      "If it is refused, that comes back here while this work runs, later to its room or its result. "
-                      "Nothing to check or send again.")
+                      "Delivery of the note is not confirmed. "
+                      "If it is refused, that comes back here while this work runs, later to its room or its result.")
     assert reads == [] and ctx._active_builtin_tool_result is None, "no look at the lane, and no error"
     assert saved == [{event["relay_id"]: {"event": event}}] == [desk.owed()], "its row was whole when it went on the bus"
     assert boundary(desk, ctx) == (False, []), "still queued: nothing to tell yet"
@@ -1344,7 +1344,7 @@ def test_a_queued_act_is_a_work_this_owner_turn_may_reply_about(desk):
     told = _tell_task(ctx, TARGET, "Hello.")
     started = _start_task(ctx, "Draw it.", title="East case")
     tid = desk.lane[1]["task_id"]
-    assert told.endswith(f"use finish_task(about_work={TARGET!r}, …) so Replies address it.")
+    assert told.endswith(f"For a reply about this queued note, use finish_task(about_work={TARGET!r}, …) so Replies address it.")
     assert started.endswith(f"use finish_task(about_work={tid!r}, …) so Replies address it.")
     for work in (TARGET, tid):
         request, error = completion_request(ctx, {"action": "finish", "answer": "Sent.", "about_work": work})

@@ -178,10 +178,10 @@ def test_1a_cue_and_5a_delta_emission_lifecycle():
     # Quote containing " | " inside model_seg never corrupts facts_delta_baseline parsing.
     quoted_row = bound_host_row(
         CONTEXT_FACTS_NAME,
-        "[CONTEXT_FACTS] round 1 | mode Low | model openai/gpt-5.4 — set by my human's words: «use A | B» | window 1,000,000",
+        "[CONTEXT_FACTS] round 1 | mode Low | model openai/gpt-5.4 — chosen by me, citing my human's words: «use A | B» | window 1,000,000",
     )
     carried, _, _ = facts_delta_baseline([quoted_row])
-    assert carried["model"] == "model openai/gpt-5.4 — set by my human's words: «use A | B»"
+    assert carried["model"] == "model openai/gpt-5.4 — chosen by me, citing my human's words: «use A | B»"
     assert carried["window"] == "window 1,000,000"
 
 

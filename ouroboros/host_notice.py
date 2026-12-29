@@ -125,6 +125,9 @@ SAVED_QUEUE_WORDS = {
 VERSION_SWITCH_DOORS = {"ui_rollback": "Rollback", "vcs_rollback": "Agent rollback",
                         "boot_smoke_rollback": "Automatic rollback", "update_replace": "Update"}
 VERSION_SWITCH_CAUSES = {"quiescence_unconfirmed": "the app could not confirm that all running work had stopped",
+                         "target_unreadable": "the app could not read the selected version",
+                         "missing_constitution": "the selected version has no nonempty BIBLE.md",
+                         "reset_record_unreadable": "the app could not verify the local Reset record",
                          "second_failure": "the export failed twice and was abandoned",
                          "abandonment_resumed": "an interrupted export was abandoned and the current data restored"}
 VERSION_SWITCH_NO_CAUSE = "the app stopped before changing versions"

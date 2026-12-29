@@ -20,6 +20,7 @@ import time
 import pytest
 
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
+from tests._shell_navigation import open_nav
 
 direct_server_with_data = _direct_server_with_data
 
@@ -465,7 +466,7 @@ def test_ui_smoke_widget_launch_policy_and_ordered_stop(direct_server_with_data,
                     skill,
                 )
                 assert toggled["status"] == 200, toggled
-                page.click('[data-nav-page="widgets"]')
+                open_nav(page, "widgets")
                 for tab_id in ("manual", "auto", "hang", "gauge"):
                     page.locator(card(tab_id)).wait_for(state="visible", timeout=30_000)
 

@@ -182,7 +182,7 @@ def _trial(*, usage=None, round_idx=2, model=TRIAL_FALLBACK, primary=PRIMARY, is
                           task_model_override=primary if chosen_by else "", task_route_source=chosen_by)
     rows: list = []
     observation.tell_fallback_trial(rows, tool_ctx=ctx, model=model, use_local=False, role="fallback:0", waiter=None,
-                                    is_primary=is_primary, usage=dict(usage or {}), round_idx=round_idx)
+                                    held=None, is_primary=is_primary, usage=dict(usage or {}), round_idx=round_idx)
     return rows
 
 
@@ -235,7 +235,7 @@ def test_previous_primary_payment_requires_the_same_binding(monkeypatch, model, 
     assert "37" not in row["content"]
 
 
-@pytest.mark.parametrize("chosen_by,named", [("owner", "set by my human for this work"), ("", None)])
+@pytest.mark.parametrize("chosen_by,named", [("owner", "chosen by my human on this work's card"), ("", None)])
 def test_the_primarys_chooser_is_named_only_where_the_host_recorded_it(chosen_by, named):
     [row] = _trial(chosen_by=chosen_by)
     chooser = row["content"].split("(role main", 1)[1].split("). The primary's payment", 1)[0]

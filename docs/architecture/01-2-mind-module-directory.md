@@ -69,7 +69,7 @@ memory_view.py, memory_view_job.py, memory_view_parts.py, memory_view_rows.py, m
 memory_view_conversations.py, memory_view_conversation_forms.py, memory_view_events.py, memory_view_work.py, memory_room_activity.py — other conversations and rooms (§6.11)
 memory_view_telling.py, memory_view_account.py, memory_view_legacy.py — tellings, accounts, old memory in my story (§6.11)
 memory_forms.py, memory_floor.py, memory_form_facts.py — shorter forms of memory for a tight window (§6.11)
-memory_reading.py, memory_coverage.py, memory_waiting.py — what I have read, may cover and still owe (§6.11)
+memory_reading.py, memory_coverage.py, memory_waiting.py, memory_occasion.py — what I have read, may cover and still owe (§6.11)
 memory_budget.py, nano_budget_reference.py, local_index_form.py, memory_budget_counter.py — exact token counts of a Nano start (§6.12)
 ```
 

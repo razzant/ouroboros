@@ -425,7 +425,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     route = "agent_session" if session else "api_chat"
     request_model = str(getattr(slot, "model", "") or actor.get("model") or "")
     sent = api_review_dispatch_evidence(usage, operation_state=actor.get("operation_state") or "")
-    observed = None if sent is False else {
+    observed = {"source": actor.get("operation_state")} if sent is False else {
         "route": route, "provider": usage.get("provider"),
         "physical_dispatch_observed": sent is True or bool(usage.get("delegated_run_id") or api_reply_model(usage)),
     }

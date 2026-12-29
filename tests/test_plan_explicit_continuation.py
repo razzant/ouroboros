@@ -2120,6 +2120,7 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     assert result.status == "ok" and "Continued in ask" not in text and "original review window" in text, text
     now = _participant(h)[1]  # the participant names what the ledger seat names; its stopped facts are history
     assert (now["operation_id"], now["status"], now["failure_code"]) == (decision["operation_id"], "not_dispatched", WINDOW_SPENT)
+    assert now["cost"] == seat["usd"] == 0.0 and now["cost_kind"] == "measured"
     assert now["prior_operations"][-1]["operation_id"] == stopped["operation_id"] and not now.get("pending_invocation_id")
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"])["state"] == "failed_definite"
 

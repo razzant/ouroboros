@@ -117,7 +117,7 @@ def test_model_segment_names_an_owner_choice_and_leaves_the_follower_plain(tmp_p
     assert append_context_facts(context)
     line = context.messages[-1]["content"]
     assert f"model {context.active_model}" in line
-    assert ("set by my human for this work" in line) is bool(source)
+    assert ("chosen by my human on this work's card" in line) is bool(source)
 
 
 def test_the_round_notices_and_the_facts_line_share_one_money_observation(tmp_path, monkeypatch):

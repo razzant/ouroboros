@@ -431,7 +431,7 @@ def test_what_runs_already_what_is_not_confirmed_and_what_is_to_be_picked_fit_an
     page, catalog, answer = wizard["page"], wizard["fixture"]["catalog"], {}
     first = catalog["items"][0]
     catalog["items"] = [{**first, "id": name, "name": name, "label": name, "value": f"claudexor::codex={name}", "is_default": False}
-                        for name in ("gpt-fixture-terra", "gpt-fixture-sol", "gpt-fixture-luna")]
+                        for name in ("gpt-fixture-terra", "gpt-fixture-sol", "gpt-fixture-luna", "gpt-fixture-astra")]
     keys = [{"kind": "openai", "name": name.lower(), "label": name, "api_key": "***set***"} for name in ("Work", "Home")]
     local = {"status": "ready", "runtime_status": "ok", "runtime_install": "offered", "stoppable": True, "context_length": 32768,
              "model_path": "/models/a-fixture-model-with-a-long-name-Q4_K_M.gguf"}

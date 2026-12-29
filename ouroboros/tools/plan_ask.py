@@ -1194,6 +1194,8 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
                  if key in ("operation_id", "operation_state", "pending_invocation_id", "late_result_pending", "recovery_binding",
                             "superseded_operation_ids", "failure_code", "reported_cause", "not_dispatched_reason")}
         facts["status"] = "not_dispatched" if built.get("operation_state") == "not_dispatched" else "pending"
+        if facts["status"] == "not_dispatched" and built.get("cost_kind") == "measured":
+            facts.update(cost=built["cost_usd"], cost_kind=built["cost_kind"])
         record = plan_record.reopen_participant(state_root, task_id, ask_id=ask_id, seat_id=seat,
                                                 supersedes=str(decision["supersedes"]), facts=facts)
         return dict(_ask_and_participant(record, ask_id, seat)[1] or {})

@@ -1492,12 +1492,15 @@ def test_a_paused_native_call_leaves_its_worker_until_the_physical_terminal(isol
     from ouroboros._usage_wait import receiver_abandonable
     from ouroboros.task_results import write_task_result
     entered, release = threading.Event(), threading.Event()
+    # Before its request is out the send writes its ledger, and the Pause its fence: the disk's time, not the call's
+    # (#6268). The test gives up before the reply it holds, so a call that never leaves fails at its own wait.
+    guard, hold = 240, 600
     events, expected = native_events()
     response = WireResponse(sse(*events, done=False))
     original_iter = response.iter_content
     def chunks(**kwargs):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(hold)
         yield from original_iter(**kwargs)
     response.iter_content = chunks
     monkeypatch.setattr(requests, "post", lambda *a, **kw: response)
@@ -1506,16 +1509,20 @@ def test_a_paused_native_call_leaves_its_worker_until_the_physical_terminal(isol
     async def paused():
         with receiver_abandonable():
             pending = asyncio.create_task(asyncio.to_thread(client.chat, MESSAGES, "anthropic::fixture", stream=True))
+        sender = None
         try:
-            assert await asyncio.to_thread(entered.wait, 5)
+            assert await asyncio.to_thread(entered.wait, guard)
             owner_pause.install_fence(isolated, "stream-task", request_id="pause")
             with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
-                await pending
+                await asyncio.wait_for(pending, guard)
+            sender = caught.value.model_sender_future
+            assert not sender.done()  # the call is back, its request still out
             assert_unsettled(isolated)
             assert not response.closed
         finally:
             release.set()
-        await asyncio.wrap_future(caught.value.model_sender_future)
+            if sender is not None:
+                await asyncio.wait_for(asyncio.wrap_future(sender), guard)
     write_task_result(isolated, "stream-task", "running", root_task_id="stream-task")
     asyncio.run(paused())
     assert response.closed and rows(isolated)[-1]["state"] == "settled"

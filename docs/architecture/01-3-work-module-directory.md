@@ -38,7 +38,7 @@ tools/view_media.py, video_window.py, media.py, ouroboros/archive_reader.py — 
 tools/review_change.py, review_change_binding.py, review_change_custody.py, review_collection.py — review without a commit, read again later (§6.4)
 tools/parallel_review.py, review.py, review_multi_model.py, review_admission.py, review_response.py, review_helpers.py — one round: money, reviewers, findings (§6.10)
 ouroboros/tools/review_subject.py — freeze the exact change that reviewers are shown (§6.4 "Subject operation")
-tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
+tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py, review_checking_skill.py — review copies (§6.10)
 tools/review_checklist.py, governance_context.py, book_matches.py, ouroboros/review_body_fact.py — which checklist and rule books a review gets (§6.10)
 tools/review_prompt_text.py, review_brief_coupling.py, scope_required_sources.py, scope_review_contract.py, scope_window.py, review_synthesis.py — the two-part brief of a reviewer that reads files (§6.10)
 tools/review_context_atlas.py, review_file_pack.py, review_binary_context.py, ouroboros/review_words.py, review_source_closure.py, review_frames.py — the map, files and pictures given to reviewers (§6.10)
@@ -70,7 +70,7 @@ review.py — size limits of my code and the summary of a change (§6.4)
 tools/control_scheduling.py, control_subagent_spec.py, control_delegation.py, ouroboros/configured_subagents.py, subagent_runtime.py, subagents.py, supervisor_route.py — start a helper: catalog row, model, rights
 tools/control_route_options.py — OpenRouter serving options of a route (§6.2)
 persistent_reasoning.py — run a delegated task in Persistent reasoning mode
-subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, engine_facts.py, subagent_inspection.py — whether a route or account can take a run (PASSIVE_QUOTA_READ)
+subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, route_window.py, engine_facts.py, subagent_inspection.py — routes, quotas and input room (PASSIVE_QUOTA_READ, §6.12)
 tools/control_task_results.py, task_result_views.py, join_ledger.py, ouroboros/child_result_handoff.py — wait for, read and settle helpers' results (§6.3)
 tools/task_tree.py, ouroboros/task_tree_ledger.py, depth_evidence.py — a task tree's shared notes, depth and limits
 tools/delegate.py, ouroboros/delegate_shared.py, subagent_bootstrap.py, subagent_work_order.py, delegate_start_instructions.py, delegated_owner_projection.py — the delegate tools, a run's first start and its work order (§6.9)

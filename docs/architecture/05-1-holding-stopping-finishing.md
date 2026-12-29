@@ -7,7 +7,7 @@ The words are explained in §10 "Words used here". **Warm** means that a waiting
 | State | Where the task is | What moves it on |
 |---|---|---|
 | queued (`PENDING`) | in the queue, without a worker | a free worker, once nothing holds it |
-| running (`RUNNING`) | with a worker, or on a thread of the server | its own ending, a Pause, a Stop, a limit, the death of its process |
+| running (`RUNNING`) | with a worker or server thread, or a turn awaiting one | dispatch, completion, Pause, Stop, a limit or process death |
 | waiting in place, sleeping warm or under a warm Pause | still RUNNING; its process is kept | what it waits for, Resume, a Stop or a limit |
 | under any other Pause, or sleeping cold | in the queue with its saved work | Resume, the condition of its sleep, a Stop, or Close once its deadline has passed |
 | ended | a stored result (`completed`, `failed`, `cancelled`); `interrupted` marks a broken attempt that may still go on | nothing; Continue starts a successor |
@@ -26,15 +26,17 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 ### Waiting, holds and Resume
 
-**Waiting in place.** A task that waits for my human, for a linked Ouroboros or for a review, or that sleeps warm, keeps its worker with its browser page, services and sessions, because building them again would repeat work. Once the wait is saved, it takes no place under the worker cap. When it may go on, it does so in the same process without waiting for a free place, so the cap may be exceeded for a while.
+**Waiting in place.** Warm sleepers and tasks awaiting my human, a linked Ouroboros or a review keep their process, page, services and sessions to avoid repeating work. A saved wait frees a worker slot. Returning can briefly exceed the cap.
 
-**What ends a wait.** As a rule any new message ends a wait for my human, but only what they answer on the card of the question counts. After anything else, their free words included, the question stays open: I may go on with what does not need the answer, and nothing that needed a yes is allowed. My own sleep: §6.8 "The model's own sleep".
+**What ends a wait.** A message or explicit model switch usually ends a wait for my human. Until they answer on the card, the question stays open and I can do only what needs no answer. For sleep see §6.8.
 
-**A pause is confirmed in two steps.** The record reads `pausing` until the saved queue holds the pause and, if my human paused, no run of the task itself is open, then `paused`; reviewers may still be at work.
+**Bulk model and tier writes** check the root's recorded attempt and both choices without waiting for Q. They skip unconfirmed starts, holds, waits, seals and ending attempts. Passive tier restores reach sleepers and verified returns before dispatch, including direct retries. Bulk mail ends no wait (`owner_model.py`, CLIENT_CONTRACT §5).
 
-**Resume answers one Pause.** If another Pause came meanwhile, the later one counts. Resume refuses, among other cases, while a Stop, a restart or an update is under way, when time or money is used up, when the saved work cannot be read or when a delegated run has not settled. If the Resume cannot be saved, the pause is put back.
+**A pause** goes from `pausing` to `paused` once saved in the queue and, for my human's Pause, once the task's own runs end. Reviewers may still be working.
 
-**A restart or a crash during a wait.** A planned restart ends the browser and the services, but a task that waits for an answer or a review as a rule goes on waiting under the same id. My own sleep goes on by itself after an update or a restart I asked for; after my human's manual Restart it needs a Resume. After a crash of its worker an attempt that has waited in place is not retried, because a replay could repeat finished actions. Unless a saved Pause brings it back, it ends as failed, and my human may choose Continue. After a crash of the server the saved wait comes back and needs a Resume. A sleep and a Pause stop the clock of the running time, a wait for an answer or a review does not.
+**Resume answers one Pause.** A later Pause wins. A Stop, restart or update in progress, exhausted time or funds, unreadable saved work or unsettled delegated runs can block Resume. A failed save restores the pause.
+
+**A restart or a crash during a wait.** A planned restart closes the browser and services. A wait for an answer or review usually continues under the same id. My sleep continues automatically after an update or a restart I requested. After my human's manual Restart, sleep needs Resume. So does a saved wait after a server crash. A worker crash after waiting in place rules out retry because it could repeat actions. Unless a saved Pause restores the task, it fails and my human can choose Continue. Sleep and Pause stop the running clock. Waiting for an answer or review leaves it running.
 
 Code: `owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 

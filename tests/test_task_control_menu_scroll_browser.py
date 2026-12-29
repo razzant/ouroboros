@@ -405,7 +405,7 @@ def test_model_citation_fade_region_scrolls_when_expanded(staged):
         const before = document.createElement('button'); before.textContent='Before';
         el.before(before); before.focus(); el.scrollTop=0;
     }""")
-    page.wait_for_function("() => document.querySelector('.card-model-pop-line').getAttribute('aria-label') === 'Quoted model choice'", timeout=5000)
+    page.wait_for_function("() => document.querySelector('.card-model-pop-line').getAttribute('aria-label') === 'What Ouroboros cited'", timeout=5000)
     page.keyboard.press('Alt+Tab' if engine == 'webkit' else 'Tab')
     assert line.evaluate('el => el === document.activeElement && el.scrollTop === 0')
     page.keyboard.press('PageDown')

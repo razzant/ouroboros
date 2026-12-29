@@ -97,6 +97,7 @@ def test_only_a_switch_during_the_call_takes_its_cut_elsewhere(chat, monkeypatch
     """A separate Vision cleared or replaced in Settings while the call waits, or a choice that stood before it, also
     names another route: the cut stays bound to the first recipient and nothing is sent."""
     other = (OTHER, False, "")
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", OTHER if change == "Settings" else GEMINI)  # what Settings name when the wait ends
     with _waiting(tmp_path) as wait:
         if change == "an earlier choice":
             wait.overrides["vision"] = dict(zip(_CHOICE, other))

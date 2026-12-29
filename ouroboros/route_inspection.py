@@ -502,6 +502,7 @@ def inspect_route(
     work_routes: Any = None,
     active_route: str = "",
     active_use_local: bool = False,
+    tool_ctx: Any = None,
 ) -> Dict[str, Any]:
     """Inspect any route (active binding, subagent row, role, or explicit route string). ``work_routes`` is the
     caller's own work layer (``serving_preferences.work_route_state``), read for the inspected route only."""
@@ -527,6 +528,7 @@ def inspect_route(
     subagent_view: Optional[Dict[str, Any]] = None
     resolved_route = str(route or "").strip()
     target_use_local = False
+    role_key = str(role or "").strip().lower()
 
     if subagent_id:
         from ouroboros.subagent_inspection import inspect_subagent
@@ -540,6 +542,7 @@ def inspect_route(
                 "inspected_at": utc_now_iso(),
                 "target": {"kind": "subagent", "subagent_id": subagent_id},
                 **subagent_view,
+                "context_window": {"inspection": "subagent", "reason": avail_reason},
                 "controls": {"supported": False, "reason": avail_reason},
             }
         cfg_route = (subagent_view.get("configured") or {}).get("route") or {}
@@ -554,16 +557,17 @@ def inspect_route(
                 "inspected_at": utc_now_iso(),
                 "target": {"kind": "subagent", "subagent_id": subagent_id},
                 **subagent_view,
+                "context_window": {"inspection": "agent_session", "reason": "Session limits are separate from model calls."},
                 "controls": {"supported": False, "reason": "no_serving_choice_on_lane"},
             }
-    elif role and not resolved_route:
+    elif role:
         from ouroboros.model_slots import MODEL_ROLE_SETTINGS, parse_fallback_chain
 
-        role_key = str(role).strip().lower()
         single_roles = tuple(k for k in MODEL_ROLE_SETTINGS if k != "fallback")
         if role_key in single_roles:
-            resolved_route, target_use_local = route_choice.following_route(role_key)
-            resolved_route = str(resolved_route or "").strip()
+            if not resolved_route:
+                resolved_route, target_use_local = route_choice.following_route(role_key)
+                resolved_route = str(resolved_route or "").strip()
         elif role_key == "fallback" or role_key.startswith("fallback:"):
             idx = 0
             if ":" in role_key:
@@ -571,11 +575,13 @@ def inspect_route(
                 if not raw_idx.isdigit():
                     raise ValueError(f"Invalid fallback role '{role}'. Use 'fallback:0', 'fallback:1', ...")
                 idx = int(raw_idx)
-            chain = parse_fallback_chain()
-            if idx < 0 or idx >= len(chain):
-                raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
-            resolved_route = str(chain[idx] or "").strip()
-            target_use_local = route_choice.local_flag("USE_LOCAL_FALLBACK")
+            role_key = f"fallback:{idx}"
+            if not resolved_route:
+                chain = parse_fallback_chain()
+                if idx < 0 or idx >= len(chain):
+                    raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
+                resolved_route = str(chain[idx] or "").strip()
+                target_use_local = route_choice.local_flag("USE_LOCAL_FALLBACK")
         else:
             valid = ", ".join((*single_roles, "fallback:0"))
             raise ValueError(f"Unknown role '{role}'. Use one of {valid}, or pass route/subagent_id.")
@@ -584,6 +590,8 @@ def inspect_route(
         if resolved_route:
             target_use_local = bool(active_use_local)
         else:
+            # No work is running here: this is Main as Settings have it.
+            role_key = "main"
             resolved_route, target_use_local = route_choice.following_route("main")
             resolved_route = str(resolved_route or "").strip()
 
@@ -724,6 +732,16 @@ def inspect_route(
         "catalog_claims": catalog_view,
         "empirical": empirical,
     }
+    if request_kind == "text":
+        from ouroboros.route_window import inspect_window
+
+        try:
+            result["context_window"] = inspect_window(
+                resolved_route, provider, target, ctx=tool_ctx, role=role_key,
+                named=bool(str(route or "").strip()), subagent=subagent_view)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+            # An unreadable observation cannot hide the independent route history or leak record contents.
+            result["context_window"] = {"reason": "Saved window evidence unavailable"}
     if subagent_view is not None:
         for key in ("request_kind", "configured", "start", "measurements", "availability", "execution_guaranteed", "engine", "computer"):
             if key in subagent_view:
@@ -786,6 +804,7 @@ def inspect_route_tool(
             work_routes=work_route_state(ctx),
             active_route=active_route,
             active_use_local=active_local,
+            tool_ctx=ctx,
         )
         result = ToolResult(status="ok", code="OK", text=json.dumps(body, ensure_ascii=False))
     except (ValueError, SubagentSelectionError) as exc:

@@ -534,6 +534,1599 @@ def test_a_continue_of_work_admitted_before_tiers_keeps_the_default_and_never_th
     assert fresh["metadata"]["processing"] == {"source": "room", "tier": "fast"}, "new work takes the room's tier"
 
 
+# --- Conditional changes, passive restoration and the first Continue receipt --------------------------------------
+
+def _if_current(*, attempt=1, source="room", tier="fast", model_request=None, processing_request=None):
+    return {"task_attempt": attempt, "model": A, "use_local": False, "source": source, "tier": tier,
+            "model_request_id": model_request, "processing_request_id": processing_request}
+
+
+def _restore(host, task="work", *, expected=None, source="default", processing="", request_id="restore"):
+    return act(host, "processing", task_id=task, request_id=request_id, processing=processing,
+               restore_source=source, if_current=expected or _if_current())
+
+
+def _start_fast(host):
+    return running(host, _attempt=1, task_attempt=1,
+                   metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+
+
+@pytest.mark.parametrize("job", ["confirmed_dead_worker", "terminal_file_recovery", "another_slot"])
+def test_bulk_skips_a_running_attempt_already_with_the_reaper(host, monkeypatch, mail, job):
+    from supervisor import worker_health
+    from tests._worker_recovery_helpers import _make_worker
+
+    root, q, workers, _ = host
+    task = _start_fast(host)
+    meta = q.RUNNING["work"]
+    meta["worker_id"] = 0
+    if job == "another_slot":
+        workers.WORKERS[0] = _make_worker(busy_task_id="work", alive=True, exitcode=None)
+        workers.WORKERS[1] = SimpleNamespace(busy_task_id="work", reaping=True)
+        assert act(host, "processing", processing="standard", if_current=_if_current()).status_code == 200
+        assert len(mail) == 1
+        return
+    slot = workers.WORKERS[0] = _make_worker(busy_task_id="work", exitcode=1)
+    jobs = []
+    monkeypatch.setattr(worker_health, "_DEATHS_RECORDED", {})
+    monkeypatch.setattr(worker_health, "_STOP_HANDOFFS", {})
+    monkeypatch.setattr(q, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(q, "_reap_queue", SimpleNamespace(put=jobs.append))
+    if job == "confirmed_dead_worker":
+        with q._queue_lock:
+            worker_health._ensure_workers_healthy_locked(q)
+        assert slot.reaping and slot.busy_task_id == "work"
+    else:
+        assert worker_health.enqueue_terminal_file_recovery(workers, {"task_id": "work"}, task)
+        assert meta["_terminal_file_recovery"]["attempt"] == 1 and not slot.reaping
+    assert [item["kind"] for item in jobs] == [job] and q.RUNNING["work"] is meta
+    before = load_task_result(root, "work")
+    assert before["status"] == "running"
+    for action, fields in (("set", {"model": B}), ("processing", {"processing": "standard"})):
+        response = act(host, action, if_current=_if_current(), **fields)
+        assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+    assert _restore(host).status_code == 409
+    assert load_task_result(root, "work") == before and not mail and not q.PENDING
+    assert tier(host, "standard").status_code == 200  # an explicit choice still belongs to the work
+
+
+@pytest.mark.parametrize("gate", ["restart", "deployment", "stale_row", "stale_attempt", "unsent", "started"])
+def test_pending_bulk_uses_the_dispatch_hold_for_this_launch(host, monkeypatch, mail, gate):
+    from ouroboros import deployment_extensions, deployment_policy, server_restart
+    from supervisor import worker_assignment
+
+    root, q, _, _ = host
+    task = q.enqueue_with_admission_receipt({"id": "work", "type": "task", "chat_id": 1, "metadata": {
+        "lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}})
+    assert q.PENDING[0] is task and load_task_result(root, "work")["host_admission"]["status"] == "accepted"
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART", {"status": "accepted"})
+    monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
+    if gate == "started":
+        with q._queue_lock:
+            server_restart.note_started_restart_work(task)
+    elif gate != "restart":
+        task["admitted_dispatch"] = "possible"
+        worker_assignment._COMMITTED_UNSENT["work"] = {
+            "row": dict(task) if gate == "stale_row" else task, "attempt": 2 if gate == "stale_attempt" else 1}
+
+    def requirements():
+        assert not q._queue_lock._is_owned()  # checking a required extension can resolve its directory
+        return (deployment_policy.RequiredExtension("missing", str(root / "missing"), "0" * 64),)
+
+    monkeypatch.setattr(deployment_extensions, "when_unmet", lambda: "hold" if gate == "deployment" else "")
+    monkeypatch.setattr(deployment_extensions, "required_extensions", requirements)
+    expected = _if_current(attempt=None)
+    response = act(host, "processing", processing="standard", if_current=expected)
+    if gate in ("unsent", "started"):
+        assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    else:
+        assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+        assert act(host, model=B, if_current=expected).status_code == 409
+        assert "owner_processing" not in load_task_result(root, "work") and "owner_model" not in task
+        assert _restore(host, expected=expected).status_code == 200 and task["metadata"]["processing"] == DEFAULT
+        assert tier(host, "standard").status_code == 200
+    assert q.PENDING == [task] and not mail
+
+
+@pytest.mark.parametrize("kind", ["finalization_requested_at", "connection_wait", "consent_wait", "model_wait",
+                                  "reviewer", "resolved", "old_attempt", "resumed", "resumed_again",
+                                  "resumed_without_wait", "paused_again", "old_limit"])
+def test_bulk_respects_the_authors_current_wait_only(host, mail, kind):
+    task = _start_fast(host)
+    root, _, workers, _ = host
+    meta = workers.RUNNING["work"]
+    if kind == "finalization_requested_at":
+        meta[kind] = 1
+    elif kind in ("connection_wait", "consent_wait"):
+        meta["active_operation_leases"] = {"op": {"kind": kind, "task_attempt": 1, "until_ts": 10**10}}
+    elif kind in ("resumed", "resumed_again", "resumed_without_wait", "paused_again"):
+        write_task_result(root, "work", "running", owner_wait={"state": "retained", "wait_id": "nap"},
+                          budget_pause={"pause_id": "first", "state": "resumed", "retained_owner_wait_id": "nap"})
+        if kind != "resumed":
+            pause = {"pause_id": "second", "state": "paused" if kind == "paused_again" else "resumed"}
+            if kind == "resumed_again":
+                pause["retained_owner_wait_id"] = "later"
+            write_task_result(root, "work", "running", budget_pause=pause)
+            row = load_task_result(root, "work")
+            assert row["budget_pause"] == pause and row["owner_wait"] == {"state": "retained", "wait_id": "nap"}
+    elif kind == "old_limit":
+        write_task_result(root, "work", "running", resource_limit={"status": "paused_before_dispatch"})
+    else:
+        wait = {"task_attempt": 2 if kind == "old_attempt" else 1, "state": "resolved" if kind == "resolved" else "waiting"}
+        if kind == "reviewer":
+            wait["review_operation"] = {"slot_id": "s"}
+        task["model_waits"] = {"w": wait}
+    response = act(host, model=B, if_current=_if_current())
+    if kind in ("reviewer", "resolved", "old_attempt", "resumed", "resumed_again", "resumed_without_wait", "old_limit"):
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+        assert not mail and "owner_model" not in load_task_result(root, "work")
+        assert act(host, model=B).status_code == 200
+
+
+@pytest.mark.parametrize("outcome", ["author_stop", "revision", None])
+def test_bulk_skips_a_root_its_authors_ordinary_stop_has_sealed(host, mail, outcome):
+    """The stop leaves only the root's seal. An open review, or work it returned, is still ordinary work."""
+    root, q, workers, _ = host
+    _start_fast(host)
+    assert q.transition_acceptance_fence(action="begin", token="review", root_task_id="work")["status"] == "active"
+    if outcome:
+        q.transition_acceptance_fence(action="end", token="review", outcome=outcome)
+    assert "finalization_requested_at" not in workers.RUNNING["work"]
+    if outcome != "author_stop":
+        assert act(host, model=B, if_current=_if_current()).status_code == 200
+        return
+    for action, fields in (("set", {"model": B}), ("processing", {"processing": "standard"})):
+        response = act(host, action, if_current=_if_current(), **fields)
+        assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+    row = load_task_result(root, "work")
+    assert not mail and "owner_model" not in row and "owner_processing" not in row
+    assert _restore(host).status_code == 200  # a passive return, for a later Continue
+    assert act(host, model=B, request_id="mine").status_code == 200  # their own press
+    assert q.ACCEPTANCE_FENCES["work"]["status"] == "sealed"
+
+
+@pytest.mark.parametrize("reviewer", [False, True])
+def test_bulk_sees_a_durable_author_wait_before_the_queue_event(host, mail, reviewer):
+    from ouroboros.model_wait import TaskModelWait
+
+    task = _start_fast(host)
+    root, events = host[0], []
+    waiter = TaskModelWait(task=dict(task), drive_root=root, event_queue=SimpleNamespace(put=events.append),
+                           worker_slot_held=True)
+    wait = {"wait_id": "w", "state": "waiting", "task_attempt": 1}
+    if reviewer:
+        wait["review_operation"] = {"slot_id": "review"}
+    waiter._publish(wait)
+    assert events[-1]["type"] == "task_model_wait" and not task.get("model_waits")
+    assert load_task_result(root, "work")["model_waits"]["w"]["state"] == "waiting"
+    response = act(host, model=B, if_current=_if_current())
+    if reviewer:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+        assert not mail and "owner_model" not in load_task_result(root, "work")
+
+
+@pytest.mark.parametrize("where,waits", [("queue", ["w"]), ("queue", {"w": None}), ("queue", {"w": "waiting"}),
+                                         ("saved", {"w": "waiting"})])
+def test_a_damaged_wait_refuses_a_bulk_change_for_good(host, mail, where, waits):
+    """Sending the same request again repairs no record: 409, never the endpoint's 503 for a passing fault."""
+    from ouroboros.task_store import patch_document
+
+    task = _start_fast(host)
+    if where == "queue":
+        task["model_waits"] = waits
+    else:
+        patch_document(host[0], "work", lambda row: {**row, "model_waits": waits})
+        assert load_task_result(host[0], "work")["model_waits"] == waits
+    for action, fields in (("set", {"model": B}), ("processing", {"processing": "standard"})):
+        response = act(host, action, if_current=_if_current(), **fields)
+        assert response.status_code == 409 and response.json()["reason_code"] == "model_control_unavailable", response.text
+    row = load_task_result(host[0], "work")
+    assert not mail and "owner_model" not in row and "owner_processing" not in row
+    assert act(host, model=B, request_id="mine").status_code == 200  # their own press asks for no wait
+
+
+@pytest.mark.parametrize("selected", ["current", "older", ""])
+def test_bulk_respects_the_roots_selection_while_the_fence_holds_its_siblings(host, mail, selected):
+    task = _start_fast(host)
+    fences = host[1].BUDGET_ROOT_FENCES
+    fences["work"] = {"status": "paused", "scope": "root", "fence_id": "current"}
+    if selected:
+        task["_resume_selection"] = {"fence_id": selected}
+    response = act(host, "processing", processing="standard", if_current=_if_current())
+    assert response.status_code == (200 if selected == "current" else 409), response.text
+    assert bool(mail) == (selected == "current")
+    assert fences["work"]["fence_id"] == "current"
+
+
+def _hold_saved(host, physical, *, money=False):
+    from ouroboros import working_checkpoint as wc
+    from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    root, _, workers, _ = host
+    task = running(host, _attempt=physical or 1, task_attempt=physical,
+                   execution_owner={"kind": "direct", "task_id": "work", "task_attempt": physical},
+                   metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    workers.RUNNING.pop("work")
+    _, limit = _loop_ctx(root, "work", attempt=physical or 1)
+    wc.save_round(limit, "ready")
+    task["_attempt"] += 1
+    assert wc.attach_recovery(root, task, source_task_id="work", from_attempt=physical or 1, cause="app_stop")
+    if money:  # worker_assignment parks the returned queue row before the lane gets it
+        task["_budget_pause"] = {"status": "paused_before_dispatch", "scope": "global", "continuation": "working",
+                                 "physical_calls": 1, "replay_safe": False, "auto_resume": False}
+        write_task_result(root, "work", "scheduled", resource_limit=task["_budget_pause"])
+    else:
+        hold_budget_row(task, reason=HOLD_SAVED_WORK, result_root=root)
+    workers.PENDING.append(task)
+    return task
+
+
+@pytest.mark.parametrize("physical,money", [(0, False), (1, False), (3, False), (0, True), (1, True)])
+def test_saved_work_restore_checks_the_physical_launch_outside_q(host, monkeypatch, mail, physical, money):
+    from ouroboros import working_checkpoint as wc
+
+    held = _hold_saved(host, physical, money=money)
+    before = copy.deepcopy(held)
+    read, calls = wc.recovery_source_for_task, []
+    def observed(*args, **kwargs):
+        assert not host[1]._queue_lock._is_owned()
+        calls.append(1)
+        return read(*args, **kwargs)
+    monkeypatch.setattr(wc, "recovery_source_for_task", observed)
+    expected = _if_current(attempt=physical)
+    assert act(host, model=B, if_current=expected).status_code == 409
+    response = _restore(host, expected=expected)
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    assert calls and not mail and host[2].PENDING == [held]
+    for key in ("_attempt", "_budget_pause" if money else "_budget_pause_hold", "_working_recovery"):
+        assert held[key] == before[key]
+    assert load_task_result(host[0], "work")["task_attempt"] == physical
+
+
+@pytest.mark.parametrize("physical", [0, 1])
+@pytest.mark.parametrize("launched", [False, True])
+def test_second_quit_holds_the_unsent_seed_until_its_next_launch(host, mail, physical, launched):
+    from ouroboros.task_store import patch_document
+    from supervisor.restart_returns import hold_stopped_queue, queued_stopped_seed
+    from supervisor.task_admission import prestart_returned_unsent
+
+    root, _, workers, _ = host
+    task = _start_fast(host)
+    workers.RUNNING.pop("work")
+    task.update(_is_direct_chat=True, admitted_dispatch="possible")
+    patch_document(root, "work", lambda row: {**row, "task_attempt": physical,
+                   "execution_owner": {"kind": "direct", "task_id": "work", "task_attempt": physical}})
+    returned = queued_stopped_seed(task, {}, {"source_task_id": "work", "from_attempt": 1})
+    workers.PENDING.append(returned)
+    proof = prestart_returned_unsent(returned, load_task_result(root, "work"))
+    assert proof["seed_return"]
+    hold_stopped_queue(returned, root, "app_stop", proof=proof)
+    if launched:
+        patch_document(root, "work", lambda row: {**row, "admitted_dispatch_attempt": 2})
+    response = _restore(host, expected=_if_current(attempt=physical))
+    assert response.status_code == (409 if launched else 200), response.text
+    assert ("owner_processing" in load_task_result(root, "work")) is not launched
+    assert returned["_attempt"] == 2 and returned["_budget_pause_hold"] and not mail
+
+
+@pytest.mark.parametrize("lane,door", [(True, "panic"), (False, "panic"), (False, "resume"),
+                                       (False, "selection"), (False, "pause")])
+@pytest.mark.parametrize("launched", [False, True])
+def test_pre_body_return_expires_even_when_the_attempt_number_does_not_change(host, mail, lane, door, launched):
+    from ouroboros.task_store import patch_document
+    from supervisor.restart_returns import hold_stopped_queue
+    from supervisor.task_admission import PRESTART_PROOF, prestart_returned_unsent
+
+    root = host[0]
+    task = queued(host, metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    task.update(_attempt=1, _project_scope_none=True)
+    pause = {"status": "paused_before_dispatch", "scope": "global", "replay_safe": True, "physical_calls": 0}
+    if lane:
+        task["_is_direct_chat"] = True
+        pause.update(before_task_start=True, cause="owner_pause", task_attempt=1)
+    else:
+        task["admitted_dispatch"] = "possible"
+        patch_document(root, "work", lambda row: {**row, "task_attempt": 1, "admitted_dispatch_attempt": 1,
+                       "admitted_dispatch_mark": "first", "started_at": "2026-12-01T01:00:00Z"})
+    task["_budget_pause"] = pause
+    write_task_result(root, "work", "scheduled", resource_limit=pause)
+    proof = prestart_returned_unsent(task, load_task_result(root, "work"))
+    assert proof and "_working_recovery" not in task
+    if door != "pause":
+        task.pop("_budget_pause")
+        if door == "selection":
+            task["_resume_selection"] = {"fence_id": "selected"}
+        else:
+            task["budget_resumed_at"] = "2026-12-01T01:01:00Z"
+        write_task_result(root, "work", "scheduled", resource_limit={"status": "resumed", PRESTART_PROOF: proof})
+        if door == "panic":
+            hold_stopped_queue(task, root, "panic", proof=proof)
+    if launched:
+        if door == "pause":
+            task.pop("_budget_pause")  # the launch consumed the standing proof
+            task["budget_resumed_at"] = "2026-12-01T01:01:00Z"
+        patch_document(root, "work", lambda row: {**row, "started_at": "2026-12-01T01:02:00Z"})
+    assert bool(prestart_returned_unsent(task, load_task_result(root, "work"))) is not launched
+    before = copy.deepcopy(task)
+    response = _restore(host, expected=_if_current(attempt=None if lane else 1))
+    assert response.status_code == (409 if launched else 200), response.text
+    assert ("owner_processing" in load_task_result(root, "work")) is not launched
+    assert not mail and host[2].PENDING == [task] and not host[2].RUNNING
+    for key in ("_attempt", "_budget_pause_hold", "_budget_pause", "budget_resumed_at", "_resume_selection"):
+        assert task.get(key) == before.get(key)
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_moved_presence_restore_follows_the_first_owner_through_its_exact_park(host, mail, monkeypatch, resumed):
+    from ouroboros import budget_pause as bp
+    from ouroboros.control_actor import owner_door
+    from ouroboros.gateway.projects import _owner_task_origin
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.task_store import patch_document
+    from supervisor.events import _handle_budget_pause
+    from tests._budget_pause_exact_helpers import _pause, _supervisor_ctx
+    from tests.test_presence_moved_lifecycle import PROJECT, _admit_lane_row, _seed_and_built
+    from tests.test_presence_project_activity import _Bridge
+
+    root, q, workers, _ = host
+    monkeypatch.setattr("supervisor.message_bus._BRIDGE", _Bridge())
+    _, turn = _seed_and_built(root)
+    tid = turn["id"]
+    turn.update(workspace_root=str(root / "place-folder"), workspace_mode="external")
+    turn["metadata"].update(lead={"source": "main"}, processing={"source": "room", "tier": "fast"})
+    _admit_lane_row(turn)
+    owner = workers.RUNNING[tid]["task"]["_execution_owner"]
+    assert owner["task_attempt"] == 0
+    _, _, pause = _pause(root, monkeypatch, task_id=tid)
+    bp.end_dispatch_fence(tid)
+    patch_document(root, tid, lambda row: {**row, "metadata": turn["metadata"], "task_attempt": 0, "execution_owner": owner})
+    bind_task_to_project(root, tid, PROJECT, origin=_owner_task_origin(root, tid))
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    sup.publish_queue_snapshot = q.publish_queue_snapshot
+    event = bp.pause_event(turn, pause)
+    event.pop("worker_id")
+    _handle_budget_pause(event, sup)
+    if resumed:
+        with owner_door("api_task_resume"):
+            assert q.resume_budget_paused_task(tid)["ok"]
+    parked, = workers.PENDING
+    assert parked["_attempt"] == 1 and "_execution_owner" not in parked
+    point = parked["_budget_pause_resume"] if resumed else parked["_budget_pause"]["checkpoint"]
+    key = "grant_id" if resumed else "pause_id"
+    with monkeypatch.context() as fault:
+        fault.setitem(point, key, "other")
+        assert _restore(host, tid, expected=_if_current(attempt=0)).status_code == 409
+    assert _restore(host, tid, expected=_if_current(attempt=1)).status_code == 409
+    before = bp.budget_pause_row(root, tid)
+    response = _restore(host, tid, expected=_if_current(attempt=0))
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    assert bp.budget_pause_row(root, tid) == before and workers.PENDING == [parked] and not mail
+    assert load_task_result(root, tid)["metadata"]["processing"] == parked["metadata"]["processing"] == DEFAULT
+    current = _if_current(attempt=0, source="default", tier="", processing_request="restore")
+    if resumed:  # A dispatch can overtake the RUNNING mirror.
+        patch_document(root, tid, lambda row: {**row, "admitted_dispatch_attempt": 1})
+    else:  # Choosing Default again also invalidates this condition.
+        assert tier(host, "", task_id=tid, request_id="again").status_code == 200
+    late = _restore(host, tid, expected=current, source="room", processing="standard", request_id="late")
+    assert late.status_code == 409 and not mail
+    assert load_task_result(root, tid)["owner_processing"]["request_id"] == ("restore" if resumed else "again")
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_first_direct_sleep_restore_keeps_the_same_saved_source(host, monkeypatch, mail, cold):
+    from tests._budget_pause_exact_helpers import _save_warm_sleep, cold_park
+
+    root, q, workers, _ = host
+    task = running(host, _is_direct_chat=True, _attempt=1, task_attempt=0,
+                   execution_owner={"task_id": "work", "kind": "direct", "task_attempt": 0},
+                   metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    if cold:
+        cold_park(root, monkeypatch, workers, q, "work", wake_after_sec=3600)
+        point = workers.PENDING[0]["_budget_pause"]["checkpoint"]
+    else:  # The restart queue carries the native wait.
+        point = task["_owner_wait_resume"] = _save_warm_sleep(root, "work")
+        workers.RUNNING.pop("work")
+        workers.PENDING.append(task)
+    field = "budget_pause" if cold else "owner_wait"
+    before = load_task_result(root, "work")[field]
+    with monkeypatch.context() as fault:
+        fault.setitem(point, "source_ref", {})
+        assert _restore(host, expected=_if_current(attempt=0)).status_code == 409
+    response = _restore(host, expected=_if_current(attempt=0))
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    assert load_task_result(root, "work")[field] == before and not mail and not workers.RUNNING
+    assert workers.PENDING[0]["metadata"]["processing"] == DEFAULT
+
+
+@pytest.mark.parametrize("mirrored,mark", [(False, 1), (False, 2), (False, 3), (True, 2), (True, 3)])
+def test_saved_work_restore_uses_the_last_receiver_of_a_relay(host, mail, mirrored, mark):
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.task_store import patch_document
+    from supervisor.task_admission import working_resume_refusal
+
+    root = host[0]
+    held = _hold_saved(host, 1)
+    # The dispatch stamp precedes the RUNNING mirror. Attempt 2 stopped before saving newer bytes.
+    patch_document(root, "work", lambda row: {**row, "admitted_dispatch_attempt": 2})
+    if mirrored:
+        patch_document(root, "work", lambda row: {**row, "task_attempt": 2,
+                                                  "execution_owner": {**row["execution_owner"], "task_attempt": 2}})
+    prior = dict(held)
+    held["_attempt"] = 3
+    assert wc.attach_recovery(root, held, source_task_id="work", from_attempt=2, cause="app_stop", prior_task=prior)
+    assert held["_working_recovery"]["from_attempt"] == 1
+    assert not working_resume_refusal(held, root)
+    assert _restore(host, expected=_if_current(attempt=1 if mirrored else 2)).status_code == 409
+    if mark != 2:
+        patch_document(root, "work", lambda row: {**row, "admitted_dispatch_attempt": mark})
+    physical = 2 if mirrored else 1
+    response = _restore(host, expected=_if_current(attempt=physical))
+    assert response.status_code == (200 if mark == 2 else 409), response.text
+    row = load_task_result(root, "work")
+    assert ("owner_processing" in row) == (mark == 2)
+    assert row["task_attempt"] == row["execution_owner"]["task_attempt"] == physical
+    assert not mail and held["_attempt"] == 3 and held["_budget_pause_hold"]
+
+
+@pytest.mark.parametrize("changed", ["marker", "malformed", "running_mirror", "source", "queue", "owner"])
+def test_saved_work_restore_rejects_stale_holds_even_with_a_matching_attempt(host, monkeypatch, mail, changed):
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.task_store import patch_document
+
+    physical = 0 if changed == "owner" else 1
+    held = _hold_saved(host, physical)
+    if changed in ("marker", "malformed"):
+        patch_document(host[0], "work", lambda row: {**row, "admitted_dispatch_attempt": 2 if changed == "marker" else "2"})
+    elif changed == "running_mirror":
+        physical = 2
+        patch_document(host[0], "work", lambda row: {**row, "task_attempt": 2})
+    elif changed == "owner":
+        patch_document(host[0], "work", lambda row: {**row, "execution_owner": {**row["execution_owner"], "task_id": "other"}})
+    elif changed == "source":
+        held["_working_recovery"]["source_ref"] = {}
+    else:
+        read = wc.recovery_source_for_task
+        def replace(*args, **kwargs):
+            source = read(*args, **kwargs)
+            held["_working_recovery"]["source_ref"] = {}
+            return source
+        monkeypatch.setattr(wc, "recovery_source_for_task", replace)
+    response = _restore(host, expected=_if_current(attempt=physical))
+    assert response.status_code == 409, response.text
+    assert not mail and "owner_processing" not in load_task_result(host[0], "work")
+
+
+@pytest.mark.parametrize("fault", ["", "in_custody", "launched", "source", "no_checkpoint"])
+def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host, mail, monkeypatch, fault):
+    """A dead worker's row stays ``interrupted`` while its retry waits in the queue."""
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.task_store import patch_document
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._worker_recovery_helpers import _crash
+
+    root, q, workers, _ = host
+    _start_fast(host)
+    workers.RUNNING["work"]["worker_id"] = 0
+    if fault != "no_checkpoint":
+        wc.save_round(_loop_ctx(root, "work")[1], "ready")
+    if fault == "in_custody":  # the crash writes this status before its retry reaches the queue
+        write_task_result(root, "work", "interrupted")
+    else:
+        _crash(q, workers, monkeypatch, "work")
+        retry, = workers.PENDING
+        assert retry["_attempt"] == 2 and bool(retry.get("_working_recovery")) == (fault != "no_checkpoint")
+    if fault == "launched":  # the dispatch mark precedes the RUNNING row
+        patch_document(root, "work", lambda row: {**row, "admitted_dispatch_attempt": 2})
+    elif fault == "source":
+        retry["_working_recovery"]["source_ref"] = {}
+    assert load_task_result(root, "work")["status"] == "interrupted"
+    before = copy.deepcopy(workers.PENDING)
+    assert act(host, model=B, if_current=_if_current()).status_code == 409  # never an ordinary bulk change
+    response = _restore(host)
+    row = load_task_result(root, "work")
+    assert row["status"] == "interrupted" and not mail
+    if fault:
+        assert response.status_code == 409, response.text
+        assert "owner_processing" not in row and workers.PENDING == before
+        return
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    assert row["metadata"]["processing"] == retry["metadata"]["processing"] == DEFAULT
+    assert (retry["_attempt"], retry["_working_recovery"]) == (2, before[0]["_working_recovery"])
+
+
+@pytest.mark.parametrize("fault", ["none", "foreign_source", "missing_link", "launched"])
+def test_timeout_retry_with_a_new_id_requires_its_own_unlaunched_return(host, mail, fault):
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.task_store import patch_document
+    from supervisor.task_admission import record_project_dispatch_possible
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._silence_reaper_support import historical_successor
+
+    root, q, _, _ = host
+    original = running(host, _attempt=3, task_attempt=3, delegation_role="root", admitted_dispatch_attempt=3)
+    assert wc.save_round(_loop_ctx(root, "work", attempt=3)[1], "post_batch")
+    q.RUNNING.clear()
+    retry = historical_successor(original, 3, "work-retry")
+    assert retry["_attempt"] == 4 and "task_attempt" not in load_task_result(root, "work-retry")
+    assert tier(host, "fast", request_id="card", task_id="work-retry").status_code == 200
+    expected = _if_current(attempt=None, source="owner", processing_request="card")
+    if fault == "foreign_source":
+        write_task_result(root, "other", "running", task_attempt=3)
+        assert wc.save_round(_loop_ctx(root, "other", attempt=3)[1], "post_batch")
+        retry.update(original_task_id="other", timeout_retry_from="other")
+        assert wc.attach_recovery(root, retry, source_task_id="other", from_attempt=3, cause="idle_timeout")
+        assert wc.recovery_source_for_task(root, retry)["task_id"] == "other"  # valid bytes, wrong predecessor
+    elif fault == "missing_link":
+        patch_document(root, "work", lambda row: {**row, "retry_task_id": "", "superseded_by": ""})
+    elif fault == "launched":
+        assert record_project_dispatch_possible(retry)
+        assert load_task_result(root, "work-retry")["admitted_dispatch_attempt"] == 4
+    before = load_task_result(root, "work-retry")
+    assert _restore(host, "work-retry", expected={**expected, "task_attempt": 4}).status_code == 409
+    assert act(host, model=B, task_id="work-retry", if_current=expected).status_code == 409
+    response = _restore(host, "work-retry", expected=expected)
+    after = load_task_result(root, "work-retry")
+    assert not mail and q.PENDING == [retry] and not q.RUNNING and retry["_attempt"] == 4
+    if fault != "none":
+        assert response.status_code == 409 and after == before and retry["metadata"]["processing"] == FAST
+    else:
+        assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+        assert after["metadata"]["processing"] == retry["metadata"]["processing"] == DEFAULT
+        assert "task_attempt" not in after and after["timeout_retry_from"] == "work"
+
+
+def _direct_crash_retry(host, monkeypatch):
+    """Let the lane publish its retry while the replacement slot is still booting. Both inboxes are lists."""
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.working_checkpoint import save_round
+    from supervisor import conversation_lane as lane, inline_carrier
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._worker_recovery_helpers import _crash
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare
+
+    root, q, workers, _ = host
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda *a, **kw: pytest.fail("unexpected inline turn"))
+    slot = install_lane_spare(workers, 0)
+    task = {"id": "work", "type": "task", "chat_id": 1, "_is_direct_chat": True,
+            "metadata": {"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}}
+    with q._queue_lock:
+        first = lane.admit_turn(task, chat_id=1)
+    lane.dispatch_admitted_turn(first)
+    dispatched, = dispatched_tasks(slot)
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=root, budget_drive_root=root))
+    assert OuroborosAgent._persist_running_record(agent, dispatched)
+    ctx, limit = _loop_ctx(root, "work", direct=True, attempt=0)
+    ctx.task_metadata = copy.deepcopy(dispatched["metadata"])
+    assert save_round(limit, "ready")
+    spare = install_lane_spare(workers)
+    spare.booting = spare.reaping = True
+    _crash(q, workers, monkeypatch, "work")
+    retry = workers.RUNNING["work"]
+    assert retry is not first and retry["worker_id"] is None and "_unpublished" not in retry and not workers.PENDING
+    assert retry["attempt"] == retry["task"]["_attempt"] == 2 and retry["task"]["_working_recovery"]["from_attempt"] == 1
+    stored = load_task_result(root, "work")
+    assert stored["status"] == "interrupted" and stored["task_attempt"] == stored["execution_owner"]["task_attempt"] == 0
+    spare.booting = spare.reaping = False
+    return retry, spare
+
+
+def test_direct_crash_restore_reaches_the_next_carrier_without_waking_it(host, mail, monkeypatch):
+    from supervisor.conversation_lane import dispatch_admitted_turn
+    from tests.conversation_carrier_support import dispatched_tasks
+
+    retry, spare = _direct_crash_retry(host, monkeypatch)
+    task = retry["task"]
+    saved = copy.deepcopy(task["_working_recovery"])
+    expected = _if_current(attempt=0)
+    for ordinal in (1, 2):  # neither the checkpoint nor the next launch is the recorded physical attempt
+        assert _restore(host, expected=_if_current(attempt=ordinal)).status_code == 409
+    assert act(host, "processing", processing="standard", if_current=expected).status_code == 409
+    assert "owner_processing" not in load_task_result(host[0], "work")
+    response = _restore(host, expected=expected)
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    stored = load_task_result(host[0], "work")
+    assert stored["status"] == "interrupted" and stored["task_attempt"] == 0 and "ending" not in stored["owner_processing"]
+    assert stored["metadata"]["processing"] == task["metadata"]["processing"] == DEFAULT
+    assert retry["worker_id"] is None and not mail and not spare.in_q
+    dispatch_admitted_turn(retry)
+    sent, = dispatched_tasks(spare)
+    assert sent["id"] == "work" and sent["_attempt"] == 2 and sent["_working_recovery"] == saved
+    assert sent["owner_processing"] == stored["owner_processing"] and sent["metadata"]["processing"] == DEFAULT
+    assert task_processing_preference(sent) == ""
+    assert _restore(host, expected=expected).json() == response.json() and not mail
+
+
+def test_direct_crash_restore_survives_dispatch_before_the_queue_mirror(host, mail, monkeypatch):
+    from ouroboros import task_store
+    from ouroboros.agent import OuroborosAgent
+    from supervisor.conversation_lane import dispatch_admitted_turn
+    from tests.conversation_carrier_support import dispatched_tasks
+
+    retry, spare = _direct_crash_retry(host, monkeypatch)
+    root, patch = host[0], task_store.patch_document
+
+    def handoff(*args, **kwargs):
+        stored = patch(*args, **kwargs)
+        dispatch_admitted_turn(retry)
+        return stored
+
+    with monkeypatch.context() as during:
+        during.setattr(task_store, "patch_document", handoff)
+        response = _restore(host, expected=_if_current(attempt=0))
+    assert response.status_code == 200 and response.json()["applied"] == "at_start" and not mail
+    sent, = dispatched_tasks(spare)
+    assert sent["metadata"]["processing"]["tier"] == "fast" and retry["task"]["metadata"]["processing"] == DEFAULT
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=root, budget_drive_root=root))
+    assert OuroborosAgent._persist_running_record(agent, sent)
+    ctx = SimpleNamespace(task_id=sent["id"], drive_root=root, task_metadata=sent["metadata"])
+    owner_model.restore_current(ctx)
+    assert ctx.task_metadata["processing"] == DEFAULT and ctx._owner_processing_applied_id == "restore"
+
+
+@pytest.mark.parametrize("change", ["locator", "dispatch", "reservation", "_inline_bind", "_unpublished",
+                                    "_placement_retry", "hold"])
+def test_direct_crash_restore_rechecks_the_awaiting_turn_after_reading_its_source(host, mail, monkeypatch, change):
+    from ouroboros import working_checkpoint as wc
+    from supervisor.conversation_lane import dispatch_admitted_turn
+
+    retry, spare = _direct_crash_retry(host, monkeypatch)
+    task, read, checked = retry["task"], wc.recovery_source_for_task, []
+    before = load_task_result(host[0], "work")
+
+    def race(*args, **kwargs):
+        assert not host[1]._queue_lock._is_owned()
+        state = read(*args, **kwargs)
+        checked.append(state["task_id"])
+        if change == "dispatch":
+            dispatch_admitted_turn(retry)  # same task object, now really handed to a slot
+        else:
+            with host[1]._queue_lock:
+                if change == "locator":
+                    task["_working_recovery"]["source_ref"].clear()
+                elif change == "reservation":
+                    monkeypatch.setitem(host[1].ADMISSION_RESERVATIONS, "work", "another-admission")
+                elif change == "hold":
+                    task["_budget_pause_hold"] = {"reason": "owner"}
+                else:
+                    retry[change] = True
+        return state
+
+    monkeypatch.setattr(wc, "recovery_source_for_task", race)
+    response = _restore(host, expected=_if_current(attempt=0))
+    assert response.status_code == 409 and checked == ["work"], response.text
+    assert (retry["worker_id"] == spare.wid) == bool(spare.in_q) == (change == "dispatch")
+    assert not mail and "owner_processing" not in task and load_task_result(host[0], "work") == before
+
+
+@pytest.mark.parametrize("media_first,conditional", [(True, False), (True, True), (False, True)])
+def test_media_only_and_primary_changes_have_different_replay_intent(host, monkeypatch, media_first, conditional):
+    from ouroboros import remote_recipients
+    from ouroboros.gateway import task_model
+
+    running(host, _attempt=1, task_attempt=1,
+            metadata={"lead": {"source": "room", "model": A, "use_local": False},
+                      "processing": {"source": "room", "tier": "fast"}})
+    monkeypatch.setattr(remote_recipients, "verify_work_recipient", lambda recipient, *a, **kw: recipient)
+    media = {"recipient_confirmation": {"media_scope": "work", "fingerprint": "a" * 32}}
+    fields = {"model": A, **({"if_current": _if_current()} if conditional else {})}
+    if media_first:
+        monkeypatch.setattr(task_model, "_confirmed", lambda *_: ({"purpose": "work", "media_only": True, "media": False}, None))
+    first = {**fields, **(media if media_first else {})}
+    response = act(host, **first)
+    assert response.status_code == 200, response.text
+    monkeypatch.setattr(task_model, "_confirmed", lambda *_: pytest.fail("judged a recorded id again"))
+    assert act(host, **first).json() == response.json()
+    conflict = act(host, **fields, **({} if media_first else media))
+    assert conflict.status_code == 409 and conflict.json()["reason_code"] == "model_request_conflict", conflict.text
+    if media_first:
+        assert "request_id" not in load_task_result(host[0], "work")["owner_model"]
+        restored = _restore(host)
+        assert restored.status_code == 200, restored.text
+
+
+def test_receipts_without_a_primary_must_all_be_media_only(host, mail):
+    _start_fast(host)
+    from ouroboros.task_store import patch_document
+
+    control = {"receipts": {"files": {"ok": True, "task_id": "work"}}}
+    patch_document(host[0], "work", lambda row: {**row, "owner_model": control})
+    response = _restore(host)
+    assert response.status_code == 409 and response.json()["reason_code"] == "model_control_unavailable"
+    assert not mail
+
+
+@pytest.mark.parametrize("damaged", [
+    {"owner_model": None}, {"owner_processing": []}, {"owner_model": {"receipts": None}},
+    {"owner_processing": {"receipts": {"restore": None}}}, {"owner_model": {"receipts": {"restore": False}}},
+    {"metadata": {"processing": FAST, "lead": {"source": "main"}}, "continuation_admission": {"binding": []}},
+])
+def test_a_damaged_control_is_neither_a_missing_act_nor_a_replay(host, mail, damaged):
+    from ouroboros.task_store import patch_document
+
+    _start_fast(host)
+    before = patch_document(host[0], "work", lambda row: {**row, **damaged})
+    expected = _if_current(source="owner" if "metadata" in damaged else "room")
+    response = _restore(host, expected=expected)
+    assert response.status_code == 409 and response.json()["reason_code"] == "model_control_unavailable"
+    assert not mail and load_task_result(host[0], "work") == before
+
+
+@pytest.mark.parametrize("action", ["processing", "set"])
+def test_one_explicit_press_retries_contention_after_releasing_the_write(host, mail, monkeypatch, action):
+    from ouroboros import cancel_intents, task_store
+
+    _start_fast(host)
+    lock = cancel_intents.cancellation_projection_lock
+    attempts, sleeps = [], []
+    def busy_once(root, *, wait):
+        attempts.append(wait)
+        if len(attempts) == 1:
+            error = TimeoutError("busy")
+            error.reason = "contention"
+            raise error
+        return lock(root, wait=wait)
+    def rest(delay):
+        assert not host[1]._queue_lock._is_owned()
+        # A separate write can land here and must survive the retry.
+        task_store.patch_document(host[0], "work", lambda row: {**row, "note": "during retry"})
+        sleeps.append(delay)
+    monkeypatch.setattr(cancel_intents, "cancellation_projection_lock", busy_once)
+    monkeypatch.setattr(owner_model, "time", SimpleNamespace(sleep=rest))
+    fields = {"processing": "economy"} if action == "processing" else {"model": B}
+    response = act(host, action, **fields)
+    assert response.status_code == 200 and attempts == [False, False] and len(sleeps) == 1
+    assert load_task_result(host[0], "work")["note"] == "during retry" and len(mail) == 1
+
+
+@pytest.mark.parametrize("lock", ["queue", "cancel"])
+def test_model_write_does_not_wait_in_the_transaction(host, mail, monkeypatch, lock):
+    from ouroboros import cancel_intents, task_store
+
+    _start_fast(host)
+    root, q, _, _ = host
+    attempts = []
+    class Busy:
+        def acquire(self, blocking=True):
+            attempts.append(blocking)
+            return False
+    def cancel(*args, wait=True):
+        attempts.append(wait)
+        error = TimeoutError("busy")
+        error.reason = "contention"
+        raise error
+    patch = task_store.patch_document
+    def race(root, task_id, mutate, *, last_word):
+        def contended(*args):
+            with monkeypatch.context() as busy:
+                if lock == "queue":
+                    busy.setattr(q, "_queue_lock", Busy())
+                else:
+                    busy.setattr(cancel_intents, "cancellation_projection_lock", cancel)
+                return last_word(*args)
+        return patch(root, task_id, mutate, last_word=contended)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(task_store, "patch_document", race)
+        response = _restore(host)
+    assert attempts == [False]
+    assert response.status_code == 503 and response.json()["reason_code"] == "model_control_busy", response.text
+    assert "owner_processing" not in load_task_result(root, "work") and not mail
+    assert _restore(host).status_code == 200
+
+
+def test_model_change_reports_unreadable_state_without_disclosing_the_path(host, monkeypatch, mail):
+    from ouroboros import task_results
+
+    _start_fast(host)
+    def unreadable(*a, **kw):
+        raise OSError("private/task/record")
+    monkeypatch.setattr(task_results, "load_task_result", unreadable)
+    response = act(host, model=B, if_current=_if_current())
+    assert response.status_code == 503 and "private" not in response.text and not mail
+    assert response.json()["task_id"] == "work" and response.json()["reason_code"] == "model_control_unavailable"
+
+
+def test_older_copies_cannot_substitute_a_damaged_continuation():
+    for key in ("continued_by", "continuation_admission"):
+        earlier = {key: {"request_id": "prior"}}
+        for damaged in ({}, None):
+            assert owner_model.preserve_carrier({key: damaged}, earlier)[key] == damaged
+        assert owner_model.preserve_carrier({}, earlier)[key] == earlier[key]
+
+
+@pytest.mark.parametrize("first", ["set", "processing"])
+@pytest.mark.parametrize("conditional_first", [True, False])
+def test_adding_or_dropping_a_condition_conflicts_across_both_controls(host, mail, monkeypatch, first, conditional_first):
+    from ouroboros import remote_recipients
+
+    _start_fast(host)
+    condition = {"if_current": _if_current()}
+    fields = {"model": B} if first == "set" else {"processing": "standard"}
+    original = {**fields, **(condition if conditional_first else {})}
+    receipt = act(host, first, **original)
+    assert receipt.status_code == 200, receipt.text
+    stored, sent = load_task_result(host[0], "work"), len(mail)
+    monkeypatch.setattr(remote_recipients, "judge_work_switch", lambda *a, **kw: pytest.fail("asked again"))
+    for retry, changed in (("set", {"model": C}), ("processing", {"processing": "economy"})):
+        answer = act(host, retry, **changed, **({} if conditional_first else condition))
+        assert answer.status_code == 409 and answer.json()["reason_code"] == "model_request_conflict", answer.text
+    assert load_task_result(host[0], "work") == stored and len(mail) == sent
+    assert act(host, first, **original).json() == receipt.json()
+
+
+def test_ordinary_model_and_tier_presses_can_still_share_an_id(host):
+    _start_fast(host)
+    speed = act(host, "processing", processing="standard")
+    model = act(host, model=B)
+    assert speed.status_code == model.status_code == 200
+    assert act(host, "processing", processing="economy").json() == speed.json()
+    assert act(host, model=C).json() == model.json()
+    row = load_task_result(host[0], "work")
+    assert row["metadata"]["lead"]["model"] == B and row["metadata"]["processing"]["tier"] == "standard"
+
+
+def test_saved_continue_correction_binds_its_id_even_without_a_live_row(host):
+    from tests._owner_continue_helpers import _interrupted
+
+    _interrupted(host[0], task_attempt=1, metadata={"lead": {"source": "main"},
+                                                  "processing": {"source": "room", "tier": "fast"}})
+    receipt = _restore(host, "pred-1")
+    assert receipt.status_code == 200 and receipt.json()["applied"] == "on_continue"
+    stored = load_task_result(host[0], "pred-1")
+    for changed in ({"action": "set", "model": B}, {"action": "processing", "processing": "economy"}):
+        for condition in ({}, {"if_current": _if_current()}):
+            response = act(host, request_id="restore", task_id="pred-1", **changed, **condition)
+            assert response.status_code == 409 and response.json()["reason_code"] == "model_request_conflict"
+    assert _restore(host, "pred-1").json() == receipt.json()
+    assert load_task_result(host[0], "pred-1") == stored
+
+
+def test_same_tier_confirmation_then_restore_before_continue_replays_both_acts(host, mail):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _, _ = host
+    _interrupted(root, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": ROOM_ECONOMY})
+    prior = _if_current(tier="economy")
+    confirm = dict(expected=prior, source="room", processing="economy", request_id="confirm")
+    first = _restore(host, "pred-1", **confirm)
+    assert first.json()["applied"] == "on_continue"
+    assert _restore(host, "pred-1", expected=prior).json()["reason_code"] == "model_choice_changed"
+    expected = {**prior, "processing_request_id": "confirm"}
+    second = _restore(host, "pred-1", expected=expected)
+    assert second.json()["applied"] == "on_continue" and not q.PENDING
+    saved = load_task_result(root, "pred-1")
+    assert saved["metadata"]["processing"] == DEFAULT and "continue_processing" not in saved
+    control = saved["owner_processing"]
+    assert control["ending"] == {"request_id": None, "processing": ROOM_ECONOMY}
+    assert control["request_id"] == "restore" and set(control["receipts"]) == {"confirm", "restore"}
+    assert _restore(host, "pred-1", **confirm).json() == first.json()
+    assert _restore(host, "pred-1", expected=expected).json() == second.json()
+    assert not mail and load_task_result(root, "pred-1") == saved
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    assert q.PENDING[0]["metadata"]["processing"] == DEFAULT and "owner_processing" not in q.PENDING[0]
+
+
+@pytest.mark.parametrize("action", ["set", "processing"])
+def test_conditional_act_compares_the_actual_decision_and_attempt_at_the_write(host, monkeypatch, action):
+    from ouroboros import task_store
+
+    _start_fast(host)
+    fields = {"model": B} if action == "set" else {"processing": "standard"}
+    patch = task_store.patch_document
+    def competing_write(*args, **kwargs):
+        assert not host[1]._queue_lock._is_owned()
+        monkeypatch.setattr(task_store, "patch_document", patch)
+        patch(host[0], "work", lambda row: {**row, "owner_pause": {"state": "requested"}})
+        return patch(*args, **kwargs)
+    monkeypatch.setattr(task_store, "patch_document", competing_write)
+    response = act(host, action, if_current=_if_current(), **fields)
+    assert response.status_code == 409 and response.json()["reason_code"] == "task_held", response.text
+    row = load_task_result(host[0], "work")
+    assert "owner_processing" not in row and "owner_model" not in row
+    assert act(host, action, **fields).status_code == 200, "an explicit choice still reaches this held work"
+
+
+def test_passive_restore_of_a_warm_sleep_reaches_the_real_drain_without_ending_the_wait(host, monkeypatch):
+    from ouroboros import delegate_supervision, model_sleep
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    task = _start_fast(host)
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    ctx.drive_root, ctx._loop_mailbox_seen_ids = host[0], set()
+    wait = _save_warm_sleep(host[0], "work")
+    assert act(host, "processing", processing="", if_current=_if_current()).status_code == 409
+    result = _restore(host, source="room", processing="economy")
+    assert result.status_code == 200, result.text
+    assert result.json()["processing"]["source"] == "room"
+    row = load_task_result(host[0], "work")
+    assert row["owner_wait"] == wait and row["metadata"]["processing"] == task["metadata"]["processing"] == ROOM_ECONOMY
+    assert model_sleep.wake_reason(ctx, {"any_mail": True}) == ""
+    assert not delegate_supervision._addressed_wakes(ctx, {})
+    assert owner_wait.classify_wake(owner_wait._wait_entries(ctx), "question") == "unknown"
+    drain_and_apply(host, tools, ctx)
+    assert ctx.task_metadata["processing"] == ROOM_ECONOMY
+    assert "room" in ctx._owner_processing_notice
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["queue_only", "control_seed"])
+def test_a_prepared_continue_must_publish_before_a_restore_can_follow_it(host, monkeypatch, mail, seeded):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _workers, _client = host
+    _interrupted(root, task_attempt=1, metadata={"lead": {"source": "main"},
+                                              "processing": {"source": "room", "tier": "fast"}})
+    before = load_task_result(root, "pred-1")
+    publish, seen = q.publish_queue_snapshot, []
+    def interrupt(reason):
+        if reason == "owner_continue_admitted":
+            assert q.PENDING[0]["_continuation_prepared"]
+            if seeded:
+                seed = q.ensure_control_task_result(q.PENDING[0]["id"])
+                assert seed["metadata"]["processing"]["tier"] == "fast"
+            response = _restore(host, "pred-1")
+            assert response.status_code == 503 and response.json()["reason_code"] == "continuation_unconfirmed"
+            assert "successor_task_id" not in response.json()
+            seen.append(response.json())
+        return publish(reason=reason)
+    monkeypatch.setattr(q, "publish_queue_snapshot", interrupt)
+    answer = admit_continuation("pred-1", action_nonce=NONCE)
+    assert answer["ok"] and len(seen) == 1
+    successor = answer["successor_task_id"]
+    assert load_task_result(root, successor)["metadata"]["processing"] == q.PENDING[0]["metadata"]["processing"] == before["metadata"]["processing"]
+    prior = load_task_result(root, "pred-1")
+    assert prior["metadata"] == before["metadata"] and "owner_processing" not in prior
+    assert _restore(host, "pred-1").json()["successor_task_id"] == successor and not mail
+
+
+def test_conditional_contract_and_stale_or_partial_choices(host, mail):
+    from ouroboros.gateway.schema import contract_document
+
+    contract = contract_document()
+    request = contract["schemas"]["TaskModelRequest"]
+    assert set(request["properties"]["if_current"]["required"]) == _if_current().keys()
+    assert "restore_source" in request["properties"] and "if_current" not in request["required"]
+    _start_fast(host)
+    for fields in ({"restore_source": "default"}, {"if_current": {"model": A}},
+                   {"if_current": {**_if_current(), "use_local": 1}},
+                   {"if_current": {**_if_current(), "task_attempt": True}},
+                   {"if_current": {**_if_current(), "unknown": True}},
+                   {"if_current": _if_current(), "restore_source": "owner"}):
+        assert act(host, "processing", processing="", **fields).status_code == 400
+    assert _restore(host, source="owner", processing="fast").status_code == 400
+    for changed in ({"tier": "standard"}, {"source": "owner"}, {"model": B}, {"use_local": True},
+                    {"task_attempt": 2}, {"model_request_id": "absent"}, {"processing_request_id": "absent"}):
+        response = _restore(host, expected={**_if_current(), **changed})
+        assert response.status_code == 409 and response.json()["reason_code"] == "model_choice_changed"
+    assert not mail and "owner_processing" not in load_task_result(host[0], "work")
+
+
+def test_conditional_attempt_uses_a_direct_turns_physical_zero_and_an_unstarted_roots_absence(host, mail):
+    from starlette.routing import Route
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.gateway.tasks import api_task_get
+    from supervisor.conversation_lane import admit_turn
+
+    root, q, _, client = host
+    client.app.routes.append(Route("/api/tasks/{task_id}", api_task_get))
+    metadata = {"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}
+    task = {"id": "turn", "type": "task", "chat_id": 1, "_is_direct_chat": True, "metadata": metadata}
+    with q._queue_lock:
+        meta = admit_turn(task, chat_id=1, standalone_host=True)
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=root, budget_drive_root=root))
+    assert OuroborosAgent._persist_running_record(agent, task)
+    direct = client.get("/api/tasks/turn").json()
+    assert direct["task_attempt"] == direct["execution_owner"]["task_attempt"] == 0 and meta["attempt"] == 1
+    assert _restore(host, "turn", expected=_if_current(attempt=0)).status_code == 409  # awaiting a carrier
+    meta["worker_id"] = 3
+    assert _restore(host, "turn").status_code == 409  # queue ordinal
+    assert _restore(host, "turn", expected=_if_current(attempt=direct["task_attempt"])).status_code == 200
+    assert len(mail) == 1
+    pending = q.enqueue_with_admission_receipt({"id": "future", "type": "task", "chat_id": 1, "metadata": metadata})
+    future = client.get("/api/tasks/future").json()
+    assert future["status"] == "scheduled" and "task_attempt" not in future and pending["_attempt"] == 1
+    for response in (act(host, model=B, task_id="future", if_current=_if_current()), _restore(host, "future")):
+        assert response.status_code == 409 and response.json()["reason_code"] == "model_choice_changed", response.text
+    assert "owner_model" not in pending and "owner_processing" not in load_task_result(root, "future")
+    assert _restore(host, "future", expected=_if_current(attempt=None)).json()["applied"] == "at_start"
+    assert len(mail) == 1 and q.PENDING[0]["metadata"]["processing"] == DEFAULT
+
+
+def test_hurry_card_cannot_stand_in_for_the_api_admission_receipt(host, monkeypatch, mail):
+    from starlette.requests import Request
+    from starlette.routing import Route
+    from ouroboros.gateway.tasks import _create_task_from_body, api_task_hurry
+
+    root, q, workers, client = host
+    workers.WORKERS[0] = SimpleNamespace(busy_task_id=None, reaping=False)
+    client.app.routes.append(Route("/api/tasks/{task_id}/hurry", api_task_hurry, methods=["POST"]))
+    expected = _if_current(source="default", tier="")
+    publish, responses = q.publish_queue_snapshot, []
+
+    def before_receipt(reason):
+        if reason == "api_task_create":
+            assert "work" not in q.ADMISSION_RESERVATIONS
+            assert client.post("/api/tasks/work/hurry", json={"request_id": "hurry"}).status_code == 200
+            seed = load_task_result(root, "work")
+            assert seed["status"] == "scheduled" and seed["task_attempt"] == 1 and "api_admission" not in seed
+            responses.append(act(host, "processing", processing="fast", if_current=expected))
+        return publish(reason=reason)
+
+    with monkeypatch.context() as racing:
+        racing.setattr(q, "publish_queue_snapshot", before_receipt)
+        created = _create_task_from_body(Request({"type": "http", "app": client.app}),
+                                         {"task_id": "work", "description": "A report", "source": "custom"})
+    assert created.status_code == 200, created.body
+    task, = q.PENDING
+    row = load_task_result(root, "work")
+    assert row["api_admission"] == {"status": "accepted", "token": task["_admission_owner_token"]}
+    sent = list(mail)
+    with monkeypatch.context() as changed:
+        changed.setitem(task, "_admission_owner_token", "another")
+        responses.append(act(host, "processing", processing="fast", if_current=expected))
+    assert len(responses) == 2
+    for refused in responses:
+        assert refused.status_code == 409 and refused.json()["reason_code"] == "model_control_unavailable", refused.text
+    assert load_task_result(root, "work") == row and "owner_processing" not in row and "owner_processing" not in task
+    assert act(host, "processing", processing="fast", if_current={**expected, "task_attempt": None}).status_code == 409
+    response = act(host, "processing", processing="fast", if_current=expected)
+    assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    assert task["metadata"]["processing"] == FAST and mail == sent
+
+
+def test_bulk_compares_a_followed_primary_on_one_settings_read(host, monkeypatch, mail):
+    """A local, then B remote. A remote never held, even if a save separates the two key reads."""
+    _start_fast(host)
+    save_owner({"OUROBOROS_MODEL": A, "USE_LOCAL_MAIN": True})
+    assert route_choice.following_route("main") == (A, True)
+    first = route_choice._route_view_reading()
+    save_owner({"OUROBOROS_MODEL": B, "USE_LOCAL_MAIN": False})
+    assert route_choice.following_route("main") == (B, False)
+    second = route_choice._route_view_reading()
+    primary, readings = owner_model.recorded_primary, []
+
+    def settings():
+        assert not host[1]._queue_lock._is_owned()
+        readings.append(1)
+        return first if len(readings) == 1 else second
+
+    def at_comparison(row):
+        with monkeypatch.context() as changing:
+            changing.setattr(route_choice, "_route_view_reading", settings)
+            return primary(row)
+
+    with monkeypatch.context() as race:
+        race.setattr(owner_model, "recorded_primary", at_comparison)
+        response = act(host, "processing", processing="standard", if_current=_if_current())
+    assert response.status_code == 409 and response.json()["reason_code"] == "model_choice_changed", response.text
+    assert readings == [1] and not mail and "owner_processing" not in load_task_result(host[0], "work")
+    assert act(host, "processing", processing="standard", if_current={**_if_current(), "model": B}).status_code == 200
+
+
+def test_conditional_malformed_stored_attempt_cannot_fall_back_to_the_queue_ordinal(host, mail):
+    from ouroboros.task_store import patch_document
+
+    _start_fast(host)
+    for value in (True, "1", -1, None):
+        patch_document(host[0], "work", lambda row: {**row, "task_attempt": value})
+        response = _restore(host)
+        assert response.status_code == 409 and response.json()["reason_code"] == "model_control_unavailable"
+    assert not mail and "owner_processing" not in load_task_result(host[0], "work")
+
+
+def test_legacy_queue_attempt_is_a_fallback_only_without_an_execution_owner(host):
+    from ouroboros.task_store import patch_document
+
+    _start_fast(host)
+    def legacy(row):
+        return {key: value for key, value in row.items() if key != "task_attempt"}
+    patch_document(host[0], "work", lambda row: {**legacy(row), "execution_owner": {"task_id": "other", "task_attempt": 1}})
+    assert _restore(host).json()["reason_code"] == "model_control_unavailable"
+    patch_document(host[0], "work", lambda row: {key: value for key, value in row.items() if key != "execution_owner"})
+    assert _restore(host, expected=_if_current(attempt=None)).json()["reason_code"] == "model_choice_changed"
+    assert _restore(host).status_code == 200
+
+
+def test_conditional_mail_yields_to_queue_custody_and_the_same_request_retries(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from ouroboros import owner_mailbox
+
+    _start_fast(host)
+    tools, ctx = turn(host, monkeypatch)
+    held, release = Event(), Event()
+    def settlement():
+        with host[1]._queue_lock:
+            held.set()
+            assert release.wait(5), "delivery waited on Q while holding the mail lock"
+    send = owner_mailbox.write_owner_message
+    def contended(*args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(settlement)
+            try:
+                assert held.wait(5)
+                return send(*args, **kwargs)
+            finally:
+                release.set()
+                future.result()
+    with monkeypatch.context() as busy:
+        busy.setattr(owner_mailbox, "write_owner_message", contended)
+        first = _restore(host, source="room", processing="economy")
+    assert first.status_code == 503 and first.json()["reason_code"] == "model_wake_failed"
+    assert load_task_result(host[0], "work")["owner_processing"]["request_id"] == "restore"
+    assert _restore(host, source="room", processing="economy").status_code == 200
+    drain_and_apply(host, tools, ctx)
+    assert ctx.task_metadata["processing"] == ROOM_ECONOMY
+
+
+def test_live_conditional_tier_then_terminal_correction_keep_the_call_receipt_and_survive_a_late_writer(host, monkeypatch):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _running_predecessor
+
+    root, q, workers, _ = host
+    _running_predecessor(root, "work")
+    task = running(host, _attempt=1, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": DEFAULT})
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    first = act(host, "processing", request_id="choose", processing="fast",
+                if_current=_if_current(source="default", tier=""))
+    assert first.status_code == 200 and first.json()["processing"]["choice"] == "fast"
+    drain_and_apply(host, tools, ctx)
+    assert ctx.task_metadata["processing"]["tier"] == "fast"
+    workers.RUNNING.clear()
+    write_task_result(root, "work", "failed", reason_code="provider_failure", model_execution={"processing": RECEIPT})
+    old = load_task_result(root, "work")
+    expected = _if_current(source="owner", processing_request="choose")
+    answered = _restore(host, expected=expected, source="room", processing="standard")
+    assert answered.status_code == 200 and answered.json()["applied"] == "on_continue", answered.text
+    write_task_result(root, "work", "failed", metadata=old["metadata"], owner_processing=old["owner_processing"])
+    final = load_task_result(root, "work")
+    assert final["metadata"]["processing"] == {"source": "room", "tier": "standard"}
+    assert final["owner_processing"]["ending"] == {"processing": FAST, "request_id": "choose"}
+    assert final["owner_processing"]["receipts"]["choose"] == old["owner_processing"]["receipts"]["choose"]
+    assert final["model_execution"] == old["model_execution"]
+    assert act(host, "processing", request_id="choose", processing="fast",
+               if_current=_if_current(source="default", tier="")).json() == first.json()
+    answer = admit_continuation("work", action_nonce=NONCE)
+    assert answer["ok"], answer
+    assert q.PENDING[0]["metadata"]["processing"] == {"source": "room", "tier": "standard"}
+    assert _restore(host, expected=expected, source="room", processing="standard").json() == answered.json()
+
+
+def test_author_stop_keeps_the_original_act_call_and_mail_while_continue_inherits_default(host, mail):
+    from starlette.routing import Route
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.owner_mailbox import write_owner_message
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _running_predecessor
+
+    root, q, _, client = host
+    client.app.routes.append(Route("/api/tasks/{task_id}", api_task_get))
+    _running_predecessor(root, "work")
+    task = running(host, _attempt=1, task_attempt=1)
+    original = tier(host, "fast", request_id="manual")
+    assert original.status_code == 200
+    assert write_owner_message(root, "Keep the figures", "work", msg_id="letter")
+    sent = list(mail)
+    q.RUNNING.clear()
+    write_task_result(root, "work", "completed", task_completion={"action": "stop", "rationale": "More time needed"},
+                      reason_code="final_message", model_execution={"processing": RECEIPT})
+    prior = client.get("/api/tasks/work").json()
+    expected = _if_current(source="owner", processing_request="manual")
+    restored = _restore(host, expected=expected)
+    assert restored.json()["applied"] == "on_continue" and not q.PENDING
+    write_task_result(root, "work", "completed", metadata=task["metadata"], owner_processing={})
+    now = client.get("/api/tasks/work").json()
+    assert now["metadata"]["processing"] == DEFAULT
+    assert now["owner_processing"]["ending"] == {"processing": FAST, "request_id": "manual"}
+    assert now["owner_processing"]["receipts"]["manual"] == prior["owner_processing"]["receipts"]["manual"]
+    assert now["continuation_offer"]["cause"] == "author_stop"
+    for key in ("model_execution", "task_completion", "owner_mailbox"):
+        assert now[key] == prior[key]
+    assert tier(host, "fast", request_id="manual").json() == original.json()
+    assert _restore(host, expected=expected).json() == restored.json() and mail == sent
+    answer = admit_continuation("work", action_nonce=NONCE)
+    assert answer["ok"], answer
+    [child] = q.PENDING
+    assert child["metadata"]["processing"] == DEFAULT and "owner_processing" not in child
+    assert child["metadata"]["owner_corpus"][-1]["content"] == "Keep the figures"
+
+
+@pytest.mark.parametrize("changed", ["park", "retry"])
+def test_a_queue_change_inside_the_write_wins_the_conditional_race(host, mail, monkeypatch, changed):
+    from ouroboros import task_store
+
+    task = _start_fast(host)
+    meta, patch = host[2].RUNNING["work"], task_store.patch_document
+    def race(root, task_id, mutate, *, last_word):
+        def changed_queue(txn, row, updated):
+            assert not host[1]._queue_lock._is_owned()
+            with host[1]._queue_lock:
+                if changed == "retry":
+                    meta["attempt"] = task["_attempt"] = 2
+                else:
+                    meta["owner_wait_park_pending"] = {"event": {"checkpoint": {"reason": "sleep"}}}
+            return last_word(txn, row, updated)
+        return patch(root, task_id, mutate, last_word=changed_queue)
+    monkeypatch.setattr(task_store, "patch_document", race)
+    response = act(host, "processing", processing="standard", if_current=_if_current())
+    assert response.status_code == 409 and not mail
+    assert "owner_processing" not in load_task_result(host[0], "work")
+
+
+@pytest.mark.parametrize("mark", ["owner_wait_park_pending", "sleep_parked_at", "in_slot_wait",
+                                  "budget_pause", "budget_fence", "_continuation_prepared",
+                                  "_admission_receipt_hold", "_project_admission_restore_hold",
+                                  "_budget_pause_hold", "_owner_hold", "cancel", "unreadable", "unknown"])
+def test_conditional_changes_skip_inactive_work_at_each_authority(host, mail, mark):
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.task_store import patch_document
+
+    task = _start_fast(host)
+    root, q, workers, _ = host
+    meta = workers.RUNNING["work"]
+    if mark == "budget_fence":
+        q.BUDGET_ROOT_FENCES["work"] = {"status": "paused", "scope": "root"}
+    elif mark == "budget_pause":
+        patch_document(root, "work", lambda row: {**row, mark: {"state": "pausing"}})
+    elif mark == "unknown":
+        patch_document(root, "work", lambda row: {**row, "status": "unclassified"})
+    elif mark == "cancel":
+        request_cancel(root, "work")
+    elif mark == "unreadable":
+        (root / "state/cancel_intents.json").write_text("{", encoding="utf-8")
+    elif mark == "in_slot_wait":
+        import time
+        meta["active_operation_leases"] = {"wait": {"kind": "in_slot_wait", "until_ts": time.time() + 60}}
+    elif mark.startswith("_"):
+        workers.RUNNING.pop("work")
+        workers.PENDING.append(task)
+        task[mark] = {"reason": "held"}
+    else:
+        meta[mark] = {"event": {}} if mark == "owner_wait_park_pending" else 1
+    response = act(host, "processing", processing="standard", if_current=_if_current())
+    assert response.status_code == (503 if mark == "unreadable" else 409), response.text
+    if mark == "unreadable":
+        assert response.json()["reason_code"] == "cancel_intent_projection_corrupt"
+    assert "owner_processing" not in load_task_result(root, "work") and not mail
+
+
+def test_later_identical_card_choices_win_and_a_lost_conditional_delivery_rejoins_its_receipt(host, monkeypatch):
+    from ouroboros import delegate_supervision, model_sleep, owner_mailbox
+
+    task = _start_fast(host)
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    ctx.drive_root, ctx._loop_mailbox_seen_ids = host[0], set()
+    with monkeypatch.context() as lost:
+        lost.setattr(owner_mailbox, "write_owner_message", lambda *_a, **_kw: False)
+        response = act(host, model=B, if_current=_if_current())
+    assert response.status_code == 503 and response.json()["reason_code"] == "model_wake_failed"
+    recorded = load_task_result(host[0], "work")["owner_model"]["receipts"]["press"]
+    meta = host[2].RUNNING["work"]
+    meta["owner_wait"] = {"state": "waiting", "reason": "sleep"}
+    replay = act(host, model=B, if_current=_if_current())
+    assert replay.status_code == 200 and replay.json()["lead"] == recorded["lead"]
+    waiter = SimpleNamespace(tool_context=ctx, drive_root=host[0], task_id="work", attempt=1)
+    assert owner_model.waiting_wake(waiter) is None
+    assert model_sleep.wake_reason(ctx, {"any_mail": True}) == "" and not delegate_supervision._addressed_wakes(ctx, {})
+    assert act(host, model=C, if_current=_if_current()).json()["reason_code"] == "model_request_conflict"
+    meta.pop("owner_wait")
+    drain_and_apply(host, tools, ctx)
+    assert ctx.active_model == B
+    assert act(host, model=B, request_id="same-model").status_code == 200
+    assert owner_model.waiting_wake(waiter) == "owner_model"
+    expected = {**_if_current(model_request="press"), "model": B}
+    assert _restore(host, expected=expected).json()["reason_code"] == "model_choice_changed"
+    assert tier(host, "fast", request_id="first").status_code == 200
+    assert tier(host, "fast", request_id="again").status_code == 200
+    expected.update(source="owner", model_request_id="same-model", processing_request_id="first")
+    assert _restore(host, expected=expected).json()["reason_code"] == "model_choice_changed"
+    assert load_task_result(host[0], "work")["owner_processing"]["request_id"] == "again"
+
+
+@pytest.mark.parametrize("kind", ["model", "tier", "restore", "personal"])
+def test_bulk_mail_is_passive_by_the_fact_an_earlier_core_reads(host, monkeypatch, kind):
+    """The saved line itself says ``context_only``. A core from before bulk changes knows that fact and no new id."""
+    from ouroboros import delegate_supervision, model_sleep, owner_mailbox
+
+    task = _start_fast(host)
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    ctx.drive_root, ctx._loop_mailbox_seen_ids = host[0], set()
+
+    def send():
+        if kind == "restore":
+            return _restore(host, request_id="press")
+        if kind == "tier":
+            return act(host, "processing", processing="standard", if_current=_if_current())
+        return act(host, model=B, **({} if kind == "personal" else {"if_current": _if_current()}))
+
+    assert send().status_code == 200
+    path = owner_mailbox._mailbox_path(host[0], "work")
+    saved = path.read_bytes()
+    line, = map(json.loads, saved.splitlines())
+    prefix = {"model": "bulk_model", "personal": "owner_model"}.get(kind, "owner_processing")
+    assert (line["msg_id"], line["kind"], line["text"]) == (f"{prefix}:press", "owner_model", "owner_model")
+    assert line.get("host_carried") == (None if kind == "personal" else {"context_only": True})
+    assert not owner_mailbox.passive_mail({**line, "host_carried": None})  # the id alone proves nothing
+    woken = kind == "personal"
+    assert bool(model_sleep.wake_reason(ctx, {"any_mail": True})) is woken
+    assert bool(delegate_supervision._addressed_wakes(ctx, {})) is woken
+    if woken:
+        return
+    assert send().status_code == 200 and path.read_bytes() == saved
+    drain_and_apply(host, tools, ctx, ctx._loop_mailbox_seen_ids)
+    assert ctx.active_model == (B if kind == "model" else A)
+    assert ctx.task_metadata["processing"] == {"model": {"source": "room", "tier": "fast"},
+                                               "tier": {"source": "owner", "tier": "standard"}, "restore": DEFAULT}[kind]
+    assert send().status_code == 200 and path.read_bytes() == saved  # read once, a repeat adds no second letter
+
+
+@pytest.mark.parametrize("msg_id", ["bulk_model:press", "owner_processing:restore"])
+@pytest.mark.parametrize("revoked", [False, True])
+def test_conditional_retry_reaches_the_round_past_a_torn_later_append(host, monkeypatch, msg_id, revoked):
+    from ouroboros import owner_mailbox
+
+    root = host[0]
+    task = _start_fast(host)
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    ctx.drive_root, ctx._loop_mailbox_seen_ids = root, set()
+    processing = msg_id.startswith("owner_processing:")
+
+    def send():
+        return _restore(host) if processing else act(host, model=B, if_current=_if_current())
+
+    receipt = send()
+    assert receipt.status_code == 200, receipt.text
+    if revoked:
+        assert owner_mailbox.revoke_owner_control(root, "work", msg_id)
+    path = owner_mailbox._mailbox_path(root, "work")
+    with path.open("ab") as handle:
+        handle.write(b'{"text":"unfinished')
+    torn = path.read_bytes()
+    seen = ctx._loop_mailbox_seen_ids
+    drain_and_apply(host, tools, ctx, seen)
+    assert msg_id not in seen and ctx.active_model == A and ctx.task_metadata["processing"]["tier"] == "fast"
+
+    assert send().json() == receipt.json()
+    recovered = path.read_bytes()
+    assert recovered.startswith(torn + b"\n") and json.loads(recovered[len(torn) + 1:])["msg_id"] == msg_id
+    assert send().json() == receipt.json() and path.read_bytes() == recovered
+    drain_and_apply(host, tools, ctx, seen)
+    assert msg_id in seen
+    assert ctx.active_model == (A if processing or revoked else B)
+    assert ctx.task_metadata["processing"] == (DEFAULT if processing and not revoked else {"source": "room", "tier": "fast"})
+
+
+def test_passive_restore_on_a_cold_pause_keeps_the_original_hold_and_a_late_result_keeps_the_tier(host, mail):
+    root, q, workers, _ = host
+    marker = {"reason": "sleep", "sleep": {"mode": "cold", "sleep_id": "nap"}, "exact_continuation": True}
+    task = queued(host, _attempt=1, task_attempt=1, _budget_pause=marker)
+    assert tier(host, "fast", request_id="card").status_code == 200
+    stale = copy.deepcopy(task)
+    q.BUDGET_ROOT_FENCES["work"] = {"status": "paused", "cause": "owner_pause"}
+    write_task_result(root, "work", "scheduled", owner_pause={"state": "paused"},
+                      budget_pause={**marker, "state": "paused"})
+    expected = _if_current(source="owner", processing_request="card")
+    assert act(host, "follow", if_current=expected).status_code == 409
+    restored = _restore(host, expected=expected, source="owner", processing="standard")
+    assert restored.status_code == 200, restored.text
+    assert workers.PENDING == [task] and not workers.RUNNING and not mail
+    assert task["_budget_pause"] == marker and q.BUDGET_ROOT_FENCES["work"]["status"] == "paused"
+    row = load_task_result(root, "work")
+    assert row["owner_pause"]["state"] == row["budget_pause"]["state"] == "paused"
+    write_task_result(root, "work", "failed", metadata=stale["metadata"], owner_processing=stale["owner_processing"])
+    workers.PENDING.clear()
+    stored = load_task_result(root, "work")
+    assert stored["metadata"]["processing"] == {"source": "owner", "tier": "standard"}
+    assert stored["owner_processing"]["request_id"] == "restore"
+    assert _restore(host, expected=expected, source="owner", processing="standard").json() == restored.json()
+
+
+def test_only_a_verified_successor_is_returned_and_newer_acts_on_it_win(host):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _, _ = host
+    _interrupted(root, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    successor = admit_continuation("pred-1", action_nonce=NONCE)["task_id"]
+    response = _restore(host, "pred-1")
+    assert response.status_code == 409 and response.json()["reason_code"] == "already_continued"
+    assert response.json()["successor_task_id"] == successor
+    assert "owner_processing" not in load_task_result(root, "pred-1")
+    expected = _if_current(attempt=None)
+    assert _restore(host, successor, expected=expected).status_code == 200
+    assert q.PENDING[0]["metadata"]["processing"] == DEFAULT
+    assert tier(host, "fast", task_id=successor, request_id="chosen-again").status_code == 200
+    assert admit_continuation("pred-1", action_nonce=NONCE)["replay"]
+    assert _restore(host, successor, expected=expected).status_code == 200  # first receipt
+    assert load_task_result(root, successor)["owner_processing"]["request_id"] == "chosen-again"
+    assert q.PENDING[0]["metadata"]["processing"] == FAST
+
+
+def test_terminal_restore_follows_only_an_admitted_link_and_preserves_direct_fast_evidence(host):
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.task_store import patch_document
+    from starlette.routing import Route
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _running_predecessor
+
+    root, q, _, client = host
+    client.app.routes.append(Route("/api/tasks/{task_id}", api_task_get))
+    _running_predecessor(root, "work")
+    running(host, _attempt=1, task_attempt=1)
+    assert tier(host, "fast", request_id="original").status_code == 200
+    q.RUNNING.clear()
+    write_task_result(root, "work", "failed", reason_code="provider_failure")
+    prior = client.get("/api/tasks/work").json()
+    expected = _if_current(attempt=prior["task_attempt"], source="owner", processing_request="original")
+    successor = admit_continuation("work", action_nonce=NONCE)["task_id"]
+    assert _restore(host, expected=expected).json()["successor_task_id"] == successor
+    actual = client.get(f"/api/tasks/{successor}").json()
+    assert "owner_processing" not in actual and actual["metadata"]["processing"]["source"] == "owner"
+    inherited = _if_current(attempt=actual.get("task_attempt"), source="owner")
+    assert _restore(host, successor, expected=inherited).status_code == 200
+    assert client.get(f"/api/tasks/{successor}").json()["metadata"]["processing"] == DEFAULT
+    assert client.get("/api/tasks/work").json()["owner_processing"] == prior["owner_processing"]
+    patch_document(root, successor, lambda row: {**row, "continuation_admission": {
+        **row["continuation_admission"], "binding_sha256": "broken"}})
+    refusal = _restore(host, expected=expected)
+    assert refusal.status_code == 409 and refusal.json()["reason_code"] == "continuation_identity_conflict"
+    assert "successor_task_id" not in refusal.json()
+
+
+def test_a_late_conditional_mail_cannot_recreate_a_finished_tasks_mailbox(host, monkeypatch):
+    from ouroboros import owner_mailbox
+
+    _start_fast(host)
+    append = owner_mailbox.write_owner_message
+    def finish_then_deliver(*args, **kwargs):
+        host[1].RUNNING.clear()
+        write_task_result(host[0], "work", "completed")
+        return append(*args, **kwargs)
+    monkeypatch.setattr(owner_mailbox, "write_owner_message", finish_then_deliver)
+    assert _restore(host).status_code == 200
+    assert not owner_mailbox.drain_owner_entries(host[0], "work", include_acknowledged=True)
+    assert _restore(host).json()["applied"] == "next_step"
+
+
+def test_conditional_model_delivery_survives_a_failed_recent_suggestion(host, monkeypatch):
+    from ouroboros.gateway import ui_preferences
+
+    _start_fast(host)
+    tools, ctx = turn(host, monkeypatch)
+    def failed(*args, **kwargs):
+        raise OSError("preferences busy")
+    with monkeypatch.context() as fault:
+        fault.setattr(ui_preferences, "record_model_recent", failed)
+        response = act(host, model=B, if_current=_if_current())
+    assert response.status_code == 503 and response.json()["reason_code"] == "model_recents_pending"
+    drain_and_apply(host, tools, ctx)
+    assert ctx.active_model == B
+    assert act(host, model=B, if_current=_if_current()).status_code == 200
+    assert load_task_result(host[0], "work")["owner_model"]["recent_recorded"]
+
+
+@pytest.mark.parametrize("failure", ["first_barrier", "prepared", "after_receipt"])
+def test_conditional_restore_after_interrupted_continue_publication(host, monkeypatch, failure):
+    from ouroboros import task_results
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _, _ = host
+    _interrupted(root, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    write, publish = task_results.write_task_result, q.publish_queue_snapshot
+    with monkeypatch.context() as fault:
+        if failure == "prepared":
+            def lost(*args, **kwargs):
+                if "continuation_admission" in kwargs:
+                    raise OSError("receipt unavailable")
+                return write(*args, **kwargs)
+            fault.setattr(task_results, "write_task_result", lost)
+        else:
+            barrier = "owner_continue_admitted" if failure == "first_barrier" else "owner_continue_committed"
+            fault.setattr(q, "publish_queue_snapshot", lambda reason: reason != barrier and publish(reason=reason))
+        failed = admit_continuation("pred-1", action_nonce=NONCE)
+    assert not failed["ok"] and load_task_result(root, "pred-1")["continued_by"]["state"] == "bound"
+    response = _restore(host, "pred-1")
+    if failure != "first_barrier":
+        assert response.status_code == 503 and response.json()["reason_code"] == "continuation_unconfirmed"
+        assert "successor_task_id" not in response.json()
+        assert "owner_processing" not in load_task_result(root, "pred-1")
+    else:
+        assert response.status_code == 200 and response.json()["applied"] == "on_continue"
+    resumed = admit_continuation("pred-1", action_nonce=NONCE)
+    assert resumed["ok"] and resumed["task_id"] == failed["successor_task_id"]
+    if failure != "first_barrier":
+        assert _restore(host, "pred-1").json()["successor_task_id"] == resumed["task_id"]
+        assert _restore(host, resumed["task_id"], expected=_if_current(attempt=None)).status_code == 200
+    assert load_task_result(root, resumed["task_id"])["metadata"]["processing"] == q.PENDING[0]["metadata"]["processing"] == DEFAULT
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["prepared", "uncertified"])
+def test_an_early_continue_retry_cannot_redirect_a_restore_before_queue_release(host, monkeypatch, partial):
+    from ouroboros import projects_registry
+    from ouroboros.queue_observation import load_queue_document, queue_stamp
+    from supervisor import queue_publication
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, workers, _ = host
+    room = projects_registry.create_project(root, "open", name="Open room")
+    _interrupted(root, project_id=room["id"], chat_id=room["chat_id"], task_attempt=1,
+                 metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    publish = q.publish_queue_snapshot
+
+    def lose_release(reason):
+        if reason != "owner_continue_committed":
+            return publish(reason=reason)
+        if not partial:
+            return False
+        with monkeypatch.context() as lost:
+            lost.setattr(queue_publication, "_write_alive", lambda *_args: False)
+            return publish(reason=reason)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(q, "publish_queue_snapshot", lose_release)
+        failed = admit_continuation("pred-1", action_nonce=NONCE)
+    assert failed["error"] == "queue_snapshot_persist_failed"
+    successor = failed["successor_task_id"]
+    saved = load_queue_document(root)
+    assert bool(queue_stamp(saved)) is not partial
+    assert bool(saved["pending"][0]["task"].get("_continuation_prepared")) is not partial
+    q.PENDING.clear()
+    q.init(root, restore_owed=True)
+    q.init_queue_refs(workers.PENDING, workers.RUNNING, workers.QUEUE_SEQ_COUNTER_REF)
+    early = admit_continuation("pred-1", action_nonce=NONCE)
+    assert early["error"] == "continuation_unconfirmed" and not q.PENDING
+    assert load_task_result(root, "pred-1")["continued_by"]["state"] == "bound"
+    response = _restore(host, "pred-1")
+    assert response.status_code == 503 and response.json()["reason_code"] == "continuation_unconfirmed"
+    assert "successor_task_id" not in response.json()
+    assert q.restore_pending_from_snapshot() == 1
+    replay = admit_continuation("pred-1", action_nonce=NONCE)
+    assert replay["ok"] and replay["replay"] and replay["task_id"] == successor
+    assert queue_stamp(load_queue_document(root))
+    assert _restore(host, "pred-1").json()["successor_task_id"] == successor
+    hold = q.PENDING[0]["_budget_pause_hold"]
+    corrected = _restore(host, successor, expected=_if_current(attempt=None))
+    assert corrected.status_code == 200, corrected.text
+    assert q.PENDING[0]["_budget_pause_hold"] == hold and not q.RUNNING
+    assert load_task_result(root, successor)["metadata"]["processing"] == q.PENDING[0]["metadata"]["processing"] == DEFAULT
+
+
+def test_retry_during_continue_input_copy_cannot_consume_the_first_reservation_or_drop_a_restore(host, monkeypatch):
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import continuation_admission as admission
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _, _ = host
+    _interrupted(root, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}})
+    carry, publish = admission._carry_inputs, q.publish_queue_snapshot
+    def concurrent_retry(queue, task, predecessor, inputs):
+        assert not q._queue_lock._is_owned()
+        monkeypatch.setattr(admission, "_carry_inputs", carry)
+        retry = admission.admit_continuation(predecessor, action_nonce=NONCE)
+        assert retry.get("error") == "continuation_unconfirmed" and not q.PENDING
+        assert _restore(host, predecessor).json()["applied"] == "on_continue"
+        return carry(queue, task, predecessor, inputs)
+    monkeypatch.setattr(admission, "_carry_inputs", concurrent_retry)
+    def save_then_stop(reason):
+        result = publish(reason=reason)
+        if reason == "owner_continue_admitted":
+            [saved] = load_queue_document(root)["pending"]
+            assert saved["task"]["_continuation_prepared"] and saved["task"]["metadata"]["processing"] == DEFAULT
+            assert q.ensure_control_task_result(saved["id"])["metadata"]["processing"] == DEFAULT
+        return result
+    monkeypatch.setattr(q, "publish_queue_snapshot", save_then_stop)
+    result = admission.admit_continuation("pred-1", action_nonce=NONCE)
+    assert result["ok"] and [t["id"] for t in q.PENDING] == [result["task_id"]]
+    assert q.PENDING[0]["metadata"]["processing"] == DEFAULT
+
+
 OWNER_ACT = {"request_id": "reset", "receipts": {"reset": {"ok": True}}}
 
 

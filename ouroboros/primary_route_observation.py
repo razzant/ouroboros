@@ -378,7 +378,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
             if failure.get(key))
         error = (f" Recorded error text: {json.dumps(str(failure['error']), ensure_ascii=False)}."
                  if failure.get("error") else "")
-    from ouroboros.lead_fact import chooser_words, primary_basis
+    from ouroboros.lead_fact import primary_words
 
     acting = (_prepared_binding(tool_ctx, model, use_local, role, waiter) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
@@ -397,7 +397,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                    else f" (vendor Retry-After ~{format_wait_duration(float(retry_sec))}{sibling_note})"
                    if isinstance(retry_sec, (int, float)) and retry_sec > 0
                    else f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
-    chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
+    chooser = primary_words(tool_ctx, waiter)
     return (f"[ROUTE FACTS] This task's primary route is {label(target, primary['role'])}"
             f"{'; ' + chooser if chooser else ''}; "
             f"{label(acting, role)} "
@@ -509,29 +509,33 @@ def _round_content_stop(usage: dict, round_idx: int) -> bool:
                for row in _round_rows(usage, round_idx))
 
 
-def tell_fallback_trial(messages: list, *, tool_ctx, model: str, use_local: bool, role: str, waiter,
+def tell_fallback_trial(messages: list, *, tool_ctx, model: str, use_local: bool, role: str, waiter, held: Any,
                         is_primary: bool | None, usage: dict, round_idx: int) -> dict | None:
-    """Append the candidate's selection record; its measured request projects the fitted tools before admission."""
+    """Append the candidate's selection record; its measured request projects the fitted tools before admission.
+    ``held``: the role's wait-card choice from before this walk, so a card's Switch is told as my human's act and a
+    Retry or an earlier choice as the host's own selection (``lead_fact.wait_card_switched``)."""
     primary = getattr(tool_ctx, "primary_route", None)
     if (is_primary is not False or not isinstance(primary, dict) or not primary.get("model")
             or _round_content_stop(usage, round_idx)):
         return
     from ouroboros.context_budget import bound_host_row
-    from ouroboros.lead_fact import chooser_words, primary_basis, same_route_binding
+    from ouroboros.lead_fact import chooser_words, primary_words, same_route_binding, wait_card_switched
     from ouroboros.utils import utc_now_iso
 
     binding = _prepared_binding(tool_ctx, model, use_local, role, waiter)
     lead = _prepared_binding(tool_ctx, primary["model"], bool(primary["use_local"]), primary["role"], waiter)
     if same_route_binding(binding, role, lead, primary["role"]):  # an owner's wait-card choice can point back to the primary
         return
-    chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
+    chooser = primary_words(tool_ctx, waiter)
+    selected = (f"prepared this request in round {round_idx} on {_route_words(binding)} (role {role}), {chooser_words('wait_card')}"
+                if wait_card_switched(waiter, role, held) else
+                f"selected {_route_words(binding)} as the fallback (role {role}) while preparing this request in round {round_idx}")
     prior = usage.get(PRIMARY_CALL_KEY) or {}
     billing = prior.get("billing") if prior.get("request_binding") == list(lead) else None
     past = (f" The engine reported {billing.replace('_', ' ')} billing for the last accepted call on this primary binding."
             if billing in ("subscription_entitlement", "metered") else "")
     messages.append(row := bound_host_row(FALLBACK_TRIAL_KIND,
-        f"[SYSTEM NOTICE]\n[Fallback route] At {utc_now_iso()} the host selected {_route_words(binding)} "
-        f"as the fallback (role {role}) while preparing this request in round {round_idx}. "
+        f"[SYSTEM NOTICE]\n[Fallback route] At {utc_now_iso()} the host {selected}. "
         f"The task's primary then was {_route_words(lead)} (role {primary['role']}{'; ' + chooser if chooser else ''}). "
         f"The primary's payment: {_payment_basis(*lead[:2])}.{past} The selected route's payment: {_payment_basis(*binding[:2])}. "
         "That selection required no action to stay on the route and scheduled no automatic return. "
@@ -954,7 +958,8 @@ def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict 
         return
     from ouroboros.compatible_profiles import clear_carried_excluded_pin
     clear_carried_excluded_pin(owner)
-    accepted_return(owner, ctx.active_model, ctx.active_use_local, role, binding)
+    if getattr(ctx, "fallback_is_primary", None) is None:  # trials publish only at adoption
+        accepted_return(owner, ctx.active_model, ctx.active_use_local, role, binding)
     primary, call = getattr(owner, "primary_route", None), accepted_call(ctx.accumulated_usage, getattr(ctx, "round_idx", None))
     if isinstance(primary, dict) and primary.get("model") and call:
         if (role == primary["role"] and own_call and (call_id := call.get("llm_call_id"))

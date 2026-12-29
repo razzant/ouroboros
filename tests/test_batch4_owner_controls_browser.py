@@ -866,7 +866,8 @@ def test_the_whole_tree_pause_is_offered_only_on_a_root(direct_server_with_data,
                 assert model.delta_sent.wait(90), "DELTA never reached its model call"
                 _open_chat(page, url)
                 _wait(lambda: _phase(page, url, DELTA) == "working", 30, "DELTA working")
-                record["card_actions"] = _menu_actions(page, _card(page, DELTA).locator("[data-cancel-run]"),
+                # The root's own Stop: its helper's card stands inside the root's and has one too.
+                record["card_actions"] = _menu_actions(page, _card(page, DELTA).locator(":scope > .chat-live-foot [data-cancel-run]"),
                                                        evidence / "01-root-card-menu.png")
                 assert record["card_actions"] == ["finalize", "hurry", "pause", "stop_now"]
                 panel = _open_activity(page)

@@ -6,7 +6,7 @@
 // contract's shapes; geometry and the real page are covered by the browser tests.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords, resayCardModel } from '../modules/card_model.js';
+import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords, resayCardModel, workTier } from '../modules/card_model.js';
 import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 import { cardFaceSourcePrefix, describeRoute, buildModelIndex } from '../modules/chat_model_routes.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
@@ -21,6 +21,8 @@ import { modelSheetOutline, modelSheetRows, stubDocument } from './composer_cont
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const OPUS = 'anthropic::claude-opus-5.5';
 const GLM = 'z-ai/glm-5.3';
+const CITED_WORDS = 'Ouroboros chose it, citing your words';
+const CITED_OPTION = 'Ouroboros chose it, citing the option you selected';
 const route = (model, local = false) => ({ model, use_local: local });
 const lead = (model, basis, extra = {}) => ({ ...route(model), basis, ...extra });
 const todayAt0214 = () => new Date().setHours(2, 14, 0, 0);
@@ -145,13 +147,13 @@ function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATA
 test('the words of a fact follow its basis; a follower says nothing beside its model', () => {
     const words = (basis, extra) => leadView(lead(GLM, basis, extra)).why;
     assert.equal(words('main'), '');
-    assert.equal(words('room'), 'this room\'s model');
+    assert.equal(words('room'), 'this room\'s model when the work started');
     // A room's model its owner did not choose there (the one the room started with) is told apart from their choice.
     assert.equal(words('room', { copied: true }), 'this room\'s initial model');
     assert.equal(words('owner', { copied: true }), words('owner'), 'only a room\'s model is an initial one');
     assert.equal(words('owner'), 'you chose it');
-    assert.equal(words('owner_words'), 'you asked for it');
-    assert.equal(words('owner_press'), 'you pressed this option');
+    assert.equal(words('owner_words'), CITED_WORDS);
+    assert.equal(words('owner_press'), CITED_OPTION);
     assert.equal(words('mind'), 'Ouroboros switched to it');
     // Its own model for the work, by its decision in Cyber Pro, is no passing switch; the card's face says it too.
     assert.equal(words('mind', { own: true }), 'Ouroboros chose it in Cyber Pro');
@@ -194,6 +196,14 @@ test('a fallback names where it came from, since when and what it left', () => {
     assert.doesNotMatch(said.name + said.why, /\$|\d+\.\d\d/, 'no money on the amber line');
 });
 
+// The sheet's head line by line: its words and the quotation standing on that line.
+const headOf = (c) => {
+    const quoted = c.popup().querySelectorAll('.card-model-pop-line').map((line) =>
+        [line.querySelector('.card-model-pop-words'), line.querySelector('.card-model-cited').textContent]);
+    return c.popup().querySelectorAll('.card-model-pop-words').map((words) =>
+        [words.textContent, quoted.find(([own]) => own === words)?.[1] ?? null]);
+};
+
 test('cited words keep their exact text and published clipping fact, including away from the primary', () => {
     const cited = { text: '  Use GPT-6-astra\nfor <THIS> work 🙂  ', clipped: false };
     assert.equal(leadView(lead(ASTRA, 'owner_words')).cited, null);
@@ -203,14 +213,40 @@ test('cited words keep their exact text and published clipping fact, including a
     assert.deepEqual(leadView(lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited }) })).cited, cited);
 });
 
+test('a cited choice names the chooser even with an old dictionary, and translates without touching the citation', () => {
+    const previous = currentPayload(), c = card();
+    const cited = { text: 'Compare both drafts', clipped: false };
+    const old = {
+        'code:model.basis.owner_words': { text: 'по твоей просьбе', provenance: 'imported' },
+        'code:model.basis.owner_press': { text: 'ты выбрал этот вариант', provenance: 'generated' },
+    };
+    try {
+        applyPayload({ language: 'ru', entries: old });
+        for (const [basis, why] of [['owner_words', CITED_WORDS], ['owner_press', CITED_OPTION]]) {
+            withPassiveLookups(() => c.paint({ lead: lead(GLM, basis, { cited }) }));
+            assert.equal(c.said('why'), 'Ouroboros chose it');
+            assert.equal(c.record.leadModelDetail, `OpenRouter · ${GLM} · ${why}`);
+            assert.ok(c.fact().getAttribute('aria-label').includes(why));
+        }
+        applyPayload({ language: 'ru', entries: { ...old,
+            'code:model.basis.cited_choice': { text: 'Выбрал Ouroboros' },
+            'code:model.basis.cited_option': { text: 'Ouroboros сослался на выбранный тобой вариант' },
+        } });
+        withPassiveLookups(() => resayCardModel(c.record));
+        assert.equal(c.said('why'), 'Выбрал Ouroboros');
+        assert.match(c.record.leadModelDetail, /Ouroboros сослался на выбранный тобой вариант$/);
+        assert.equal(c.record.cardModel.view.said.cited.text, cited.text);
+    } finally { c.unfollow(); applyPayload(previous); }
+});
+
 test('a wait-card move names its unchanged primary in ordinary ink, with no inferred pending route', async () => {
     const moved = lead(OPUS, 'owner', { primary: lead(ASTRA, 'main'), cause: 'wait_card', since: '2026-11-11T02:14:00Z' });
     const said = leadView(moved);
     assert.equal(said.fallback, false);
     assert.equal(said.name, 'claude-opus-5.5');
-    assert.equal(said.why, 'you chose it · left Main (gpt-6-astra)');
+    assert.equal(said.why, 'your temporary choice · left Main (gpt-6-astra)');
     assert.equal(said.pending, '');
-    assert.equal(leadView({ ...moved, primary: lead(GLM, 'room') }).why, 'you chose it · left glm-5.3');
+    assert.equal(leadView({ ...moved, primary: lead(GLM, 'room') }).why, 'your temporary choice · left glm-5.3');
     const c = card();
     c.paint({ lead: moved });
     assert.equal(c.part().dataset.basis, 'own');
@@ -219,12 +255,19 @@ test('a wait-card move names its unchanged primary in ordinary ink, with no infe
     c.fact().click();
     await flush();
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'Model for this work · you chose it · left Main (gpt-6-astra)');
+        'Model for this work · your temporary choice · left Main (gpt-6-astra)');
     assert.deepEqual(c.acts(), []);
     assert.deepEqual([c.rows()[0].key, c.rows()[0].name, c.rows()[0].facts], ['main', 'Main', 'this work will follow Main']);
     c.paint({ lead: { ...moved, pending: route(GLM) } });
     assert.equal(c.said('pending'), '→ glm-5.3 at the next step', 'a published pending route is still shown');
-    assert.equal(c.said('why'), 'you chose it · left Main (gpt-6-astra)', 'a different pending route does not hide the primary left');
+    assert.equal(c.said('why'), 'your temporary choice · left Main (gpt-6-astra)', 'a different pending route does not hide the primary left');
+    // The same route picked for the work changes the choice's scope, though the same person makes it.
+    c.paint({ lead: { ...moved, pending: lead(OPUS, 'owner') } });
+    assert.equal(c.said('pending'), 'Next step: your choice for this work');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
+        'Model for this work · your temporary choice · left Main (gpt-6-astra) · Next step: your choice for this work');
+    c.paint({ lead: lead(OPUS, 'owner', { pending: lead(OPUS, 'owner') }) });
+    assert.equal(c.said('pending'), '', 'an unchanged chooser and scope say nothing');
     closeCardModel();
 });
 
@@ -232,20 +275,25 @@ test('an accepted cited primary awaiting its first call is named as pending, not
     const c = card();
     const cited = { text: 'Use glm-5.3 next.', clipped: false };
     const primary = lead(GLM, 'owner_words', { cited });
-    const moving = lead(ASTRA, 'main', { primary, pending: route(GLM) });
-    assert.equal(leadView(moving).awaitingPrimary, true);
+    const moving = lead(ASTRA, 'main', { primary, pending: lead(GLM, 'owner_words', { cited }) });
     assert.equal(leadView(moving).why, '');
     c.paint({ lead: moving });
     c.fact().click();
     await flush();
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'Model for this work · follows Main · → glm-5.3 at the next step · you asked for it');
-    assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
-    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary, pending: route(GLM), cause: 'auth_error' }), sinceMs: todayAt0214() });
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · → glm-5.3 at the next step · ${CITED_WORDS}`, cited.text]],
+        'the waiting choice brings its own quotation, said once');
+    // Without `pending.cited` the quotation stays on the primary it was published on; nothing was left.
+    c.paint({ lead: { ...moving, pending: route(GLM) } });
     assert.equal(c.said('why'), '');
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'fallback from Settings · claude-opus-5.5 · since 02:14 · → glm-5.3 at the next step · Sign-in required · you asked for it');
-    assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · Primary: glm-5.3 · ${CITED_WORDS}`, cited.text],
+        ['→ glm-5.3 at the next step', null]]);
+    c.paint({ lead: lead(GLM, 'main', { primary, pending: lead(GLM, 'owner_words') }) });
+    assert.equal(c.said('pending'), "Next step: Ouroboros's choice");
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · Primary: glm-5.3 · ${CITED_WORDS}`, cited.text],
+        [`Next step: ${CITED_WORDS}`, null]]);
+    c.paint({ lead: { ...primary, pending: lead(GLM, 'owner_words') } });
+    assert.equal(c.said('pending'), '');
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, cited.text]]);
     closeCardModel();
 });
 
@@ -259,7 +307,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     const quote = c.popup().querySelector('.card-model-cited');
     const line = c.popup().querySelector('.card-model-pop-line');
     const toggle = c.popup().querySelector('.chat-clamp-toggle');
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you asked for it');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, `Model for this work · ${CITED_WORDS}`);
     assert.equal(line.children[1].textContent, ' “');
     assert.equal(line.children.at(-1).textContent, '”');
     assert.equal(quote.dataset.i18nAuthored, '');
@@ -283,7 +331,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     assert.equal(quote.textContent, cited.text, 'neither expansion nor collapse rewrites a byte');
 
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · you asked for it');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, `Left gpt-6-astra · ${CITED_WORDS}`);
     // Its own choice for the work stays named as its own while a fallback answers; an inherited primary needs no name.
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'mind', { own: true }) }) });
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · Ouroboros chose it in Cyber Pro');
@@ -299,7 +347,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     closeCardModel();
 });
 
-test('a pending route shows both models and when the change lands; the same route shows none', () => {
+test('a pending route shows both models and when the change lands; the same binding shows none', () => {
     const moving = lead(ASTRA, 'main', { pending: route(GLM) });
     assert.equal(leadView(moving).pending, '→ glm-5.3 at the next step');
     assert.equal(leadView(moving, { queued: true }).pending, '→ glm-5.3 when it starts');
@@ -883,7 +931,7 @@ test('a refusal is said in the sheet in the owner\'s words; the fact and the she
     assert.ok(c.popup(), 'still open: another model can be picked');
     assert.equal(c.said('name'), 'glm-5.3');
 
-    // A 503: the decision is saved; Retry sends the same request id again.
+    // Delivery failed after saving. Retry sends the same request id again.
     c.reply.value = refused('model_wake_failed', 503);
     await c.take('main');
     await flush();
@@ -901,20 +949,89 @@ test('a refusal is said in the sheet in the owner\'s words; the fact and the she
 
 test('every refusal the endpoint names has words of its own; an unknown one keeps the server\'s', () => {
     const refused = (code, status, message) => Object.assign(new Error(message || code), { status, body: { reason_code: code } });
-    const said = Object.fromEntries(['task_model_invalid', 'request_id_required', 'task_not_live', 'presence_model_unsupported',
-        'live_call_model_unsupported', 'wait_model_unsupported',
-        'not_a_root_task', 'model_control_unavailable', 'cancel_pending', 'model_action_state', 'model_recents_pending',
-        'model_queue_publish_failed', 'model_wake_failed'].map((code) => [code, refusalWords(refused(code, code.startsWith('model_') && code !== 'model_action_state' && code !== 'model_control_unavailable' ? 503 : 409))]));
-    for (const [code, { words }] of Object.entries(said)) {
-        assert.ok(words && !words.includes('_') && words !== code.replaceAll('_', ' '), `${code} is said in words: ${words}`);
+    const decided = ['task_model_invalid', 'request_id_required', 'task_not_live', 'presence_model_unsupported',
+        'live_call_model_unsupported', 'wait_model_unsupported', 'not_a_root_task', 'model_control_unavailable',
+        'model_request_conflict', 'model_choice_changed', 'cancel_pending', 'model_action_state'];
+    const saved = ['model_recents_pending', 'model_queue_publish_failed', 'model_wake_failed'];
+    const retryable = [...saved, 'model_control_busy', 'model_control_unavailable', 'cancel_intent_projection_corrupt'];
+    const seen = new Set();
+    for (const [status, codes] of [[409, decided], [503, retryable]]) {
+        for (const code of codes) {
+            const { words, retry, authored } = refusalWords(refused(code, status));
+            assert.ok(words && !words.includes('_') && words !== code.replaceAll('_', ' '), `${code} is said in words: ${words}`);
+            assert.equal(authored, false, code);
+            assert.equal(retry, status === 503, code);
+            assert.ok(!seen.has(words), `${status} ${code} has its own explanation`);
+            seen.add(words);
+        }
     }
-    assert.equal(new Set(Object.values(said).map((entry) => entry.words)).size, 13, 'each its own');
-    assert.deepEqual(Object.entries(said).filter(([, entry]) => entry.retry).map(([code]) => code),
-        ['model_recents_pending', 'model_queue_publish_failed', 'model_wake_failed'], 'only a saved decision offers the retry');
+    const previous = currentPayload();
+    try {
+        applyPayload({ language: 'ru', entries: {
+            'code:model.refused.model_control_unavailable': { text: 'Unavailable' },
+            'code:model.choice.unconfirmed': { text: 'Unconfirmed' },
+            'code:model.refused.cancel_intent_projection_corrupt': { text: 'Stop record' },
+            'code:model.refused.model_recents_pending': { text: 'Saved' },
+            'code:model.refused.model_queue_publish_failed': { text: 'Saved' },
+            'code:model.wake.unconfirmed': { text: 'Saved' },
+        } });
+        for (const code of retryable) {
+            const { words } = refusalWords(refused(code, 503));
+            assert.equal(words === 'Saved', saved.includes(code), code);
+        }
+        assert.equal(refusalWords(refused('model_control_unavailable', 409)).words, 'Unavailable');
+        assert.equal(refusalWords(refused('model_control_unavailable', 503)).words, 'Unconfirmed');
+        assert.equal(refusalWords(refused('cancel_intent_projection_corrupt', 503)).words, 'Stop record');
+    } finally { applyPayload(previous); }
     assert.deepEqual(refusalWords(refused('migrating', 503, 'the task store is importing; retry shortly')),
         { words: 'the task store is importing; retry shortly', authored: true, retry: true });
-    assert.deepEqual(refusalWords(new Error('Network unreachable')), { words: 'Network unreachable', authored: true, retry: false });
-    assert.ok(Object.values(said).every((entry) => entry.authored === false), 'the page\'s own words translate');
+    assert.deepEqual(refusalWords(new Error('Network unreachable')), refusalWords(refused('model_control_unavailable', 503)));
+});
+
+test('a busy or unconfirmed change keeps one request through Retry, translation and reopening until a conflict', async () => {
+    const previous = currentPayload();
+    const error = (status, reason_code) => Object.assign(new Error(reason_code), { status, body: { reason_code } });
+    const c = card({ answer: error(503, 'model_control_busy') });
+    const words = () => c.popup().querySelector('.card-model-refusal-words').textContent;
+    const retry = () => c.popup().querySelector('.card-model-retry');
+    try {
+        applyPayload({ language: 'ru', entries: { 'code:model.refused.model_control_busy': { text: 'Занято' },
+            'code:model.choice.unconfirmed': { text: 'Исход неизвестен' } } });
+        c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD });
+        c.fact().click();
+        await flush();
+        await c.chooseTier('economy');
+        await flush();
+        assert.equal(words(), 'Занято');
+        for (const response of [error(503, 'model_control_unavailable'), new TypeError('Failed to fetch'), { error: 'non-json response (HTTP 200)' }]) {
+            assert.equal(retry().hidden, false);
+            c.reply.value = response;
+            await c.fire(retry(), 'click', {});
+            await flush();
+            assert.equal(words(), 'Исход неизвестен');
+            assert.deepEqual(c.tierView().checked, []);
+        }
+        closeCardModel();
+        c.fact().click();
+        await flush();
+        const button = retry();
+        applyPayload({ language: 'ru', entries: { 'code:model.choice.unconfirmed': { text: 'Нет подтверждения' },
+            'code:model.refused.model_request_conflict': { text: 'Конфликт' },
+            Retry: { text: 'Повторить' } } });
+        withPassiveLookups(() => resayCardModel(c.record));
+        assert.deepEqual([words(), button.textContent, button.hidden], ['Нет подтверждения', 'Повторить', false]);
+        assert.equal(retry(), button);
+        c.reply.value = error(409, 'model_request_conflict');
+        await c.fire(button, 'click', {});
+        await flush();
+        assert.equal(words(), 'Конфликт');
+        assert.equal(retry().hidden, true);
+        await c.fire(button, 'click', {});
+        await flush();
+        assert.deepEqual(c.calls, Array(5).fill(['t1', { action: 'processing', processing: 'economy' }]));
+        assert.deepEqual(c.ids, Array(5).fill(c.ids[0]));
+        assert.deepEqual([c.toasts, c.said('name'), c.tierView().checked], [[], 'glm-5.3', []]);
+    } finally { closeCardModel(); applyPayload(previous); }
 });
 
 test('a cause is said in the wait card\'s words where it has them, as its code where it has none, and not twice', () => {
@@ -941,24 +1058,309 @@ test('a cause is said in the wait card\'s words where it has them, as its code w
 test('a fallback\'s popover offers Return, Wait and Keep, each its own act', async () => {
     const c = card();
     const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner'), since: '2026-11-11T02:14:00Z', cause: 'auth_error' });
-    for (const [action, toast] of [['return', APPLIED_WORDS.next_step], ['wait', 'Waits for glm-5.3: no paid calls until it answers.'],
+    for (const [action, toast] of [['return', 'Will try glm-5.3 at the next step; the running call finishes.'],
+        ['wait', 'Waits for glm-5.3 through quota limits and temporary failures.'],
         ['keep', 'Stays on claude-opus-5.5: your choice from now on.']]) {
         c.paint({ lead: fell, sinceMs: todayAt0214() });
         c.fact().click();
         await flush();
-        assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left glm-5.3 at 02:14 · Sign-in required');
+        c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: action === 'keep' ? lead(OPUS, 'owner') : fell };
+        assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Sign-in required · Left glm-5.3 at 02:14');
         assert.deepEqual(c.acts(), [['return', 'Return to glm-5.3', 'at the next step'],
-            ['wait', 'Wait for glm-5.3', 'no paid calls until it answers'], ['keep', 'Keep on claude-opus-5.5', 'your choice from now on']]);
+            ['wait', 'Wait for glm-5.3', 'through quota and temporary failures'], ['keep', 'Keep on claude-opus-5.5', 'your choice from now on']]);
         await c.pressAct(action);
         await flush();
-        assert.deepEqual(c.calls.at(-1), ['t1', { action }]);
+        assert.deepEqual(c.calls.at(-1), ['t1', { action, if_fallback: { ...route(OPUS), role: 'fallback:0',
+            ...(action === 'keep' ? {} : { primary: lead(GLM, 'owner') }) } }]);
         assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
     }
     c.paint({ lead: { ...fell, primary: lead(ASTRA, 'main') }, sinceMs: todayAt0214() });
     c.fact().click();
     await flush();
     assert.deepEqual(c.acts()[0], ['return', 'Return to Main', 'gpt-6-astra · at the next step'], 'a work that followed Main returns to Main');
+    // A target without a basis stays named, on the button and in the receipt, though the primary followed Main.
+    c.paint({ lead: { ...fell, primary: lead(ASTRA, 'main'), retry_target: route(GLM) } });
+    assert.deepEqual(c.acts()[0], ['return', 'Return to glm-5.3', 'at the next step']);
+    c.reply.value = { ok: true, task_id: 't1', applied: 'at_start', lead: { ...fell, primary: lead(ASTRA, 'main'), retry_target: route(GLM) } };
+    await c.pressAct('return');
+    await flush();
+    assert.deepEqual(c.calls.at(-1)[1].if_fallback.primary, route(GLM));
+    assert.deepEqual(c.toasts.at(-1), ['Will try glm-5.3 when it starts.', 'ok']);
     closeCardModel();
+});
+
+test('Keep binds the first press and Retry to the displayed executor until a fresh press', async (t) => {
+    t.after(closeCardModel);
+    const failed = (status, reason_code) => Object.assign(new Error(reason_code), { status, body: { reason_code } });
+    const initial = { ...route(OPUS), role: 'fallback:0' };
+    const changed = { ...initial, model: 'openrouter::anthropic/claude-opus-5.5' };  // same short name and chain row
+    const show = (c, value) => c.paint({ lead: { ...value, basis: 'fallback', primary: lead(GLM, 'owner') } });
+    for (const lost of [failed(503, 'model_control_busy'), new TypeError('Failed to fetch')]) {
+        const c = card({ answer: lost });
+        show(c, initial);
+        c.fact().click();
+        await flush();
+        await c.pressAct('keep');
+        await flush();
+        const first = ['t1', { action: 'keep', if_fallback: initial }];
+        assert.deepEqual(c.calls, [first]);
+        closeCardModel();
+        show(c, changed);
+        c.fact().click();
+        await flush();
+        const retry = c.popup().querySelector('.card-model-retry');
+        assert.equal(retry.hidden, false);
+        c.reply.value = failed(409, 'model_action_state');
+        retry.click();
+        await flush();
+        assert.deepEqual(c.calls, [first, first]);
+        assert.equal(c.ids[0], c.ids[1]);
+        assert.equal(retry.hidden, true);
+        assert.match(c.popup().querySelector('.card-model-refusal-words').textContent, /fallback changed/);
+        assert.deepEqual(c.toasts, []);
+        assert.equal(c.record.lead.model, changed.model);
+        c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: lead(changed.model, 'owner') };
+        await c.pressAct('keep');
+        await flush();
+        assert.deepEqual(c.calls[2], ['t1', { action: 'keep', if_fallback: changed }]);
+        assert.notEqual(c.ids[2], c.ids[0]);
+        assert.equal(c.popup(), null);
+    }
+});
+
+test('Wait and Return retry the original fallback and the primary shown for Main', async (t) => {
+    t.after(closeCardModel);
+    for (const action of ['wait', 'return']) {
+        const c = card({ answer: new TypeError('Failed to fetch') });
+        const acting = { ...route('local.gguf', true), role: 'fallback:1' };
+        const fell = { ...acting, basis: 'fallback', primary: lead(GLM, 'main') };
+        c.paint({ lead: fell, main: route(ASTRA) });
+        c.fact().click();
+        await flush();
+        await c.pressAct(action);
+        await flush();
+        c.paint({ lead: { ...fell, model: OPUS, use_local: false }, main: route(GLM) });
+        c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: fell };
+        c.popup().querySelector('.card-model-retry').click();
+        await flush();
+        const request = ['t1', { action, if_fallback: { ...acting, primary: lead(ASTRA, 'main') } }];
+        assert.deepEqual(c.calls, [request, request]);
+        assert.equal(c.ids[0], c.ids[1]);
+        assert.equal(c.record.lead.model, OPUS);
+        assert.match(c.toasts.at(-1)[0], /Main was saved/);
+    }
+});
+
+test('Retry keeps the Main basis when the same model becomes a work choice', async (t) => {
+    t.after(closeCardModel);
+    for (const action of ['wait', 'return']) {
+        const c = card({ answer: new TypeError('Failed to fetch') });
+        const acting = { ...route(OPUS), role: 'fallback:0' };
+        const primary = lead(ASTRA, 'main');
+        const fell = { ...acting, basis: 'fallback', primary };
+        c.paint({ lead: fell });
+        c.fact().click();
+        await flush();
+        await c.pressAct(action);
+        await flush();
+        const choice = lead(ASTRA, 'owner');
+        c.paint({ lead: { ...fell, retry_target: choice, pending: choice } });
+        assert.equal(c.acts()[0][1], 'Return to gpt-6-astra');
+        c.reply.value = Object.assign(new Error('Stale'), { status: 409, body: { reason_code: 'model_action_state' } });
+        c.popup().querySelector('.card-model-retry').click();
+        await flush();
+        const original = ['t1', { action, if_fallback: { ...acting, primary } }];
+        assert.deepEqual(c.calls, [original, original]);
+        assert.equal(c.ids[0], c.ids[1]);
+        assert.equal(c.popup().querySelector('.card-model-retry').hidden, true);
+        c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: { ...fell, retry_target: choice } };
+        await c.pressAct(action);
+        await flush();
+        assert.deepEqual(c.calls[2][1].if_fallback.primary, choice);
+        assert.notEqual(c.ids[2], c.ids[1]);
+        closeCardModel();
+        c.unfollow();
+    }
+});
+
+test('the citation stays with the primary and both exits name the wait-card replacement', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const primary = lead(ASTRA, 'owner_press', { cited: { text: 'Use the large model', clipped: false } });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary, cause: 'auth_error', retry_target: route(GLM) });
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    const heading = () => c.popup().querySelector('.card-model-pop-words').textContent;
+    assert.equal(heading(), `Sign-in required · Left gpt-6-astra · ${CITED_OPTION}`);
+    assert.equal(c.popup().querySelector('.card-model-cited').textContent, primary.cited.text);
+    assert.equal(c.said('pending'), '', 'an offered retry is not a pending switch');
+    assert.deepEqual(c.acts().map((row) => row[1]), ['Return to glm-5.3', 'Wait for glm-5.3', 'Keep on claude-opus-5.5']);
+    c.paint({ lead: { ...fell, retry_target: route('gpt-6-astra', true) } });
+    assert.equal(c.acts()[1][1], 'Wait for Local · gpt-6-astra');
+    c.paint({ lead: fell });
+    c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: fell };
+    await c.pressAct('wait');
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'wait', if_fallback: {
+        ...route(OPUS), role: 'fallback:0', primary: route(GLM) } }]]);
+    assert.deepEqual(c.toasts, [['Waits for glm-5.3 through quota limits and temporary failures.', 'ok']]);
+});
+
+test('the retry target\'s basis, not the history, says whether Return and Wait follow Main', async (t) => {
+    t.after(closeCardModel);
+    for (const [left, will, main, name, sub] of [
+        ['main', 'owner', GLM, 'gpt-6-astra', 'at the next step'],  // Set for the work: Main moving does not move it
+        ['owner', 'main', ASTRA, 'Main', 'gpt-6-astra · at the next step'],  // the same model, now followed
+        ['owner', 'main', GLM, 'Main', 'glm-5.3 · at the next step'],
+    ]) {
+        const c = card();
+        const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, left), cause: 'auth_error',
+            retry_target: lead(ASTRA, will) });
+        for (const [action, toast] of [['return', `Will try ${name} at the next step; the running call finishes.`],
+            ['wait', `Waits for ${name} through quota limits and temporary failures.`]]) {
+            c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: fell };
+            c.paint({ main: route(main), lead: fell });
+            c.fact().click();
+            await flush();
+            assert.deepEqual(c.acts().slice(0, 2), [['return', `Return to ${name}`, sub],
+                ['wait', `Wait for ${name}`, 'through quota and temporary failures']]);
+            await c.pressAct(action);
+            await flush();
+            assert.deepEqual(c.calls.at(-1), ['t1', { action, if_fallback: {
+                ...route(OPUS), role: 'fallback:0', primary: lead(will === 'main' ? main : ASTRA, will) } }]);
+            assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
+        }
+        closeCardModel();
+        c.unfollow();
+    }
+});
+
+test('Return and Wait say what the accepted receipt will try, or name nothing', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner'), cause: 'auth_error' });
+    const moved = { ...fell, retry_target: lead(GLM, 'owner') };  // another window chose GLM after this view was painted
+    for (const [action, applied, receipt, toast] of [
+        ['return', 'next_step', moved, 'Will try glm-5.3 at the next step; the running call finishes.'],
+        ['wait', 'next_step', moved, 'Waits for glm-5.3 through quota limits and temporary failures.'],
+        ['return', 'next_step', undefined, 'Will try again at the next step; the running call finishes.'],
+        ['return', 'at_start', lead(GLM, 'owner'), 'Will try again when it starts.'],
+        ['wait', 'next_step', { ...fell, primary: undefined }, 'Waits through quota limits and temporary failures.'],
+    ]) {
+        c.paint({ lead: fell });
+        c.fact().click();
+        await flush();
+        c.reply.value = { ok: true, task_id: 't1', applied, lead: receipt };
+        await c.pressAct(action);
+        await flush();
+        assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
+    }
+    // A receipt that lands after newer published state is still said, and still never painted over that state.
+    let answer;
+    c.reply.value = () => new Promise((resolve) => { answer = resolve; });
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    const pressed = c.pressAct('return');
+    c.paint({ lead: lead(GLM, 'owner') });
+    answer({ ok: true, task_id: 't1', applied: 'next_step', lead: fell });
+    await pressed;
+    await flush();
+    assert.deepEqual(c.toasts.at(-1), ['Your request to return to gpt-6-astra was saved.', 'ok']);
+    assert.equal(c.record.lead.model, GLM, 'the older receipt did not replace the newer fact');
+});
+
+test('an older server cannot turn a guarded exit into an unguarded one', async (t) => {
+    t.after(closeCardModel);
+    const error = Object.assign(new Error('Unexpected fields'), { status: 400, body: { reason_code: 'task_model_invalid' } });
+    const c = card({ answer: error });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'),
+        retry_target: lead(GLM, 'wait_card') });
+    c.paint({ lead: fell, main: route(ASTRA) });
+    c.fact().click();
+    await flush();
+    await c.pressAct('return');
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'return', if_fallback: {
+        ...route(OPUS), role: 'fallback:0', primary: lead(GLM, 'wait_card') } }]]);
+    assert.equal(c.popup().querySelector('.card-model-retry').hidden, true);
+    assert.deepEqual(c.record.lead, fell);
+    assert.deepEqual(c.toasts, []);
+});
+
+test('a later Main survives a receipt for the unchanged fallback', async (t) => {
+    t.after(closeCardModel);
+    let finish;
+    const c = card({ answer: () => new Promise((resolve) => { finish = resolve; }) });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main') });
+    c.paint({ lead: fell, main: route(ASTRA) });
+    c.fact().click();
+    await flush();
+    const pressed = c.pressAct('return');
+    c.paint({ lead: fell, main: route(GLM) });
+    finish({ ok: true, task_id: 't1', applied: 'next_step', lead: { ...fell, pending: route(ASTRA) } });
+    await pressed;
+    await flush();
+    assert.deepEqual(c.record.lead, fell);
+    assert.deepEqual(c.calls[0][1].if_fallback.primary, lead(ASTRA, 'main'));
+    assert.equal(c.toasts.at(-1)[0], 'Your request to return to Main was saved.');
+});
+
+test('a new choice of the same model never borrows the older citation', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const older = { text: 'Older words', clipped: false }, newer = { text: 'Newer words', clipped: false };
+    const primary = lead(ASTRA, 'owner_words', { cited: older });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary, cause: 'auth_error',
+        pending: lead(ASTRA, 'owner_words', { cited: newer }) });
+    const left = [`Sign-in required · Left gpt-6-astra · ${CITED_WORDS}`, 'Older words'];
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    assert.deepEqual(headOf(c), [left, [`→ gpt-6-astra at the next step · ${CITED_WORDS}`, 'Newer words']]);
+    assert.equal(c.said('why'), '', 'the face names the model once, in the pending words');
+    // A receipt without `pending.cited` proves nothing about the new choice; an ordinary retry has no basis at all.
+    for (const pending of [lead(ASTRA, 'owner_words'), route(ASTRA)]) {
+        c.paint({ lead: { ...fell, pending } });
+        assert.deepEqual(headOf(c), [left, ['→ gpt-6-astra at the next step', null]]);
+    }
+    // On the primary, with the same route and basis, other words are a new choice too.
+    c.paint({ lead: { ...primary, pending: lead(ASTRA, 'owner_words', { cited: newer }) } });
+    assert.equal(c.said('pending'), "Next step: Ouroboros's choice");
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, 'Older words'],
+        [`Next step: ${CITED_WORDS}`, 'Newer words']]);
+    c.paint({ lead: { ...primary, pending: lead(ASTRA, 'owner_words', { cited: older }) } });
+    assert.equal(c.said('pending'), '', 'the same words again change nothing');
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, 'Older words']]);
+});
+
+test('a fact without cause, time or basis keeps each quotation on its own record and invents no departure', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const cited = { text: 'Older words', clipped: false };
+    const bare = { ...route(GLM), cited };  // a legacy primary: no basis
+    const legacy = lead(ASTRA, 'main', { primary: bare, pending: route(GLM) });
+    assert.deepEqual([leadView(legacy).why, leadView(legacy).nextCited], ['', null]);
+    assert.deepEqual(leadView(legacy).cited, cited);
+    c.paint({ lead: legacy });
+    c.fact().click();
+    await flush();
+    assert.deepEqual(headOf(c), [['Model for this work · follows Main · Primary: glm-5.3', 'Older words'],
+        ['→ glm-5.3 at the next step', null]]);
+    // A fallback is a departure by its basis alone: the quotation stands beside what was left.
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: bare, pending: route(GLM) }) });
+    assert.deepEqual(headOf(c), [['Left glm-5.3', 'Older words'], ['→ glm-5.3 at the next step', null]]);
+});
+
+test('a retry target without a basis is a fixed model: its tier never follows Main', () => {
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'), retry_target: route(GLM) });
+    assert.equal(leadView(fell).retryFollows, false);
+    const view = { lead: fell, said: leadView(fell), processing: { choice: '' }, tiers: { main: 'economy', default: 'standard' } };
+    assert.equal(workTier(view), 'standard');
+    assert.equal(workTier({ ...view, processing: { choice: '', resolved: '' } }), '');
+    const followed = { ...fell, retry_target: undefined };
+    assert.equal(workTier({ ...view, lead: followed, said: leadView(followed) }), 'economy');
 });
 
 test('an open sheet follows its work\'s fact and closes with the control, with Escape or with a press outside', async () => {
@@ -1287,6 +1689,12 @@ test('an accepted handover moves the chosen row, endpoint read and strip togethe
 
     paint(ASTRA, 'main', lead(ASTRA, 'owner'));
     assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'some'], 'the same model as its own choice uses Auto');
+    assert.equal(c.said('pending'), 'Next step: your choice');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
+        'Model for this work · follows Main · Next step: you chose it');
+    paint(ASTRA, 'owner', lead(ASTRA, 'owner'));
+    assert.equal(c.said('pending'), '');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you chose it');
     c.paint({ lead: lead(GLM, 'fallback', { primary: lead(ASTRA, 'main'), role: 'fallback:0', pending: route(ASTRA) }), tiers });
     assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'unknown'], 'retry or legacy pending does not prove a pin');
     assert.equal(c.fact().classList.contains('model-fallback'), true, 'no accepted primary reply yet');
@@ -1737,9 +2145,9 @@ test('remote server engine cards render the computer glyph, expose full Details 
     const comp = c.part().querySelector('.card-model-computer');
     assert.equal(comp.hidden, false);
     assert.match(comp.innerHTML, /data-computer="vps"/);
-    assert.equal(c.record.leadModelDetail, 'Codex · gpt-6-astra · on vps · this room\'s model');
+    assert.equal(c.record.leadModelDetail, 'Codex · gpt-6-astra · on vps · this room\'s model when the work started');
     // Without the remote engine's catalog descriptor, ownSourceMark is null (generic mark), so source text stays on face.
-    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model, this work\'s model');
+    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model when the work started, this work\'s model');
     // With the connected remote engine descriptor supplying the Codex mark, the redundant source prefix drops cleanly.
     const remoteIndex = buildModelIndex({
         catalog: CATALOG,
@@ -1758,8 +2166,10 @@ test('remote server engine cards render the computer glyph, expose full Details 
     await flush();
     await c.pressAct('keep');
     await flush();
-    assert.deepEqual(c.calls, [['t1', { action: 'keep' }], ['t1', { action: 'keep', recipient_confirmation: { fingerprint: FINGERPRINT } }],
+    const keep = { action: 'keep', if_fallback: { ...route(VPS), role: 'fallback:0' } };
+    assert.deepEqual(c.calls, [['t1', keep], ['t1', { ...keep, recipient_confirmation: { fingerprint: FINGERPRINT } }],
         ['t1', { action: 'set', model: VPS, use_local: false, recipient_confirmation: { preview: true, media_scope: 'work' } }]]);
+    assert.equal(c.ids[1], c.ids[0]);
     assert.deepEqual(asked, ['Confirm and keep']);
     closeCardModel();
 });
@@ -1917,7 +2327,8 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     assert.equal(retryCard.ids[2], retryCard.ids[0], 'first Retry reuses exact original requestId');
     assert.equal(retryCard.ids[3], retryCard.ids[0], 'second Retry after dismiss/reopen still reuses exact original requestId');
     assert.equal(retryCard.said('name'), 'glm-5.3', 'historical Retry receipt never overwrites newer published server state');
-    assert.equal(retryCard.toasts.at(-1)[0], 'Stays on claude-opus-5.5: your choice from now on.', 'toast names original Keep model');
+    for (const [, body] of retryCard.calls) assert.deepEqual(body.if_fallback, { ...route(OPUS), role: 'fallback:0' });
+    assert.equal(retryCard.toasts.at(-1)[0], 'Your choice to keep claude-opus-5.5 was saved.', 'receipt names the earlier choice');
     closeCardModel();
     // Out-of-order late 409 from an earlier act cannot clear a newer act's saved 503 or toast,
     // and clicking the still-shown Retry replays the newer act's requestId (pins state.actSeq on catch).

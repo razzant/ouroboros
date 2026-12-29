@@ -41,22 +41,15 @@ function removeOverlay() {
 }
 
 /**
- * Mount the blocking shell. Called BEFORE the readiness probe, because the
- * decision this app is blocked on has not been made yet: only a configured
- * install or a Reset needing Settings should pass the overlay. Mounting only
- * after a successful probe meant a transport failure — a headless first run, a
- * server still coming up, a dropped connection — left the owner in the ordinary
- * UI with no onboarding and no way back to it, which contradicts what the
- * cancelled-wizard path promises ("the blocking overlay stays available").
+ * The blocking shell, made before the readiness probe and laid over the app by its answer (`coverApp`): the
+ * wizard, the card of a check that failed, or the way to the sign-in. So a transport failure (a headless first run, a server still coming up,
+ * a dropped connection) never leaves the owner in the ordinary UI with no onboarding and no way back to it.
  *
- * The shell starts WITHOUT its backdrop: `.onboarding-overlay` is already a
- * full-viewport fixed layer, so it intercepts the ordinary UI while transparent.
- * The app under it is inert from the first moment (no key reaches it, no room
- * there is read) and gets that and its focus back when the shell leaves.
- * Its ground arrives with the answer, so a configured install (204) never
- * flashes an empty screen on its way to the app.
+ * Until an answer comes the app is the owner's. It is drawn by then, the request may take up to its whole limit on a
+ * loaded computer, and what is pressed and typed there meanwhile must not vanish. Under the shell the app is inert (no
+ * key reaches it, no room there is read) and gets that and its focus back when the shell leaves.
  */
-function mountOverlayShell() {
+function createOverlayShell() {
     removeOverlay();
     const overlay = document.createElement('div');
     overlay.id = OVERLAY_ID;
@@ -65,13 +58,18 @@ function mountOverlayShell() {
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Ouroboros setup');
     overlay.setAttribute('tabindex', '-1');
-    document.body.appendChild(overlay);
-    held = document.activeElement;
-    document.getElementById('app').inert = true;
     return overlay;
 }
 
+function coverApp(overlay) {
+    if (document.getElementById(OVERLAY_ID) === overlay) return;
+    document.body.appendChild(overlay);
+    held = document.activeElement;
+    document.getElementById('app').inert = true;
+}
+
 function setOverlayContent(overlay, node) {
+    coverApp(overlay);
     if (!overlay.querySelector('.onboarding-overlay-backdrop')) {
         const backdrop = document.createElement('div');
         backdrop.className = 'onboarding-overlay-backdrop';
@@ -199,10 +197,9 @@ export async function initOnboardingOverlay({ onReady } = {}) {
 
     window.addEventListener('message', handleMessage);
 
-    // Blocked first, answered second. The shell exists before the request, so
-    // no outcome of the request can leave the app unblocked by accident — only
-    // a verified 204 or the host's explicit Reset recovery response takes it down.
-    const overlay = mountOverlayShell();
+    // Every outcome of the request but two lays the shell over the app: a verified
+    // 204 and the host's explicit Reset recovery response leave it as it stands.
+    const overlay = createOverlayShell();
     let retryTimer = null;
     let retryDelay = READINESS_RETRY_MS;
     let probing = false;
@@ -242,6 +239,7 @@ export async function initOnboardingOverlay({ onReady } = {}) {
             // the app without signing in (a separately hosted interface, or an
             // expired session). Its sign-in returns to this page.
             if (response.status === 401) {
+                coverApp(overlay);
                 openSignIn();
                 return;
             }

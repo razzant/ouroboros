@@ -673,7 +673,8 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     from ouroboros.store import open_store, store_path
 
     chat = int(room_id)
-    checked = resolver is not None and strict and gaps is not None
+    strict_resolver = resolver is not None and strict
+    checked = strict_resolver and gaps is not None
     registry = (list(resolver.reserved.values()) if resolver is not None and resolver.reserved is not None
                 else list_reserved_projects(root, strict=strict))
     projects = {int(project["chat_id"]) for project in registry}
@@ -686,8 +687,8 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
         if chat not in projects:
             return [], ()
         bound = None if binding is None else {str(binding["task_id"]): binding}
-        if checked and bound is None:
-            bound = resolver.bindings  # openings use the read-side lens; task probes use checked_bindings
+        if strict_resolver and bound is None:
+            bound = resolver.bindings  # use the same current map for openings and task probes
         if stamp_matches is not None:
             bound = _bindings_where(project_task_bindings(root) if bound is None else bound,
                                     lambda ref: not ref.get("ts") or stamp_matches(str(ref["ts"])))
@@ -723,7 +724,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
             with open_store(root, write=False) as txn:
                 return _reached(txn.conn, tasks)
 
-        if tasks and (checked or store_path(root).exists()):
+        if tasks and (strict_resolver or store_path(root).exists()):
             tasks.update(_room_read(reached, gaps if checked else None, "rooms_unreadable_lineage", ()))
         keys.extend((field, tid) for tid in sorted(tasks) for field in _LINEAGE_FIELDS)
         if stream == "chat":  # rows written elsewhere this room also shows (``room_membership.appearance_keys``)

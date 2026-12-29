@@ -1,4 +1,4 @@
-"""One acting fact through the loop, host census, work projection and routing manifest."""
+"""One acting fact through the loop, host census, work projection, routing manifest and a split root's detail."""
 from __future__ import annotations
 
 import json
@@ -207,6 +207,52 @@ def test_a_fallback_adopting_the_primary_ends_the_fact_without_a_return_request(
     assert [ctx.event_queue.get()["lead"]["basis"] for _ in range(2)] == ["fallback", "owner"]
 
 
+def test_main_moving_onto_the_fallback_changes_only_the_retry_destination():
+    save_owner({"OUROBOROS_MODEL": A})
+    ctx = context()
+    ctx.active_model = C
+    leads.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    left = ctx.event_queue.get_nowait()["lead"]
+    for model in (C, B):
+        save_owner({"OUROBOROS_MODEL": model})
+        assert route_choice.round_route(ctx, None, (C, False)) is None
+        leads.publish_lead(ctx)
+        target = {"model": model, "use_local": False, "basis": "main"}
+        assert ctx._lead_last_sent == leads.project_lead(left) == {**left, "retry_target": target}
+        assert "automatic fallback" in leads.model_fact_words(ctx, C)
+
+
+@pytest.mark.parametrize("action,target,at_bind", [("return", B, B), ("wait", C, C), ("return", B, C)])
+def test_symbolic_retry_checks_and_binds_the_followed_role_even_on_the_fallback_model(monkeypatch, action, target, at_bind):
+    from ouroboros import loop, owner_model
+    from ouroboros.loop_routes import bind_round_route
+    from ouroboros.tools import control_models, control_runtime
+
+    save_owner({"OUROBOROS_MODEL": A})
+    ctx = context()
+    ctx.active_model, ctx.active_effort_override = C, None
+    leads.adopt_fallback(ctx, False, {}, "fallback:0")
+    settings = {"OUROBOROS_MODEL": target}
+    assert owner_model.current_primary(ctx, settings) == {"model": target, "use_local": False, "role": "main"}
+    assert ctx.primary_route["model"] == A
+    save_owner(settings)
+    checked = []
+    monkeypatch.setattr(control_models, "tactical_switch_refusal",
+                        lambda _, name, local, role: checked.append((name, local, role)))
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+    control_runtime._switch_model(ctx, primary=action)
+    assert checked == [(target, False, "main")]
+    assert checked[0] == (ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override)
+    if target != at_bind:
+        save_owner({"OUROBOROS_MODEL": at_bind})
+    model, local, *_ = bind_round_route(SimpleNamespace(_ctx=ctx), [], (C, False, "medium"),
+                                        ctx.context_fit_plan, "max", "max", [])
+    assert (model, local, ctx.primary_route["role"]) == (at_bind, False, "main")
+    assert ctx.route_wait_on_primary is (action == "wait")
+    assert ctx._lead_last_sent["primary"]["model"] == A
+    assert ctx._lead_last_sent["retry_target"]["model"] == at_bind
+
+
 def test_live_followers_show_pending_without_relabelling_their_last_call():
     save_owner({"OUROBOROS_MODEL": A})
     fact = {"model": A, "use_local": False, "basis": "main"}
@@ -251,10 +297,10 @@ def test_a_queued_owner_follow_is_not_a_choice_left_to_the_router():
 
 def test_owner_lead_facts_name_the_chooser_and_keep_the_primary_return_affordances():
     ctx = context("owner_words", role="lead")
-    assert leads.model_fact_words(ctx, A) == f"model {A} — set by my human's words"
+    assert leads.model_fact_words(ctx, A) == f"model {A} — chosen by me, citing my human's words"
     text = route_facts_text(ctx, model=B, use_local=False, role="fallback:0", failed_model=A,
                             failure={"failure_code": "quota"}, waiter=None)
-    assert "set by my human's words" in text
+    assert "chosen by me, citing my human's words" in text
     assert 'switch_model(primary="return")' in text and 'switch_model(primary="wait")' in text
     assert leads.model_fact_words(context(), A) == f"model {A}"
     child = context(metadata={"delegation_role": "subagent"})
@@ -283,6 +329,9 @@ def test_only_the_cited_primary_publishes_its_bounded_words_and_keeps_them_when_
     facts_line = route_facts_text(ctx, model=B, use_local=False, role="fallback:0", failed_model=A,
                                  failure={"failure_code": "quota"}, waiter=None)
     assert (f"«{citation['text']}»" in facts_line) is (source == "owner_words")
+    assert leads.model_fact_words(ctx, B) == f"model {B} — automatic fallback"
+    ctx.route_choice = route_choice.explicit("switch_model")  # a passing switch is mine, whatever chose the primary
+    assert leads.model_fact_words(ctx, B) == f"model {B} — chosen by me"
     ctx.active_model, ctx.route_choice = A, route_choice.opening_choice(ctx)
     assert leads.lead_fact(ctx) == fact
     assert ctx.task_metadata["lead"]["cited"] == span  # publication never truncates the record
@@ -338,6 +387,60 @@ def test_fact_crosses_the_event_census_work_and_manifest_boundaries(tmp_path, mo
         if not queued:  # the preparing worker has a physical attempt before its lead is known
             expected_processing["task_attempt"] = meta["attempt"]
         assert activity["processing"] == work["processing"] == expected_processing
+
+
+@pytest.mark.parametrize("decided", [False, True])
+def test_a_split_roots_detail_pairs_each_choice_with_its_id(isolated_runtime, monkeypatch, decided):  # noqa: F811
+    """The execution drive keeps the model and tier its attempt started on; a later act changes CURRENT alone. A client
+    sends the detail's values back beside their ids (CLIENT_CONTRACT ``if_current``), so both are the act's."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.gateway.task_model import api_task_model
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.headless import prepare_task_drive
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    root = isolated_runtime
+    _q, _state, workers = _install_queue(root, monkeypatch)
+    save_owner({"OUROBOROS_MODEL": A})
+    drive = prepare_task_drive(root, "work", "empty")
+    started = {"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}
+    task = {"id": "work", "type": "task", "chat_id": 7, "root_task_id": "work", "_attempt": 1, "metadata": started,
+            "drive_root": str(drive), "child_drive_root": str(drive), "budget_drive_root": str(root)}
+    write_task_result(root, "work", "scheduled", **{key: value for key, value in task.items() if key != "id"})
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=drive, budget_drive_root=root))
+    assert OuroborosAgent._persist_running_record(agent, {**task, "metadata": {**started, "copy_only": "kept"}})
+    workers.RUNNING["work"] = {"task": task, "attempt": 1, "lead": {"model": A, "use_local": False, "basis": "main"}}
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get),
+                            Route("/api/tasks/{task_id}/model", api_task_model, methods=["POST"])])
+    app.state.drive_root = root
+    with TestClient(app) as client:
+        def act(request_id, action, **fields):
+            response = client.post("/api/tasks/work/model", json={"request_id": request_id, "action": action, **fields})
+            assert response.status_code == 200, response.text
+
+        if decided:
+            act("model", "set", model=B)
+            act("tier", "processing", processing="economy")
+        held = load_task_result(drive, "work")["metadata"]
+        assert {key: held[key] for key in started} == started  # no act reaches the copy
+        detail = client.get("/api/tasks/work").json()
+        lead, tier = detail["metadata"]["lead"], detail["metadata"]["processing"]
+        condition = {
+            "task_attempt": detail["task_attempt"], "source": tier["source"], "tier": tier.get("tier", ""),
+            "model": A if lead["source"] == "main" else lead["model"], "use_local": lead.get("use_local", False),
+            "model_request_id": (detail.get("owner_model") or {}).get("request_id"),
+            "processing_request_id": (detail.get("owner_processing") or {}).get("request_id")}
+        assert condition == {
+            "task_attempt": 1, "source": "owner" if decided else "room", "tier": "economy" if decided else "fast",
+            "model": B if decided else A, "use_local": False,
+            "model_request_id": "model" if decided else None, "processing_request_id": "tier" if decided else None}
+        assert detail["metadata"]["copy_only"] == "kept" and detail["execution_owner"]["task_attempt"] == 1
+        act("restore", "processing", processing="", restore_source="default", if_current=condition)
 
 
 def test_direct_turn_folds_only_its_live_attempt(tmp_path, monkeypatch):

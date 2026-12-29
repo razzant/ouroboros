@@ -17,6 +17,7 @@ import pytest
 from ouroboros import dialogue_store
 from tests._dialogue import advance_room_revision
 from tests._room_browser_shared import _nav
+from tests._shell_navigation import rest
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES
@@ -440,8 +441,11 @@ def test_received_raw_shown_again_keeps_its_page_scroll_and_selection_and_a_page
             }""")
             assert before["top"] == 200 and len(before["selected"]) == 80
             page.wait_for_timeout(200)
-            _nav(page, "settings")
-            _nav(page, "dashboard")
+            # Closed by a key: a mouse press ends marked words wherever it lands, on the window's × as on anything else.
+            for place in ("settings", "dashboard"):
+                page.keyboard.press("Escape")
+                rest(page)
+                _nav(page, place)
             expect(download).to_be_visible()  # its download built again
             after = raw.evaluate("""pre => ({text: pre.textContent, top: pre.scrollTop, sameNode: pre.firstChild === window.rawText,
                 selected: getSelection().toString(), status: pre.closest('.log-fold').querySelector('.log-raw-status').textContent})""")

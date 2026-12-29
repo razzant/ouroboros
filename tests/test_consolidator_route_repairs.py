@@ -35,6 +35,8 @@ def capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "load_settings", lambda: settings)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps(settings["OUROBOROS_MODEL_ACCOUNTS"]))
+    for name in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):  # a waiting call reads its role's model where the server put it
+        monkeypatch.setenv(name, MODEL)
     monkeypatch.setattr(c, "_consolidation_route", lambda: (MODEL, False))
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})

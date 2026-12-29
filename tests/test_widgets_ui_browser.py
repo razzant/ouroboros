@@ -978,7 +978,8 @@ def test_ui_smoke_widgets_page_has_a_typed_address_and_one_nav_landmark(
                 page.goto(f"{url}/#widgets", wait_until="domcontentloaded", timeout=30_000)
                 page.wait_for_selector("nav#primary-sidebar", timeout=15_000)
                 page.wait_for_selector("#page-widgets.active", timeout=15_000)
-                assert page.locator('[data-nav-page="widgets"].active').count() == 1
+                # A place chooses no row of the sidebar it lies over: its window says its name.
+                assert page.get_by_role("dialog", name="Widgets", exact=True).count() == 1
             finally:
                 browser.close()
     except PlaywrightError as exc:

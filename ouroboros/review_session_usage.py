@@ -35,7 +35,9 @@ def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: 
     amount = provider_cost_value(cost) if not (incomplete or recorded_kind == "unknown") and type(cost) in (int, float) else None
     observed_charge = credit_selected or bool(amount and (harness or seen.get("model") or seen.get("provider")
                                                          or seen.get("physical_dispatch_observed") is True))
-    if incomplete or recorded_kind == "unknown":
+    if not recorded_kind and amount == 0 and isinstance(observed, dict) and observed.get("source") == "not_dispatched":
+        kind = "measured"  # Only a confirmed non-send prices the refusal independently of the requested route.
+    elif incomplete or recorded_kind == "unknown":
         kind = "unknown"
     elif recorded_kind == "subscription" or (not recorded_kind and subscription and not observed_charge):
         kind = "subscription"
@@ -47,9 +49,10 @@ def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: 
 def plan_seat_cash(facts: Mapping[str, Any], *, route: str, model: str,
                    prior: Mapping[str, Any] | None = None) -> dict:
     """A measured Plan cost can refine the display, including to zero. A weaker observation cannot erase it."""
-    cash = review_cost_facts(facts.get("cost"), route=route, model=model,
-                             observed={"route": route, "physical_dispatch_observed": True} if (
-                                 route == "agent_session" and facts.get("delegated_run_id")) else None,
+    observed = {"source": facts.get("operation_state")}
+    if route == "agent_session" and facts.get("delegated_run_id"):
+        observed = {"route": route, "physical_dispatch_observed": True}
+    cash = review_cost_facts(facts.get("cost"), route=route, model=model, observed=observed,
                              incomplete=facts.get("cost_incomplete") is True,
                              recorded_kind=str(facts.get("cost_kind") or ""))
     if (cash["cost_kind"] != "measured" and prior and facts.get("operation_id")
@@ -84,8 +87,8 @@ def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> di
     priced, counts, partial = [], dict.fromkeys(("usd", "subscription", "unknown"), 0), False
     for seat, current in zip(seats, current_costs):
         prior = seat.get("prior_operations")
-        amounts = [current["usd"]] if current["kind"] == "usd" else []
-        unknown = current["kind"] == "unknown" or (bool(prior) and seat_open(seat) and not amounts)
+        operations = [(seat, current)]
+        unknown = bool(prior) and seat_open(seat) and current["kind"] != "usd"
         seen = {str(seat.get("operation_id") or "")}
         for operation in reversed(prior) if isinstance(prior, list) else (() if prior is None else (None,)):
             key = operation.get("operation_id") if isinstance(operation, dict) else None
@@ -93,10 +96,14 @@ def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> di
                 unknown = True  # no identity: cannot count this row as a different operation
             elif key not in seen:
                 seen.add(key)
-                cost = seat_operation_cost(operation)
-                unknown |= cost["kind"] == "unknown"
-                if cost["kind"] == "usd":
-                    amounts.append(cost["usd"])
+                operations.append((operation, seat_operation_cost(operation)))
+        # A local refusal costs $0 on its own. Beside a run it adds no cash receipt,
+        # unlike a measured zero on a request that did leave.
+        billed = [cost for op, cost in operations if op.get("operation_state") != "not_dispatched" or cost["usd"] != 0]
+        if not billed and not unknown:
+            billed = [current]  # every operation was unsent
+        unknown |= any(cost["kind"] == "unknown" for cost in billed)
+        amounts = [cost["usd"] for cost in billed if cost["kind"] == "usd"]
         counts["unknown" if unknown else "usd" if amounts else "subscription"] += 1
         partial |= bool(amounts) and unknown
         priced.extend(amounts)
@@ -121,6 +128,7 @@ def incomplete_review_cash(usage: dict) -> bool:
     from ouroboros.review_records import reported_review_cost
 
     if (any(usage.get(key) is True for key in ("cost_estimated", "cost_invalid", "cost_partial"))
+            or (usage.get("start_sent") is True and usage.get("cost_final") is False)
             or (usage.get("claim_resolution") or {}).get("cost_kind") == "unknown"):
         return True
     if reported_review_cost(usage) is not None:
@@ -360,12 +368,57 @@ def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
                                         "cost_included", "credit_selection_observed") if key in usage}
 
 
-def claim_exception_usage(exc: BaseException) -> dict:
-    """Project the engine's start fate separately from the original failure and from metered calls."""
+def plain_start_refusal(txn, token, task, record):
+    """For an already verified failed_definite start without a claim, only its own refusal can price the send."""
+    from ouroboros.delegate_custody import START_UNSENT
+    from ouroboros.delegate_invocation import never_entered
+
+    failure = (txn.get_row("custody_refused", token) or {}).get("failure") or {}
+    if (failure.get("invocation_id"), failure.get("task_id")) != (token, task) or failure.get("definite") is not True:
+        failure = {}
+    if failure.get("start_sent") is True:
+        return "sent_refusal", failure.get("reason") or ""
+    if never_entered(record) or failure.get("type") == START_UNSENT or failure.get("unsent_proof"):
+        return "legacy_unsent", ""
+    return "legacy_refusal", ""  # The terminal state alone gives no price.
+
+
+def _plain_refusal_usage(kind):
+    if kind == "sent_refusal":
+        return {"start_sent": True, "cost": None, "cost_final": False}
+    return {"cost": 0.0, "cost_final": True} if kind == "legacy_unsent" else {}
+
+
+def plain_start_closure_actor(root, slot, row, token, record):
+    """Close a verified plain start from its own refusal, without inventing an engine claim."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import NOTHING_RAN
+    from ouroboros.review_seat_outcome import row_gap_actor
+
+    with store.open_store(root, write=False) as txn:
+        kind, code = plain_start_refusal(txn, token, record["task_id"], record)
+    state = "settled" if kind == "sent_refusal" else "not_dispatched"
+    actor = row_gap_actor(slot, record["operation_id"], row, state=state, reason=NOTHING_RAN)
+    actor.failure_code = code
+    actor.usage.pop("pending_invocation_id", None)
+    actor.usage.pop("custody_state", None)
+    actor.usage.update(_plain_refusal_usage(kind))
+    return actor
+
+
+def claim_usage(fate: str, resolution: dict | None) -> dict:
+    """Only a proven non-send costs zero. An engine refusal has its own diagnostic bill, still unknown."""
     from ouroboros.delegate_engine_claims import review_cost_gap
 
-    fate = getattr(exc, "engine_claim", "")
-    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(getattr(exc, "claim_resolution", None))}
+    if fate == "unsent" and not resolution:
+        return {"engine_claim": fate, "cost": 0.0, "cost_final": True}
+    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(resolution)}
+
+
+def claim_exception_usage(exc: BaseException) -> dict:
+    if plain := getattr(exc, "plain_refusal", None):
+        return _plain_refusal_usage(plain)
+    return claim_usage(getattr(exc, "engine_claim", ""), getattr(exc, "claim_resolution", None))
 
 
 def claim_failure_details(usage: dict) -> dict:

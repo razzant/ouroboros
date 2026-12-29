@@ -30,11 +30,12 @@ import uuid
 import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
-from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros import installation_stop, room_messages, shared_values, store, store_empty, store_timing
 from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F401 -- progress/best-effort writer API
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
+from ouroboros.store_access import _PUBLISHED_DIALOGUE
 from ouroboros.store_capture import capture, in_halves
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
@@ -47,6 +48,7 @@ SCHEMA_VERSION = 2  # meta.schema_version and the baseline user_version
 SHARED_VERSION = 3  # the same file while a row holds its provider thread by reference: a body that reads none refuses it
 PACKED_VERSION = 4  # the same file where a progress row may be one zlib stream (``body_text``); ``dialogue_unpack`` lowers it
 STREAMS = ("chat", "progress")
+STATE_REVISION = "dialogue_state_revision"  # changes outside append, chat text and message dating
 LIVE_REL = {"chat": pathlib.Path("logs/chat.jsonl"), "progress": pathlib.Path("logs/progress.jsonl")}  # the frozen chains
 WAIT_SEC = store.STORE_WAIT_SEC
 # The header's application id names the lock protocol before the file is opened ('OUDE'/'OUDN').
@@ -255,20 +257,16 @@ def hand_off(root: Any) -> bool:
 def holds_dialogue_files(root: Any, *, strict: bool = False) -> bool:
     """Whether cutover has input; strict absence proof distinguishes I/O failure from missing files."""
     root = pathlib.Path(root)
+    if strict:
+        from ouroboros.dialogue_history_evidence import _pending_dialogue_files
+        return _pending_dialogue_files(root)
     for stream in STREAMS:
-        try:
+        with contextlib.suppress(OSError):
             if (root / LIVE_REL[stream]).stat().st_size:
                 return True
-        except OSError as exc:
-            if strict and not isinstance(exc, FileNotFoundError):
-                raise
-    try:
-        with os.scandir(root / "archive") as entries:
-            return any(entry.name.startswith(("chat_", "progress_")) and entry.name.endswith(".jsonl") for entry in entries)
-    except OSError as exc:
-        if strict and not isinstance(exc, FileNotFoundError):
-            raise
-        return False
+    with contextlib.suppress(OSError), os.scandir(root / "archive") as entries:
+        return any(entry.name.startswith(("chat_", "progress_")) and entry.name.endswith(".jsonl") for entry in entries)
+    return False
 
 
 def create(root: Any, *, tier: Optional[str] = None) -> pathlib.Path:
@@ -332,30 +330,40 @@ def retier(root: Any) -> Optional[str]:
     return current
 
 
-def ensure(root: Any) -> pathlib.Path:
-    """The store ready for use: present, or created and cut over from this root's own chain
-    files (the first row or read of a child root pays for its own small files, never a boot;
-    the main root is cut over by the boot coordinator before the dialogue opens)."""
-    if not present(root):
-        from ouroboros.dialogue_import import cutover
+def _cutover(root: Any) -> None:
+    if _PUBLISHED_DIALOGUE.get():
+        raise StoreMigrating("Dialogue history awaits cutover")
+    from ouroboros.dialogue_import import cutover
+    cutover(root)
 
-        cutover(root)
+
+def ensure(root: Any) -> pathlib.Path:
+    """Use the existing store or cut over this root's files at boot for Main, at first ordinary use for a child."""
+    if not present(root):
+        _cutover(root)
     return path(root)
 
 
 @contextlib.contextmanager
 def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
                 existing_only: bool = False, strict_legacy: bool = False) -> Iterator[sqlite3.Connection]:
-    """Lease the store under its tier's lock. Ordinary access cuts over legacy files and an empty read uses memory.
-    Existing-only access requires the file. Contention raises ``StoreBusy``. A refusal before a lease proves no
-    effect from this transaction; after entry only the transaction's own rollback evidence speaks for it."""
+    """Lease under the tier's lock (``StoreBusy`` on contention). Ordinary access cuts over legacy files;
+    an empty read uses memory. Display reads never import or write. Existing-only access requires the file. A refusal
+    before a lease proves no effect. After entry only this transaction's rollback evidence speaks for it."""
     wait_sec = store.bounded_wait(wait_sec)
     root = pathlib.Path(root)
+    published = _PUBLISHED_DIALOGUE.get()
+    if published and write:
+        raise StoreError("A display read cannot write dialogue")
     identity = store.file_identity(path(root))  # one stat: the presence and the file its header's tier is kept for
-    if identity is None and not existing_only and not write and not holds_dialogue_files(root, strict=strict_legacy):
-        with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
-            yield conn
-        return
+    if identity is None and not existing_only and not write:
+        legacy = holds_dialogue_files(root, strict=strict_legacy or published)
+        if strict_legacy or published:
+            installation_stop.confirm_absent(path(root))  # a dangling link or a store published during the scan
+        if not legacy:
+            with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
+                yield conn
+            return
     with contextlib.ExitStack() as stack:
         try:  # a name-tier lease states its file again, behind the lock it may have waited for
             if identity is None:
@@ -375,6 +383,8 @@ def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
             raise error from exc.__cause__ if error is exc else exc
         try:
             with store.transaction(conn, write=write, commit_wait_sec=wait_sec if tier == TIER_ENFORCED else None):
+                if published and _meta(conn, "cutover") is None:  # ``_PLANNED`` outlives a file
+                    raise StoreMigrating("Dialogue history awaits cutover")
                 yield conn
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
@@ -394,27 +404,25 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
 
 
+def advance_revision(conn: sqlite3.Connection, key: str = STATE_REVISION) -> None:
+    _set_meta(conn, key, int(_meta(conn, key) or 0) + 1)
+
+
 _PLANNED: set = set()  # stores (by path) whose cutover fact this process has seen: it is never removed
 
 
 def _plan_first(root: pathlib.Path, wait_sec: float = WAIT_SEC) -> None:
-    """Finish a cutover that failed after ``create`` published the store: before a row takes a
-    coordinate (the plan places the chain files first) and before an accepted id is looked up (the
-    live file it rotated holds recent ids, found only once the plan names it pending)."""
+    """Finish a stopped cutover before allocating coordinates or looking up ids the rotated tail might hold."""
     if str(path(root)) in _PLANNED or not present(root):
         return
     with transaction(root, write=False, wait_sec=wait_sec) as conn:
         planned = _planned(conn, root)
     if not planned:
-        from ouroboros.dialogue_import import cutover
-
-        cutover(root)
+        _cutover(root)
 
 
 def _planned(conn: sqlite3.Connection, root: Any) -> bool:
-    """Whether the store holds its cutover fact: the chain files were planned and the live tail
-    stored. ``create`` publishes the store before that, so a cutover that failed after it leaves a
-    store whose coordinates are not planned yet (``append`` finishes it, readers say importing)."""
+    """After ``create``, ``append`` finishes a stopped plan and live tail import. Readers report importing until then."""
     key = str(path(root))
     if key in _PLANNED or not present(root):  # absent: a root without chain files, read in memory
         return True
@@ -812,9 +820,11 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
 
                 row[ROW_SHA_KEY] = source_row_id(_whole_row(row, resolve))
             conn.execute("UPDATE dialogue SET body=? WHERE stream=? AND seq=?", (encode(row), stream, seq))
-            if stream == "chat":
-                _set_meta(conn, "chat_text_revision", int(_meta(conn, "chat_text_revision") or 0) + 1)
             columns = facts(row)
+            if stream == "chat":
+                advance_revision(conn, "chat_text_revision")
+            elif columns["chat_id"] is not None:
+                advance_revision(conn)
             if columns["chat_id"] is not None:
                 touch_room(conn, columns["chat_id"], None, columns["ts"], 1)
         return row if resolve is None else _whole_row(row, resolve)
@@ -1481,8 +1491,10 @@ def rooms(root: Any) -> List[Dict[str, Any]]:
 def mark_room_read(root: Any, chat_id: int, revision: int) -> Dict[str, Any]:
     """The owner read the room through ``revision`` (never backwards); returns the room."""
     with transaction(root, write=True) as conn:
-        conn.execute("INSERT INTO rooms (chat_id, read_revision) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
-                     "read_revision = max(rooms.read_revision, excluded.read_revision)", (int(chat_id), int(revision)))
+        if conn.execute("INSERT INTO rooms (chat_id, read_revision) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
+                        "read_revision=excluded.read_revision WHERE excluded.read_revision>rooms.read_revision",
+                        (int(chat_id), int(revision))).rowcount:
+            advance_revision(conn)
         return dict(conn.execute("SELECT * FROM rooms WHERE chat_id=?", (int(chat_id),)).fetchone())
 
 
@@ -1517,14 +1529,9 @@ def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lowe
 
 def range_coverage(root: Any, stream: str, *, lower: int = 0,
                    upper: Optional[int] = None) -> Dict[str, Any]:
-    """Added by Q1b: import coverage of exactly ``[lower, upper)``.
-
-    Same answer as ``dialogue_import.coverage``, restricted to intersecting segments:
-    an older pending archive does not make a fully imported recent page incomplete.
-    Reading starts the root's normal cutover if needed, never the archive import job.
-    ``gaps`` (Q1c) counts the skipped lines starting in the range: imported, but holes a
-    reader names (``skipped_between``), never rows.
-    """
+    """``dialogue_import.coverage`` for segments intersecting ``[lower, upper)``. An older pending archive
+    leaves a fully imported recent page complete. This read may start normal cutover but never the archive job.
+    ``gaps`` counts imported lines skipped at offsets in the range (``skipped_between``), never rows."""
     if stream not in STREAMS:
         raise ValueError(f"not a dialogue stream: {stream!r}")
     with transaction(root, write=False) as conn:
@@ -1541,25 +1548,22 @@ def range_coverage(root: Any, stream: str, *, lower: int = 0,
             **({} if planned else {"unplanned": True})}
 
 
-def require_imported(root: Any, stream: str, *, lower: int = 0, upper: Optional[int] = None) -> None:
-    """Added by Q1b: an absence/complete-fold consumer cannot turn pending import into truth.
+class HistoryGap(StoreError):
+    """A recorded gap in the source, distinct from a failed read or work still pending."""
 
-    Readers with a coverage field use ``range_coverage`` directly; readers whose public
-    answer cannot express an unknown interval propagate the store's typed failure.
-    """
+
+def require_imported(root: Any, stream: str, *, lower: int = 0, upper: Optional[int] = None) -> None:
+    """Require coverage to prove absence or a complete fold. Partial readers use ``range_coverage``."""
     if stream not in STREAMS:
         raise ValueError(f"not a dialogue stream: {stream!r}")
-    bound = _bound(upper)
-    if lower >= bound:
-        return
-    with transaction(root, write=False) as conn:
-        missing = _unimported(conn, root, stream, lower, bound)
-    _raise_unimported(missing)
+    if lower < (bound := _bound(upper)):
+        with transaction(root, write=False) as conn:
+            missing = _unimported(conn, root, stream, lower, bound)
+        _raise_unimported(missing)
 
 
 def _unimported(conn: sqlite3.Connection, root: Any, stream: str, lower: int, bound: int) -> str:
-    """What the read ``conn`` holds still lacks of ``stream`` in ``[lower, bound)``: "mismatch", "pending" or ""
-    (existence, not counts: one indexed probe per state)."""
+    """In this snapshot of ``[lower, bound)``: "mismatch" before "pending", else "". One indexed probe per state."""
     def holds(state: str) -> bool:
         return conn.execute(
             "SELECT 1 FROM import_ledger INDEXED BY ledger_state WHERE stream=? AND state=? AND base<? "
@@ -1570,17 +1574,14 @@ def _unimported(conn: sqlite3.Connection, root: Any, stream: str, lower: int, bo
 
 def _raise_unimported(missing: str) -> None:
     if missing == "mismatch":
-        raise StoreError("Dialogue history: a segment could not be imported")
+        raise HistoryGap("Dialogue history: a segment could not be imported")
     if missing:
         raise StoreMigrating("Dialogue history is still importing")
 
 
 def generation_metadata(root: Any, stream: str) -> List[Dict[str, Any]]:
-    """Appended read function (Q1b2 M): the imported generations and live counting unit.
-
-    Only whole-stream recall and legacy cursor translation need this catalogue;
-    addressed room/row readers never enumerate it.
-    """
+    """Imported generations and the live counting unit for whole-stream recall and legacy cursor translation.
+    Addressed room and row readers never enumerate this catalogue."""
     with transaction(root, write=False) as conn:
         return [dict(record) for record in conn.execute(
             "SELECT * FROM import_ledger WHERE stream=? ORDER BY base, id", (stream,))]

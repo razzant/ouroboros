@@ -161,7 +161,7 @@ def test_cyber_keeps_explicit_readonly_task(resources, monkeypatch):
 ])
 def test_selected_payload_actual_marker_write_and_ordinary_file(resources, monkeypatch, runtime, marker):
     registry, _ctx, _home, _system, data, _workspace = resources
-    from tests.test_skill_exec import _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
 
     payload = _build_skill(data / "skills" / "external", "alpha")
     mode(monkeypatch, runtime)

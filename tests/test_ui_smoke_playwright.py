@@ -21,6 +21,7 @@ from tests.candidate_checkout import (
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests._shell_navigation import rest
 from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
@@ -1734,14 +1735,14 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 child_ts = int(child.get_attribute("data-ts"))
                 grandchild_ts = int(grandchild.get_attribute("data-ts"))
                 assert parent_ts < child_ts < grandchild_ts
-                # The helpers stand on the parent's subagent map; the child is read under it once picked there.
-                pick_on_map(page, "child1")
+                # The helpers stand on the parent's subagent map; the child, once picked there, is read in place of the
+                # parent's words.
                 parent_count = parent.locator(':scope > [data-live-summary-button] [data-live-count]').first
-                child_count = child.locator(':scope > [data-live-summary-button] [data-live-count]').first
-                parent_text = parent.inner_text()
-                child_text = child.inner_text()
-                assert "Parent task started" in parent_text
+                assert "Parent task started" in parent.inner_text()
                 assert "2 children" in parent_count.inner_text()
+                pick_on_map(page, "child1")
+                child_count = child.locator(':scope > [data-live-summary-button] [data-live-count]').first
+                child_text = child.inner_text()
                 assert "researcher" in child_text and "(child1)" not in child_text
                 assert "1 child" in child_count.inner_text()
                 assert "child=child1" not in child_text
@@ -2601,6 +2602,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         line_toggle = deepest.locator(":scope > [data-live-timeline] .chat-live-line-toggle").last
         line_toggle.wait_for(state="visible", timeout=5_000)
         line_toggle.click()
+        rest(page)  # its chevron reaches past the line while it turns
         expanded = deepest.evaluate(
             """card => {
                 const line = card.querySelector(':scope > [data-live-timeline] .chat-live-line');
@@ -2737,7 +2739,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                             const card = document.querySelector(`#page-chat .chat-live-card[data-task-id="${id}"]`);
                             const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                             const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
-                            const side = slot(summary.querySelector('.chat-live-summary-side'));
+                            const side = slot(card.querySelector(':scope > .chat-live-summary-button .chat-live-summary-side'));
                             const rect = card.getBoundingClientRect();
                             const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                             return {
@@ -2750,6 +2752,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                                 sideTop: side.top,
                                 sideBottom: side.bottom,
                                 titleTop: title.top,
+                                titleBottom: title.bottom,
                                 client: card.clientWidth,
                                 scroll: card.scrollWidth,
                             };
@@ -2763,12 +2766,13 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 assert abs(wide_facts[2]["left"] - wide_facts[1]["left"]) <= 1, wide_facts
                 assert abs(wide_facts[2]["width"] - wide_facts[1]["width"]) <= 1, wide_facts
                 assert all(card["scroll"] <= card["client"] + 1 for card in wide_facts), wide_facts
-                for card in wide_facts[:2]:
-                    assert abs(card["mainTop"] - card["sideTop"]) <= 2, wide_facts
-                # The depth-2 helper too: one status row with its controls, its name under it, as the root's.
-                deep = wide_facts[2]
-                assert deep["titleTop"] >= deep["mainBottom"] - 1, wide_facts
-                assert abs(deep["mainTop"] - deep["sideTop"]) <= 2, wide_facts
+                root, *helpers = wide_facts
+                assert abs(root["mainTop"] - root["sideTop"]) <= 2, wide_facts
+                # A helper at either depth: its state in a row with the way home and its facts, its name under that row
+                # with its Details at the end of the name's line.
+                for card in helpers:
+                    assert min(card["titleTop"], card["sideTop"]) >= card["mainBottom"] - 1, wide_facts
+                    assert card["sideTop"] < card["titleBottom"] and card["sideBottom"] > card["titleTop"], wide_facts
 
                 # The 620-700px column (laptop with the project panel open): the root
                 # card takes up to 620px there. The window is that column plus the sidebar with its outside rail.

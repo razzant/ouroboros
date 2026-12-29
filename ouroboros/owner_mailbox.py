@@ -145,7 +145,7 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     A False from the append itself is NOT write-free: a whole row may have landed. Half a row is blanked, one a power
     cut left stays, and the record boundary keeps the next row from being glued onto it. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
-    it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
+    it, settles a repeat before ``admit``. For either model control, a held row cannot settle a repeat while a torn tail
     withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes.
     ``require_absent_on_failure`` lets a sole-reader route fall back only if no write began or its row cannot drain.
     A strict owner-text Reply also reads back under this lock so completion can recheck possible input.
@@ -159,7 +159,7 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
         if not locked:
             return False
         if entry.get("provenance") == "place_event" or once:
-            withheld = entry["kind"] == KIND_MODEL_WAIT and _mailbox_tail_unframed(path)
+            withheld = entry["kind"] in _MODEL_CONTROLS and _mailbox_tail_unframed(path)
             if not withheld and _holds(path, entry["msg_id"]):
                 return True
             if once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]):
@@ -644,6 +644,7 @@ def write_owner_message(
     attachment_route: Optional[Dict[str, Any]] = None,
     require_absent_on_failure: bool = False,
     origin_message_row: Optional[Dict[str, Any]] = None,
+    host_carried: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write an owner message or typed control entry to a task's mailbox.
 
@@ -659,12 +660,13 @@ def write_owner_message(
     finished author's card. ``card_delivery`` names the living-card press
     ``{card_id, request_id, canonical_root}`` its read settles. ``admit``: a check run under the
     mail lock before the append (a carried Presence author's intake), False writes nothing.
-    ``once``: a held row or acknowledgement normally settles a repeat (see ``_append_mail`` for model waits).
+    ``once``: a held row or acknowledgement normally settles a repeat (see ``_append_mail`` for model controls).
     The directory comes only with an admitted append; refusal does not recreate retired folder custody.
     ``reply_reference``: the door's typed reference to the message these words reply to.
     ``origin_message_ref`` / ``origin_suppressed``: the door's source or known absence, separate from Reply and ``msg_id``.
     ``require_absent_on_failure`` protects the sole reader when its visible row might outlive a failed append receipt.
     ``origin_message_row``: the verified live door's canonical row by value, in this private mailbox only.
+    ``host_carried``: ``context_only`` keeps a control from ending a wait, in older cores too. The drain applies it.
     """
     from ouroboros.install_identity import StoreForeign, require_owned_root
     from ouroboros.store import StoreError
@@ -714,6 +716,8 @@ def write_owner_message(
         entry["reply_reference"] = dict(reply_reference)
     if isinstance(work_reply_fallback, dict) and work_reply_fallback:
         entry["work_reply_fallback"] = dict(work_reply_fallback)
+    if host_carried:
+        entry["host_carried"] = dict(host_carried)
     if isinstance(client_surface, dict) and client_surface:
         # Owner Surface Fact (additive, like ``ts``): which client surface sent
         # this follow-up, so the loop can note a mid-task device change.

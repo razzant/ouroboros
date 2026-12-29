@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests._shell_navigation import close_place
+from tests._shell_navigation import close_place, open_nav
 from tests._skills_page_harness import open_rows
 from tests._task_map_shared import pick_on_map
 from tests.settings_browser_helpers import commit_row, open_settings, setting_row
@@ -235,8 +235,7 @@ def test_settings_cost_warnings_skip_review_and_authored_widget(direct_server_wi
         tabs = [{"skill": "emoji-own", "tab_id": "authored", "title": "Authored widget", "icon": "🦊",
                  "render": {"kind": "module", "entry": "widget.js", "height": 320, "start": "manual"}}]
         page.route('**/api/widgets', lambda r: r.fulfill(content_type='application/json', body=json.dumps({"ui_tabs": tabs})))
-        close_place(page)
-        page.locator('[data-nav-page="widgets"]').click()
+        open_nav(page, 'widgets')
         facade = page.locator('[data-widget-facade]')
         facade.wait_for(state='visible')
         assert facade.locator('.widgets-facade-icon').inner_text() == '🦊'

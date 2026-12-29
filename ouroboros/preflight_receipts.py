@@ -755,7 +755,7 @@ def _latest_run(ctx: Any, subject: Optional[tuple] = None) -> Optional[dict]:
         run.update(relation="unknown", differs=[], compared_with="no tested checkout was bound before the run stopped")
     post_commit = terminal is not None and terminal.get("phase") == "post_commit"
     mask, used = _masker([] if post_commit else [(latest, "<test evidence>"), (run["repository"], "<repository>"),
-                                                 ((terminal or {}).get("scratch"), "<test scratch>")])
+                                                 (row.get("scratch") or (terminal or {}).get("scratch"), "<test scratch>")])
 
     def clean(text: Any) -> str:
         return _redacted(mask(str(text if text is not None else "")))
@@ -763,9 +763,15 @@ def _latest_run(ctx: Any, subject: Optional[tuple] = None) -> Optional[dict]:
     run.update(_failures(row, terminal, clean))
     if terminal is not None and str(terminal.get("verdict") or ""):
         run["diagnosis"] = clean(terminal["verdict"])
-    if not post_commit:
-        run["lanes"] = [{**lane, "containment_error": clean(lane["containment_error"])}
-                        if isinstance(lane, dict) and lane.get("containment_error") else lane for lane in run["lanes"]]
+    # A lane that raised, including an interrupt, left no row or exit. Its first
+    # teardown answer is the terminal's containment_error, independent of the stop.
+    if stop := row.get("overload_stop") or (terminal or {}).get("overload_stop"):
+        run["overload_stop"] = clean(stop)
+        teardown = row.get("lane_teardown", (terminal or {}).get("containment_error"))
+        if isinstance(teardown, str):
+            run["lane_teardown"] = clean(teardown)
+    run["lanes"] = [{**lane, **{key: clean(lane[key]) for key in ("containment_error", "overload_stop") if lane.get(key)}}
+                    if isinstance(lane, dict) else lane for lane in run["lanes"]]
     if used:
         run["masked_locations"] = [marker for marker in _PRIVATE if marker in used]
     return run
@@ -1071,6 +1077,9 @@ def _observation_lines(entry: dict) -> list:
                      + "; ".join(f"{marker} ({_PRIVATE[marker]})" for marker in masked) + ".")
     if entry.get("lanes"):
         lines.append("  Lanes: " + json.dumps(entry["lanes"], sort_keys=True))
+    if entry.get("overload_stop"):
+        facts = {key: entry[key] for key in ("overload_stop", "lane_teardown") if key in entry}
+        lines.append("  A lane stopped before returning. " + json.dumps(facts, sort_keys=True))
     if entry.get("diagnosis"):  # the run's evidence path stays the author's; no seat is granted it
         how = ("whole; credentials redacted, the run's own locations as named above" if masked
                else "whole, as the runner recorded it; credentials redacted")
@@ -1360,7 +1369,8 @@ def execution_material() -> list:
                    "tested": tested, "failed_tests": ["⟨test⟩"], "failed_listed": 1, "lanes": {"⟨lane⟩": "⟨state⟩"},
                    "compared_with": "⟨checkout⟩", "terminal": "unavailable ⟨why⟩"}
                   for relation in ("same_bytes", "unknown", "other_bytes") for outcome in _OUTCOMES),
-                {"relation": "same_bytes", "outcome": "failed", "diagnosis": "⟨diagnosis⟩"},
+                {"relation": "same_bytes", "outcome": "failed", "diagnosis": "⟨diagnosis⟩",
+                 "overload_stop": "⟨stop⟩", "lane_teardown": "⟨teardown⟩"},
                 *({"relation": "same_bytes", "outcome": "failed", "diagnosis": "⟨diagnosis⟩", "masked_locations": masked,
                    "failures_from": source, **failures}
                   for source, masked in (("inventory", list(_PRIVATE)), ("⟨source⟩", []))),

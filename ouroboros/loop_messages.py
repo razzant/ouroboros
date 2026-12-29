@@ -586,19 +586,20 @@ def work_reply_finish_hold(tools: Any, messages: List[Dict[str, Any]], content: 
     return True
 
 
-def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
-    """Typed kinds of drained mailbox entries carrying owner authority (excluding passive carriage, context-only task
-    mail, and note-only ``tell_task`` relays — matching the ordinary drain's owner-corpus boundary)."""
-    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail
+def owner_authority_kinds(entries: List[Dict[str, Any]], *, ids: bool = False) -> List[str]:
+    """Kinds or ids of owner input. Tier and bulk changes, passive carriage, context-only task mail and
+    note-only ``tell_task`` relays can wait for the ordinary drain."""
+    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail, tier_only
     from ouroboros.owner_relay import is_plain_relay_note
 
     kinds: List[str] = []
     for entry in entries:
-        if passive_mail(entry) or is_plain_relay_note(entry):
+        if tier_only(entry) or passive_mail(entry) or is_plain_relay_note(entry):
             continue
         kind, provenance = str(entry.get("kind") or KIND_OWNER_TEXT), str(entry.get("provenance") or "ancestor_task")
         if kind != KIND_TASK_MESSAGE or provenance not in CONTEXT_ONLY_TASK_PROVENANCES:
-            kinds.append(f"{kind}:{provenance}" if kind == KIND_TASK_MESSAGE else kind)
+            label = f"{kind}:{provenance}" if kind == KIND_TASK_MESSAGE else kind
+            kinds.append(str(entry.get("msg_id") or "") if ids else label)
     return kinds
 
 
@@ -612,11 +613,10 @@ def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if drive_root is None or not task_id:
         return direct
-    entries = [entry for entry in drain_owner_entries(
+    entries = drain_owner_entries(
         pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
-        getattr(ctx, "task_attempt", None) or 1) if owner_authority_kinds([entry])]
-    return direct + ([str(entry.get("msg_id") or "") for entry in entries] if ids
-                     else owner_authority_kinds(entries))
+        getattr(ctx, "task_attempt", None) or 1)
+    return direct + owner_authority_kinds(entries, ids=ids)
 
 
 def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None) -> None:
@@ -844,7 +844,7 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
     carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
     mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
-    model_seg = model_fact_words(tool_ctx, ctx.active_model)
+    model_seg = model_fact_words(tool_ctx, ctx.active_model, ctx)
     delta_state: Dict[str, Any] = {}
     round_seg = _round_fact(ctx, tool_ctx)
     gloss = round_seg[len(f"round {ctx.round_idx}"):] if round_seg.endswith(")") else ""
@@ -1272,6 +1272,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.lead_fact import model_fact_words
     from ouroboros.main_room_state import main_room_due, main_room_part
     from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
@@ -1289,7 +1290,8 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     main_room, main_room_term = main_room_part(sent)  # Main room facts, change-only for non-owner-Main roots
     source = [{k: v for k, v in m.items() if k != "cache_control"} for m in ctx.messages if m.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME]
     source.append({"role": "system", "content": json.dumps(ctx.tool_schemas, ensure_ascii=False, sort_keys=True)})
-    key = (ctx.round_idx, ctx.active_model, ctx.active_context_mode, ctx.active_effort,
+    key = (ctx.round_idx, model_fact_words(getattr(getattr(ctx, "tools", None), "_ctx", None), ctx.active_model, ctx),
+           ctx.active_context_mode, ctx.active_effort,  # who chose the model too: a card's Switch may keep the same one
            str(getattr(plan, "route_fp", "")), str(getattr(plan, "status", "")),
            bool(getattr(plan, "stale", False)), int(getattr(plan, "window_tokens", 0) or 0),
            context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx),

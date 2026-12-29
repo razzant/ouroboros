@@ -584,12 +584,17 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="stop_action_id identifies one Stop; an exact retry joins a pending Stop; after teardown it may return 404; 202 = the Stop is recorded and still pending (graceful, or an immediate teardown not yet confirmed)"),
     "POST /api/tasks/{task_id}/hurry": Shape(f"200:TaskHurryResponse {_TASK_ERRORS}", "TaskHurryRequest"),
     "POST /api/tasks/{task_id}/model": Shape(
-        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|ErrorResponse", "TaskModelRequest"),
+        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|TaskModelSuccessor|ErrorResponse",
+        "TaskModelRequest", note="if_current selects active work only. With restore_source, restore a tier without waking "
+                                 "the work. on_continue changes only future inheritance. Follow only an already_continued receipt."),
     "POST /api/tasks/{task_id}/owner-keep": Shape(f"200:OwnerKeepResponse {_TASK_ERRORS}", "OwnerKeepRequest",
                                                   note="keeps exactly this task's materials; status says what the answer could truthfully promise"),
     "POST /api/tasks/{task_id}/pause": Shape(f"200,202:TaskPauseResponse {_TASK_ERRORS}", "TaskPauseRequest"),
-    "POST /api/tasks/{task_id}/continue": Shape(f"200:TaskContinueResponse {_TASK_ERRORS}", "TaskContinueRequest",
-                                                note="a timeout is not a refusal: retry with the same action_nonce"),
+    "POST /api/tasks/{task_id}/continue": Shape(
+        "200:TaskContinueResponse 400,404,409,503:TaskContinueResponse|ErrorResponse", "TaskContinueRequest",
+        headers="X-Ouroboros-Surface X-Ouroboros-Actor X-Ouroboros-Task-Id",
+        note="Retry a timeout or 503 with the same action_nonce. A 409 with state=bound names the nonce to retry. "
+             "On success, absent held means the current hold is unknown."),
     "POST /api/tasks/{task_id}/resume": Shape("200:TaskResumeResponse 400,404,409,503:ErrorResponse", "TaskResumeRequest",
                                               note="a budget-paused task; not idempotent: a repeat is refused; "
                                                    "a 409 may list acceptable_unknown ids to name in the body; "

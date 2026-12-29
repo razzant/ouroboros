@@ -110,6 +110,7 @@ def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_own
     """The preflight sums no handles any more: the restore of packed handles meets the corrupt sidecar, the export
     fails with it and the switching owner is never called."""
     from ouroboros import store_import, store_switch
+    from tests._workspace_git import stub_switch_target
 
     _task(root, "switch", blobs=1)
     assert legacy.pack_settled(root)["packed"] == 1
@@ -117,7 +118,7 @@ def test_a_corrupt_sidecar_fails_the_switch_at_its_handle_restore_before_the_own
     original = sidecar.read_bytes()
     sidecar.write_text("{", encoding="utf-8")
     store_import.ensure_current_store(root)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": True})
+    stub_switch_target(monkeypatch, {"ouroboros/store.py": None, "ouroboros/evidence_packs.py": None})
     store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test", door="ui_rollback")
     report = store_switch.run_switch_seam(root, repo_dir=root, owner=lambda *a: pytest.fail("owner called"))
     assert report["status"] == "failed" and "SidecarCorrupt" in report["error"], report

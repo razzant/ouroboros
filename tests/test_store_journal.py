@@ -12,6 +12,7 @@ import threading
 import pytest
 
 from ouroboros import store, store_checkpoint, store_import, store_switch, usage_store
+from tests._workspace_git import stub_switch_target
 from tests.test_store import publish
 
 
@@ -329,8 +330,7 @@ def test_a_door_reset_hands_every_store_off_out_of_wal_first(tmp_path, monkeypat
     assert [store.wal_file(path) for path in paths] == [wal, wal]
     if not wal:
         monkeypatch.setattr(store, "prepare_handoff", lambda *a, **k: pytest.fail("rollback journals need no handoff"))
-    monkeypatch.setattr(store_switch, "switch_needs",
-                        lambda *_: {"facts": False, "money": False, "handles": False, "dialogue": dialogue})
+    stub_switch_target(monkeypatch, {"ouroboros/dialogue_store.py": None} if dialogue else {})
     monkeypatch.setattr(store_switch, "rev_parse", lambda _repo, _ref: "0" * 40)
     seen = []
 
@@ -361,7 +361,7 @@ def test_a_reset_that_changed_nothing_hands_the_stores_back(tmp_path, monkeypatc
     publish(tmp_path)
     with store.open_store(tmp_path, write=True) as txn:
         txn.set_meta("retained", 1)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": False, "money": False})
+    stub_switch_target(monkeypatch)
     handed = os.path.abspath(store.store_path(tmp_path))
 
     class Refused(Exception):
@@ -401,7 +401,7 @@ def test_a_store_that_cannot_hand_off_refuses_the_door_reset(tmp_path, monkeypat
         raise store.StoreBusy("store checkpoint busy at handoff", reason="contention")
 
     monkeypatch.setattr(store, "prepare_handoff", busy)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": False, "money": False})
+    stub_switch_target(monkeypatch)
     handed = os.path.abspath(store.store_path(tmp_path))
     store._HANDED_OFF.add(handed)  # a store the refused door had already handed off
     ok, message, deferred = store_switch.switch_or_reset(

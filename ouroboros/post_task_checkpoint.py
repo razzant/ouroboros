@@ -443,7 +443,8 @@ def project_replica_task_result_fields(
     A terminal canonical post-task checkpoint owns its synthesis fields and
     accounting snapshot. Canonical custody also retains non-regressing delegation
     receipts and canonical-if-present reconciliation disclosures under the narrow
-    rules below, and a titled record's name (``canonical_name_fields``). A
+    rules below, a titled record's name (``canonical_name_fields``), and the work's
+    model and tier choices (``owner_model.preserve_carrier``). A
     replica of the same attempt supplies result and trace unless canonical keeps its ending
     (``canonical_keeps_replica_ending``). Then none of the rejected ending fields are applied,
     including fields absent from canonical. A foreign attempt lends only metadata and mail;
@@ -451,6 +452,7 @@ def project_replica_task_result_fields(
     verification ledger stays canonical while the replica carries the same capture.
     ``updated_at`` is monotonic metadata only; it never selects field authority.
     """
+    from ouroboros.owner_model import preserve_carrier
     from ouroboros.terminal_time import preserve_terminal_attempt, replica_terminal_time
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
@@ -484,6 +486,9 @@ def project_replica_task_result_fields(
             overlay["metadata"] = {**{k: v for k, v in replica_meta.items() if k not in TASK_ROOT_FIELDS}, **roots}
         elif roots:
             overlay.pop("metadata")
+    # The replica keeps the model and tier its attempt started on; a later choice changes CURRENT alone. A client sends
+    # each value back beside its request id (``if_current``), so both come from CURRENT, as in every stored write.
+    overlay = preserve_carrier(canonical_fields, overlay)
     for field in canonical_name_fields(canonical_fields):
         overlay.pop(field, None)
         if field == "suggested_name":  # title words and proof come from one record

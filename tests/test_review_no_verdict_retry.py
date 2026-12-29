@@ -22,8 +22,8 @@ from ouroboros.tools.registry import ToolContext
 from ouroboros.transport_custody import ProviderNotDispatched
 from tests import _contributor_packet_shared as shared
 from tests._review_change_fixtures import LANDING_DECISION, returned_reference
+from tests._skill_review_shared import _build_script_skill as _build_skill
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
-from tests.test_skill_exec import _build_skill
 
 CLEAN = "[]\nNO_FINDINGS"
 LOST = ConnectionResetError  # raised after the request left: its outcome is unknown

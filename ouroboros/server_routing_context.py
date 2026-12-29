@@ -610,7 +610,7 @@ def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set)
                 shown = row_rooms(written, row, reserved, rule)
             except ds.StoreError as exc:  # importing or failed (``require_imported``) in a stream the rule reads
                 held = [c for c in (ds.range_coverage(root, stream) for stream in ds.STREAMS) if not c["imported"]]
-                if not held or type(exc) not in (ds.StoreError, ds.StoreMigrating):
+                if not held or type(exc) not in (ds.StoreError, ds.HistoryGap, ds.StoreMigrating):
                     raise
                 gaps.update("a segment could not be imported" if c["mismatch"] else "history is still importing"
                             for c in held)
@@ -682,10 +682,10 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, fo
     }
 
 
-# What a turn is told when my human sent its words as new work on the model chosen for this room.
-NEW_WORK_RULE = ("My human chose this room's model and sent these words as new work of its own: this turn runs on that "
-                 "model and answers them. No work already running here was addressed; tell one only where the words "
-                 "plainly continue its task.")
+# What a turn is told when my human sent its words as new work. Nothing here proves who chose the room's model.
+NEW_WORK_RULE = ("My human sent these words as new work. This turn answers them. Its initial model assignment came "
+                 "from the room's saved choice. No running work was addressed. Tell one only where the words plainly "
+                 "continue its task.")
 
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,

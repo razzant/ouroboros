@@ -15,7 +15,8 @@ from ouroboros.skill_review import SkillReviewOutcome
 from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
 from ouroboros.tool_access_types import ResolvedResourceBinding
 from ouroboros.tools import skill_exec, skill_publish
-from tests.test_skill_exec import _build_skill, _make_ctx
+from tests._skill_review_shared import _build_script_skill as _build_skill
+from tests.test_skill_exec import _make_ctx
 
 
 @pytest.fixture

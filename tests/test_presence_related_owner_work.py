@@ -823,6 +823,7 @@ def test_only_a_valid_admission_naming_its_record_recovers_the_root_fact(tmp_pat
     """The role is recovered from the record's own validated admission, never from a queue claim; a role or a parent the
     record names still decides, and the canonical binding keeps its precedence, in the read and in the listing."""
     from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_store import patch_document
     from supervisor.queue_snapshot import persist_queue_snapshot
 
     workers, successor = _continue_before_the_root_fact(tmp_path, monkeypatch, RELATION)
@@ -837,18 +838,29 @@ def test_only_a_valid_admission_naming_its_record_recovers_the_root_fact(tmp_pat
         return ("PRESENCE_CAPABILITY_BLOCKED" not in registry.execute("get_task_result", {"task_id": successor})
                 and successor in _listed(registry))
 
-    assert reads()
-    elsewhere = {**admission["binding"], "successor_task_id": "another-task"}
-    for changed in ({"continuation_admission": {**admission, "binding_sha256": "0" * 64}},
-                    {"continuation_admission": {"binding": elsewhere, "binding_sha256": binding_sha(elsewhere)}},
-                    {"continuation_admission": {}},
-                    {"parent_task_id": "a-parent"},
-                    {"delegation_role": "subagent"}):
-        write_task_result(tmp_path, successor, "scheduled", **changed)
+    def set_admission(receipt):
+        # Ordinary result writes preserve even a damaged admission.
+        patch_document(tmp_path, successor, lambda row: {**row, "continuation_admission": receipt})
+        assert load_task_result(tmp_path, successor, strict=True)["continuation_admission"] == receipt
+
+    def assert_blocked(changed):
         assert "PRESENCE_CAPABILITY_BLOCKED" in place.execute("get_task_result", {"task_id": successor}), changed
         assert successor not in _listed(place), changed
-        write_task_result(tmp_path, successor, "scheduled", continuation_admission=admission, parent_task_id="",
-                          delegation_role="")
+
+    assert reads()
+    write_task_result(tmp_path, successor, "scheduled", continuation_admission={})
+    assert load_task_result(tmp_path, successor, strict=True)["continuation_admission"] == admission
+    elsewhere = {**admission["binding"], "successor_task_id": "another-task"}
+    for damaged in ({**admission, "binding_sha256": "0" * 64},
+                    {"binding": elsewhere, "binding_sha256": binding_sha(elsewhere)}, {}):
+        set_admission(damaged)
+        assert_blocked(damaged)
+        set_admission(admission)
+        assert reads(), damaged
+    for changed in ({"parent_task_id": "a-parent"}, {"delegation_role": "subagent"}):
+        write_task_result(tmp_path, successor, "scheduled", **changed)
+        assert_blocked(changed)
+        write_task_result(tmp_path, successor, "scheduled", parent_task_id="", delegation_role="")
         assert reads(), changed
     # Whose work it is stays the canonical record's: the queue row and a valid admission move no binding.
     write_task_result(tmp_path, successor, "scheduled", metadata={"presence_binding_relation": {"binding_id": OTHER}})

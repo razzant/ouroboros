@@ -529,7 +529,7 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     with its new model; an effort alone rebinds only where it can lengthen the request.
     Returns ``(model, use_local, effort, plan, mode)``.
     """
-    from ouroboros import route_choice
+    from ouroboros import owner_model, route_choice
     from ouroboros.compatible_profiles import clear_carried_excluded_pin, followed_billing_role, standing_carried_pin
     from ouroboros.model_slots import acting_model_role
     from ouroboros.model_wait import current_model_wait
@@ -568,7 +568,7 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
             **({"model_role": role, "model_route": {}, "credential_profile_id": pin} if role else {"model_role": switched, "credential_profile_id": pin} if switched else {}))
     if request_id := getattr(ctx, "_owner_model_request_id", None):
         clear_carried_excluded_pin(ctx, moved_role); note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, model, use_local, ts=getattr(ctx, "_owner_model_decided_at", None))
-        ctx._owner_model_applied_id, ctx._owner_model_request_id, ctx._owner_model_primary_changed, ctx._owner_model_decided_at = request_id, None, False, None
+        owner_model.primary_bound(ctx, request_id)
     return model, use_local, effort, context_fit_plan, active_context_mode
 
 

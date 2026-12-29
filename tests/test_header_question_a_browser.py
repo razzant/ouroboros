@@ -8,6 +8,7 @@ content sizing, so the answer's growth is proven on both. The macOS band is the 
 from __future__ import annotations
 
 import json
+import sys
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1152,7 +1153,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
             starts[f'settings/{path}'] = page.evaluate(SECTION_START, 'settings')
         door = '#page-settings [data-settings-open="page:circles"]'  # a door to another place: its end holds the sign
         words = {name: page.evaluate(ROW_WORDS, [door, text, True])
-                 for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
+                 for name, text in (('short', '3 skills'), ('two', TWO_LINES.rsplit(' · ', 1)[0]), ('longest', TWO_LINES),
+                                    ('many', MANY_LINES), ('unbroken', UNBROKEN))}
         bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
         alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="extensions"]', '3 keys', True])  # a mark, no sign
         extensions_door(page, 'tools').click()
@@ -1180,6 +1182,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         # The answer: a second line instead of an ellipsis, never a third; a short one keeps the row compact.
         assert words['short']['lines'] == 1 and not words['short']['cut'], words
         assert words['two']['lines'] == 2 and not words['two']['cut'], words
+        # The longest a door says is whole in a Mac's letters; a Linux runner's wider ones cut it after its second line.
+        assert words['longest']['lines'] == 2 and (sys.platform != 'darwin' or not words['longest']['cut']), words
         assert words['many']['lines'] == 2 and words['many']['cut'], words
         assert words['unbroken']['lines'] <= 2 and not words['unbroken']['wide'], words
         assert words['two']['height'] > words['short']['height'] == bare['height'], words  # a row grows only with words

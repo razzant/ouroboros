@@ -1050,10 +1050,15 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
     assert before["status"] == 200 and before["json"]["ready"] is False
     assert before["json"]["bootstrap"].get("freshInstall") is True
     assert done[0] == 200 and len(completions) == 1, completions
-    assert done[1]["OPENAI_COMPATIBLE_BASE_URL"] == core.model.base_url and not done[1].get("OPENAI_COMPATIBLE_API_KEY")
+    [server] = done[1]["OUROBOROS_CONNECTIONS"]  # a server of one's own is a named connection, here without a key
+    assert (server["kind"], server["base_url"]) == ("openai-compatible", core.model.base_url) and not server.get("api_key"), server
     assert probe == 204 and after["json"]["ready"] is True
-    assert written["OPENAI_COMPATIBLE_BASE_URL"] == core.model.base_url
-    assert not written.get("OPENAI_COMPATIBLE_API_KEY") and written.get("OUROBOROS_ONBOARDING_COMPLETED_AT")
+    rows = written["OUROBOROS_CONNECTIONS"]
+    [kept] = json.loads(rows) if isinstance(rows, str) else rows
+    assert (kept["name"], kept["base_url"]) == (server["name"], core.model.base_url) and not kept.get("api_key"), kept
+    assert written["OUROBOROS_MODEL"].startswith(f"openai-compatible@{kept['name']}::"), written["OUROBOROS_MODEL"]
+    assert not [key for key, value in written.items() if key.endswith("_API_KEY") and value]
+    assert written.get("OUROBOROS_ONBOARDING_COMPLETED_AT")
     assert "OUROBOROS_UI_DIR" not in written
     assert reply is True, f"setup accepted the keyless endpoint; the first chat failed: {reply}"
     assert any(c["main"] for c in core.model.calls), "the first chat reached the keyless provider"

@@ -808,42 +808,123 @@ def test_update_carrier_runner_uses_selected_git(monkeypatch, update_git_executa
     proc.communicate.assert_called_once_with(input=None, timeout=300.0)
 
 
-def test_update_store_compatibility_uses_selected_git(monkeypatch, update_git_executable):
+def test_update_store_compatibility_uses_selected_git(tmp_path, monkeypatch, update_git_executable):
     from ouroboros import store_switch
     from ouroboros.dialogue_store import THREAD_FORMAT
+    from supervisor import git_ops
 
-    seen = []
-
-    def run(argv, *, cwd, capture_output, env, timeout):
-        assert cwd == "test repo" and capture_output is True and timeout > 0
-        assert env["LC_ALL"] == env["LANG"] == "C"
-        seen.append(argv)
-        return SimpleNamespace(returncode=0, stdout=THREAD_FORMAT.encode("ascii"))
-
-    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=run))
+    repo = tmp_path / "test repo"
+    (repo / ".git").mkdir(parents=True)
     sha = "b" * 40
-    assert store_switch.switch_needs("test repo", sha) == dict.fromkeys(
+    files = ("dialogue_store.py", "store.py", "usage_store.py", "evidence_packs.py")
+    ids = {f"ouroboros/{name}": str(i).encode() * 40 for i, name in enumerate(files, 1)}
+    content = {oid: THREAD_FORMAT.encode("ascii") if path.endswith("/dialogue_store.py") else b""
+               for path, oid in ids.items()}
+    listings, batches = [], []
+
+    def run(argv, *, cwd, env, timeout, text, input_data, require_settled):
+        assert require_settled is True
+        assert argv[0] == update_git_executable
+        assert cwd == repo and text is False and 0 < timeout <= 30
+        assert env["LC_ALL"] == env["LANG"] == env["LANGUAGE"] == "C"
+        assert env["GIT_OPTIONAL_LOCKS"] == "0" and env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_ALLOW_PROTOCOL"] == ""
+        if argv[-1] in {"--show-toplevel", "--absolute-git-dir"}:
+            out = os.fsencode(repo if argv[-1] == "--show-toplevel" else repo / ".git") + b"\n"
+        elif "for-each-ref" in argv:
+            out = b""
+        elif argv[-1].startswith("--batch-check"):
+            assert input_data == sha.encode() + b"\n"
+            out = sha.encode() + b" commit\n"
+        elif "ls-tree" in argv:
+            assert "-z" in argv and argv[argv.index("--") - 1] == sha
+            paths = argv[argv.index("--") + 1:]
+            listings.append(sorted(paths))
+            out = b"".join(b"100644 blob %s\t%s\0" % (ids[p], p.encode()) for p in paths)
+        else:
+            assert argv[-2:] == ["cat-file", "--batch"]
+            wanted = input_data.splitlines()
+            batches.append(sorted(wanted))
+            out = b"".join(b"%s blob %d\n%s\n" % (oid, len(content[oid]), content[oid]) for oid in wanted)
+        return 0, out, b""
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", run)
+    assert store_switch.switch_needs(repo, sha) == dict.fromkeys(
         ("facts", "money", "handles", "dialogue", "threads"), False,
     )
-    files = ("dialogue_store.py", "store.py", "usage_store.py", "evidence_packs.py")
-    assert sorted(seen) == sorted(
-        [update_git_executable, "cat-file", "-p", f"{sha}:ouroboros/{name}"] for name in files
-    )
+    one = "ouroboros/store.py"
+    assert store_switch.target_file_bytes(repo, sha, one) == b""
+    assert listings == [sorted(ids), [one]]
+    assert batches == [sorted(ids.values()), [ids[one]]]
 
 
-def test_update_store_head_uses_selected_git(monkeypatch, update_git_executable):
+def test_update_store_head_uses_selected_git(tmp_path, monkeypatch, update_git_executable):
     from ouroboros import store_switch
+    from ouroboros.tools import shell_process
+    from tests._tracked_process_fixtures import fake_tree_read
 
+    repo = tmp_path / "test repo"
+    (repo / ".git").mkdir(parents=True)
     sha = "c" * 40
+    for key in git_selection._REPOSITORY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
 
-    def run(argv, *, cwd, capture_output, text, env, timeout):
-        assert argv == [update_git_executable, "rev-parse", "--verify", "HEAD^{commit}"]
-        assert cwd == "test repo" and capture_output is True and text is True and timeout > 0
-        assert env["LC_ALL"] == env["LANG"] == "C"
-        return SimpleNamespace(returncode=0, stdout=f"{sha}\n")
+    # The tracked runner chooses the executable just before launching the child.
+    child = Mock(returncode=0, stdin=None, stdout=None, stderr=None)
+    child.poll.return_value = 0
+    child.communicate.return_value = (f"{sha}\n", "")
+    fake_tree_read(monkeypatch, child, remains=False)
+    start = Mock(return_value=child)
+    monkeypatch.setattr(shell_process, "contained_popen", start)
 
-    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=run))
-    assert store_switch.rev_parse("test repo", "HEAD") == sha
+    assert store_switch.rev_parse(repo, "HEAD") == sha
+    start.assert_called_once()
+    (_, argv), options = start.call_args
+    assert argv == [update_git_executable, "--git-dir=.git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
+    assert pathlib.Path(options["cwd"]) == repo and options["text"] is True
+    assert options["stdout"] == options["stderr"] == subprocess.PIPE
+    env = options["env"]
+    assert env["LC_ALL"] == env["LANG"] == "C"
+    assert env["GIT_OPTIONAL_LOCKS"] == "0" and env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_ALLOW_PROTOCOL"] == ""
+    child.communicate.assert_called_once_with(timeout=30)
+    assert child not in shell_process._active_subprocesses
+
+
+@pytest.mark.parametrize("windows", [True, False], ids=["windows", "posix"])
+def test_update_store_git_launch_flags(tmp_path, monkeypatch, windows):
+    from ouroboros import platform_layer, store_switch
+    from ouroboros.git_observation import TargetReadError, read_target_files
+    from ouroboros.tools import shell_process
+
+    (tmp_path / ".git").mkdir()
+    for key in git_selection._REPOSITORY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    for module in (platform_layer, shell_process):
+        monkeypatch.setattr(module, "IS_WINDOWS", windows)
+
+    # Replacing Popen itself would bypass contained_popen's suspended Windows start.
+    starts = []
+
+    def capture(proc, argv, **kwargs):
+        starts.append((type(proc), kwargs))
+        raise OSError("intercepted Git launch")
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", capture)
+    assert store_switch.rev_parse(tmp_path, "HEAD") == ""
+    with pytest.raises(TargetReadError, match="intercepted Git launch"):
+        read_target_files(tmp_path, "a" * 40, ["BIBLE.md"])
+    assert [options["text"] for _, options in starts] == [True, False]
+    for kind, options in starts:
+        if windows:
+            assert kind is shell_process._ContainedPopen
+            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+            assert options["creationflags"] == 0x08000000 | 0x200 | 0x4
+            assert "start_new_session" not in options
+        else:
+            assert kind is shell_process._RetainedPopen
+            assert options["start_new_session"] is True and "creationflags" not in options
 
 
 def test_windows_lookup_never_takes_a_git_exe_from_the_current_folder(tmp_path, monkeypatch):

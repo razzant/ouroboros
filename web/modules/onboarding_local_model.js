@@ -3,13 +3,13 @@
 // the routes of Settings › Models › Local model, where testing the tools stays); this keeps what was asked for, reads
 // the status while something is under way or shown, and tells one model from another by its file, so that a model the
 // host already runs is never taken for the one that was asked for.
-import { fetchJson } from './api_client.js';
+import { apiFetch, fetchJson } from './api_client.js';
 import { fmt } from './i18n.js';
 import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from './local_model_status.js';
 
 const POLL_MS = 3000;
 const post = async (url, body) => {
-    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    const response = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
     return { status: response.status, data: await response.json().catch(() => ({})) };
 };
 

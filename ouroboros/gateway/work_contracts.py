@@ -122,7 +122,7 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules.
+    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules | unknown (legacy departure).
     # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
@@ -133,7 +133,14 @@ class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
 
     basis: NotRequired[str]
+    cited: NotRequired[CitedModelWords]
     own: NotRequired[Literal[True]]
+
+
+class WorkRetryRoute(ChatModelRoute):
+    """Return and Wait's destination. A followed role moves with Settings. A wait_card choice stays fixed."""
+
+    basis: NotRequired[str]
 
 
 # Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with
@@ -146,6 +153,7 @@ class WorkLead(WorkPrimaryRoute):
     since: NotRequired[str]  # an ISO instant in UTC.
     cause: NotRequired[str]  # a short code or phrase: `switch_model`, a failure's code, `configured fallback`.
     pending: NotRequired[WorkPendingRoute]
+    retry_target: NotRequired[WorkRetryRoute]  # Return/Wait destination when its route or scope differs from primary.
 
 
 ProcessingTier = Literal["", "standard", "fast", "economy", "ultrafast"]  # '' = no tier of its own: the default resolution
@@ -196,6 +204,23 @@ class WorkLeadFields(TypedDict):
     processing: NotRequired[WorkProcessing]
 
 
+class TaskModelCondition(ChatModelRoute):
+    """The work's primary and recorded tier. Null means no act or no recorded attempt, never any value."""
+
+    task_attempt: Optional[int]
+    model_request_id: Optional[str]
+    processing_request_id: Optional[str]
+    source: Literal["default", "room", "owner"]
+    tier: ProcessingTier
+
+
+class TaskFallbackCondition(ChatModelRoute):
+    """The fallback on the card, including its chain row when published. Return and Wait also name the target."""
+
+    role: NotRequired[str]
+    primary: NotRequired[WorkRetryRoute]
+
+
 # One act on a work's model (POST /api/tasks/{task_id}/model): `set` gives it a model, `follow` returns
 # it to Main; `return`, `wait` and `keep` leave a fallback; `processing` sets its own tier from its next
 # call ('' = Default).
@@ -205,15 +230,27 @@ class TaskModelRequest(TypedDict):
     model: NotRequired[str]  # `set` only.
     use_local: NotRequired[bool]  # `set` only.
     processing: NotRequired[ProcessingTier]  # action ``processing`` only: the work's own tier from its next call
-    recipient_confirmation: NotRequired[RecipientConfirmation]  # ``set`` on a server engine: the owner's answer
+    recipient_confirmation: NotRequired[RecipientConfirmation]  # set or keep on a server engine
+    if_fallback: NotRequired[TaskFallbackCondition]  # keep, return or wait, unchanged on confirmation and retry
+    if_current: NotRequired[TaskModelCondition]  # bulk set, follow or processing, on active work
+    restore_source: NotRequired[Literal["default", "room", "owner"]]  # conditional processing only, also at rest
 
 
 class TaskModelResponse(TypedDict):
     ok: Literal[True]
     task_id: str
-    applied: Literal["next_step", "at_start"]  # a running work switches at its next step, a queued one starts on it.
+    applied: Literal["next_step", "at_start", "on_continue"]  # on_continue leaves the ended attempt unchanged
     lead: NotRequired[WorkLead]  # every model act
     processing: NotRequired[WorkProcessing]  # a tier act
+
+
+class TaskModelSuccessor(TypedDict):
+    """A matching Continue admission already took the decision. Check the successor separately."""
+
+    error: str
+    task_id: str
+    reason_code: Literal["already_continued"]
+    successor_task_id: str
 
 
 class TaskModelRecipientRefusal(TypedDict):

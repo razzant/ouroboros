@@ -61,31 +61,32 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 
 # Keep the registry facade stable; execution reads have their own strict contract.
 from ouroboros.project_admission import (  # noqa: E402, F401
-    ProjectAdmissionError, _strict_admission_snapshot, display_registry_snapshot, require_project_name,
+    ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot, require_project_name,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
+    project_scope_admission, read_mark_rooms, reserved_rooms, task_project_membership, validate_project_admission,
 )
+
+
+def _presentation_row(row: dict) -> dict:
+    try:
+        row["visible_revision"] = max(0, int(row.get("visible_revision") or 0))
+    except (TypeError, ValueError):
+        row["visible_revision"] = 0
+    row["delete_error"] = str(row.get("delete_error") or "")
+    row["pinned"] = row.get("pinned") is True
+    return row
 
 
 def _load(drive_root: Any, *, strict: bool = False, project_id: Optional[str] = None, require_readable: bool = False,
           sidebar: bool = False, prove_absence: bool = False) -> Dict[str, Any]:
-    # A writer validates global identity and its target, preserving every other
-    # raw row. None means a full strict reader; "" selects no row (append/census).
-    data = (_strict_admission_snapshot(drive_root, allow_missing=True,
-            identity_only=project_id is not None, preserve_raw=project_id is not None)[0] if strict
+    targeted = strict and project_id is not None  # Writers keep raw neighbours. "" selects no row.
+    data = (_strict_admission_snapshot(drive_root, allow_missing=True, identity_only=targeted,
+                                       preserve_raw=targeted)[0] if strict
             else display_registry_snapshot(drive_root, require_readable=require_readable, sidebar=sidebar,
                                            prove_absence=prove_absence))
     for index, row in enumerate(data["projects"]):
-        if strict and project_id is not None:
-            if row["id"] != project_id:
-                continue
-            row = data["projects"][index] = _routing_row(row)
-        try:
-            row["visible_revision"] = max(0, int(row.get("visible_revision") or 0))
-        except (TypeError, ValueError):
-            row["visible_revision"] = 0
-        row["delete_error"] = str(row.get("delete_error") or "")
-        row["pinned"] = row.get("pinned") is True
+        if not targeted or row["id"] == project_id:
+            data["projects"][index] = _presentation_row(_routing_row(row) if targeted else row)
     return data
 
 
@@ -904,9 +905,10 @@ def get_reserved_project(drive_root: Any, project_id: str, *, strict: bool = Fal
     pid = sanitize_project_id(project_id)
     if not pid:
         return None
-    rows = (_load(drive_root, strict=True, project_id=pid)["projects"] if strict
-            else list_reserved_projects(drive_root))
-    return next((dict(project) for project in rows if project.get("id") == pid), None)
+    if strict:
+        row = by_ids(drive_root, (pid,)).get(pid)
+        return _presentation_row(row) if row is not None else None
+    return next((dict(project) for project in list_reserved_projects(drive_root) if project.get("id") == pid), None)
 
 
 def _bounded_presentation_name(value: Any, *, fallback: str = "") -> str:
@@ -1443,39 +1445,35 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
                      oldest_first: bool = False, start: int = 0,
                      sidebar_rows: Optional[List[Dict[str, Any]]] = None, by_message: bool = False,
                      keep: Any = ()) -> List[Dict[str, Any]]:
-    """Sidebar, its whole list (``limit=None``) or a strict addressed room, with unread/activity from room facts.
-
-    ``chat_id`` selects an active room, ``project_id`` an active or deleting one. The registry owns lifecycle and
-    bindings. Only a complete import proves inactivity. For lists, ``sidebar_rows`` shares the caller's registry
-    read so counts and coverage describe those exact rows.
-    ``by_message`` (the owner's clients) orders and selects by ``last_message_at`` once the history is dated
-    (``room_messages``); until then the rows carry none and keep the activity order. ``keep`` names chat ids whose
-    rows the pinned-and-recent list holds beyond its recent slice, after it, in the same order.
-    """
+    """Strict chat (active) or id (also deleting) lookup, else sidebar (``limit=None`` for all). ``sidebar_rows`` shares
+    the caller's coverage snapshot. Only complete imports prove inactivity. With pins, append ``keep`` chat ids past the
+    recent limit in list order. ``by_message`` sorts by ``last_message_at`` or omits it and uses activity if undated."""
     from ouroboros import dialogue_store as ds, room_messages
+
+    def bound_ids():
+        return {str(row.get("project_id") or "") for row in store_bindings.display(drive_root).values()
+                if isinstance(row, dict)}
 
     out: List[Dict[str, Any]] = []
     cognition = main_cognition()
-    bound = {str(row.get("project_id") or "") for row in store_bindings.display(drive_root).values()  # a display
-             if isinstance(row, dict)}
     addressed = chat_id is not None or project_id is not None
-    if chat_id is not None:
-        address = int(chat_id)
-        projects = [row for row in list_reserved_projects(drive_root, strict=True)
-                    if row.get("chat_id") == address and row.get("lifecycle") == PROJECT_ACTIVE]
-        if len(projects) > 1:
-            raise ValueError("Project chat identity is ambiguous")
-        facts = {address: ds.room(drive_root, address)} if projects else {}
-    elif project_id is not None:
-        # One strict row: another room's malformed routing never hides this one; a tombstone answers none.
-        row = get_reserved_project(drive_root, project_id, strict=True)
-        projects = [row] if row and row.get("lifecycle") in {PROJECT_ACTIVE, PROJECT_DELETING} else []
-        facts = {row["chat_id"]: ds.room(drive_root, row["chat_id"])} if projects else {}
+    bound = None if addressed else bound_ids()
+    if addressed:
+        if chat_id is not None:
+            address = int(chat_id)
+            with _LOCK:
+                matches = by_chats(drive_root, (address,)).values()
+                projects = [row for row in map(_presentation_row, matches) if row["lifecycle"] == PROJECT_ACTIVE]
+        else:
+            row = get_reserved_project(drive_root, project_id, strict=True)
+            projects = [row] if row and row["lifecycle"] in {PROJECT_ACTIVE, PROJECT_DELETING} else []
+        facts = {p["chat_id"]: ds.room(drive_root, p["chat_id"]) for p in projects}
+        messages = room_messages.read(drive_root, chat_id=projects[0]["chat_id"])[0] if by_message and projects else None
     else:
         projects = [p for p in (list_sidebar_projects(drive_root) if sidebar_rows is None else sidebar_rows)
                     if closed is None or p.get("lifecycle") == PROJECT_ACTIVE]
         facts = {room["chat_id"]: room for room in ds.rooms(drive_root)} if projects else {}
-    messages = room_messages.read(drive_root)[0] if by_message and projects else None
+        messages = room_messages.read(drive_root)[0] if by_message and projects else None
     projects = [_with_dialogue_facts(project, facts.get(project["chat_id"]), messages) for project in projects]
     projects = select_projects(projects, closed=closed, oldest_first=oldest_first,
                                by="last_active_at" if messages is None else "last_message_at")
@@ -1490,9 +1488,9 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
     absence_covered = False
     for project in projects:
         room = facts.get(project["chat_id"]) or {}
-        active = bool(project.get("origin") == "owner_ui" or project["id"] in bound
-                      or project.get("thread_activity_seen") or room.get("revision")
-                      or room.get("activity_at") or room.get("last_seq") is not None)
+        active = bool(project.get("origin") == "owner_ui" or project.get("thread_activity_seen")
+                      or room.get("revision") or room.get("activity_at") or room.get("last_seq") is not None
+                      or project["id"] in (bound if bound is not None else bound_ids()))
         if not active and room:
             # A progress row without a timestamp still proves activity. A bare read
             # marker can create an empty room too, so presence of the room alone cannot.
@@ -1541,6 +1539,8 @@ __all__ = [
     "all_task_bindings",
     "begin_project_deletion",
     "bind_task_to_project",
+    "by_chats", "by_ids",
+    "read_mark_rooms",
     "complete_project_deletion",
     "create_project",
     "delete_project",

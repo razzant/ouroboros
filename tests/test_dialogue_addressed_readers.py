@@ -780,6 +780,44 @@ def test_addressed_room_summary_does_equal_sql_work_with_foreign_history(tmp_pat
     assert measurements[0] == measurements[1] and measurements[0]["steps"] > 0
 
 
+def test_addressed_dates_share_the_list_revision_without_scanning_other_rooms(tmp_path, monkeypatch):
+    from ouroboros import room_messages
+    from ouroboros.projects_registry import create_project, projects_summary
+
+    project = create_project(tmp_path, "selected", origin="owner_ui")
+    chat, when = project["chat_id"], "2026-01-01T00:00:00Z"
+    assert room_messages.read(tmp_path, chat_id=chat) == (None, None)
+    assert "last_message_at" not in projects_summary(tmp_path, chat_id=chat, by_message=True)[0]
+    with ds.transaction(tmp_path, write=True) as conn:
+        ds._set_meta(conn, room_messages.GENERATION_KEY, room_messages.GENERATION)  # dated, no table yet
+    assert room_messages.read(tmp_path, chat_id=chat) == room_messages.read(tmp_path) == ({}, f"{room_messages.GENERATION}.0")
+    [empty] = projects_summary(tmp_path, project_id="selected", by_message=True)
+    assert (empty["last_message_at"], empty["last_message_source"]) == (project["created_at"], "created")
+
+    # Exercise lazy table creation and the first lookup before measuring either populated table.
+    with ds.transaction(tmp_path, write=True) as conn:
+        room_messages.note(conn, [(chat, when)])
+    [first] = projects_summary(tmp_path, chat_id=chat, by_message=True)
+    assert (first["last_message_at"], first["last_message_source"]) == (when, "message")
+
+    measurements, revisions = [], []
+    for neighbors in (10, 1000):
+        with ds.transaction(tmp_path, write=True) as conn:
+            room_messages.note(conn, ((chat + i, "2026-01-02T00:00:00Z") for i in range(1, neighbors + 1)))
+        times, revision = room_messages.read(tmp_path)
+        assert len(times) == neighbors + 1 and times[chat] == when
+        revisions.append(revision)
+        assert room_messages.read(tmp_path, chat_id=chat) == ({chat: when}, revision)
+        assert room_messages.read(tmp_path, chat_id=0) == ({}, revision)
+        with metered(monkeypatch) as measured:
+            for address in ({"chat_id": str(chat)}, {"project_id": "selected"}):
+                [row] = projects_summary(tmp_path, by_message=True, **address)
+                assert (row["last_message_at"], row["last_message_source"]) == (when, "message")
+        measurements.append(dict(measured))
+    assert revisions[0] != revisions[1]
+    assert measurements[0] == measurements[1] and measurements[0]["steps"] > 0
+
+
 @pytest.mark.parametrize("stream", ["chat", "progress"])
 def test_telegram_tail_does_equal_sql_work_with_foreign_history(tmp_path, monkeypatch, stream):
     from tests.test_telegram_subagent_cards import _load_plugin

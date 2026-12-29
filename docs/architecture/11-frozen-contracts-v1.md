@@ -8,7 +8,7 @@ Before every change I ask what a reader that does not know about it, such as an 
 
 **Clients** rely on all types of the gateway, in `gateway/contracts.py` and other files, also those without a line here ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md)):
 
-- tasks, helpers and cost: `TaskCreateRequest`, `cancelable` and `cascade`, `POST /api/tasks/{task_id}/hurry`, `requested_executor_route`, `ChatOutbound.executor_observation`, `ChatOutbound.delegated_activity`, `execution_evidence`, `ChatOutbound.cost_presentation`, `cost_custody`, `TaskCostBreakdown`
+- tasks, helpers and cost: `TaskCreateRequest`, `TaskModelRequest`, `cancelable` and `cascade`, `POST /api/tasks/{task_id}/hurry`, `requested_executor_route`, `ChatOutbound.executor_observation`, `ChatOutbound.delegated_activity`, `execution_evidence`, `ChatOutbound.cost_presentation`, `cost_custody`, `TaskCostBreakdown`
 - rooms and messages: `StateResponse.works`, `StateResponse.active_chat_activities`, `ChatOutbound.card_row`, `project_completion_summary`, `ChatOutbound.initiator`, `project_thread`, `reply_to`, `LinkAction`, `attachment_access`, `QuizOption`, `ChatModelChoice`, `OwnerChatProcessingBatchRequest`, `client_surface`
 - setup, reviews and updates: `ProviderTestRequest`, `ClaudexorLoginJobResponse`, `OwnerSkillPresenceRuntimeRequest` (retired), `UpdateMergePlan`, `ChatOutbound.review_projection`, `review_gate`
 

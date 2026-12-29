@@ -452,12 +452,16 @@ def _run_memory_fallback_draft(env: Any, task: Dict[str, Any], llm: Any, drive_l
     """Run the fallback memory draft (``memory_fallback``) inside the root post-task worker.
 
     At most one Light call drafts an acting record (consciousness off) or an unsealed
-    failed-work candidate (on), billed as consolidation; a refusal with a receipt and a
+    failed-work candidate (on), billed as consolidation, and none beside a work of my own that has just
+    been given its line (``memory_occasion``); a refusal with a receipt and a
     returned failure read ``degraded``, a budget or unknown-provider kind interrupts.
     """
     try:
-        from ouroboros import memory_fallback
+        from ouroboros import memory_fallback, memory_occasion
         from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
+
+        if memory_occasion.after_work(task, llm_trace, drive_logs):
+            return ""  # a look of my own is due: Light drafts nothing beside it
 
         base_scope = current_usage_scope()
         scope = (replace(base_scope, category="consolidation", source="memory_fallback") if base_scope is not None

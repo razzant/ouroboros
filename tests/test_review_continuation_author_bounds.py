@@ -255,9 +255,8 @@ def test_a_wave_charged_to_its_own_root_keeps_its_scopes_caps(data_root, monkeyp
 # End-to-end synthetic Continue-successor bounds (commit_reviewed + FakeGateway)
 # ---------------------------------------------------------------------------
 
-from tests.test_review_continue_separate_drive import (  # noqa: E402,F401 -- shared Continue helpers
-    SUCCESSOR as _SUCCESSOR, _choice, _start, _successor,
-)
+from tests._review_session_route_shared import SUCCESSOR as _SUCCESSOR, _successor  # noqa: E402
+from tests.test_review_continue_separate_drive import _choice, _start  # noqa: E402,F401 -- shared Continue helpers
 from tests.test_review_explicit_continuation import (  # noqa: E402,F401 -- shared fixtures
     _commit_call, _commit_json, _git, _owned_gateway_uses_each_test_transport,
     _scope, author, fake_route, stopped_wave,

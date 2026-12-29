@@ -178,12 +178,14 @@ def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     of connected computers alone, and a target that knows them all skips the report
     (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
     from ouroboros import config, remote_engines
+    from ouroboros.git_observation import local_git_objects
     from ouroboros.update_impact import engine_impact
     from supervisor.git_ops import git_capture
 
     sha = unresolved = ""
     if target:
-        rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        with local_git_objects(enabled=engine):  # Only Restore asks for this computer's engine.
+            rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
         unresolved = "" if sha else f"{target} did not resolve to a commit: {error.strip() or f'git exited {rc}'}"
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
