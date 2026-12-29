@@ -43,7 +43,7 @@ STAT_SKIPS = ("not_regular", "dataless", "small", "linked", "compressed_already"
 # What is decided without reading the file (that lstat, or one more question to the volume): a paced pass
 # counts the last three, and none of these is part of what it may read in one run.
 UNREAD_SKIPS = (*STAT_SKIPS, "shared", "share_unknown", "read_only")
-FIRST_BLOCK_SKIPS = ("incompressible", "low_space")  # decided after one block; every later outcome read the whole file
+FIRST_BLOCK_SKIPS = ("incompressible", "low_space")  # decided after one block; a later outcome read the whole file, as a rule
 _SIBLING_TAG = "decmpfs"  # the compression sibling's own tag inside the atomic signature
 _SF_DATALESS = 0x40000000  # <sys/stat.h>: an evicted (File Provider) file; reading it would download it
 _REFUSES_TIMES = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
