@@ -587,7 +587,7 @@ def _rebind_context_fit_plan(
         model_route=evidence_model_route(evidence, str(route.get("model") or model)) if route.get("provider") == "claudexor" else {},
         evidence_source=str(getattr(evidence, "source", "") or ""),
         **route_window_kwargs(evidence), window_record=window, window_tokens=window.total_equivalent,  # with its own frame
-        window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""), account_pin_unverified=bool(route.get("account_pin_unverified", False)), account_pin_provisional=bool(route.get("account_pin_provisional", False)),
+        window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""), account_pin_bound=("account_pin" in route), account_pin_unverified=bool(route.get("account_pin_unverified", False)), account_pin_provisional=bool(route.get("account_pin_provisional", False)),
         low_start=None, low_room=None)  # this route's own answer
     step = (getattr(tools._ctx, "_accumulated_usage", None) or {}).get(NANO_STEP_KEY)  # a round's last step: its route goes to Nano by decision,
     to_nano, length = step_route(on_route) == step, long_to_nano or bool(step)  # any other bound to a Nano view there is asked beside this length

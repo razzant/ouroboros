@@ -569,7 +569,7 @@ def bind_send(ctx: Any, plan: Any) -> tuple[str, str | None] | None:
     """Strict send binding for ``_dispatch_round_model``. Records a pre-dispatch pin refusal as an unsent failure
     instead of letting ``ConnectionUnavailable`` escape the round as an unhandled exception."""
     from ouroboros.compatible_profiles import (
-        _exclusion_role, _has_unsettled_wait, _ignored_switch_stands, _live_followed_configured, _pin_retry_after_held, _plan_pin_matches, _record_recovery_scope, _same_route_dest, adopted_fallback_pin, carried_excluded_pin,
+        _exclusion_role, _has_unsettled_wait, _ignored_switch_stands, _live_followed_configured, _pin_retry_after_held, _plan_pin_bound, _plan_pin_matches, _record_recovery_scope, _same_route_dest, adopted_fallback_pin, carried_excluded_pin,
         carried_ignored_slot, carry_excluded_pin, exclusion_stands, is_adopted_fallback, merge_exclusions,
         pin_is_excluded, remember_adopted_fallback_pin, same_route_binding, settings_pin, unsettled_provisional_pin,
     )
@@ -595,7 +595,7 @@ def bind_send(ctx: Any, plan: Any) -> tuple[str, str | None] | None:
             role = task_model_role(task, context_fit_plan=plan)
             overridden = role in overrides
             plan_matches = (plan is not None and not bool(ctx.active_use_local)
-                            and hasattr(plan, "account_pin") and plan.account_pin is not None
+                            and hasattr(plan, "account_pin") and plan.account_pin is not None and _plan_pin_bound(plan)
                             and not getattr(plan, "account_pin_unverified", False)
                             and (not getattr(plan, "model", "") or _same_route_dest((plan.model, False), route))
                             and (not getattr(plan, "model_role", "") or plan.model_role == role)
