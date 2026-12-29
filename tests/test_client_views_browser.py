@@ -604,7 +604,7 @@ def test_builtin_recovery_is_a_whole_working_page_before_and_after_auth(tmp_path
             page.get_by_text("Invalid password.").wait_for()
             assert not session.context.cookies()
             session.sign_in()
-            page.locator("#next-btn").wait_for(timeout=30_000)
+            page.locator('[data-turn="local"]').wait_for(timeout=30_000)  # setup's first question
             assert page.locator("body[data-client-view]").count() == 0
             _keyless_sign_in(page, stack.core.model.base_url)
             session.shot(custom_failure + "-builtin-setup")
