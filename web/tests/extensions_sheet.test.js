@@ -104,6 +104,15 @@ test('one press mends: only that server is asked, once however often it is press
     assert.deepEqual(linesOf(page).map(([said]) => said), ['Wiki stopped']);
 });
 
+test('a server that answers again with a part of its list says so in amber, with no mark of a thing done', async (t) => {
+    const w = await connections(t, picture()), page = await w.open('extensions');
+    const whole = w.host.answer;
+    w.host.answer = (body) => { whole(body); return { ok: true, status: 200, json: async () => ({ ok: true, complete: true, published: true, partial: true, server_id: body.server_id, tool_count: 4 }) }; };
+    await page.press(page.find('[data-line-act]'));
+    const line = page.find('[data-connection-line]');
+    assert.deepEqual([linesOf(page)[0][0], line.dataset.tone, line.querySelector('[data-row-key="done"]')], ['Slack answers again', 'warn', null]);
+});
+
 test('what has to be corrected or signed in to is done on the server\'s own page; the sheet leads there', async (t) => {
     const facts = picture();
     facts.rows[0] = listed('slack', 0, { code: 'MCP_CONFIG_ERROR' });
