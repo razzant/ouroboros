@@ -154,12 +154,6 @@ function verdict([label, tone], text, { specific = false, quoted = '' } = {}) {
     return { label, tone, text, reason: specific ? text : '', ...(quoted && { quoted }) };
 }
 
-function limitReached(harness, resetsAt, nowMs, whose = '') {
-    const reset = humanizeResetAt(resetsAt, nowMs);
-    return verdict(LIMIT, fmt(`{agent} · all known accounts reached a limit${whose}${reset && ' · next reset {when}'}`,
-        { agent: harness, when: { own: reset } }), { specific: true });
-}
-
 // Actors store the pin as `credential_profile_id`, reviewer rows as
 // `profile_id`; the verdict reads both, or a pinned reviewer row would be
 // judged as an unpinned one.
@@ -167,19 +161,18 @@ function routePin(route) {
     return String(route?.credential_profile_id || route?.profile_id || '');
 }
 
-/** The limit that every one of these accounts stands at, or null while one of them has no live, dated block of the engine:
- * when the first account opens again (its last window to reset counts), and whether it holds for every model. The page's
- * quota read names no model, so of a window that some models have to themselves (Antigravity's) it cannot say whether a
- * card's model is one of them. */
+/** The limit that every one of these accounts stands at, or null while the engine names no live block on one of them: when
+ * the first account is free again (its last window to clear counts; unknown where one has no date), and whether it holds
+ * for every model. The page's quota read names no model, so of a window that some models have to themselves
+ * (Antigravity's) it cannot say whether a card's model is one of them. */
 function limitOnAll(snapshot, harness, accounts, nowMs) {
     const blocks = accounts.map((account) => (snapshot.quota || []).filter((row) => row?.subject?.harness === harness
-        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id && datedQuotaBlock([row], nowMs))
+        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id
+        && (datedQuotaBlock([row], nowMs) || undatedTextQuotaBlock(row, snapshot.availability_scope, nowMs)))
         .flatMap((row) => (row.constraints || []).filter((window) => row.availability.blocking_constraints?.includes(window.id))));
     if (!blocks.every((windows) => windows.length)) return null;
-    const every_model = blocks.every((windows) => windows.some(quotaWindowIsGeneral));
-    const opens = blocks.map((windows) => Math.max(...windows.filter((window) => !every_model || quotaWindowIsGeneral(window))
-        .map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
-    return { every_model, resets_at: new Date(Math.min(...opens)) };
+    const free = blocks.map((windows) => Math.max(...windows.map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
+    return { free_at: new Date(Math.min(...free)), every_model: blocks.every((windows) => windows.some(quotaWindowIsGeneral)) };
 }
 
 // Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
@@ -263,27 +256,29 @@ function sessionRouteAvailability(row, state, nowMs) {
         return verdict(NO_ACCOUNT, named('no usable account currently carries {model}'), { specific: true });
     }
     if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · account ready; quota not checked`);
-    const carriers = new Set(applicable.map((match) => match.profile));
-    const attributed = carriers.size && !carriers.has('');
     const pool = nextUpAccount(state.snapshot, harness);
     if (pool?.kind === 'none' || pool?.kind === 'api_key_route') {
-        // The engine offers no account and names the cause only in prose. A session asks for a subscription, so an API
-        // key alone is no account; a limit is what the accounts' own blocks prove; any other cause (the owner's saved
-        // reserve, a sign-in that is not ready) is quoted, never guessed.
-        const seats = usable.filter((account) => account.credential_kind !== 'api_key' && (!attributed || carriers.has(account.profile_id)));
+        // The engine offers no account and names the cause only in prose, which is quoted and never read. A session asks
+        // for a subscription, so an API key alone is no account; a limit is what the accounts' own blocks prove; any
+        // other cause (the owner's saved reserve, a sign-in that is not ready) leaves them signed in and unusable.
+        const seats = usable.filter((account) => account.credential_kind !== 'api_key');
         if (!seats.length) return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        const said = { specific: true, quoted: String(pool.reason || '') };
         const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
-        return limit ? limitReached(harness, limit.resets_at, nowMs, model && !limit.every_model ? ' for some models' : '')
-            : verdict(UNAVAILABLE, named('accounts are signed in, but the engine offers none of them now'),
-                { specific: true, quoted: String(pool.reason || '') });
+        if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none can be used now${said.quoted && ' · see Details & history'}`), said);
+        const when = humanizeResetAt(limit.free_at, nowMs);
+        return verdict(LIMIT, fmt(`{agent} · all accounts reached a limit${model && !limit.every_model ? ' for some models' : ''}${
+            when && ' · next one free {when}'}`, { agent: harness, when: { own: when } }), said);
     }
+    const carriers = new Set(applicable.map((match) => match.profile));
+    const attributed = carriers.size && !carriers.has('');
     // Absences are subjects too: a non-carrier's gap must not hide the carriers' block.
     const carried = (rows) => (rows || []).filter((row) => carriers.has(String(row?.subject?.subject_id || '')));
     const quotaSnapshot = attributed ? { ...state.snapshot, quota: carried(state.snapshot.quota),
         quota_absences: carried(state.snapshot.quota_absences) } : state.snapshot;
     const quota = routeQuotaFact(quotaSnapshot, harness, model, '', nowMs);
     if (quota.exhausted) return quota.resets_at || quota.undated_window
-        ? limitReached(harness, quota.resets_at, nowMs)
+        ? verdict(LIMIT, `${harness} · all known accounts reached a limit`, { specific: true })
         : verdict(UNAVAILABLE, `${harness} · no known account has included usage`, { specific: true });
     if (quota.known) return windowNote ? verdict(NOT_CHECKED, `${harness} · account ready; ${windowNote}`) : verdict(AVAILABLE, `${harness} · available now`);
     return verdict(NOT_CHECKED, `${harness} · live availability not checked`);

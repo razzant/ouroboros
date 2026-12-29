@@ -43,7 +43,7 @@ const card = (item, pin = item.profile) => sessionRouteVerdict({ route: { kind: 
 
 test('Agents card words follow the subject verdict, Auto and pinned', () => {
     assert.equal(card(CASES.split_primary20_secondary100).label, 'Limit reached');
-    assert.equal(card(CASES.split_primary20_secondary100).text, 'codex · all known accounts reached a limit · next reset in 3d');
+    assert.equal(card(CASES.split_primary20_secondary100).text, 'codex · all known accounts reached a limit');
     assert.equal(card(CASES.split_primary20_secondary100, 'a').text, 'codex · pinned account a limit reached');
     assert.equal(card(CASES.available_beside_blocked_subject).label, 'Available');
     assert.equal(card(CASES.available_beside_blocked_subject, 'b').label, 'Limit reached');
@@ -73,49 +73,52 @@ test('an unpinned card judges only the accounts carrying the model, absences inc
 // The engine's pool answer names its cause in prose alone, and the page's one quota read names no model.
 test('a pool that offers no account is told apart: none signed in, a limit, or the engine\'s own reason', () => {
     const now = Date.parse('2026-12-16T08:20:00Z'), soon = '2026-12-16T08:43:00Z', later = '2026-12-16T11:40:00Z';
-    const measured = (id, windows, blocking = [], credential_route = 'vendor_native') => ({
-        subject: { harness: 'claude', credential_route, subject_id: id }, freshness: 'fresh',
-        constraints: windows.map((each) => ({ applies_to_models: null, freshness: 'fresh', ...each })), availability: blocking.length
-            ? { state: 'exhausted', blocking_constraints: blocking, resets_at: windows.find((each) => each.id === blocking[0]).resets_at }
-            : { state: 'available', blocking_constraints: [], resets_at: null } });
-    const spent = (id, resets_at) => measured(id, [{ id: 'five_hour', used_ratio: 1, resets_at }, { id: 'week', used_ratio: 0.4 }], ['five_hour']);
-    const kept = (id) => measured(id, [{ id: 'five_hour', used_ratio: 0.91, resets_at: soon }]);
-    const family = (id) => measured(id, [{ id: 'other-week', used_ratio: 1, resets_at: later, applies_to_models: ['other-1'],
-        applies_to_model_prefixes: ['other-'], applies_to_unspecified_model: true }], ['other-week']);
+    const full = (id, resets_at, scope = {}) => ({ id, used_ratio: 1, resets_at, freshness: 'fresh', applies_to_models: null, ...scope });
+    const row = (id, constraints, { harness = 'claude', credential_route = 'vendor_native' } = {}) => {
+        const blocking = constraints.filter((window) => window.used_ratio === 1), resets = blocking.map((window) => window.resets_at).filter(Boolean).sort();
+        return { subject: { harness, credential_route, subject_id: id }, freshness: 'fresh', constraints,
+            availability: { state: blocking.length ? 'exhausted' : 'available', blocking_constraints: blocking.map((window) => window.id), resets_at: resets[0] || null } };
+    };
+    const spent = (id, resets_at) => row(id, [full('five_hour', resets_at), { ...full('week', null), used_ratio: 0.4 }]);
+    const kept = (id) => row(id, [{ ...full('five_hour', soon), used_ratio: 0.91 }]);
+    const some = { applies_to_models: ['other-1'], applies_to_model_prefixes: ['other-'], applies_to_unspecified_model: true };
     const reason = 'every enabled account has reached its saved quota reserve (headroom_threshold 88%)';
-    const judged = (quota, { next_up = { kind: 'none', reason }, model = 'opus', kinds = [], verification = 'passed', ...snapshot } = {}) =>
-        sessionRouteVerdict({ route: { kind: 'agent_session', target_id: `claude=${model}`, credential_profile_id: '' } }, {
+    const judged = (quota, { next_up = { kind: 'none', reason }, harness = 'claude', model = 'opus', carriers = ['a', 'b'], kinds = [], verification = 'passed', ...snapshot } = {}) =>
+        sessionRouteVerdict({ route: { kind: 'agent_session', target_id: `${harness}=${model}`, credential_profile_id: '' } }, {
             catalogKnown: true, accountsKnown: true, quotaKnown: true, snapshot: {
-                harnesses: [{ id: 'claude', status: 'ok', enabled: true, models: ['a', 'b'].map((id) => ({ id: 'opus', credential_profile_id: id })) }],
-                profiles: { accountPools: [{ harness_id: 'claude', next_up }], profiles: ['a', 'b'].map((id, index) => ({ status: { verification },
-                    profile: { harness_id: 'claude', profile_id: id, enabled: true, credential_kind: kinds[index] || 'config_dir_login' } })) },
+                harnesses: [{ id: harness, status: 'ok', enabled: true, models: carriers.map((id) => ({ id: 'opus', credential_profile_id: id })) }],
+                profiles: { accountPools: [{ harness_id: harness, next_up }], profiles: ['a', 'b'].map((id, index) => ({ status: { verification },
+                    profile: { harness_id: harness, profile_id: id, enabled: true, credential_kind: kinds[index] || 'config_dir_login' } })) },
                 quota, availability_scope: { model: null, requestKind: 'text', basis: 'quota_block' }, ...snapshot } }, now);
-    const said = (label, text, more = {}) => ({ label, tone: 'warn', text: `claude · ${text}`, reason: `claude · ${text}`, ...more });
+    const said = (label, text, more = {}) => ({ label, tone: 'warn', text, reason: text, ...more });
 
-    const limit = said('Limit reached', 'all known accounts reached a limit · next reset in 23m');
-    assert.deepEqual(judged([spent('a', later), spent('b', soon)]), limit);
-    assert.deepEqual(judged([spent('a', later), spent('b', soon)], { next_up: { kind: 'api_key_route' } }), limit);
-    assert.deepEqual(judged([family('a'), family('b')]), said('Limit reached', 'all known accounts reached a limit for some models · next reset in 3h'),
-        'the page cannot say whether this model is one of them');
-    assert.equal(judged([family('a'), family('b')], { model: '' }).text, 'claude · all known accounts reached a limit · next reset in 3h');
-    const both = (id, first) => measured(id, [{ ...first, used_ratio: 1, resets_at: soon }, { id: 'week', used_ratio: 1, resets_at: later }], [first.id, 'week']);
-    for (const first of [{ id: 'five_hour' }, { id: 'other-5h', applies_to_models: ['other-1'] }]) {
-        assert.equal(judged([both('a', first), both('b', first)]).text, 'claude · all known accounts reached a limit · next reset in 3h',
-            'an account opens when the last window that holds it does');
+    const limit = (more, harness = 'claude') => said('Limit reached', `${harness} · all accounts reached a limit${more}`, { quoted: reason });
+    assert.deepEqual(judged([spent('a', later), spent('b', soon)]), limit(' · next one free in 23m'));
+    const { quoted, ...unquoted } = limit(' · next one free in 23m');
+    assert.deepEqual(judged([spent('a', later), spent('b', soon)], { next_up: { kind: 'api_key_route' } }), unquoted);
+    for (const windows of [[full('five_hour', soon), full('week', later)], [full('five_hour', later), full('week', soon)],
+        [full('week', soon), full('other-week', later, some)]]) {
+        assert.deepEqual(judged([row('a', windows), row('b', windows)]), limit(' · next one free in 3h'), 'free when its last window clears');
     }
+    const mixed = [spent('a', soon), row('b', [full('other-week', later, some)])];
+    assert.deepEqual(judged(mixed), limit(' for some models · next one free in 23m'), 'the page cannot say whether this model is one of them');
+    assert.deepEqual(judged(mixed, { model: '' }), limit(' · next one free in 23m'));
+    const undated = ['a', 'b'].map((id) => row(id, [full('codex:primary', null)], { harness: 'codex' }));
+    assert.deepEqual(judged(undated, { harness: 'codex' }), limit('', 'codex'), 'a full window without a date promises no time');
 
-    const held = said('Unavailable', 'accounts are signed in, but the engine offers none of them now');
+    const held = (quoted) => said('Unavailable', `claude · accounts are signed in, but none can be used now${quoted ? ' · see Details & history' : ''}`, quoted ? { quoted } : {});
     for (const [why, quota, more] of [
         ['the owner keeps a reserve', [kept('a'), kept('b')]],
         ['one account is spent, the other kept', [spent('a', soon), kept('b')]],
+        ['the only one with this model is spent, the other kept', [spent('a', soon), kept('b')], { carriers: ['a'] }],
         ['one account is spent, the other not read', [spent('a', soon)], { quota_absences: [{ subject: { harness: 'claude', subject_id: 'b' }, reason: 'refresh_failed' }] }],
-        ['only an API key of that name is spent', [kept('a'), kept('b'), measured('b', [{ id: 'key', used_ratio: 1, resets_at: soon }], ['key'], 'managed_api_key'), spent('a', soon)]],
+        ['only an API key of that name is spent', [spent('a', soon), kept('b'), row('b', [full('key', soon)], { credential_route: 'managed_api_key' })]],
         ['the reset has passed', [spent('a', '2026-12-16T08:00:00Z'), spent('b', '2026-12-16T08:00:00Z')]],
         ['nothing was measured', []],
-    ]) assert.deepEqual(judged(quota, more), { ...held, quoted: reason }, why);
+    ]) assert.deepEqual(judged(quota, more), held(reason), why);
     assert.deepEqual(judged([kept('a'), kept('b')], { next_up: { kind: 'none', reason: 'every enabled account is over its quota window' } }),
-        { ...held, quoted: 'every enabled account is over its quota window' }, 'the engine\'s prose decides nothing');
-    assert.deepEqual(judged([kept('a'), kept('b')], { next_up: { kind: 'api_key_route' } }), held);
+        held('every enabled account is over its quota window'), 'the engine\'s prose decides nothing');
+    assert.deepEqual(judged([kept('a'), kept('b')], { next_up: { kind: 'api_key_route' } }), held(''));
 
     assert.equal(judged([], { verification: 'failed' }).label, 'No account');
     assert.equal(judged([], { kinds: ['api_key', 'api_key'] }).label, 'No account', 'a session asks for a subscription');

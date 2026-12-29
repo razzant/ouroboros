@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, profileOptionsFor } from '../modules/route_editor_primitives.js';
-import { availableSubagentRowMarkup, availableSubagentsRenderSignature, createAvailableSubagentsEditor } from '../modules/subagents_settings.js';
+import { availableSubagentRowMarkup, createAvailableSubagentsEditor } from '../modules/subagents_settings.js';
 import { lastReviewRunText, rowStatus, rowStatusReason, rowTaskRun, sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
 import { RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
 
@@ -164,7 +164,7 @@ test('Details & history keeps review cost, both histories, the stored spelling, 
     assert.match(sessionHtml, /<dd id="actor-builder-access-help">Full system access \(the default\) can reach outside the working folder/);
 });
 
-test('the engine\'s own reason waits in Details, as written, and a new one repaints the card', () => {
+test('the engine\'s own reason waits in Details, as written', () => {
     const said = 'every enabled account has reached its saved quota reserve (<88%>)';
     const held = (reason) => ({ ...QUIET, catalogKnown: true, accountsKnown: true, quotaKnown: true, snapshot: {
         harnesses: [{ id: 'codex', status: 'ok', enabled: true, models: [{ id: 'gpt-test' }] }], quota: [],
@@ -172,15 +172,13 @@ test('the engine\'s own reason waits in Details, as written, and a new one repai
             accountPools: [{ harness_id: 'codex', next_up: { kind: 'none', reason } }] } } });
     const html = availableSubagentRowMarkup(session(), held(said), 0);
     const [card, details] = [html.slice(0, html.indexOf('data-subagent-details')), html.slice(html.indexOf('data-subagent-details'))];
-    assert.match(card, /accounts are signed in, but the engine offers none of them now/);
+    assert.match(card, /accounts are signed in, but none can be used now · see Details &amp; history/);
     assert.doesNotMatch(card, /quota reserve/, 'the card says the state; its cause is a detail');
     assert.match(details, /<div data-subagent-engine-reason><dt>Engine’s reason<\/dt><dd data-i18n-authored>every enabled account has reached its saved quota reserve \(&lt;88%&gt;\)<\/dd>/);
     assert.match(availableSubagentRowMarkup(session(), QUIET, 0), /<div hidden data-subagent-engine-reason>/, 'nothing to quote, nothing shown');
     const { asked } = overlaid(() => availableSubagentRowMarkup(session(), held('a quill is busy'), 0));
-    assert.ok(asked.includes('{agent} · accounts are signed in, but the engine offers none of them now'));
+    assert.ok(asked.includes('{agent} · accounts are signed in, but none can be used now · see Details & history'));
     assert.deepEqual(asked.filter((key) => /quill/.test(key)), [], 'its words stay its own in every language');
-    const signature = (reason) => availableSubagentsRenderSignature({ ...held(reason), setting: { items: [session()] } });
-    assert.notEqual(signature(said), signature('every enabled account is over its quota window'));
 });
 
 test('a status reason line says only what the head word does not', () => {
