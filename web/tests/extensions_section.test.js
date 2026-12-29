@@ -770,6 +770,15 @@ test('a page named after its server says that name as written in the head, and t
     assert.deepEqual(said(), ['settings', false], 'a late read of a page under it names nothing');
 });
 
+test('a page opened while the window itself has the focus gives it to its row on Back, not to the window', async t => {
+    const w = settingsWorld(t);
+    await w.open('');
+    w.env.document.activeElement = w.page;
+    await w.open('extensions', { map: true });
+    await w.close('button');
+    assert.deepEqual([w.state.settingsPath, w.env.document.activeElement], ['', w.listRow('extensions')]);
+});
+
 test('Back says the name the page under the open one learned late, as a person wrote it', async t => {
     const w = settingsWorld(t);
     const before = settingsPageFor('extensions/server/slack');

@@ -42,12 +42,13 @@ export function createSectionLevels({ pane, layers = null, shown = () => false, 
         return el;
     }
 
-    // `opener` is the control that opened the level, where focus returns: WebKit does not focus a pressed button.
+    // `opener` is the control that opened the level, where focus returns: WebKit does not focus a pressed button. What
+    // holds the levels (the window that took the focus as it opened) has opened none of them.
     // A level put aside with unsaved words comes back as it was left, its fixed words in the language now; any other
     // is drawn anew.
     function open(path, { row = '', jump = null, under = levels.length, opener = null, view = '' } = {}) {
         while (levels.length > under) close(levels.pop());
-        const focused = document.activeElement === document.body ? null : document.activeElement;
+        const focused = document.activeElement?.contains(pane) ? null : document.activeElement;
         const kept = aside.get(path);
         aside.delete(path);
         const level = Object.assign(kept || { path, id: `settings-level-${++serial}`, view }, { opener: opener || focused });
