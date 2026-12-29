@@ -1,5 +1,7 @@
 """Chosen helper returns and reference-only collection through the real review custody."""
 import json
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -193,15 +195,20 @@ def test_fast_completion_subscribes_after_record_and_attempt(author, monkeypatch
     a, out = author, {}
     _git(a.repo, "add", "change.py")
     write_task_result(a.data, "own-child", "running", parent_task_id=TASK)
-    real = review_pause.notify_when_settled
+    real, watch, callers = review_pause.notify_when_settled, review_pause.watch_left_review, []
+
+    def watched(ctx, **kwargs):  # until its answer, the call's wait is on the call's own copy of the author
+        callers.append(ctx)
+        return watch(ctx, **kwargs)
 
     def subscribe(rows, notify, **kwargs):
-        record_id = a.ctx._left_review_wait["record_id"]
+        record_id = callers[-1]._left_review_wait["record_id"]
         assert load_record(a.data, record_id) is not None
         assert any(row.review_record_id == record_id for row in load_state(a.data).attempts)
         a.reviewer.release()
         until(lambda: all(a.reviewer.sent[name].is_set() for name in ("m1", "m2")))
         return real(rows, notify, **kwargs)
+    monkeypatch.setattr(review_pause, "watch_left_review", watched)
     monkeypatch.setattr(review_pause, "notify_when_settled", subscribe)
 
     def run():
@@ -1381,3 +1388,127 @@ def test_explicit_continuation_storage_failure_reuses_the_same_reference(tmp_pat
         assert "may already have been sent" in text and "same review_reference" in text, text
         assert "saved verdict costs $0" in text and "incur a charge" in text, text
     assert "no new reviewer was sent" not in text and "TOOL_ARG_ERROR" not in text and "new review" not in text
+
+
+@pytest.fixture
+def offline(provider_catalog_offline):
+    from tests.launcher_network_guard import deny_real_network
+
+    with deny_real_network() as attempts:
+        yield
+    assert not attempts
+
+
+def _seats(a, record_id):
+    from ouroboros.review_ledger import load_record
+
+    record = load_record(a.data, record_id)
+    assert (record["task_id"], record["review_wave_id"]) == (TASK, record_id)
+    return {row["seat_id"]: row for row in record["rows"]}
+
+
+def _profiled_reply(monkeypatch):
+    """Give each transport receipt the identity of the frozen candidate the reviewer saw."""
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+
+    execute = NativeToolRoundReviewExecutor.execute
+
+    def reply(executor):
+        result = execute(executor)
+        root = Path(executor.assignment.request.session_root)
+        value = (root / "change.py").read_text().strip().split()[-1]
+        result.usage.update(applied_profile=f"profile-{value}", reported_model=f"{executor.assignment.slot.model}-{value}")
+        return result
+
+    monkeypatch.setattr(NativeToolRoundReviewExecutor, "execute", reply)
+
+
+class _LostReply(threading.Event):
+    """The scripted first send times out after dispatch, when the test opens its gate."""
+
+    def wait(self, timeout=None):
+        assert super().wait(timeout)
+        raise TimeoutError("reply never arrived")
+
+
+def _leave_first_review(a):
+    from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+
+    out = {}
+    _git(a.repo, "add", "change.py")
+
+    def ask():
+        with _parent(a):
+            out["result"] = change._handle_review_change(a.ctx, **REVIEW)
+    first = _produce(a, ask)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    assert write_owner_message(a.data, "How far along are you?", TASK)
+    _join(first)
+    pending = _payload(out["result"])
+    assert pending["state"] == "pending" and not a.reviewer.reads
+    drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)  # the author has read the message
+    return pending["record_id"]
+
+
+def _overlap(a, monkeypatch):
+    """Only pause B between its panel's return and recording what ran. Both panels really publish."""
+    from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
+
+    dispatch = change._dispatch
+
+    def dispatch_b(*args, **kwargs):
+        outcome = dispatch(*args, **kwargs)
+        assert reviewer_slot_last_executions()["second"]["effective"]["profile_id"] == "profile-3"
+        a.reviewer.release()
+        _left_settlements_done()
+        assert reviewer_slot_last_executions()["second"]["effective"]["profile_id"] == "profile-2"
+        return outcome
+
+    monkeypatch.setattr(change, "_dispatch", dispatch_b)
+    (a.repo / "change.py").write_text("value = 3\n")
+    _git(a.repo, "add", "change.py")
+    with _parent(a):
+        result = _payload(change._handle_review_change(a.ctx, **REVIEW))
+    assert result["state"] == "settled" and result["aggregate"] == "PASS"
+    return result["record_id"]
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["answered", "outcome-unknown"])
+def test_late_review_keeps_its_address_and_the_next_records_its_own_profile(offline, author, monkeypatch, lost):  # noqa: F811
+    from tests._usage_store_testing import ledger_rows
+
+    a = author
+    _pool(monkeypatch)
+    _profiled_reply(monkeypatch)
+    if lost:
+        a.reviewer.gates["m1"] = _LostReply()
+    try:
+        old = _leave_first_review(a)
+        operations = {key: row["operation_id"] for key, row in _seats(a, old).items()}
+        new = _overlap(a, monkeypatch)
+    finally:
+        a.reviewer.release()
+        _left_settlements_done()
+    assert new != old
+    prior, current = _seats(a, old), _seats(a, new)
+    assert set(operations) == set(current) == {"first", "second"}
+    assert not set(operations.values()).intersection(row["operation_id"] for row in current.values())
+    [notice] = _notices(a, "change")
+    feedback = notice["review_feedback"]
+    assert (feedback["record_id"], feedback["settled"], feedback["unknown_seats"]) == (old, not lost, int(lost))
+    if lost:
+        assert prior["first"]["operation_state"] == "custody_lost"
+        assert prior["first"]["failure_code"] == "provider_outcome_unknown"
+    late = [e for e in a.ctx.pending_events if e["type"] == "review_late_result"]
+    expected = {"second": operations["second"]} if lost else operations
+    assert sorted((e["slot_id"], e["operation_id"]) for e in late) == sorted(expected.items())
+    for event in late:
+        assert (event["task_id"], event["surface"]) == (TASK, "multi_model_review")
+        seat = prior[event["slot_id"]]
+        assert seat["effective"]["profile"] == "profile-2"
+        assert event["response_ref"] and any(s.get("ref") == event["response_ref"] for s in seat["source_refs"])
+    assert sorted((r["review_wave_id"], r["review_slot_id"], r["state"]) for r in ledger_rows(a.data)) == sorted(
+        (wave, slot, "unresolved" if lost and (wave, slot) == (old, "first") else "settled")
+        for wave in (old, new) for slot in operations)
+    assert {sid: (row["effective"]["profile"], row.get("reported_model")) for sid, row in current.items()} == {
+        "first": ("profile-3", "m1-3"), "second": ("profile-3", "m2-3")}

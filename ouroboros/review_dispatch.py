@@ -1,25 +1,14 @@
-"""Reviewer dispatch primitives: the row-identity mint (moved whole from
-``review_substrate.py`` at the module-size gate, same split shape as
-``tools/review_change_custody.py``) and the write-ahead PAID stamp seam (owner
-Q16/Q17; Max-Review-Cycles fix round).
+"""Reviewer identity and a paid stamp shared by a panel.
 
-The ``paid`` fact of Max-Review-Cycles accounting is recorded at PHYSICAL
-dispatch: a gate that must durably record "this wave spent reviewer money"
-installs a :class:`ReviewPaidStamp` on ``ctx._review_paid_stamp`` for the
-duration of its wave. Its optional reservation write records the wave's roster
-before any worker starts (``parallel_review``); the coordinator captures the
-once-only stamp itself: session routes first record the durable
-``START_REQUESTED`` row, then stamp the physical attempt immediately before
-POST (or after an ambiguous write), while API routes bind it at their
-canonical physical-attempt boundary. The custody entry
-(``review_custody.run_custodied_review_slots``) invokes it only for an
-executor that owns no route stamp. Assembly-only refusals, proven-unsent
-replays and refusals before a send never reach it, so a $0 attempt stays
-outside every ceiling; a worker that outlives its logical caller stamps the
-row its reservation wrote, and a crash after dispatch keeps the durable paid
-fact. Commit review verifies these writes fail-closed; other callers retain
-historical fail-open accounting. This seam also hosts the L-review lane's
-two-phase admission.
+A reservation binds the entire roster before any worker starts. The first
+physical handoff marks that same row paid, even when the author already
+left. Session routes checkpoint START_REQUESTED before stamping, API seats
+stamp at physical dispatch. An executor without a route stamp accounts at
+the custody handoff. A refusal before dispatch spends no review cycle.
+The write-ahead stamp survives a crash after handoff. Session seats stamp
+before POST or on an ambiguous write. Commit review verifies the write
+and fails closed; other callers keep their own failure policy. The Light
+reading has separate two-phase admission.
 """
 
 from __future__ import annotations
@@ -38,26 +27,15 @@ from ouroboros.physical_attempt_context import (
 
 log = logging.getLogger(__name__)
 
-# Identity prefixes for the configured reviewer surfaces. A surface that fans
-# rows out registers its prefix here rather than spelling one inline, so
-# ``slot_id_for_row`` stays the only place a row id is built.
+# Fallback ids for positional rows. Configured seats use the catalog row's own id.
 SLOT_ID_PREFIX = "slot"
 SCOPE_SLOT_ID_PREFIX = "scope_slot"
 PLAN_SLOT_ID_PREFIX = "plan_slot"
 
 
 def slot_id_for_row(index: int, *, prefix: str = SLOT_ID_PREFIX) -> str:
-    """Identity of the ``index``-th (1-based) configured reviewer row.
-
-    The single mint for reviewer-slot identity, and the reason the substrate
-    contract says slot identity is separate from model identity. Naming a row
-    after its own model instead collides two rows that share a model (a supported
-    configuration — the factory pool repeats Main on purpose),
-    collides two model spellings that sanitize alike (``openai::gpt-5`` and
-    ``openai/gpt/5``), and moves a row's identity the moment the owner edits its
-    model, so the row's receipts stop lining up with its own history. The model,
-    the route and the effort are PROPERTIES of a row, never its name.
-    """
+    """Name a positional seat independently of its model: two rows may share one, two spellings may
+    sanitize alike, and an edited model must not move a row away from its receipts."""
     return f"{prefix}_{int(index)}"
 
 
@@ -76,13 +54,14 @@ class ReviewPaidStamp:
         self, write: Callable[[], None], *, fail_closed: bool = False,
         reserve: Callable[[], None] | None = None,
     ) -> None:
-        self._write = write
-        # The wave's roster row, written before any worker starts; ``write`` then
-        # adds only the paid fact to it at the first physical send.
+        self._write: Callable[[], None] | None = write
+        # START needs the stamp's origin after review_call drops the roster
+        # writer and its references to the author's turn.
+        self.created_with_reserve = callable(reserve)
         self.reserve = reserve
         self._lock = threading.Lock()
         self.fail_closed = bool(fail_closed)
-        self._failure: Exception | None = None
+        self._failure: str | None = None
         self.fired = False
 
     def __call__(self) -> None:
@@ -90,18 +69,21 @@ class ReviewPaidStamp:
             check_review_stamp_control()
             if self.fired:
                 if self.fail_closed and self._failure is not None:
-                    raise RuntimeError(str(self._failure)) from self._failure
+                    raise RuntimeError(self._failure)
                 return
             try:
-                self._write()
+                write = self._write
+                if write is not None:
+                    write()
             except ReviewStampControlRefused:
                 raise  # No paid write; this seat's expired authority does not govern the others.
             except BaseException as exc:
                 self.fired = True
-                if isinstance(exc, Exception):
-                    self._failure = exc
+                self._write = None
+                self._failure = str(exc) or type(exc).__name__  # never retain the sender's traceback
                 raise
             self.fired = True
+            self._write = None
 
 
 def invoke_late_review_paid_stamp(stamp: Any, *, error: BaseException | None = None) -> bool:

@@ -49,6 +49,7 @@ from ouroboros.review_ledger import (
     load_record, new_record_id, panel_facts, panel_not_reached, reduce_verdict, retain_text_source, revise_record, row_verdict,
     seat_findings, settle_pending_payload, write_record,
 )
+from ouroboros.review_waiting import begin_review_wait, review_invocation
 from ouroboros.settings_scales import EFFORT_SCALE
 from ouroboros.reviewer_slot_config import ComposedPanel, PanelCompositionError as ReviewChangeArgumentError
 from ouroboros.tools.arg_feedback import argument_refusal
@@ -61,15 +62,15 @@ from ouroboros.tools.review_change_binding import (
     review_workspace_binding,
 )
 from ouroboros.tools.review_change_custody import (
-    arm_rejoin, change_round_key, collect_index_round, index_dispatch_key, install_paid_stamp, pending_round_attempt,
-    settle_attempt,
+    arm_rejoin, change_round_key, change_task, collect_index_round, index_dispatch_key,
+    install_paid_stamp, pending_round_attempt, settle_attempt,
 )
 from ouroboros.tools.review_helpers import checklist_fingerprint
-from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
     ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse,
     preparation_ended, reuse_or_none, review_retry_key, review_reuse_key, review_round_sha,
 )
+from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import run_cmd, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -471,38 +472,34 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
                  record_id=record_id, label=_wave_label(request, root), usage_wave_id=record_id, frames=dict(frames or {}))
 
 
-# The task context's review state and the commit call's staging (#5180: a wave inside commit_reviewed keeps that
-# record): the wave runs with this call's identities and a fresh history, and every field is restored afterwards.
-_WAVE_ONLY_FIELDS = (
-    "_last_coupling_result", "_last_review_verdict", "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint",
-    "_review_history", "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
-    "_triad_withheld_seat_records", "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
-    "_review_pending_invocation_checkpoint", "_review_dispute_history", "_own_staging_tail", "_review_continuation_sends",
-)
-_CTX_FIELDS = _WAVE_ONLY_FIELDS + COMMIT_REVIEW_CALL_FIELDS
-
-
 @contextlib.contextmanager
-def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[str]:
+def _wave_context(author: ToolContext, wave: _Wave) -> Iterator[Tuple[ToolContext, str]]:
+    """The whole wave owns its gate, including reconciliation after a tool timeout.
+    A nested preflight borrows the author's evidence and leaves the commit's staging intact.
+    """
     from ouroboros.tools import git as git_mod
 
-    missing = object()
-    saved = {name: getattr(ctx, name, missing) for name in _CTX_FIELDS}
-    try:
-        git_mod._reset_commit_review_state(ctx, wave.frames)
-        ctx._review_continuation_sends = {}  # what this wave's sends hand off first (``continued_bill``)
-        ctx._current_review_tool_name = wave_tool_name(wave.request)
-        ctx._current_review_retry_key = wave.retry_key
-        ctx._current_review_record_id = wave.record_id
-        if wave.request.subject == SKILL and getattr(ctx, "_skill_review_lifecycle_job_id", ""):
-            from ouroboros.skill_review_runner import checkpoint_review_wave
+    ctx = change_task(author)
+    git_mod._reset_commit_review_state(ctx, wave.frames)
+    # Only synchronous brief assembly needs the author's sources. review_call keeps them off workers.
+    for name in ("_held_owner_messages", "_owner_directives", "_unheld_place_opening", "_commit_review_evidence",
+                 "_review_wait_selection"):
+        if hasattr(author, name):
+            setattr(ctx, name, getattr(author, name))
+    ctx._review_continuation_sends = {}  # what this wave's sends hand off first (``continued_bill``)
+    ctx._current_review_tool_name = wave_tool_name(wave.request)
+    ctx._current_review_retry_key = wave.retry_key
+    ctx._current_review_record_id = wave.record_id
+    if wave.request.subject == SKILL and getattr(author, "_skill_review_lifecycle_job_id", ""):
+        from ouroboros.skill_review_runner import checkpoint_review_wave
 
-            checkpoint_review_wave(ctx, wave.record_id, wave.usage_wave_id, skill_name=wave.frozen.skill)
-        ctx._current_review_rebuttal_sha256 = wave.rebuttal_sha
-        ctx._current_review_contract_fingerprint = wave.contract_fp
-        ctx._review_history, ctx._review_iteration_count, ctx._coupling_review_history = [], 0, {}
-        ctx._review_dispute_history, ctx._review_dispute_input = None, None
-        ctx._preflight_execution, ctx._review_since = wave.execution, wave.request.since_review
+        checkpoint_review_wave(author, wave.record_id, wave.usage_wave_id, skill_name=wave.frozen.skill)
+    ctx._current_review_rebuttal_sha256 = wave.rebuttal_sha
+    ctx._current_review_contract_fingerprint = wave.contract_fp
+    ctx._review_history, ctx._review_iteration_count = [], 0
+    ctx._preflight_execution, ctx._review_since = wave.execution, wave.request.since_review
+    outer = getattr(author, "_review_detached_operations", None)
+    try:
         with contextlib.ExitStack() as stack:
             if wave.usage_wave_id:
                 from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
@@ -514,20 +511,16 @@ def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[str]:
                 arm_rejoin(ctx, wave)
                 binding, gap = review_pause.recorded_rejoin_binding(ctx)
                 stack.enter_context(review_pause.receptive_author(binding))
-            yield gap
+            yield ctx, gap
     finally:
-        left = getattr(ctx, "_review_detached_operations", None)  # the seats this wave's author left
-        for name, value in saved.items():
-            if value is missing:
-                with contextlib.suppress(AttributeError):
-                    delattr(ctx, name)
-            else:
-                setattr(ctx, name, value)
-        if left:  # keep the outer list's identity and the inner wave's keyed rows
-            if isinstance(outer := getattr(ctx, "_review_detached_operations", None), list):
-                outer.extend(row for row in left if row not in outer)
-            else:
-                ctx._review_detached_operations = left
+        if isinstance(outer, list):
+            outer.extend(row for row in ctx._review_detached_operations if row not in outer)
+        elif ctx._review_detached_operations:
+            author._review_detached_operations = ctx._review_detached_operations
+        if getattr(ctx, "_left_review_wait", None):
+            author._left_review_wait = ctx._left_review_wait  # the settlement callback updates this very object
+        if getattr(ctx, "_review_wait_selection", None):
+            author._review_wait_selection = ctx._review_wait_selection
 
 
 def _dispatch(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
@@ -1297,13 +1290,14 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
                 retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))
 
 
-def _run_change_wave(ctx, wave, retention, unfrozen):
-    with _wave_context(ctx, wave) as gap:
+def _run_change_wave(author, wave, retention, unfrozen):
+    with _wave_context(author, wave) as (ctx, gap):
         outcome = _dispatch(ctx, wave)
         forensic = _forensic(ctx)
         forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen, *([gap] if gap else [])]
-        retention.update(_checkout_custody(ctx, forensic))
-        if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
+        custody = _checkout_custody(ctx, forensic)
+        retention.update(custody)
+        if not custody:  # settled here: its delegated seats' history copies go
             review_frames.release_session_copies(ctx, (forensic.get("structured") or {}).get("retrieving_manifests"))
         kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
         settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
@@ -1311,7 +1305,7 @@ def _run_change_wave(ctx, wave, retention, unfrozen):
                                           durable=settled.get("durable"), skill_lifecycle=kind == SKILL,
                                           seats=[*(getattr(ctx, "_last_triad_raw_results", None) or ()),
                                                  getattr(ctx, "_last_scope_raw_result", None)])
-    return {**settled, **_allowance(ctx, wave)}
+    return {**settled, **_allowance(author, wave)}
 
 
 @contextlib.contextmanager
@@ -1363,8 +1357,6 @@ def _handle_new_review_change(
 ) -> str:
     from ouroboros.review_continuation import ContinuationRefused
 
-    ctx._left_review_wait = None  # a new review act is the author's explicit next choice
-    ctx._review_detached_operations = []
     if str(subject or "").strip() == SKILL or str(surface or "").strip() == SKILL:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)",
                                 ["subject=skill is skill_review's own: call skill_review(skill=...) for a skill payload"],
@@ -1387,10 +1379,12 @@ def _handle_new_review_change(
                 _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") != "not_run" or exhibit.get("observed") else None,
                 _public_execution=True)
     except ContinuationRefused as exc:  # a choice recorded on this round that could not be sent now
+        begin_review_wait(ctx)  # a refused ask chooses no wait
         if str(subject or "").strip() == "result":  # a typed $0 refusal of this result review (#3304)
             return _publish_result_refusal_fact(ctx, json.dumps(exc.payload(), ensure_ascii=False, indent=2, default=str), exc.reason)
         return json.dumps(exc.payload(), ensure_ascii=False, indent=2, default=str)
     except ValueError as exc:
+        begin_review_wait(ctx)
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     result.pop("usage", None)
     left = getattr(ctx, "_left_review_wait", None) or {}
@@ -1418,8 +1412,6 @@ def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> st
     """Publish the typed $0 refusal fact beside the refusal text (#3304): the Finish door reads it from this
     call's ``tool_result_meta`` and no longer counts the refused call as an examination, while the bound
     NOT_DISPATCHED run keeps its own exclusion. Status stays the call's own ``ok`` — nothing else changes."""
-    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
-
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text,
                                                 meta={"result_review_refusal": {"reason": str(reason)}}))
 
@@ -1427,17 +1419,13 @@ def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> st
 def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, continue_seats: Any = None,
                           author_conclusion: Any = None, read: Any = False, _resolved_binding: Any = None,
                           **args: Any) -> str:
-    from ouroboros.review_continuation import ContinuationRefused
-    from ouroboros.review_state_records import ReviewStateLockError
-    from ouroboros.review_waiting import publish_delivery
-    from ouroboros.tools.review_collection import collect_change, conclude_change
-
     if read is not False and (read is not True or review_reference is None or args or continue_seats is not None
                               or author_conclusion is not None):  # refused before any repair, send or write (#3418)
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [
             "read=true goes with the exact review_reference alone (no continue_seats, author_conclusion, subject, "
             "brief or panel)"], effect="No reviewer was dispatched and no choice was repaired.")
     if author_conclusion is not None:  # the author's $0 word on a recorded code review's change (owner 1A)
+        from ouroboros.tools.review_collection import conclude_change
         try:
             if review_reference is None or args or continue_seats is not None:
                 raise ValueError("author_conclusion goes with the exact review_reference alone")
@@ -1447,13 +1435,27 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
     if review_reference is None and continue_seats is not None:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", ["continue_seats needs the exact review_reference"],
                                 effect="No reviewer was dispatched.")
+    left = getattr(ctx, "_left_review_wait", None) or {}
+    awaited = {} if review_reference is None or left.get("noticed") else left  # its notice ended a settled wait
+    return _review_or_collect(ctx, review_reference, continue_seats, read, awaited, _resolved_binding, args)
+
+
+@review_invocation
+def _review_or_collect(ctx: ToolContext, review_reference: Any, continue_seats: Any, read: bool, awaited: Dict[str, Any],
+                       _resolved_binding: Any, args: Dict[str, Any]) -> str:
+    """Ask for a review, or collect the referenced one. The turn keeps the wait it has (``awaited``) when this call is
+    refused, reads another review, or collects another one without leaving its reviewers."""
+    from ouroboros.review_continuation import ContinuationRefused
+    from ouroboros.review_state_records import ReviewStateLockError
+    from ouroboros.review_waiting import publish_delivery
+    from ouroboros.tools.review_collection import collect_change, state_busy_refusal
+
+    payload: Dict[str, Any] = {}
     if review_reference is None:
         text = _handle_new_review_change(ctx, _resolved_binding=_resolved_binding, **args)
         # The record id is also returned to direct callers; the metadata is for the loop.
-        try:
+        with contextlib.suppress(ValueError, TypeError):
             payload = json.loads(text[text.index("{"):])
-        except (ValueError, TypeError):
-            return text
         if payload.get("dispatch_refusal") and str((payload.get("review_reference") or {}).get("surface") or "") == "result":
             # A $0 refusal sent nothing: the typed fact lets the Finish door and the record agree this call
             # examined nothing (#3304), while the bound NOT_DISPATCHED run keeps its own exclusion.
@@ -1465,16 +1467,11 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
             payload = collect_change(ctx, review_reference, continue_seats, read=read)
             text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
         except ContinuationRefused as exc:  # a typed $0 refusal naming the current offer
-            return json.dumps(exc.payload(), ensure_ascii=False, indent=2, default=str)
+            text = json.dumps(exc.payload(), ensure_ascii=False, indent=2, default=str)
         except ReviewStateLockError as exc:  # recoverable: the wave and its record stay as they are (#2779)
-            from ouroboros.tools.review_collection import state_busy_refusal
-            from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
-
-            return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE",
-                                                        text=state_busy_refusal(exc)))
+            text = _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=state_busy_refusal(exc)))
         except (ValueError, LookupError) as exc:
-            return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)],
-                                    effect="No reviewer was dispatched.")
+            text = argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     deliver = payload.get("durable") is not False or (review_reference is None and not payload.get("reused"))
     try:
         record = load_record(ledger_root(ctx), str(payload["record_id"])) if deliver and payload.get("record_id") else None
@@ -1482,8 +1479,13 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
         record = None
     # The receipt covers only the rows this text rendered and the verdict a settled result payload named.
     told = payload.get("aggregate", "") if payload.get("state") == "settled" and (payload.get("review_reference") or {}).get("surface") == RESULT else ""
-    return publish_delivery(ctx, text, record, rendered_rows=payload.get("rows") or [],
-                            rendered_verdict=told) if record else text
+    if record:
+        text = publish_delivery(ctx, text, record, rendered_rows=payload.get("rows") or [], rendered_verdict=told)
+    refused = payload.get("dispatch_refusal") or (review_reference is not None and not payload)
+    other = awaited and awaited.get("record_id") != payload.get("record_id")
+    if refused or (other and (read or not ctx._left_review_wait)):
+        begin_review_wait(ctx)  # this call's own copy: nothing is handed over
+    return text
 
 
 def _review_change_tool_timeout_sec() -> Optional[float]:

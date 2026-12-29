@@ -30,6 +30,17 @@ log = logging.getLogger(__name__)
 TOOL_NAME = "review_change"
 
 
+def change_task(author):
+    """Start outside any commit reservation. The producer's review_call will take
+    the weak reference to the original callback, never to a temporary forwarder."""
+    from ouroboros.review_wave import review_task_context
+
+    task = review_task_context(author)
+    if hasattr(author, "emit_progress_fn"):
+        task.emit_progress_fn = author.emit_progress_fn
+    return task
+
+
 def _tool_name(wave: Any) -> str:
     """The wave's own attempt-row tool name (``review_change.wave_tool_name``)."""
     from ouroboros.tools.review_change import wave_tool_name
@@ -534,6 +545,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     is a new physical attempt, while open or unknown custody is still collected and a
     usable verdict was already reused by the ledger (``reuse_or_none``)."""
     from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.tools.tool_context import review_task
     from ouroboros.review_state import (
         checkpoint_pending_review_invocation, make_repo_key, mark_review_attempt_paid, settle_completed_round,
         update_state,
@@ -546,9 +558,11 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     identity = {"repo_key": make_repo_key(wave.root), "tool_name": _tool_name(wave), "task_id": task_id}
     if getattr(wave, "rejoin", None) is None:
         settle_completed_round(ctx, drive, review_retry_key=wave.retry_key, **identity)
+    payer = review_task(ctx)
+    retry_key = wave.retry_key
 
-    def _record(*, paid: bool) -> None:
-        reserved = getattr(ctx, "_review_reserved_roster", None)
+    def _record(stamp_ctx, *, paid: bool) -> None:
+        reserved = getattr(stamp_ctx, "_review_reserved_roster", None)
         reserved = reserved if isinstance(reserved, dict) else {}
         triad = copy.deepcopy(list(reserved.get("multi_model_review") or []))
 
@@ -556,7 +570,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             number = holder["attempt"] or state.next_attempt_number(
                 identity["repo_key"], identity["tool_name"], task_id)
             state.record_attempt(attempt_record(
-                wave, ctx, status="reviewing", phase="review", paid=paid, attempt=number,
+                wave, stamp_ctx, status="reviewing", phase="review", paid=paid, attempt=number,
                 late_result_pending=not paid, triad_raw_results=triad))
             holder["attempt"] = number
 
@@ -565,13 +579,13 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     def _write() -> None:
         if holder["attempt"]:
             mark_review_attempt_paid(drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, **identity)
-        else:  # no reservation (a caller dispatching without one): the row and its paid fact at once
-            _record(paid=True)
+        else:  # unreserved direct send: record the private snapshot, never a later roster on the caller
+            _record(payer, paid=True)
         holder["paid"] = True
 
     def _checkpoint(*, surface: str, slot_id: str, operation_id: str, invocation_id: str) -> None:
         checkpoint_pending_review_invocation(
-            drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, surface=surface, slot_id=slot_id,
+            drive, attempt=holder["attempt"], review_retry_key=retry_key, surface=surface, slot_id=slot_id,
             operation_id=operation_id, invocation_id=invocation_id, **identity)
 
     def _withdraw(cause: str) -> List[Dict[str, Any]]:
@@ -596,8 +610,9 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             return []
         return unsent
 
-    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=opened_reservation(
-        ctx, wave, lambda: _record(paid=False), _withdraw))
+    ctx._review_paid_stamp = ReviewPaidStamp(
+        _write, fail_closed=True,
+        reserve=opened_reservation(ctx, wave, lambda: _record(ctx, paid=False), _withdraw))
     ctx._review_pending_invocation_checkpoint = _checkpoint
     return holder
 
@@ -782,7 +797,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     )
     from ouroboros.review_substrate import run_review_request
     from ouroboros.review_custody import _row_is_pending, custody_root, worker_custodian
-    from ouroboros.review_wave import current_review_wave
+    from ouroboros.review_wave import current_review_wave, returned_execution
 
     row = ((getattr(ctx, "_review_frozen_rows", {}) or {}).get(surface, {}) or {}).get(slot_id, {})
     read_only = bool(getattr(ctx, "_review_read_only", False))
@@ -863,19 +878,20 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
                                    "deadline_at": request.deadline_at,
                                    "root_task_id": request.reconciliation_identity["root_task_id"]}
     wave = current_review_wave()
-    with (wave.recorded_continuation_wait(request, custodian)
-          if wave is not None and (custodian is not None or handoff == HANDOFF_ENTERED) else nullcontext()):
-        result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
-    if getattr(collector, "_review_custody_lost", False):
-        ctx._review_custody_lost = True
+    try:
+        with (wave.recorded_continuation_wait(request, custodian)
+              if wave is not None and (custodian is not None or handoff == HANDOFF_ENTERED) else nullcontext()):
+            result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
+    finally:
+        if getattr(collector, "_review_custody_lost", False):
+            ctx._review_custody_lost = True
     actor = (result.actors or [{}])[0]
-    if not actor.get("late_result_pending"):  # this call's answer brings its own execution
+    if (actor.get("slot_id") == slot_id and actor.get("operation_id") == row.get("operation_id")
+            and actor.get("operation_id") and (kept := returned_execution(collector, actor))):
         from ouroboros.reviewer_slot_config import _LAST_EXECUTION_LOCK
-        with _LAST_EXECUTION_LOCK:  # never a late worker's write into this ctx, nor Settings' shared last row
-            kept = (getattr(collector, "_last_review_slot_executions", None) or {}).get(slot.slot_id)
-            if kept:
-                ctx._last_review_slot_executions = {**(getattr(ctx, "_last_review_slot_executions", None) or {}),
-                                                    slot.slot_id: kept}
+
+        with _LAST_EXECUTION_LOCK:  # merge sibling seats without touching Settings
+            ctx._last_review_slot_executions = {**(getattr(ctx, "_last_review_slot_executions", None) or {}), slot_id: kept}
     return actor
 
 

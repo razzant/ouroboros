@@ -78,13 +78,13 @@ Custody means that somebody stays responsible for a call that may cost money unt
 
 **A lost answer stays unknown.** A request that left and brought no final reply is neither a failure nor free, because the provider may still finish and charge it. The loop of a task never sends it again. Only work that returns from its saved state after a Pause or a crash asks again from there, and the owner may then pay twice. A reply that did come is an outcome, even an empty one, one without a usable message (`stream_rejected`) or a price, or a typed 408, 429 or 5xx.
 
-**After a loss the work may go on with a new request.** It must carry something the lost request did not have, usually the host's notice about the loss. It goes to the same route only once a check that generates nothing finds that route reachable again, or to another configured one (`new_generation_after_unknown`). Add no scheduler, no counter and no paid probe.
+**After a loss the work may go on with a new request.** It must carry something the lost request did not have, usually the host's notice about the loss. It goes to the same route only once a check that generates nothing finds it reachable again, or to another configured one (`new_generation_after_unknown`). Add no scheduler, counter or paid probe.
 
 **A cut stream is no answer.** What arrived is kept as private evidence, and a reported cost counts, except a zero sent too early. Silence, or the rhythm of keep-alive pings, never allows another send. A request is repaired only when the provider has refused its form, not when an answer is missing.
 
-**A late review is collected, never bought again.** Take its whole answer from the store of saved calls and book its payment once. If that record is missing, incomplete or belongs to another request, the review stays open and nothing is sent. A retry whose start the records do not prove is refused (`review_custody_legacy_gap`, `review_custody_lost`); only a skill review may start anew, if no start of it is recorded at all.
+**A late review's send is paid once.** Rereading its whole saved answer is free. If missing, incomplete or another request's, keep the review open and send nothing. Collecting may pay for an unsent start or first Light reading. An unproved start bars retry (`review_custody_legacy_gap`, `review_custody_lost`). Only a skill review with no recorded start begins anew.
 
-**A started delegated run is looked up, not started again.** One that has an id is never posted a second time. The age of a record proves neither that the process behind it is dead nor that the run may be sent again, and a failed read does not show that the run failed. Only the server reads the journal of an unfinished run, so that its words are published once.
+**A started delegated run is looked up, not started again.** One that has an id is never posted twice. An old record proves neither that its process is dead nor that the run may be sent again, and a failed read does not show it failed. Only the server reads the journal of an unfinished run, so its words are published once.
 
 A fake provider in a test proves nothing about a live one.
 
@@ -139,7 +139,7 @@ Code: `supervisor/worker_pool_lifecycle.py` (counts and starts), `supervisor/dis
 
 #### Tool calls that are still running
 
-**The end of a wait does not end the work.** The host keeps track of a paid call that outlasts its wait, and its late answer settles the original attempt. The call is never sent again blindly. If a task ends for good without having decided to, through a crash or a lost provider, the delegated runs it paid for go on. Its own decision to end asks them to stop, except a reviewer's run; ARCHITECTURE §6.9 "Ending a run" has the whole table.
+**The end of a wait does not end the work.** A running tool keeps its inputs. Give each review its own state before dispatch, so a late reply settles the original attempt without keeping the turn alive or changing the next review. After a crash or lost provider paid runs go on. A task's decision to end asks them to stop, except reviewers (§6.9 "Ending a run").
 
 **One record answers for a task's tool call until it has really ended.** If the caller may leave before the call ends, or the call does something whose end the host cannot see, such as starting a process, the open call is saved with the task first, or Pause and Stop would miss it. If that save fails, the effect does not start, and a caller that wanted to leave stays. An outside effect has ended only when its own receipt says so, not when the tool has returned.
 

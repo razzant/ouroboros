@@ -18,6 +18,7 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 from ouroboros.review_ledger import load_record
 from ouroboros.review_state import load_state
+from tests._review_registration_shared import registered_review as _registered_review
 from tests._review_session_route_shared import FakeGateway, fake_route  # noqa: F401
 from tests.fixtures_usage_store import data_root  # noqa: F401
 from tests.test_credit_session_flow import engine as _credit_engine
@@ -34,6 +35,7 @@ from tests.test_review_explicit_continuation import (
 from tests.test_review_explicit_continuation import stopped_wave as _stopped_wave
 
 plan_session, stopped_wave, credit_engine = _plan_session, _stopped_wave, _credit_engine  # fixtures by name
+registered_review = _registered_review
 
 
 GRANT = {"client": "ouroboros-credit-fixture", "revisions": ["first-grant"]}
@@ -188,9 +190,243 @@ def _assert_collection(root, accepted, token, case, attempts, seat):
     return row
 
 
+def _finish_during_join(monkeypatch, release):
+    """Let the producer publish after the collector finds it, before the collector drains."""
+    from ouroboros import review_live_join
+
+    join = review_live_join.recorded_live_review_attempt
+
+    def finish(*args):
+        live = join(*args)
+        assert live is not None
+        monkeypatch.setattr(review_live_join, "recorded_live_review_attempt", join)
+        release.set()
+        assert live.event.wait(10)
+        return live
+
+    monkeypatch.setattr(review_live_join, "recorded_live_review_attempt", finish)
+
+
+def test_joined_review_keeps_the_original_receipt_when_the_reply_is_lost(
+    tmp_path, monkeypatch, start_workers, provider_catalog_offline,
+):
+    """Join while the original send is outstanding. Its receipt lands on the producer's call."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import review_custody
+    from ouroboros.review_substrate import ReviewRequest, ReviewSlot, run_review_request
+    from ouroboros.tools.review_change_custody import collect_recorded_commit_actor
+
+    model, entered, release = "claudexor::codex=example", Event(), Event()
+    ctx = SimpleNamespace(task_id="buyer", drive_root=tmp_path, pending_events=[])
+    request = ReviewRequest(surface="multi_model_review", task_id=ctx.task_id, goal="Review", retry_key="join-lost",
+                            drain_deadline=time.monotonic())
+    slot = ReviewSlot("critic", model)
+    calls = []
+
+    def chat(**kwargs):
+        calls.append(kwargs["chat_conversation_id"])
+        entered.set()
+        assert release.wait(10)
+        error = TimeoutError("lost after dispatch")
+        error.physical_attempt_capture = SimpleNamespace(attempt_id="send", state="unresolved", provider="claudexor", model=model)
+        error.credit_invocation_id, error.operation_id = "send", "op"
+        error.credit_observation = {"credit_operation_id": "op", "credit_admissions": [ADMISSION]}
+        raise error
+
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: tmp_path / "last.json")
+    monkeypatch.setattr("ouroboros.delegate_custody_usage._review_attempt_rows", dict.fromkeys)
+    monkeypatch.setattr(review_custody, "_NO_RESEND", {})
+    _finish_during_join(monkeypatch, release)
+    monkeypatch.setattr("ouroboros.review_substrate.LLMClient", lambda: SimpleNamespace(chat=chat))
+    try:
+        [pending] = run_review_request(request, slots=[slot], drive_root=tmp_path, usage_ctx=ctx).actors
+        assert entered.wait(10) and pending["operation_state"] == "pending_dispatch"
+        assert ctx._last_review_slot_executions == {}
+        collector = review_wave.review_call(ctx)
+        collector._review_frozen_rows = {request.surface: {slot.slot_id: pending}}
+        collector._review_reconcile_only = True
+        actor = collect_recorded_commit_actor(collector, request.surface, slot.slot_id, request.retry_key)
+        assert release.is_set(), "the collector did not join the original worker"
+    finally:
+        release.set()
+        for worker in start_workers[0].values():
+            worker.result(timeout=10)
+    assert calls == [pending["operation_id"]] == [actor["operation_id"]]
+    assert actor["operation_state"] == "custody_lost" and actor["usage"]["credit_selection_observed"]
+    assert ctx._last_review_slot_executions == {}
+    # A drain that left before publication cannot borrow the now available receipt.
+    early = SimpleNamespace()
+    review_wave.return_review_call(early, collector, [pending])
+    assert early._last_review_slot_executions == {}
+    review_wave.return_review_call(ctx, collector, [actor])
+    receipt = ctx._last_review_slot_executions["critic"]
+    assert receipt["effective"]["physical_dispatch_observed"] and receipt["cost_kind"] == "unknown"
+
+
+@pytest.mark.parametrize("join, cash", [(False, 0.37), (True, 0.0), (True, None)],
+                         ids=["direct", "joined-zero", "joined-unpriced"])
+def test_paid_run_keeps_its_receipt_while_an_earlier_answer_is_owed(
+    tmp_path, monkeypatch, registered_review, start_workers, join, cash,
+):
+    """The first drain can leave before any receipt. A later one can see the bill before the vote."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.review_substrate import run_review_request
+    from ouroboros.tools.review_change_custody import collect_recorded_commit_actor
+    from ouroboros.tools.review_multi_model import _actor_query_result
+    from ouroboros.tools.review_response import parse_model_response
+    from ouroboros.triad_review import parse_seat_answer
+    from ouroboros.utils import utc_now_iso
+    from tests._review_session_route_shared import FakeLLM, _agent_request, _agent_slot
+    from tests._terminal_answer_pair import transient
+
+    engine, llm = registered_review, FakeLLM()
+    engine.errors["earlier"] = transient()
+    money = {"cashKnowledge": "unknown"} if cash is None else {"cashKnowledge": "exact", "cashUsd": cash}
+    engine.detail["attemptExecution"] = [{"attemptId": "a01", "creditAdmissions": [ADMISSION], "usageCost": money}]
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: tmp_path / "last.json")
+    monkeypatch.setattr("ouroboros.review_substrate.LLMClient", lambda: llm)
+    request = _agent_request(surface="multi_model_review", policy={"parts": ["result"], "output_shape": "array"},
+                             retry_key="paid-review", drain_deadline=time.monotonic() if join else None)
+    slot = _agent_slot(slot_id="critic")
+    ctx = SimpleNamespace(task_id=request.task_id, drive_root=tmp_path, pending_events=[])
+    started = utc_now_iso()
+    entered, release = Event(), Event()
+    if join:
+        get_run = engine.get_run
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return get_run(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "get_run", delayed)
+        _finish_during_join(monkeypatch, release)
+    try:
+        [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, usage_ctx=ctx).actors
+        if join:
+            assert entered.wait(10) and actor["operation_state"] == "pending_dispatch"
+            assert ctx._last_review_slot_executions == {}
+            pending = actor
+            collector = review_wave.review_call(ctx)
+            collector._review_reconcile_only = True
+            collector._review_frozen_rows = {request.surface: {slot.slot_id: pending}}
+            actor = collect_recorded_commit_actor(collector, request.surface, slot.slot_id, request.retry_key)
+            assert release.is_set() and actor["operation_id"] == pending["operation_id"]
+    finally:
+        release.set()
+        for worker in start_workers[0].values():
+            worker.result(timeout=10)
+    assert actor["usage"]["earlier_answer_read_pending"] and actor["operation_state"] == "in_flight"
+    assert not actor["quorum_contribution"] and len(engine.start_requests) == 1 and not llm.calls
+    # The panel hands back a compact envelope. Usage is no longer available at this boundary.
+    envelope = parse_model_response(*_actor_query_result(slot.model, actor, slot.slot_id))
+    if join:
+        early = SimpleNamespace()
+        for other in (pending, {**envelope, "response_ref": {}}, {**envelope, "operation_id": "another-run"}):
+            review_wave.return_review_call(early, collector, [other])
+            assert early._last_review_slot_executions == {}
+        review_wave.return_review_call(ctx, collector, [envelope])
+    raw = parse_seat_answer(envelope, ["result"]).to_dict()
+    plan = {"slot_id": slot.slot_id, "model": slot.model, "route": "agent_session", "parts": ["result"], "retrieves": True}
+    facts = {"task_id": ctx.task_id, "root_task_id": ctx.task_id, "review_wave_id": request.retry_key,
+             "triad_raw": [raw], "structured": {"rows": [plan], "started_ts": started},
+             "slot_executions": ctx._last_review_slot_executions, "panel": {"pool": [slot.slot_id]}}
+    wave = review_ledger.build_wave_record(facts, surface="result", drive_root=tmp_path)
+    review_ledger.write_record(tmp_path, wave)
+    record = load_record(tmp_path, wave.record_id)
+    [seat] = record["rows"]
+    assert (record["state"], seat["status"], seat["operation_id"]) == ("pending", "pending", actor["operation_id"])
+    assert (seat["cost_kind"], seat["usd"]) == ("unknown" if cash is None else "measured", cash)
+    panel = ledger_record_panel(record)
+    [card] = panel["actors"]
+    assert not card["quorum_contribution"] and card["parse_status"] == "awaiting"
+    assert card["executions"] == [{"kind": "harness", "harness_id": "fake-review", "model": "fake-small"}]
+    assert card["cost"] == {"kind": "unknown" if cash is None else "usd", "usd": cash}
+    assert panel["cost"]["seats"]["subscription"] == 0 and panel["cost"]["usd"] == cash
+
+
+@pytest.mark.parametrize("owed", ["final", "earlier"])
+@pytest.mark.parametrize("cash", [.37, 0.0, None], ids=["paid", "paid-zero", "unpriced"])
+def test_result_rejoins_keep_the_paid_execution_until_both_answers_are_read(
+    tmp_path, monkeypatch, registered_review, cash, owed,
+):
+    """Exercise the delivery collector, the compact panel handback and the locked rewrite of the same record."""
+    from ouroboros import delegate_custody_usage
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.tools import review_result
+    from ouroboros.tools.review_change import run_review_change
+    from tests._review_session_route_shared import FakeLLM
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+    from tests._review_change_fixtures import _foreign_project
+
+    ctx, _project = _foreign_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "required")
+    engine, llm = registered_review, FakeLLM()
+    set_review_pool(monkeypatch, pool_roster(pool_seat("critic", "fake-review=fake-small", kind="agent_session", access="readonly")))
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: tmp_path / "last.json")
+    monkeypatch.setattr("ouroboros.tools.review.LLMClient", lambda: llm)
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors[B_PATH if owed == "final" else "earlier"] = transient()
+    money = {"cashKnowledge": "unknown"} if cash is None else {"cashKnowledge": "exact", "cashUsd": cash}
+    engine.detail["attemptExecution"] = [{"attemptId": "a01", "creditAdmissions": [ADMISSION], "usageCost": money}]
+    answer = "FINAL ANSWER: 2"
+    subject = review_result.result_subject(ctx, None, governance_root=ctx.repo_dir, answer=answer)
+    first = run_review_change(ctx, subject="result", answer=answer, _frozen_result=subject)
+    record_id, operation = first["record_id"], first["rows"][0]["operation_id"]
+    assert operation and first["state"] == "pending"
+
+    def check(expected, *, state="pending"):
+        record = load_record(ctx.drive_root, record_id)
+        [seat] = record["rows"]
+        assert (record["state"], seat["operation_id"]) == (state, operation)
+        assert (seat["cost_kind"], seat["usd"]) == ("unknown" if expected is None else "measured", expected)
+        [card] = ledger_record_panel(record)["actors"]
+        assert card["executions"] == [{"kind": "harness", "harness_id": "fake-review", "model": "fake-small"}]
+        assert card["cost"] == {"kind": "unknown" if expected is None else "usd", "usd": expected}
+        assert card["quorum_contribution"] is (state == "settled")
+        if state == "pending":
+            assert (seat["status"], card["parse_status"]) == ("pending", "awaiting")
+
+    def rejoin():
+        delegate_custody._CUSTODY.clear()
+        reader = replace(ctx)  # fresh attempt, same seat name already used by a different review
+        reader._last_review_slot_executions = {"critic": {"cost_usd": 9.0, "cost_kind": "measured"}}
+        joined = review_result._collect_running(reader, answer, record_id, subject)
+        assert joined["record_id"] == record_id and joined["cost"] == {"usd": 0.0, "unknown": False}
+
+    check(cash)
+    for _ in range(2):
+        rejoin()
+        check(cash)
+    if cash == .37:
+        def unreadable(*_args, **_kw):
+            raise OSError("the booked amount cannot be read now")
+
+        with monkeypatch.context() as busy:
+            busy.setattr(delegate_custody_usage, "_recorded_session_costs", unreadable)
+            rejoin()
+            check(None)  # neither the old amount nor the engine's summary can fill a ledger gap
+        rejoin()
+        check(cash)
+    engine.errors.clear()
+    rejoin()
+    check(cash, state="settled")
+    assert len(engine.start_requests) == len(usage_store.read_usage_records(ctx.drive_root)) == 1 and not llm.calls
+
+
 @pytest.mark.parametrize("case", ["exact", "partial", "unpriced"])
 def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, lost_ack, start_workers, monkeypatch, case):
+    from ouroboros.reviewer_slot_config import bind_reviewer_slot_record_id, reviewer_slot_last_executions
+
     h = plan_session
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: h.drive / "last.json")
     workers, _ = start_workers
     calls, lookups, accepted = lost_ack(threaded=True)
     _start_plan_with_lost_ack(h, workers, calls, monkeypatch)
@@ -210,9 +446,17 @@ def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, 
     accepted["visible"] = True
     h.engine.fates[rid] = "answer"
     attempts = _money_detail(FakeGateway.get_run, monkeypatch, case=case, accepted=accepted)
-    _, read = plan_read(h.make_ctx())
+    reader = h.make_ctx()
+    reader._last_review_slot_executions = {"s2": {"surface": "commit"}}
+    reader._pending_review_context = {"commit": ""}
+    _, read = plan_read(reader)
     final_ask, participant = _participant(h)
     assert read.status == "ok" and (final_ask["ask_id"], final_ask["record_id"]) == (ask["ask_id"], ask["record_id"])
+    bind_reviewer_slot_record_id(reader._last_review_slot_executions, "other-commit")
+    assert reader._last_review_slot_executions == {"s2": {"surface": "commit"}}
+    assert reader._pending_review_context == {"commit": "", "plan": ""}
+    last = reviewer_slot_last_executions()["s2"]
+    assert (last["status"], last["review_record_id"]) == ("ok", ask["record_id"])
     assert participant["status"] == "answered" and participant["operation_id"] == pending["operation_id"]
     assert participant["reply"]["prose"] == "Looks sound to me."
     assert (participant["review_thread_id"], participant["review_turn_id"]) == (thread, f"turn-{rid}")
@@ -222,6 +466,7 @@ def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, 
     assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
     _, reread = plan_read(h.make_ctx())
     assert reread.status == "ok" and _participant(h)[1] == participant
+    assert reviewer_slot_last_executions()["s2"] == last
     assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
     assert _assert_collection(h.drive, accepted, token, case, attempts, "s2") == recorded
 
@@ -656,9 +901,11 @@ def _reserve_credit_change_wave(root, actor, *, repo_key="/repo", owner_session=
 
 @pytest.mark.parametrize("case", ["exact", "sibling-paid", "producer-unreadable", "previous-owner", "entered", "bound"])
 def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit_engine, monkeypatch, case):
+    from types import SimpleNamespace
+
     from ouroboros import observability, review_execution, store
     from ouroboros.process_custody import current_custody_session_id
-    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_dispatch import ReviewPaidStamp, reserve_review_roster
     from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths as reconcile
     from ouroboros.review_state import update_state
     from tests.test_credit_session_flow import _approval, _review, _review_invocation, _scope
@@ -670,8 +917,20 @@ def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit
     original = _review_invocation(threaded=False)
     actor = dict(task_id=original.task_id, root_task_id="t-root", surface="multi_model_review",
                  slot_id=original.slot_id, operation_id=original.operation_id)
-    _, ledger, reservation = _reserve_credit_change_wave(engine.root, actor, repo_key=str(engine.repo),
-                                                         owner_session=current_custody_session_id())
+    ctx = SimpleNamespace(task_id=original.task_id, drive_root=engine.root)
+
+    def reserve():
+        _, ctx.ledger, ctx.reservation = _reserve_credit_change_wave(
+            engine.root, actor, repo_key=str(engine.repo), owner_session=current_custody_session_id())
+
+    def must_not_stamp():
+        pytest.fail("worker death cut off this seat before the paid stamp")
+
+    ctx._review_paid_stamp = ReviewPaidStamp(must_not_stamp, fail_closed=True, reserve=reserve)
+    reserve_review_roster(ctx)
+    call = review_wave.review_call(ctx)
+    assert call._review_paid_stamp.reserve is None
+    ledger, reservation = ctx.ledger, ctx.reservation
     pid = reservation.review_owner_pid
     checked = []
 
@@ -724,13 +983,10 @@ def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit
         checked.append(token)
         raise OwnerDied()
 
-    def must_not_stamp():
-        pytest.fail("worker death cut off this seat before the paid stamp")
-
     # A dead sender never runs its in-process unwind. Only the death reducer can close this START.
     monkeypatch.setattr(review_execution, "settle_unbound_review_start", lambda *_a, **_kw: False)
     invocation = replace(original, surface=actor["surface"], pending_invocation_checkpoint=checkpoint,
-                         dispatch_stamp=ReviewPaidStamp(must_not_stamp, fail_closed=True, reserve=lambda: None))
+                         dispatch_stamp=call._review_paid_stamp)
     with _scope(engine, original.task_id), pytest.raises(OwnerDied):
         _review(engine, invocation)
     assert len(checked) == 1 and not engine.posts and not engine.lookups
@@ -876,6 +1132,7 @@ def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(cre
     def checkpoint(token):
         start = delegate_custody.invocation_record(engine.root, token)
         assert start["state"] == "pending" and start["request"]["creditApproval"] == _approval()
+        assert "review_prepaid_owner" not in start  # even a strict stamp here has no roster writer
         tokens.append(token)
 
     failure_type = OSError if failure_site == "reader" else store.StoreBusy

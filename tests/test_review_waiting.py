@@ -142,6 +142,22 @@ def test_a_saved_whole_receipt_ends_its_own_records_unread_duty_and_nothing_else
     assert _duties(tmp_path) == sorted(row for row in everything if row[0] != own["record_id"])
 
 
+def test_another_reviews_receipt_leaves_the_awaited_selection_with_its_own_review(tmp_path):
+    """The turn waits on one review and reads another. Its cursor passes what that reading showed; the selection is not
+    saved as the wait of the review that was read."""
+    from ouroboros.working_checkpoint import flush_content_acks
+
+    ctx, awaited, read = _author(tmp_path), _result_record(tmp_path), _result_record(tmp_path)
+    chosen = {"reviewers": [{"wave_id": "wave", "operation_id": "a", "slot_id": "a"}]}
+    receipt = _receipt(ctx, read, read["rows"])
+    waiting.take_review_wait(ctx, ({"record_id": awaited["record_id"]}, {"task_id": ctx.task_id, "selection": chosen}, []))
+    waiting.acknowledge_delivery(ctx, receipt)
+    flush_content_acks(ctx)
+    current, saved = ctx._review_wait_selection, ledger.load_record(tmp_path, read["record_id"])["waiting"]
+    assert receipt["outcomes"] and current["seen_outcomes"] == saved["seen_outcomes"] == receipt["outcomes"]
+    assert current["selection"] == chosen and "record_id" not in current and not saved.get("selection")
+
+
 @pytest.mark.parametrize("short", ["helper_notice", "report_without_rows", "another_records_receipt"])
 def test_a_receipt_short_of_whole_ends_no_unread_duty(tmp_path, short):
     """Cursor ids prove nothing: a helper notice and a report that renders no rows advance them all the same."""

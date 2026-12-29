@@ -54,7 +54,7 @@ EXCEPTIONS = {
     ("supervisor/terminal_delivery.py", "replay_pending_deliveries", "envelope"): (1, "Replays the exact stored envelope, including legacy terminal notices (#1010)."),
     ("supervisor/terminal_delivery.py", "build_completed_result_event", "envelope"): (1, "Model final or legacy result; project_terminal_result_event owns terminal provenance (#1010 unchanged)."),
     ("ouroboros/agent_task_pipeline.py", "emit_task_results", "envelope"): (1, "Final model output; prepare_terminal_send_event applies host terminal provenance separately."),
-    ("ouroboros/agent.py", "OuroborosAgent._emit_progress", "envelope"): (1, "Explicit narration fact selects model versus host; end-to-end voice test pins both branches."),
+    ("ouroboros/subagent_messages.py", "TaskProgress.__call__", "envelope"): (1, "Explicit narration fact selects model versus host; end-to-end voice test pins both branches."),
     ("ouroboros/tools/control_runtime.py", "_send_user_message", "envelope"): (1, "The model authors this nonterminal reply; proactive_message is not a System voice."),
     ("ouroboros/presence_owner_contact.py", "send_main_message", "envelope"): (1, "The model authors the private Main report; the host source signature attributes it without changing its voice."),
     ("ouroboros/owner_relay.py", "publish_relay", "call"): (1, "One relay row, drawn as a note card: the teller's own note and summary under the owner's host-held quoted words; no host-authored text."),
@@ -119,7 +119,7 @@ TEMPLATE_FRAGMENTS = {
     ("supervisor/task_reaper.py", "request_finalization_grace", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; the raw reason is Details."),
     ("supervisor/task_reaper.py", "reap_timed_out_task", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; timeout and raw reason stay out of the key."),
 }
-# The turn's own progress channel (Agent._emit_progress: model narration or host card row).
+# The turn's own progress channel (TaskProgress: model narration or host card row).
 PROGRESS_CHANNEL = frozenset({"emit_progress", "emit_progress_fn", "_emit_progress"})
 
 # Stamped System rows whose words are not host prose: the signer's, the owner's action, or a
@@ -189,7 +189,7 @@ TYPED_ROW_CARRIERS = {
 # (card rows, not room prose). A new direct call is red until placed here with its reason, so
 # it is a placement decision, not an accident.
 PROGRESS_SITES = {
-    "ouroboros/agent.py": (2, "the task-bound progress wrapper and the deep self-review start line; _emit_progress itself selects the voice"),
+    "ouroboros/agent.py": (2, "the live progress wrapper and the deep self-review start line; TaskProgress selects the voice"),
     "ouroboros/deep_self_review.py": (2, "host narration lines with dynamic counts"),
     "ouroboros/delegate_hold.py": (2, "hold round-top host notes"),
     "ouroboros/delegate_plan.py": (1, "plan implementation authorization on the initiating task's timeline"),

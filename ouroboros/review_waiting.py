@@ -17,8 +17,56 @@ import hashlib
 import json
 import logging
 import pathlib
+from functools import wraps
 
 log = logging.getLogger(__name__)
+
+
+def begin_review_wait(ctx):
+    """A new turn, commit, result delivery or interactive review starts without a wait."""
+    take_review_wait(ctx, (None, None, []))
+
+
+def take_review_wait(ctx, wait):
+    """The one live wait: the left review, its wake selection and the reviewers its author detached from."""
+    ctx._left_review_wait, ctx._review_wait_selection, ctx._review_detached_operations = wait
+
+
+def review_invocation(handler):
+    """Let a tool keep using its inputs after a timeout. A wait it chose travels with its answer: the tool loop takes
+    it with the result, a direct caller at once. A call that chose none, raised or was answered too late leaves the
+    turn's wait as it is. Every call still delivers its own receipt and keyed settlement notice.
+    """
+    @wraps(handler)
+    def invoke(ctx, *args, **kwargs):
+        from ouroboros.tool_call_log import _ACTIVE_CALL
+        from ouroboros.tools.tool_result import (
+            _install_tool_result_sidecar, _published_tool_result, _publish_tool_result, _restore_tool_result_sidecar,
+        )
+
+        if not hasattr(ctx, "_task_reviews"):
+            from ouroboros.review_wave import review_task_context
+
+            review_task_context(ctx)  # establish a standalone caller's replay tables before copying the author
+        author = copy.copy(ctx)  # handler only. Producers and collectors take review_task_context.
+        begin_review_wait(author)
+        missing = object()
+        token = _install_tool_result_sidecar(author, missing)
+        try:
+            text = handler(author, *args, **kwargs)
+            result = _published_tool_result(author, missing)
+        finally:
+            _restore_tool_result_sidecar(token)
+        wait = (author._left_review_wait, author._review_wait_selection, author._review_detached_operations)
+        if wait[0] or wait[1] is not None:  # settlement keeps updating the wait itself, wherever it is held
+            invocation = _ACTIVE_CALL.get()
+            if invocation is None:
+                take_review_wait(ctx, wait)
+            else:
+                invocation["_review_wait"] = wait  # loop_tool_execution._execute_with_timeout
+        return _publish_tool_result(ctx, result) if result is not missing and result.text == text else text
+
+    return invoke
 
 
 def _refresh_reviewer_pins(record, pins):
@@ -527,18 +575,21 @@ def acknowledge_delivery(ctx, receipt):
         from ouroboros.sleep_custody import record_question_notice
         record_question_notice(ctx, receipt["questions"])
     own, origin = str(ctx.task_id), str(record.get("task_id") or "")
-    mem = getattr(ctx, "_review_wait_selection", None)
-    own_mem = copy.deepcopy(mem) if isinstance(mem, dict) and mem and _wait_owner(record, mem) in ("", own) else {}
+    mem, wait = getattr(ctx, "_review_wait_selection", None), getattr(ctx, "_left_review_wait", None)
+    other = isinstance(mem, dict) and (  # this turn waits on another review
+        mem.get("record_id") or (wait or {}).get("record_id") or record_id) != record_id
+    own_mem = copy.deepcopy(mem) if isinstance(mem, dict) and mem and not other and _wait_owner(record, mem) in ("", own) else {}
     state = _listener_wait(ctx, record) or copy.deepcopy(own_mem)
     state.update(task_id=own, record_id=record_id, **({"attempt_task_id": origin} if own != origin else {}))
     if not state.get("selection") and own_mem.get("selection"):
         state["selection"] = copy.deepcopy(own_mem["selection"])
+    current = dict(mem) if other else state  # that review keeps its selection, its cursor passes all this receipt carried
     for target, source in (("seen_helpers", "helpers"), ("seen_outcomes", "outcomes"),
                            ("seen_outcome_states", "outcome_states")):
         state[target] = sorted(set(state.get(target) or ()) | set(own_mem.get(target) or ())
                                | set(receipt.get(source) or ()))
-    ctx._review_wait_selection = state
-    wait = getattr(ctx, "_left_review_wait", None)
+        current[target] = sorted(set(current.get(target) or ()) | set(receipt.get(source) or ()))
+    ctx._review_wait_selection = current
     if isinstance(wait, dict) and wait.get("record_id") == record_id and _wait_owner(record, wait) in ("", own):
         wait.update({key: copy.deepcopy(state[key]) for key in ("selection", "seen_helpers", "seen_outcomes", "seen_outcome_states")
                      if key in state})

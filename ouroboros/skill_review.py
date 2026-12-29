@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.config import get_auto_grant_enabled
 from ouroboros.review_ledger import ledger_root
 from ouroboros.review_price import skill_result_usage
+from ouroboros.review_waiting import review_invocation
 from ouroboros.skill_candidate import is_candidate_review
 from ouroboros.skill_loader import (
     SkillReviewState,
@@ -798,6 +799,7 @@ def bind_skill_review(ctx, args, *, bind):
         raise BindingRefused(ToolResult(status=status, code=code, text=f"{exc.code}: {exc}")) from exc
 
 
+@review_invocation
 def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewers=None, reason="", review_rebuttal=""):
     """The detached review response contains a normal wave receipt and a replacement preview."""
     from ouroboros import review_pause
@@ -810,17 +812,15 @@ def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewer
 
     try:
         with prepare_candidate(ctx, name, candidate, _source_binding=source_binding) as staged:
-            review_ctx = copy(ctx)
             root = resolve_root_task_id(ctx)
             if not root:
                 raise SkillInstallError("candidate_access", "Candidate review requires a recorded root task.")
-            review_ctx._skill_review_group_id = f"task:{root}:{name}"
-            review_ctx._skill_review_source = "candidate"
-            review_ctx._left_review_wait = None
-            with review_pause.receptive_author(review_pause.receptive_binding(review_ctx, report_running=True)):
-                outcome = review_skill(review_ctx, name, _candidate=staged, reviewers=reviewers, reason=reason or "",
+            ctx._skill_review_group_id = f"task:{root}:{name}"
+            ctx._skill_review_source = "candidate"
+            ctx._left_review_wait = ctx._review_wait_selection = None
+            with review_pause.receptive_author(review_pause.receptive_binding(ctx, report_running=True)):
+                outcome = review_skill(ctx, name, _candidate=staged, reviewers=reviewers, reason=reason or "",
                                        review_rebuttal=review_rebuttal)
-            ctx._left_review_wait = review_ctx._left_review_wait
             manifest = staged.skill.manifest
             manual, warnings = manual_install_specs_for_skill(staged.skill)
             preview = {"base_hash": staged.base_hash, "content_hash": staged.skill.content_hash, "bucket": staged.bucket,
