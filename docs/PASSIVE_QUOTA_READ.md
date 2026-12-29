@@ -167,8 +167,8 @@ Available-subagent cards likewise use only exact echoed text scope and engine
 verdicts. A generic full Accounts echo cannot certify a particular actor; account
 and catalog facts (including a base-only `[1m]` qualifier) stay visible with
 `Not checked`. Only while the engine's pool offers no account does a card judge by
-that echo: live blocks on every subscription account in rotation are a limit (for
-some models, where a window has models of its own); any other cause is the engine's
+that echo: live blocks on every usable subscription account are a limit (for some
+models, where a window has models of its own); any other cause is the engine's
 `reason`, quoted where it gives one and never read. Resource merges bind scope to
 quota: retained rows keep their scope; unproven or mixed-scope replacement clears
 it. No new request is made.

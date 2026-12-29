@@ -92,7 +92,7 @@ test('a pool that offers no account is told apart: none signed in, a limit, or t
                 quota, availability_scope: { model: null, requestKind: 'text', basis: 'quota_block' }, ...snapshot } }, now);
     const said = (label, text, more = {}) => ({ label, tone: 'warn', text, reason: text, ...more });
 
-    const limit = (more, harness = 'claude') => said('Limit reached', `${harness} · all accounts in rotation reached a limit${more}`, { quoted: reason });
+    const limit = (more, harness = 'claude') => said('Limit reached', `${harness} · all usable subscription accounts reached a limit${more}`, { quoted: reason });
     assert.deepEqual(judged([spent('a', later), spent('b', soon)]), limit(' · first one resets in 23m'));
     const { quoted, ...unquoted } = limit(' · first one resets in 23m');
     assert.deepEqual(judged([spent('a', later), spent('b', soon)], { next_up: { kind: 'api_key_route' } }), unquoted);

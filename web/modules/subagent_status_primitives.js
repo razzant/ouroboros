@@ -267,7 +267,7 @@ function sessionRouteAvailability(row, state, nowMs) {
         const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
         if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none is offered now${said.quoted && ' · see Details & history'}`), said);
         const when = humanizeResetAt(limit.resets_at, nowMs);
-        return verdict(LIMIT, fmt(`{agent} · all accounts in rotation reached a limit${model && !limit.every_model ? ' for some models' : ''}${
+        return verdict(LIMIT, fmt(`{agent} · all usable subscription accounts reached a limit${model && !limit.every_model ? ' for some models' : ''}${
             when && ' · first one resets {when}'}`, { agent: harness, when: { own: when } }), said);
     }
     const carriers = new Set(applicable.map((match) => match.profile));
