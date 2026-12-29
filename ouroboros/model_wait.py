@@ -987,7 +987,8 @@ class TaskModelWait:
             for transient in ("pending_action", "_main_settings_save_request_id", "_main_settings_save_binding"):
                 if transient not in stored:
                     row.pop(transient, None)
-            row.update(stored); self.__dict__.setdefault("_canonical_published_ids", set()).add(wait_id)
+            row.update(stored)
+            if wait_id in (getattr(self, "_tracking_publish_ids", None) or ()): self.__dict__.setdefault("_canonical_published_ids", set()).add(wait_id)
             if (hook := _SWITCH_PUBLISH_HOOK.get()) is not None and resolution == "model_switched" and stored.get("resolution") == "model_switched" and stored.get("wait_id") == hook[0] and applied_request_id and stored.get("applied_request_id") == applied_request_id == hook[1]: hook[2](stored)
             event = {"type": "task_model_wait", "ts": utc_now_iso(), "task_id": self.task_id,
                      **{key: copy.deepcopy(value) for key, value in row.items() if not key.startswith("_")},

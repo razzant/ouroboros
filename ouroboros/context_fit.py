@@ -136,7 +136,7 @@ class ContextFitPlan:
     route_base_url: str = ""
     density_scope: str = ""
     account_pin: str = ""  # the profile the role pins ("": Auto, where an answer naming no route names no account)
-    account_pin_bound: bool = False  # True when the fit route actually resolved an account_pin (even Auto "")
+    account_pin_bound: bool = True  # False only when a route mapping explicitly omitted account_pin
     account_pin_unverified: bool = False  # True when previewed under unreadable StoreBusy (never authorized Auto)
     account_pin_provisional: bool = False  # True when sized from an unsettled StoreBusy provisional pin
     window_evidence: Tuple[str, str] = ("", "")  # the start's ``capability_evidence.window_evidence``, for its receipt

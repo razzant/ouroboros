@@ -496,7 +496,7 @@ def unheld_letter(call: Any, role: str, letter: Any) -> Any:
 def replacement_account(call: Any, role: str, account: Optional[str], route: tuple = (), *, choice: dict | None = None) -> Optional[str]:
     """Check the walk's pin or a wait's new ``route``. Re-read Settings pins after a wait, keep card and
     frozen actor pins by value. An API send names no account."""
-    from ouroboros.compatible_profiles import _exclusion_role, _ignored_switch_stands, _reconcile_staged_unsettled, _record_recovery_scope, _same_route_dest, _slots_differ, adopted_fallback_pin, carried_ignored_slot, carry_excluded_pin, is_adopted_fallback, live_slot_unusable, merge_exclusions, pin_is_excluded
+    from ouroboros.compatible_profiles import _exclusion_role, _ignored_switch_stands, _reconcile_staged_unsettled, _record_recovery_scope, _slots_differ, adopted_fallback_pin, carried_ignored_slot, carry_excluded_pin, is_adopted_fallback, live_slot_unusable, merge_exclusions, pin_is_excluded
     from ouroboros.lead_fact import fallback_trial_choice
     from ouroboros.llm_route_options import check_fallback_slot, followed_route_moved, settings_pin, slot_foreign_account, verified_retry_pin_stands
     from ouroboros.model_slots import task_model_binding; from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
@@ -523,7 +523,7 @@ def replacement_account(call: Any, role: str, account: Optional[str], route: tup
                 or (not verified and not excluded_stands and (from_settings_pin or getattr(checked, "settings_binding", None) is not None)
                     and followed_route_moved(slot, getattr(call, "llm", None), ignored_slot=ignored_slot, reconcile=False))):
             carry_excluded_pin(slot, role, target, source_eff); raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-        if not verified and not excluded_stands and role.startswith("fallback:") and (not route or _same_route_dest(route, (call.active_model, bool(call.active_use_local)))):
+        if not verified and not excluded_stands and role.startswith("fallback:"):
             check_fallback_slot(slot, role, role, target[0], bool(target[1]), overrides=getattr(waiter, "overrides", None), ignored=ignored_slot, pin=source_eff, exact_binding=getattr(source_pin, "settings_binding", None), allow_excluded=False, round_wake=True)
         read_again = not verified and not excluded_stands and ((bool(route) and (account in (None, checked) or from_settings_pin)) or (stale_verified and account is None and checked is None))
         if excluded_stands and pin_ok: checked, account = (source_eff, None) if was_none else (checked, source_eff)
