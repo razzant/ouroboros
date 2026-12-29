@@ -9,9 +9,10 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   terminal record, a negative live probe, no lineage process; this child holds no queue, so its probe is
   the queue snapshot's, ``task_has_live_queue_ownership``), ``task_results/artifacts/<task>/delegated_runs/
   */evidence*/**``, ``.../source_handles/{test-evidence,tool_results,delegated_activity}/**`` (write-once by
-  digest: a reader's ref keeps its path, size and sha256) and a live call's ``conversation-wire.jsonl``,
-  its row read again right before each replace; a terminal task not proven over yet waits and is asked
-  again on later passes;
+  digest: a reader's ref keeps its path, size and sha256), a live call's ``conversation-wire.jsonl`` and what a
+  work's end saved of its folder and of a helper's memory (``_SAVED``, at the top and in ``captures/<id>/``; the
+  writers compress it themselves, so one found plain is older than that or was refused then), its row read
+  again right before each replace; a terminal task not proven over yet waits and is asked again on later passes;
 - ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers ``in_place`` (copy gone,
   task proven over the same way; a home another home's copy still names is kept from removal, never from this
   job: its receipt is read by the same paths and bytes): their ``evidence*`` and ``.test-evidence`` folders,
@@ -44,7 +45,7 @@ records where compression is supported; that staging copies task drives and arti
 
 Pacing: at most ``FILES_PER_RUN`` files read a run (a file ``artifact_storage.UNREAD_SKIPS`` keeps costs none), a stop
 check between files, the cursor durable in the job row; a run reads and rewrites at the utility disk tier (its own
-thread, its ``ditto``). The first pass walks every task folder and seat home (the backlog); later passes look at the
+thread). The first pass walks every task folder and seat home (the backlog); later passes look at the
 rows written terminal since the counter the last one covered, the seat homes changed since it looked and what still
 waits for its task (a task written again, or a home changed, is walked from its start). ``COVERAGE`` names the scope
 and floor a position was earned under: a row from another one, done or stopped partway, walks every task folder and
@@ -73,8 +74,9 @@ from ouroboros.temp_sweep import is_atomic_temp
 
 JOB = "record_compression"
 # The scope and floor a position was earned under: 2 added retained sources to the evidence plane; 3 asks a
-# once-cloned record whether a clone still lives, where the mark alone had kept it for good (both planes).
-COVERAGE = 3
+# once-cloned record whether a clone still lives, where the mark alone had kept it for good (both planes); 4 adds
+# what a work's end saved, and compresses files over 512 MiB, which the tool used before left plain (both planes).
+COVERAGE = 4
 # Task evidence (in the Task results place), reviewer seat homes (in App state), closed log segments (in Archives).
 PLANES = ("evidence", "seats", "logs")
 _WAITING = PLANES[:2]  # the planes whose records wait for their task by name; a log segment waits for no task
@@ -154,13 +156,16 @@ def _settled(root: pathlib.Path, task_ids: List[str]) -> Dict[str, bool]:
 
 WIRE_JOURNAL = "conversation-wire.jsonl"  # a live call's wire evidence (``live_conversation.WireJournal``)
 _SOURCE_RECORDS = ("test-evidence", "tool_results", "delegated_activity")  # of ``source_handles``; never working material
+_SAVED = ("workspace.patch", "memory_export.json")  # what a work's end saves; a later save lies in ``captures/<id>/``
 
 
 def _evidence_part(parts: Tuple[str, ...], directory: bool) -> bool:
-    """``delegated_runs/<run>/evidence*/**``, ``source_handles/<one of _SOURCE_RECORDS>/**`` and the call wire
-    journal of a task folder."""
-    if parts == (WIRE_JOURNAL,):
-        return not directory
+    """``delegated_runs/<run>/evidence*/**``, ``source_handles/<one of _SOURCE_RECORDS>/**``, the call wire
+    journal of a task folder and its ``_SAVED``."""
+    if parts[0] == "captures":
+        return len(parts) < 3 if directory else len(parts) == 3 and parts[2] in _SAVED
+    if len(parts) == 1 and not directory:
+        return parts[0] in (WIRE_JOURNAL, *_SAVED)
     depth, named = {"delegated_runs": (3, lambda: parts[2].startswith("evidence")),
                     "source_handles": (2, lambda: parts[1] in _SOURCE_RECORDS)}.get(parts[0], (0, None))
     return bool(depth) and (len(parts) < depth or named()) and (directory or len(parts) > depth)
@@ -169,9 +174,9 @@ def _evidence_part(parts: Tuple[str, ...], directory: bool) -> bool:
 def _has_evidence(base: pathlib.Path) -> bool:
     """A task folder holding evidence (one stat a place): only such a task is worth its proof. One
     that cannot be looked into stays a candidate: the walk then counts it ``unreadable`` and goes on."""
-    for path, kind in ((base / "delegated_runs", stat.S_ISDIR),
-                       *((base / "source_handles" / name, stat.S_ISDIR) for name in _SOURCE_RECORDS),
-                       (base / WIRE_JOURNAL, stat.S_ISREG)):
+    for path, kind in (*((base / name, stat.S_ISREG) for name in (*_SAVED, WIRE_JOURNAL)),
+                       *((base / name, stat.S_ISDIR) for name in ("captures", "delegated_runs")),
+                       *((base / "source_handles" / name, stat.S_ISDIR) for name in _SOURCE_RECORDS)):
         try:
             if kind(os.stat(path).st_mode):
                 return True
@@ -286,7 +291,7 @@ class _Run:
             except OSError:
                 continue  # gone since the listing
             path = pathlib.Path(entry.path)
-            outcome = artifact_storage.compression_outcome(path, owned=owned, background=True, serial=serial)
+            outcome = artifact_storage.compression_outcome(path, owned=owned, serial=serial)
             if outcome not in artifact_storage.UNREAD_SKIPS:
                 self.left -= 1
             if outcome == "compressed":
@@ -443,7 +448,7 @@ def _added(total: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
 
 def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     """One paced run (module docstring) at the utility disk tier, dataless files never read: this thread's
-    policy alone (``storage.utility_io``), put back after, and each ``ditto`` through ``taskpolicy``."""
+    policy alone (``storage.utility_io``), put back after."""
     from ouroboros.storage import utility_io
 
     root = pathlib.Path(root)
