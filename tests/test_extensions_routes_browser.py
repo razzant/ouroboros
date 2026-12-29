@@ -374,7 +374,7 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
     if answer == "found":
         expect(card).to_be_in_viewport()
         expect(card, "it is shown whole, not as a row").not_to_have_attribute("data-folded", "")
-        expect(search).to_have_value("new_skill")
+        expect(search, "the search that hid it is over, and is not another one").to_have_value("")
     else:
         # A later ordinary listing now includes the card. It must respect the search the owner left.
         page.route(route_pattern, lambda route: route.fulfill(json=fresh))

@@ -18,10 +18,10 @@ TWO_PANES = """async () => (await import('/static/modules/layout.js'))
 
 
 # Extensions is a page of Settings (extensions_sheet.js): the list's row opens it, and its rows open the pages over it, each by
-# its address (a service's own, `extensions/skills`, `extensions/browse`). No row leads to these two: its search finds them.
+# its address (a service's own, `extensions/skills`, `extensions/browse`, `tools`). No row leads to Sources: the search finds it.
 EXTENSIONS_ROW = f'{SETTINGS} [data-settings-open="extensions"]'
 EXTENSIONS_SEARCH = f'{SETTINGS} [data-connections-search]'
-FOUND = {"tools": "MCP servers", "extensions/sources": "Sources"}
+FOUND = {"extensions/sources": "Sources"}
 
 
 def extensions_page(page, path: str = "extensions"):

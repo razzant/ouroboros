@@ -610,8 +610,8 @@ def test_placeholder_focus_follows_only_a_visible_replacement(skills_browser, br
         card = page.locator('.skills-card[data-skill="calendar"]')
         card.wait_for()
         if filtered:
-            # Found by the words of the job alone; the skill it becomes does not match them.
-            page.locator('#skills-installed-search').fill('installing')
+            # Found by the job's own message; neither the skill it becomes nor the chip of its job says these words.
+            page.locator('#skills-installed-search').fill('installing calendar')
         card.locator('.skills-card-name').focus()
         scroller = page.locator('.skills-scroll:visible')
         before = scroller.evaluate('(node) => node.scrollTop')
