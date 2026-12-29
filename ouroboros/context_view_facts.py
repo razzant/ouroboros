@@ -830,11 +830,11 @@ _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lin
          "room_rows": "this room's rows by count", "conversation_gist": "far works' gists"}
 _PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
 _RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
-_UNTOLD = {"room_row", "work", "task_fact", "task_gist"}  # this room's talk that no telling holds, each part with its time
+_UNTOLD = {"room_row", "work", "task_fact", "task_gist"}  # this room's rows and works that no telling holds, dated by their source
 ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "
                "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs; untold_by_day, in "
-               "this start's own room: the rows and works no telling holds, by the UTC day each began; memory_read(rows=true, "
-               "period={'from': '<day>T00:00Z', 'to': '<next day>T00:00Z'}) reads a day, told rows too")
+               "this start's own room: the rows and works no telling holds, by the UTC day each began; memory_read(room_id='…', "
+               "rows=true, period={'from': '<day>T00:00Z', 'to': '<day>T23:59:59.999999Z'}) reads a day, told rows too")
 
 
 def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int, chars: Optional[Tuple[Any, ...]] = None) -> List[List[Any]]:
