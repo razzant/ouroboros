@@ -476,6 +476,41 @@ def test_provider_reported_zero_cost_is_final_not_missing(data_root):
     assert _ledger(data_root)[-1]["cost_usd"] == 0
 
 
+@pytest.mark.parametrize("raised", [False, True], ids=["returned", "raised"])
+@pytest.mark.parametrize("usage,outer,expected", [
+    ({"cost_usd": "0.04"}, {}, 0.04),
+    ({"cost_usd": 0}, {}, None),
+    ({"cost_usd": 0}, {"total_cost_usd": 0}, 0.0),
+    ({"cost_usd": 0.02, "cost": 0.03}, {}, None),
+    ({"cost_usd": 0.02}, {"total_cost_usd": 0.03}, None),
+    ({"cost_usd": 0.02}, {"error": {"code": 502, "usage": {"cost": 0.03}}}, None),
+    ({"cost_usd": 0.02, "is_byok": True, "cost": 0}, {}, None),
+    pytest.param({"cost_usd": 0, "completion_tokens": 0},
+                 {"error": {"code": 502, "metadata": {"usage": {"cost_usd": 0.04}}}}, None,
+                 id="metadata-rules-out-zero"),
+    pytest.param({"cost_usd": 0.04}, {"metadata": {"usage": {"cost_usd": 0.02}}}, 0.04,
+                 id="metadata-is-only-a-lower-bound"),
+    pytest.param({"cost": 0.02}, {"metadata": {"usage": {"cost_usd": 0.04}}}, None,
+                 id="standard-below-metadata"),
+    pytest.param({"cost_usd": 0.02, "cost_details": {"upstream_inference_cost": 0.25}}, {}, None,
+                 id="failure-below-upstream-share"),
+    pytest.param({}, {"metadata": {"usage": {"cost_usd": 0.04}}}, None, id="metadata-alone-cannot-bill"),
+])
+def test_a_failed_gateway_request_needs_an_undisputed_bill(data_root, raised, usage, outer, expected):
+    error = _Failed(None)
+    # An SDK can raise with just the decoded inner object. A returned error keeps the outer envelope.
+    error.body = {"usage": {"completion_tokens": 3, **usage}, **outer}
+    ask = _request(data_root, provider="openai-compatible", model="gateway/model", provider_reported_cost_only=True)
+    if raised:
+        with pytest.raises(_Failed):
+            ua.execute_physical_attempt(ask, lambda: (_ for _ in ()).throw(error))
+    else:
+        ua.execute_physical_attempt(ask, lambda: {"error": {"code": 502}, **error.body})
+    row, = _ledger(data_root)
+    assert row["state"] == ("unresolved" if expected is None else "settled")
+    assert (row.get("cost_usd"), bool(row.get("cost_final"))) == (expected, expected is not None)
+
+
 def _released_journal_rows():
     return [
         {"seq": 1, "kind": "attempt", "attempt_id": "a1", "state": "reserved", "root_task_id": "root",

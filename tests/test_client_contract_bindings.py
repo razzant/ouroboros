@@ -312,6 +312,27 @@ def test_spend_project_days_keeps_early_ledger_refusal_bound_to_the_requested_se
     assert alone.json() == {"project_days": {"available": False, "selector": "main", "error_code": "ledger_unavailable"}}
 
 
+def test_the_costs_calendar_answers_its_published_shapes_and_refusals(client, monkeypatch):
+    from ouroboros import usage_store
+    from ouroboros.usage_ledger import UsageLockUnavailable
+
+    token, path = "GET /api/cost-breakdown", "/api/cost-breakdown"
+    month = client.get(path, params={"view": "month"})
+    assert assert_bound(token, month) == "CostMonthResponse" and month.json()["cost_month"]["available"] is True
+    asked = {"month": month.json()["cost_month"]["month"], "day": month.json()["cost_month"]["today"]}
+    day = client.get(path, params={"view": "day", "day": asked["day"]})
+    assert assert_bound(token, day) == "CostDayResponse" and day.json()["cost_day"]["works"] == []
+
+    def unavailable(*_args, **_kwargs):
+        raise UsageLockUnavailable("synthetic contention at the ledger read")
+
+    monkeypatch.setattr(usage_store, "read", unavailable)
+    for view, shape in (("month", "CostMonthResponse"), ("day", "CostDayResponse")):
+        refused = client.get(path, params={"view": view, view: asked[view]})
+        assert refused.status_code == 200 and assert_bound(token, refused) == shape
+        assert refused.json() == {f"cost_{view}": {"available": False, view: asked[view], "error_code": "ledger_unavailable"}}
+
+
 @pytest.mark.parametrize("outcome", ["unlisted", "failed", "unpublished"])
 def test_mcp_listing_evidence_matches_published_contracts(client, monkeypatch, tmp_path, outcome):
     from ouroboros import config, mcp_catalog, mcp_client

@@ -458,8 +458,9 @@ def test_only_the_undisputed_reply_teaches_review_density(transport, monkeypatch
         assert density[0] == pytest.approx(50_000 / estimate * ce.MEASURED_DENSITY_SAFETY_FACTOR)
 
 
-@pytest.mark.parametrize("wallet", [False, True], ids=["clean-signature-refusal", "partial-wallet-bill"])
-def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport, monkeypatch, wallet):
+@pytest.mark.parametrize("evidence", [None, "wallet", "malformed-alias"],
+                         ids=["clean-signature-refusal", "partial-wallet-bill", "unreadable-routing-amount"])
+def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport, monkeypatch, evidence):
     from tests._openrouter_wire import completion
 
     root, client, _ = transport
@@ -474,9 +475,11 @@ def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport,
     ]}
     error = {"code": 400, "message": "Corrupted thought signature"}
     body = {"error": error}
-    if wallet:
+    if evidence == "wallet":
         error["metadata"] = {"is_byok": True}
         body["usage"] = {"cost": 0, "cost_details": {"upstream_inference_cost": .03}}
+    elif evidence == "malformed-alias":
+        error["metadata"] = {"usage": {"cost_usd": "pending"}}
     posts = []
 
     def serve(request):
@@ -489,12 +492,15 @@ def test_signature_repair_does_not_repeat_a_post_with_wallet_evidence(transport,
             sdk = openai.OpenAI(api_key="test-key", base_url=PUBLIC, http_client=http, max_retries=0)
             return client._create_chat_completion_with_retries(sdk.chat.completions.create, kwargs, target)
 
-    if wallet:
+    if evidence:
         with pytest.raises(openai.BadRequestError):
             send()
         [row] = ledger_rows(root)
         assert len(posts) == 1 and (row["state"], row.get("cost_usd")) == ("unresolved", None)
         assert ua.usage_projection(root)["unresolved_upper_bound_usd"] == 1
+        if evidence == "malformed-alias":
+            facts, cost, final = ua.usage_from_response(body, provider="openrouter")
+            assert (facts.get("cost_invalid"), cost, final) == (True, None, False)
     else:
         assert send().choices[0].message.content
         assert len(posts) == 2 and len(ledger_rows(root)) == 2

@@ -1,6 +1,6 @@
-"""Read queue documents by file identity. Readers expand shared task values and take heartbeats
-and pool counts from the generation-matched snapshot stamp. The dispatch document certifies itself.
-A boot restore reads the saved snapshot by kind of failure instead (``read_saved_queue``) and keeps a damaged
+"""Read queue documents by file identity. Readers expand shared task values and take the rows' heartbeats, model
+calls and waits and the pool counts from the generation-matched snapshot stamp. The dispatch document certifies
+itself. A boot restore reads the saved snapshot by kind of failure instead (``read_saved_queue``) and keeps a damaged
 one's exact bytes beside it before anything may replace it (``set_aside_damaged``)."""
 import errno
 import json
@@ -157,11 +157,21 @@ def load_queue_document(drive_root, name="queue_snapshot.json", *, fresh: bool =
     return _annotated(document, alive)
 
 
+def _sound_waits(waits: Any) -> bool:
+    """Whether every entry holds exactly a model call and the names of the works waited for: another key would replace a
+    row's own facts, a missing or misshapen one would hide a live reader."""
+    return isinstance(waits, dict) and all(
+        isinstance(facts, dict) and facts.keys() == {"model_request", "awaits"} and isinstance(facts["model_request"], dict)
+        and isinstance(facts["awaits"], list) and all(isinstance(name, str) for name in facts["awaits"])
+        for facts in waits.values())
+
+
 def _annotated(document: dict, alive: Any) -> dict:
-    """The snapshot with its liveness stamp and the run-time facts derived from it. A certificate whose heartbeats or
-    pool are no map (``queue_publication._certify`` writes maps) is damaged or foreign: it dates nothing (#5136)."""
-    document["_queue_alive"] = alive if isinstance(alive, dict) and all(
-        isinstance(alive.get(key, {}), dict) for key in ("heartbeats", "pool")) else {}
+    """The snapshot with its liveness stamp and the run-time facts derived from it. A certificate whose heartbeats or pool
+    are no map (``queue_publication._certify`` writes maps) or whose waits are not what ``published_waits`` writes is
+    damaged or foreign: it dates nothing (#5136) and says nothing of any row. One from before the waits names none."""
+    document["_queue_alive"] = alive if (isinstance(alive, dict) and _sound_waits(alive.get("row_waits", {})) and all(
+        isinstance(alive.get(key, {}), dict) for key in ("heartbeats", "pool"))) else {}
     from ouroboros.model_wait import execution_elapsed_seconds, quota_waited_seconds
 
     stamp = queue_stamp(document)
@@ -169,14 +179,16 @@ def _annotated(document: dict, alive: Any) -> dict:
     if isinstance(pool, dict) and pool_observation_status(document) == "observed":
         # The certificate's counts are as of its stamp, the document's as of the document's own write.
         document.update((key, pool[key]) for key in POOL_COUNT_KEYS if key in pool)
-    heartbeats = stamp.get("heartbeats") or {}
+    heartbeats, waits = stamp.get("heartbeats") or {}, stamp.get("row_waits") or {}
     now = time.time()
     for row in document.get("running") or []:
         if not isinstance(row, dict):
             continue
         started = row.get("started_at") or 0
         started = started if isinstance(started, (int, float)) else 0
-        heartbeat = heartbeats.get(str(row.get("id") or ""))
+        row_id = str(row.get("id") or "")
+        heartbeat = heartbeats.get(row_id)
+        row.update(waits.get(row_id) or {})  # its own model call and the works it waits for, nothing else
         row.update(runtime_sec=round(max(0.0, now - started), 2) if started > 0 else 0.0,
                    quota_wait_sec=quota_waited_seconds(row, now), execution_sec=execution_elapsed_seconds(row, now),
                    heartbeat_lag_sec=round(max(0.0, now - heartbeat), 2) if isinstance(heartbeat, (int, float)) and heartbeat > 0 else None)

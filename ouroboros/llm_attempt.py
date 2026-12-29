@@ -290,7 +290,7 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     from ouroboros.context_budget import SIZE_REFUSAL_STATUSES
     from ouroboros.size_refusal import cited_size_refusal
     from ouroboros.qwencloud import is_qwencloud_target
-    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, openrouter_key_limit, provider_content_refusal
     from ouroboros.transport_custody import returned_refusal_conflicts
 
     answer = provider_answer(body if body is not None else {"error": error})
@@ -299,6 +299,9 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     unproven_access = (api_key_refusal_reason(answer.status, answer.own_codes(), provider=str((target or {}).get("provider") or ""),
                                              qwencloud=is_qwencloud_target(target), answer=answer)
                        if answer.walk_complete and returned_refusal_conflicts(last_physical_attempt_capture(), body, answer.status) else "")
+    if openrouter_key_limit((target or {}).get("provider"), answer.status, error):
+        return {"code": answer.status, "kind": "quota_exhausted", "message": "OpenRouter reported a key spending limit.", "answer": {},
+                **({"unproven_access_kind": "quota_exhausted"} if unproven_access else {})}
     size = size_refusal(answer, answer.status)
     transient = transient and not size
     cited_param = cited_size_refusal(answer)

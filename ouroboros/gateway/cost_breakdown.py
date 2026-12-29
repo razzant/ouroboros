@@ -168,6 +168,17 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             log.exception("Project day costs unavailable")
             return {"available": False, "selector": selector, "error_code": "ledger_unavailable"}
 
+    def _calendar_view(view: str, asked: str) -> Dict[str, Any]:
+        """``view=month`` or ``view=day`` (``cost_month``) under its own key: a refusal too, never the page's totals."""
+        from ouroboros.gateway import cost_month
+
+        try:
+            answer = cost_month.cost_month(data_dir, asked) if view == "month" else cost_month.cost_day(data_dir, asked)
+        except Exception:
+            log.exception("Costs by %s unavailable", view)
+            answer = {"available": False, view: asked, "error_code": "ledger_unavailable"}
+        return {f"cost_{view}": answer}
+
     def _cost_breakdown_response(period: str = "", selector: Optional[str] = None, days: str = "7",
                                  view: str = "") -> JSONResponse:
         from ouroboros.serving_preferences import route_preferences_view
@@ -247,15 +258,17 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
 
     async def api_cost_breakdown(request: Request) -> Response:
         """Return ledger-derived breakdowns; ``period`` and ``project_days`` add independent views, and
-        ``view=project_days`` answers that view alone."""
+        ``view=project_days|month|day`` answers that view alone."""
         # Off the event loop (as ``gateway/state.py`` does): a ledger read, stale
         # path or a cold first replay, must never hold every HTTP client behind it.
         params = getattr(request, "query_params", None) or {}
         period, selector = str(params.get("period") or ""), params.get("project_days")
         view = str(params.get("view") or "")
         ask = (_cost_breakdown_response, period, selector, str(params.get("days", "7")), view)
-        if not period and selector is None and view != "project_days":
-            return await asyncio.to_thread(*ask)
+        if view in ("month", "day"):
+            ask = (lambda: JSONResponse(_calendar_view(view, str(params.get(view) or ""))),)
+        if view == "month" or not period and selector is None and view not in ("project_days", "day"):
+            return await asyncio.to_thread(*ask)  # the month is thirty stored sums, as the totals are
         # These views walk the ledger's window page by page: one at a time, so repeated asks never fill the thread
         # pool that history, state and tasks share. A turn ends with its thread, not with a cancelled caller.
         async with scanning:

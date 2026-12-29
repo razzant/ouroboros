@@ -47,10 +47,10 @@ function costsPage(t, values = {}, meta = {}, app = {}) {
         Object.assign(stored, body);
         return response({ status: 'saved', changes });
     });
-    initCosts({ mount: env.mount, state: { activePage: 'dashboard' }, ...app });
+    const handle = initCosts({ mount: env.mount, state: { activePage: 'dashboard' }, ...app });
     const card = env.mount.querySelector('.costs-budget');
     return {
-        ...env, stored, posts, card,
+        ...env, stored, posts, card, handle,
         field: (key) => env.mount.querySelector(`#setting-${key}`),
         line: (key) => env.mount.querySelector(`#setting-${key}-result`).textContent,
         async refresh() {
@@ -76,13 +76,15 @@ test('both sums say Reading… while they are read, a retry included; a known am
     const known = lead.textContent;
     assert.match(known, /12/);
     assert.deepEqual([allowance.textContent, why.hidden], ['Unknown', false], 'a failed read says so, and why');
+    const sentence = why.textContent;
     const held = {};
     const hold = (url) => page.routes.set(url, () => new Promise((resolve) => { held[url] = resolve; }));
     hold('/api/cost-breakdown');
     hold('/api/consciousness');
     await page.refresh();
     assert.equal(lead.textContent, known, 'a return never collapses its known budget into the waiting word');
-    assert.deepEqual([allowance.textContent, why.hidden], ['Reading…', true], 'the retry of an unknown figure waits in the same word');
+    assert.deepEqual([allowance.textContent, why.hidden, why.textContent], ['Reading…', false, sentence],
+        'the retry of an unknown figure waits in the same word, over a sentence that keeps its line until the answer');
     held['/api/cost-breakdown'](response({}, 503));
     held['/api/consciousness'](response({ enabled: true, spent_24h_usd: 1, daily_usd: 20 }));
     await settle();
@@ -133,7 +135,7 @@ test('one writer: Costs posts nothing to /api/settings itself and reads nothing 
     // What Costs takes from the one writer's module: the rows it draws and binds, a read, and the painting of what the
     // newest accepted document says (`paintWithRow`, `settingsSnapshot`); no function of it writes. Its monthly row names an
     // entry in two of that module's registries: what goes with the sum, and which server has no such row.
-    assert.match(costsJs, /import \{ CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken \} from '\.\/settings_controls\.js'/);
+    assert.match(costsJs, /import \{ CODECS, HIDDEN_WHEN, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot \} from '\.\/settings_controls\.js'/);
     assert.doesNotMatch(costsJs, /budgetSavePresentation|btn-save-budget|budget-save-status|Saving…/);
 });
 
@@ -162,7 +164,7 @@ test('leaving a limit\'s field saves it with the app\'s origin and the row says 
     assert.equal(noLimit('OUROBOROS_TASK_ABS_CEILING_SEC').getAttribute('aria-pressed'), 'true');
 });
 
-test('0 is the allowance\'s own choice; an emptied field is no number, and the total keeps the contract\'s floor', async (t) => {
+test('0 is the allowance\'s own choice; an emptied field changes nothing, and the total keeps the contract\'s floor', async (t) => {
     const page = costsPage(t);
     await page.refresh();
     const type = async (key, text) => {
@@ -177,7 +179,7 @@ test('0 is the allowance\'s own choice; an emptied field is no number, and the t
     await type('OUROBOROS_CONSCIOUSNESS_DAILY_USD', ' ');
     await type('TOTAL_BUDGET', '0');
     assert.equal(page.posts.length, 1, 'neither is sent');
-    assert.equal(page.line('OUROBOROS_CONSCIOUSNESS_DAILY_USD'), 'Not saved. Enter a number, 0 or more.');
+    assert.deepEqual([page.field('OUROBOROS_CONSCIOUSNESS_DAILY_USD').value, page.line('OUROBOROS_CONSCIOUSNESS_DAILY_USD')], ['0', ''], 'what stands comes back, as Escape would bring it');
     assert.equal(page.line('TOTAL_BUDGET'), 'Not saved. Enter a number, 0.01 or more.');
     assert.equal(page.field('TOTAL_BUDGET').value, '0', 'the typed text stays');
 });
@@ -388,24 +390,20 @@ test('a sum goes with the page\'s zone, the first card turns to the month at onc
     assert.deepEqual([page.meta(TOTAL), page.act.hidden, how()], [rowById(TOTAL).meta, true, 'How the total and per-task limits count']);
 });
 
-test('the monthly limit is removed by its own words and comes back by Undo; an emptied field is the server\'s to refuse', async (t) => {
+test('the monthly limit is removed by its own words and comes back by Undo; an emptied field sends nothing', async (t) => {
     const page = await monthPage(t, { month: monthFacts(RULES) });
     await page.poll();
     assert.deepEqual([page.field(MONTH).value, page.act.hidden], ['40000', false]);
     await page.type(MONTH, '0');
     assert.deepEqual([page.posts.length, page.line(MONTH)], [0, 'Not saved. Enter a number, 0.01 or more.'], 'zero is no monthly limit and no removal');
-    page.server.answer = () => response({ error: 'Enter a sum above zero.', saved: false }, 400);
     await page.type(MONTH, '');
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: '' }, 'an empty field is never taken for "no limit"');
-    assert.equal(page.line(MONTH), 'Not saved. Enter a sum above zero.');
-    assert.equal(page.lead()[0], 'This month');
-    page.server.answer = null;
+    assert.deepEqual([page.posts.length, page.line(MONTH), page.field(MONTH).value, page.lead()[0]], [0, '', '40000', 'This month'], 'an empty field is never taken for "no limit"');
     await page.press(page.act);
     assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' }, 'no zone goes with "no limit"');
     assert.deepEqual([page.line(MONTH), page.field(MONTH).value, page.act.hidden], ['Saved · was 40000 · Undo', '', true]);
     assert.deepEqual(page.lead(), TODAY);
     await page.press(page.row.querySelector('[data-setting-undo]'));
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@2` } },
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@1` } },
         'the sum that comes back is a first sum again');
     assert.equal(page.lead()[0], 'This month');
 });
@@ -479,6 +477,8 @@ test('which limit rules is said by the state alone; the settings read fills the 
     const state = page.routes.get('/api/state');
     page.routes.set('/api/state', response({}, 503));
     await page.poll();
+    page.handle.showLevel('breakdown');  // the saved sum makes the page of two levels; the totals are read on the second
+    await settle();
     assert.deepEqual([page.lead(), page.fold()], [NOBODY_KNOWS, ['All time', 'Spent']]);
     page.routes.set('/api/state', state);
     await page.poll();
@@ -507,6 +507,8 @@ test('beside the month stands what its spend leaves out, and a held wake speaks 
     page.server.month = monthFacts(RULES);
     page.server.accounting = { unresolved_upper_bound_usd: 15.2 };
     await page.poll();
+    page.handle.showLevel('breakdown');  // what it alone shows is read there
+    await settle();
     assert.match(page.text('#cost-total-state'), /Raising the limit alone does not resume it/);
     assert.equal(page.text('#cost-open'), 'For 2 usage records without a complete price, only known amounts count. '
         + 'Not counted: up to $16 in tracked unresolved charges');
@@ -529,12 +531,12 @@ test('a sum typed over one that another window has changed since is refused, and
     await settle();
     assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 45000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: 'read-1' } });
     assert.deepEqual([page.line(MONTH), field.value], ['Changed on another device. This is the current value.', '100']);
-    // What was typed after that is typed over what the row shows now; Remove goes over whatever stands.
+    // What was typed after that is typed over what the row shows now, and Remove goes over that sum too.
     page.server.answer = null;
     await page.type(MONTH, '45000');
     assert.deepEqual(page.posts.at(-1).body.if_unchanged, { [MONTH]: 'read-2' });
     await page.press(page.act);
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' });
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited', if_unchanged: { [MONTH]: `${MONTH}@${page.posts.length - 1}` } });
 });
 
 test('a sum goes over the one its field shows: focused before another window\'s cut, typed after it, it is refused', async (t) => {
@@ -631,6 +633,7 @@ test('a reached month counts the work that goes on by itself, and says it of a h
         live_wake_task_id: 'wake-1', live_wake_held: true, live_wake_hold: { cause: 'total_budget', ceiling_usd: null, ...hold } }));
     held({ returns_on: '2026-12-31T21:00:00+00:00' });
     await page.poll();
+    page.handle.showLevel('breakdown');
     await page.refresh();
     assert.equal(page.when(), 'Starts over on January 1 (Europe/Moscow). 7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.');
     assert.match(page.text('#cost-total-state'), /It goes on by itself when the month starts over, or as soon as you raise the limit above what is spent\./);

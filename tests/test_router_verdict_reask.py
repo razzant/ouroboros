@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 
 import httpx
 import openai
@@ -101,7 +102,7 @@ def isolated(tmp_path, monkeypatch):
         yield tmp_path
 
 
-def drive(script, *, provider="openrouter", kwargs=None):
+def drive(script, *, provider="openrouter", kwargs=None, route=None):
     """Run one ladder call over scripted replies; return (result or raised error, sends)."""
     script, sends = list(script), []
 
@@ -116,7 +117,7 @@ def drive(script, *, provider="openrouter", kwargs=None):
     payload = kwargs or request_kwargs()
     try:
         result = client._create_chat_completion_with_retries(
-            lambda **candidate: reply(candidate), payload, target(provider))
+            lambda **candidate: reply(candidate), payload, route or target(provider))
     except Exception as exc:  # noqa: BLE001 - the raised error is the outcome under test
         result = exc
     assert not script, "every scripted reply was consumed"
@@ -180,6 +181,184 @@ def test_a_genuine_402_stays_quota_without_reask(isolated, metadata):
     assert classify_llm_exception(outcome).kind == "quota_exhausted"
 
 
+@pytest.mark.parametrize("status", [402, 403])
+@pytest.mark.parametrize("carrier, history, fallback", [
+    *[(carrier, history, "") for carrier in ("raised", "body", "stream") for history in (False, True)],
+    ("raised", True, "healthy"), ("body", True, "refuses"),
+])
+def test_key_limit_buys_no_route_variant_or_final_summary(isolated, monkeypatch, history, carrier, fallback, status):
+    from ouroboros import config, loop, loop_llm_call, serving_preferences
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._openrouter_wire import _socket_wire, completion, sse
+    from tests._shared import saved_settings
+
+    model, posts = "vendor/test-stream", []
+    monkeypatch.setattr(config, "DATA_DIR", isolated)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(isolated))
+    saved_settings(monkeypatch, isolated, OPENROUTER_API_KEY="fixture", OUROBOROS_MODEL=model,
+                   OUROBOROS_MODEL_FALLBACKS="vendor/third,openrouter@alias::vendor/alias,openrouter@spare::vendor/second"
+                   if fallback else "", TOTAL_BUDGET=100,
+                   OUROBOROS_CONNECTIONS=[{"kind": "openrouter", "name": "spare", "api_key": "fixture-spare"},
+                                          {"kind": "openrouter", "name": "alias", "api_key": "fixture"}])
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *a, **kw: (plan, "max"))
+    monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", lambda *a, **kw: {"stream": carrier == "stream"})
+    serving_preferences.save_serving_preference(model, {"only": ["small"]}, by="mind", drive_root=isolated)
+    metadata = {"scope": "key_limit", "limit_source": "openrouter_key_limit"}
+    if history:
+        metadata["previous_errors"] = [{"code": 402, "message": "Available for 900 tokens"}]
+    words = "Available for 700 tokens. Try again with fewer max_tokens."
+    error = {"error": {"code": status, "message": words, "metadata": metadata}}
+
+    def respond(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        payload = json.loads(request.content)
+        posts.append(("recap" if "[PROVIDER_UNAVAILABLE]" in str(payload["messages"]) else payload["model"],
+                      payload.get("provider", {}).get("only"), payload["max_tokens"]))
+        if payload["model"] == "vendor/second":
+            assert request.headers["Authorization"] == "Bearer fixture-spare"
+            if fallback == "healthy":
+                return httpx.Response(200, json=completion(model=payload["model"]))
+            return httpx.Response(400, json={"error": {"code": 400, "message": "Invalid request"}})
+        if carrier == "stream":
+            return httpx.Response(200, content=sse(error), headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(status if carrier == "raised" else 200, json={**error, "choices": []})
+
+    _socket_wire(monkeypatch, respond)
+    registry = ToolRegistry(repo_dir=isolated, drive_root=isolated)
+    registry._ctx.exact_model_route = not fallback
+    progress = "I will look up the report."
+    text, usage, trace = loop.run_llm_loop(
+        messages=[{"role": "user", "content": "Find the report."}, {"role": "assistant", "content": progress},
+                  {"role": "user", "content": "What did it say?"}], tools=registry, llm=LLMClient(),
+        drive_logs=isolated / "logs", emit_progress=lambda *_a, **_kw: None, event_queue=queue.Queue(),
+        incoming_messages=queue.Queue(), task_id="reask-task", drive_root=isolated)
+    expected = [(model, ["small"], MAIN_REPLY_RESERVE_TOKENS)]
+    if fallback:
+        expected.append(("vendor/second", None, MAIN_REPLY_RESERVE_TOKENS))
+    assert posts == expected
+    if status == 403 and carrier == "stream":
+        assert words not in json.dumps([usage, trace, text], default=str)
+        assert words not in (isolated / "logs/events.jsonl").read_text()
+    rows = ledger_rows(isolated)
+    assert len(rows) == len(posts)
+    if history:
+        # An unpriced completed body settles without an amount. Raised failures keep an open row.
+        assert rows[0]["state"] == ("settled" if carrier == "body" else "unresolved")
+        assert rows[0].get("cost_usd") is None and not rows[0].get("cost_final")
+    if fallback == "healthy":
+        assert text == "done"
+    else:
+        assert usage["execution_status"] == "infra_failed"
+        assert text != progress and usage["terminal_origin"] == "host_notice"
+        assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+        if not fallback:
+            assert usage["_last_llm_error_kind"] == "quota_exhausted"
+
+
+@pytest.mark.parametrize("status", [402, 403])
+def test_key_limit_is_not_a_masked_upstream_verdict(isolated, status):
+    frame = error_frame(status, CREDITS, receipt(503))
+    frame["error"]["metadata"]["limit_source"] = "openrouter_key_limit"
+    error, sends = drive([Wire(frame)])
+    assert len(sends) == 1 and classify_llm_exception(error).kind == "quota_exhausted"
+
+
+def test_only_openrouters_own_limit_can_overrule_a_transient_body(isolated):
+    from ouroboros.llm_attempt import body_error_facts
+
+    error = {"code": 403, "message": "Try again", "metadata": {"limit_source": "openrouter_key_limit"}}
+    assert body_error_facts(error, True, target=target("openai-compatible"))["kind"] == "provider_transient"
+    assert body_error_facts(error, True, target=target())["kind"] == "quota_exhausted"
+    error["metadata"]["error_type"] = "content_policy_violation"
+    assert body_error_facts(error, True, target=target()) == {"code": 403, "kind": "content_filter"}
+    frame = {"error": error, "openrouter_metadata": receipt(429)}
+    outcome, posts = drive([Wire(frame)])
+    assert len(posts) == 1 and classify_llm_exception(outcome).kind == "content_filter"
+
+
+@pytest.mark.parametrize("change", ["routing", "key", "different-key"])
+def test_fallback_limit_blocks_only_a_recap_with_its_actual_key(isolated, monkeypatch, change):
+    from ouroboros import config, loop, loop_llm_call, route_health
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._openrouter_wire import _socket_wire, completion
+    from tests._shared import saved_settings
+
+    monkeypatch.setattr(config, "DATA_DIR", isolated)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(isolated))
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *a, **kw: (plan, "max"))
+    monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", lambda *a, **kw: {"stream": False})
+    first = "openrouter@first::vendor/first"
+    rows = [{"kind": "openrouter", "name": "first", "api_key": "fixture"},
+            {"kind": "openrouter", "name": "second", "api_key": "other" if change == "different-key" else "fixture"}]
+    saved_settings(monkeypatch, isolated, OUROBOROS_MODEL=first, OUROBOROS_MODEL_FALLBACKS="openrouter@second::vendor/second",
+                   OUROBOROS_CONNECTIONS=rows, TOTAL_BUDGET=100)
+    posts = []
+
+    def answer(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        model = json.loads(request.content)["model"]
+        posts.append((model, request.headers["authorization"]))
+        if len(posts) == 1:
+            return httpx.Response(404, json={"error": {"code": 404, "message": "No endpoints"}})
+        if len(posts) == 2:
+            rows[0].update(provider_routing={"ignore": ["small"]})
+            if change == "key":
+                rows[0]["api_key"] = "new"
+            saved_settings(monkeypatch, isolated, OUROBOROS_CONNECTIONS=rows)
+            return httpx.Response(402, json={"error": {"code": 402, "message": CREDITS, "metadata": {
+                "limit_source": "openrouter_key_limit", "previous_errors": [{"code": 402, "message": CREDITS}]}}})
+        return httpx.Response(200, json=completion(model=model))
+
+    _socket_wire(monkeypatch, answer)
+    text, usage, trace = loop.run_llm_loop(
+        messages=[{"role": "user", "content": "Find the report."}], tools=ToolRegistry(repo_dir=isolated, drive_root=isolated),
+        llm=LLMClient(), drive_logs=isolated / "logs", emit_progress=lambda *_a, **_kw: None, event_queue=queue.Queue(),
+        incoming_messages=queue.Queue(), task_id="reask-task", drive_root=isolated)
+    expected = [("vendor/first", "Bearer fixture"), ("vendor/second", "Bearer " + rows[1]["api_key"])]
+    if change == "routing":
+        assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+        assert route_health.refused_key_in_round(usage, 1, first, False)
+        assert not route_health.refused_key_in_round(usage, 2, first, False)
+        usage["llm_call_refs"].append({"round_id": f"{usage['execution_id']}:round:1", "usable_reply": True})
+        assert not route_health.refused_key_in_round(usage, 1, first, False)
+    else:
+        expected.append(("vendor/first", "Bearer " + rows[0]["api_key"]))
+        assert text == "done"
+    assert posts == expected and len(ledger_rows(isolated)) == len(posts)
+
+
+@pytest.mark.parametrize("status", [400, 403], ids=["measured-overflow", "key-limit"])
+def test_forced_refresh_keeps_a_new_directive_without_buying_the_same_key_again(isolated, monkeypatch, status):
+    from ouroboros import loop_llm_call
+    from tests._openrouter_wire import _socket_wire, sse
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    incoming, posts = queue.Queue(), []
+    loop, registry, ctx, _ = _forced_test_context(isolated, incoming=incoming)
+    ctx.llm, ctx.active_model = LLMClient(api_key="fixture"), "vendor/test-stream"
+    monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", lambda *a, **kw: {"stream": True})
+
+    def answer(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        posts.append(json.loads(request.content))
+        incoming.put("Include the new calibration result")
+        error = {"error": {"code": 403, "message": "private frame", "metadata": {"limit_source": "openrouter_key_limit"}}}
+        if status == 400:
+            error = {"error": {"code": 400, "message": OVERFLOW}}
+        return httpx.Response(200, content=sse(error), headers={"Content-Type": "text/event-stream"})
+
+    _socket_wire(monkeypatch, answer)
+    text, _, trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit")
+    assert len(posts) == 1 and trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    assert "Your directive is saved but remains unanswered" in text and "Continue" not in text and "private frame" not in text
+    assert ("context window" if status == 400 else "key spending limit") in text
+    assert len(registry._ctx._owner_directives) == 1 and "new calibration result" in str(ctx.messages)
+
+
 def test_a_final_verdict_without_an_http_status_is_not_compared(isolated):
     statusless = {**MASKED, "error": {"message": CREDITS, "type": "overloaded_error"}}
     outcome, sends = drive([Wire(statusless)])
@@ -196,6 +375,73 @@ def test_typed_refusals_are_never_reasked():
     assert LLMClient._router_reask_kwargs(target(), request_kwargs(), failure=masked) is not None
     for typed in (ProcessingNotStarted(masked, reason="capacity"), refusal):
         assert LLMClient._router_reask_kwargs(target(), request_kwargs(), failure=typed) is None
+
+
+@pytest.mark.parametrize("carrier", ["stream", "http", "body"])
+@pytest.mark.parametrize("history", [False, True])
+def test_the_current_measured_overflow_needs_no_router_verdict(isolated, carrier, history):
+    frame = error_frame(400, OVERFLOW, receipt(502))
+    if history:
+        frame["error"]["metadata"]["previous_errors"] = [{"code": 502, "message": "Bad gateway"}]
+    refused = {"stream": Wire(frame), "http": http_error(400, frame),
+               "body": AssembledResponse({**frame, "choices": []})}[carrier]
+    outcome, sends = drive([refused], kwargs=request_kwargs(stream=carrier == "stream"))
+    assert len(sends) == len(ledger_rows(isolated)) == 1
+    if carrier == "body":
+        assert outcome is refused
+    else:
+        assert classify_llm_exception(outcome).kind == "context_overflow"
+
+
+@pytest.mark.parametrize("window,allowed", [(1_067_927, False), (1_067_928, True)])
+def test_measured_overflow_can_return_to_a_proven_wider_transient_endpoint(monkeypatch, window, allowed):
+    from ouroboros import pricing
+
+    def cached(model, *, allow_live_fetch):
+        assert model == MODEL and not allow_live_fetch
+        return {"anthropic": pricing.PricingSchedule((1, None, None, 2), source={"context_length": window})}
+
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", cached)
+    failure = http_error(400, error_frame(400, OVERFLOW, receipt(502)))
+    retry = LLMClient._router_reask_kwargs(target(), request_kwargs(), failure=failure)
+    assert bool(retry) == allowed
+    if allowed:
+        assert routing(retry) == {"require_parameters": True, "only": ["Anthropic"], "allow_fallbacks": False}
+
+
+@pytest.mark.parametrize("reask", [True, False], ids=["router-verdict", "drop-provider-choice"])
+@pytest.mark.parametrize("status", [200, 400], ids=["returned-body", "raised-http"])
+def test_wider_endpoint_keeps_the_reply_cap_used_to_prove_room_on_the_wire(isolated, monkeypatch, reask, status):
+    from ouroboros import pricing, response_limits
+
+    def cached(model, *, allow_live_fetch):
+        assert model == MODEL and not allow_live_fetch
+        return {tag: pricing.PricingSchedule((1, None, None, 2), source={
+            "context_length": total, "max_completion_tokens": reply})
+            for tag, total, reply in (("small", 128_000, 8192), ("anthropic", 160_000, 65_536))}
+
+    route = dict(target(), processing_preference="", _mind_routing_layer_active=not reask)
+    payload = request_kwargs(stream=False, routing=None if reask else {"only": ["small"]})
+    payload["max_tokens"] = 65_536
+    limit = response_limits.ResponseLimit(8192 if reask else 65_536, "confirmed", "metadata")
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _: limit)
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", cached)
+    rejected = error_frame(400, "prompt is too long: 140000 tokens > 128000 maximum", receipt(502) if reask else None)
+    sent = []
+
+    def wire(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return httpx.Response(status, json={**rejected, "choices": []})
+        return httpx.Response(200, json={**ANSWER, "choices": [
+            {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "fits"}}]})
+
+    with openai.OpenAI(api_key="fixture", base_url="https://wire.invalid/v1", max_retries=0,
+                       http_client=httpx.Client(transport=httpx.MockTransport(wire))) as sdk:
+        LLMClient()._create_chat_completion_with_retries(sdk.chat.completions.create, payload, route)
+    assert [post["max_tokens"] for post in sent] == [8192, 8192]
+    assert sent[1].get("provider", {}).get("only") == (["Anthropic"] if reask else None)
+    assert payload["max_tokens"] == 65_536
 
 
 def test_no_reask_when_fallbacks_are_already_forbidden(isolated):
@@ -359,8 +605,19 @@ def test_connection_routing_never_lifts_the_sealed_reasoning_pin(monkeypatch, gl
     assert block["allow_fallbacks"] is False
 
 
+@pytest.fixture
+def larger_endpoint(monkeypatch):
+    """Dropping the mind's provider choice opens a known larger window on the owner's route."""
+    from ouroboros import pricing
+
+    catalog = {name: pricing.PricingSchedule((1, None, None, 2), source={"context_length": size})
+               for name, size in (("small", 1_000_000), ("large", 2_000_000))}
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", lambda *_a, **_kw: catalog)
+    return dict(target(), _mind_routing_layer_active="mind_standing"), request_kwargs(stream=False, routing={"only": ["small"]})
+
+
 @pytest.mark.parametrize("status", [200, 400], ids=["returned-body", "raised-http"])
-def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepared(isolated, status):
+def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepared(isolated, status, larger_endpoint):
     """Main → real retry ladder/SDK/ledger → real compact Logs → ordinary next SDK payload."""
     from types import SimpleNamespace
 
@@ -372,7 +629,8 @@ def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepare
     from ouroboros.loop_messages import append_context_facts
 
     base = {"id": "gen-size", "created": 1, "model": MODEL, "object": "chat.completion"}
-    rejected = {**base, **error_frame(400, OVERFLOW, receipt(502)), "choices": []}
+    route, restricted = larger_endpoint
+    rejected = {**base, **error_frame(400, OVERFLOW, None), "choices": []}
     answer = {**base, "id": "gen-accepted", "choices": [
         {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "fits"}}],
         "usage": {"prompt_tokens": 300, "completion_tokens": 2, "total_tokens": 302, "cost": 0.5}}
@@ -388,9 +646,9 @@ def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepare
     with openai.OpenAI(api_key="fixture", base_url="https://wire.invalid/v1", max_retries=0,
                        http_client=httpx.Client(transport=transport)) as sdk:
         def chat(**kwargs):
-            payload = {**request_kwargs(stream=False), "messages": kwargs["messages"]}
+            payload = {**restricted, "messages": kwargs["messages"]}
             with ua.capture_attempt_ids() as ids:
-                result = client._create_chat_completion_with_retries(sdk.chat.completions.create, payload, target())
+                result = client._create_chat_completion_with_retries(sdk.chat.completions.create, payload, route)
             msg, facts = client._normalize_remote_response(result.model_dump(), target(), skip_cost_fetch=True)
             return msg, {**facts, "ledger_attempt_ids": list(ids)}
 
@@ -405,7 +663,7 @@ def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepare
                 ctx.drive_logs, "reask-task", ctx.round_idx, None, usage, attempt_cap=1, **kw)[0]
 
         assert call()["content"] == "fits"
-        assert len(sent) == 2 and sent[1]["provider"]["allow_fallbacks"] is False
+        assert len(sent) == 2 and sent[0]["provider"]["only"] == ["small"] and "only" not in sent[1].get("provider", {})
         [refused, answered] = ledger_rows(isolated)
         [pair] = usage[REFUSED_SENDS_KEY]
         assert pair["physical_attempt_id"] == refused["attempt_id"] != answered["attempt_id"]
@@ -430,21 +688,22 @@ def test_inner_refusal_survives_a_successful_retry_and_dispatch_consumes_prepare
 
 
 @pytest.mark.parametrize("reask_fails", [False, True], ids=["terminal-body", "later-auth-error"])
-def test_returned_body_refusal_pairs_the_named_capture_not_the_last_returned(isolated, reask_fails):
-    """The body owns its pair, whether the loop returns it or a later auth failure ends the re-ask."""
+def test_returned_body_refusal_pairs_the_named_capture_not_the_last_returned(isolated, reask_fails, larger_endpoint):
+    """The body owns its pair, whether the loop returns it or a later auth failure ends the larger-route retry."""
     from types import SimpleNamespace
 
     from ouroboros.context_view_facts import REFUSED_SENDS_KEY
     from ouroboros.loop_llm_call import call_llm_with_retry
 
-    original = AssembledResponse({**error_frame(400, OVERFLOW, receipt(502 if reask_fails else 400)), "choices": []})
+    route, restricted = larger_endpoint
+    original = AssembledResponse({**error_frame(400, OVERFLOW, None), "choices": []})
     later = http_error(401, {"error": {"code": "authentication_error", "message": "unavailable credential"}})
     usage = {}
 
     def chat(**kw):
         with ua.capture_attempt_ids() as ids:
-            raw, sent = drive([original, later] if reask_fails else [original],
-                              kwargs={**request_kwargs(stream=False), "messages": kw["messages"]})
+            raw, sent = drive([original, later] if reask_fails else [original], route=route if reask_fails else None,
+                              kwargs={**restricted, "messages": kw["messages"]})
             if reask_fails:
                 assert raw is later and len(sent) == 2
                 raise later

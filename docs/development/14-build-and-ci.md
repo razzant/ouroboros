@@ -51,7 +51,9 @@ The launcher and the commit gate drop the settings, keys and test switches that 
 
 `--evidence-dir DIR` puts the results of each pass into `DIR/<pass>`. Never pass the pytest option behind it, `--ci-evidence-dir`, through `PYTEST_ADDOPTS`, because a pytest that a test starts could inherit it and overwrite the outer results.
 
-**Checks for context changes.** A pull request that touches a listed file of context, memory, prompts, the books, tools or provider code starts `.github/workflows/context-gate.yml`. Run its checks yourself first: `python scripts/context_gate.py` for the tests chosen for such changes, and `python scripts/nano_reference_capacity.py --cache DIR --fetch`, which measures the request of the smallest context mode, Nano, with real tokenizers (install the packages its docstring names). The workflow has the commands of the other tests, for the first message of a voice call and the memory meter of Main.
+**Checks for context changes.** For paths listed in `.github/workflows/context-gate.yml`, first run `python scripts/context_gate.py` for the context suite and `python scripts/nano_reference_capacity.py --cache DIR --fetch` to measure Nano's first request with real tokenizers (install the packages its docstring names). The workflow also checks voice call openings and Main's memory meter.
+
+Closing a PR can cancel its context run, and `post-merge.yml` can miss tests that depend on the change indirectly. After a merge, look for `capacity` and `context` on the matching push to the official `ouroboros` branch. Check the commit SHA because another push can replace a pending run (ARCHITECTURE §8).
 
 Code: `scripts/run_tests.py`, `test_parallelism.py` (worker slots), `test_bytecode.py` (the compile step).
 

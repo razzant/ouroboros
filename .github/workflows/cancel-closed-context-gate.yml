@@ -1,0 +1,20 @@
+name: Cancel context checks on PR close
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+# A PR can lose its last matching file before it closes. Enter its group regardless of paths.
+concurrency:
+  group: context-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: Cancel closed PR context checks
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

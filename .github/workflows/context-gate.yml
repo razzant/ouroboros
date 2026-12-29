@@ -1,10 +1,11 @@
 # Owner exception, 2026-11-15: only context-related PRs; general CI stays manual/tag. Second exception, 2026-11-27:
 # also PRs that change only a live call's files (its product files below and their guard modules).
+# Matching Development pushes keep both checks after PR close. Post-merge selection can miss indirect tests.
 name: Context capacity gate (keyless)
 
 on:
   pull_request:
-    paths:
+    paths: &context-paths
       - 'ouroboros/*context*.py'
       - 'ouroboros/llm*.py'
       - 'ouroboros/loop*.py'
@@ -155,18 +156,29 @@ on:
       - 'tests/_live_stack.py'
       - 'tests/_worlds.py'
       - 'tests/conversation_carrier_support.py'
+  push:
+    branches: [ouroboros]
+    paths: *context-paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Only cancel-closed-context-gate.yml and newer checks of the same PR may cut a run.
+# Older manual runs used the ref. Keep pushes and new manual requests out of that group.
+# Even with cancellation off, a rerun in the push group would displace a newer pending push.
 concurrency:
-  group: context-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: >-
+    context-gate-${{ github.event.pull_request.number ||
+    github.event_name == 'push' && github.run_attempt == '1' && 'push' ||
+    github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) ||
+    format('rerun-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The capacity check runs independently of the longer context suite.
   capacity:
+    if: &run-gate github.event_name != 'push' || github.repository == 'razzant/ouroboros'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -220,6 +232,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
   context:
+    if: *run-gate
     runs-on: ubuntu-latest
     # The old 12-minute job stopped during the first pass, before the retry and verdict. On 26.12.2026 the limit cut
     # 9 of 45 runs too: one file held one of two workers for 17 minutes. Its tests are spread now (`pytest.mark.spread`),

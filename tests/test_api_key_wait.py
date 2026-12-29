@@ -58,7 +58,10 @@ def scenario(tmp_path, monkeypatch):
         def from_provider(request):
             if request.method != "POST":
                 return httpx.Response(404)
-            assert request.url.path in ("/v1/chat/completions", "/compatible-mode/v1/chat/completions")
+            if request.url.host == "openrouter.ai":
+                assert request.url.path == "/api/v1/chat/completions"
+            else:
+                assert request.url.path in ("/v1/chat/completions", "/compatible-mode/v1/chat/completions")
             body = json.loads(request.content)
             model, text = body["model"], body_text(body)
             assert PROMPT in text and body.get("tools"), "Unexpected non-solve POST"
@@ -169,7 +172,7 @@ def choose_wait_card(tmp_path, monkeypatch):
     from ouroboros.gateway import task_model_wait as card
     from supervisor import queue as supervisor_queue
 
-    def arm(action, *, role="main", **options):
+    def arm(action, *, role="main", refusal=API_KEY_AUTH, **options):
         request_id = "test-choice"
         watch = route_choice.wait_watch_change
         sent = False
@@ -177,7 +180,7 @@ def choose_wait_card(tmp_path, monkeypatch):
         def choose(waiter, state, **watch_options):
             nonlocal sent
             waiting, = (row for row in waiter.read_rows().values() if row["state"] == "waiting")
-            assert (waiting["role"], waiting["refusal_code"]) == (role, API_KEY_AUTH)
+            assert (waiting["role"], waiting["refusal_code"]) == (role, refusal)
             assert not sent, "Unexpected second owner wait"
             sent = True
             status, answer = asyncio.run(card.answer_model_wait_decision(tmp_path, {
@@ -1011,6 +1014,215 @@ def _write_recorded_settings(document):
     plan = connections.plan_connection_revisions(connections.settings_snapshot(), before, document)
     write_text_atomic(path, config.serialize_settings(document))
     connections.record_connection_revisions(document, plan["after"])
+
+
+@pytest.mark.parametrize("status, replace_key", [(402, True), (403, True), (403, False)])
+def test_key_limit_on_acting_route_after_fallback_retry(scenario, choose_wait_card, status, replace_key):
+    choose_wait_card("retry", role="fallback:0")
+    rows = {"primary": (status, _error(status, metadata={"limit_source": "openrouter_key_limit"})),
+            "alternative": (401, _error(401))}
+    sent_keys = []
+
+    def save_key(path, key="original"):
+        document = json.loads(path.read_text("utf-8"))
+        document["OUROBOROS_CONNECTIONS"] = [{"kind": "openrouter", "name": "one", "api_key": key}]
+        _write_recorded_settings(document)
+
+    def posted(request, post):
+        if post.model == "primary":
+            sent_keys.append(request.headers["authorization"])
+            rows.pop("primary", None)
+        elif post.status == 401:
+            rows["alternative"] = (403, _error(403))
+        elif replace_key:
+            save_key(config.SETTINGS_PATH, "replacement")
+
+    sent, waits, text, usage = scenario(rows, primary="openrouter@one::primary", fallback=FALLBACK,
+                                        place_work=True, real_wait=True, prepare_settings=save_key, on_post=posted)
+    assert len(waits) == 1 and waits[0][0] == API_KEY_AUTH and not usage.get("resource_refusal")
+    assert [post.status for post in sent[:3]] == [status, 401, 403]
+    assert sent_keys == (["Bearer original", "Bearer replacement"] if replace_key else ["Bearer original"])
+    assert (sent[-1].purpose == "recap") == (text == ANSWER) == replace_key
+
+
+@pytest.mark.parametrize("edit", ["routing", "change-fallback", "add-fallback"])
+def test_key_limit_wait_needs_a_new_key_to_retry_automatically(scenario, monkeypatch, edit):
+    shared = edit != "routing"
+    watch, edits, credentials = route_choice.wait_watch_change, [], []
+    replies = {"primary": (200, _error(403, metadata={"limit_source": "openrouter_key_limit"}))}
+
+    def prepare(path):
+        document = json.loads(path.read_text("utf-8"))
+        document["OUROBOROS_CONNECTIONS"] = [{"kind": "openrouter", "name": "one", "api_key": "original"}]
+        _write_recorded_settings(document)
+
+    def edit_and_poll(waiter, state, **kw):
+        assert len(edits) < 2, "the new key should have woken the wait"
+        document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+        row, = document["OUROBOROS_CONNECTIONS"]
+        if shared and not edits:
+            document["OUROBOROS_MODEL_FALLBACKS"] = "openrouter@one::other"
+        elif not edits:
+            row["provider_routing"] = {"ignore": ["small"]}
+        else:
+            row["api_key"] = "replacement"
+        _write_recorded_settings(document)
+        edits.append(watch(waiter, state, **kw))
+        return edits[-1]
+
+    def posted(request, post):
+        credentials.append(request.headers["authorization"])
+        replies.clear()
+
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0)
+    monkeypatch.setattr(route_choice, "wait_watch_change", edit_and_poll)
+    _, waits, text, _ = scenario(replies, primary="openrouter@one::primary", real_wait=True,
+                                 fallback="openrouter@one::alternative" if edit == "change-fallback" else "",
+                                 prepare_settings=prepare, on_post=posted)
+    assert [wait[0] for wait in waits] == [API_KEY_BILLING] * (2 if shared else 1)
+    wake = route_choice.ROUTE_MOVED_WAKE if shared else route_choice.CONNECTION_UPDATED_WAKE
+    assert edits == [(wake, None)] * 2  # replacing a shared key changes the fallback too
+    assert credentials == ["Bearer original", "Bearer replacement"] and text == ANSWER
+
+
+@pytest.mark.parametrize("resume", ["repair", "retry", "switch", "owner"])
+def test_key_wait_follows_main_across_aliases_of_the_refused_key(scenario, choose_wait_card, monkeypatch, tmp_path, resume):
+    from ouroboros import llm_substitution
+    from supervisor import queue as supervisor_queue
+
+    first, second, chosen = "openrouter@one::first", "openrouter@two::second", "openrouter@two::chosen"
+    notices = []
+    monkeypatch.setattr(llm_substitution, "announce_api_connection_refusal",
+                        lambda *args, **kw: notices.append(kw["model"]))
+    watch, cards, posts = route_choice.wait_watch_change, [], []
+    if resume in ("retry", "switch"):
+        choose_wait_card(resume, refusal=API_KEY_BILLING, **(
+            {"model": chosen, "use_local": False, "credential_profile_id": ""} if resume == "switch" else {}))
+    choose = route_choice.wait_watch_change
+
+    def prepare(path):
+        document = json.loads(path.read_text("utf-8"))
+        document["OUROBOROS_CONNECTIONS"] = [
+            {"kind": "openrouter", "name": name, "api_key": "shared"} for name in ("one", "two")]
+        _write_recorded_settings(document)
+
+    def poll(waiter, state, **kw):
+        card, = (row for row in waiter.read_rows().values() if row["state"] == "waiting")
+        cards.append((card["model"], card["connection"], card["wait_id"]))
+        assert len(cards) <= 3 and len(posts) == 1
+        document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+        one, two = document["OUROBOROS_CONNECTIONS"]
+        if len(cards) == 1:
+            document["OUROBOROS_MODEL"] = second
+        elif len(cards) == 2:
+            assert (state["model"], *cards[-1][:2]) == (second, second, "openrouter@two")
+            one["api_key"] = "retired"
+        elif resume == "repair":
+            two["api_key"] = "replacement"
+        elif resume == "owner":
+            monkeypatch.setattr(supervisor_queue, "RUNNING", {TASK: {"task": waiter.task, "attempt": 1}})
+            monkeypatch.setattr(supervisor_queue, "DRIVE_ROOT", tmp_path)
+            monkeypatch.setattr(supervisor_queue, "persist_queue_snapshot", lambda **kw: True)
+            owner_model.request(TASK, {"action": "set", "request_id": "choose", "model": chosen})
+            return watch(waiter, state, **kw)
+        else:
+            return choose(waiter, state, **kw)
+        _write_recorded_settings(document)
+        return watch(waiter, state, **kw)
+
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0)
+    monkeypatch.setattr(route_choice, "wait_watch_change", poll)
+    rows = {"first": (403, _error(403, metadata={"limit_source": "openrouter_key_limit"}))}
+    _, waits, text, usage = scenario(rows, primary=first, real_wait=True, prepare_settings=prepare,
+                                     on_post=lambda request, post: posts.append((post.model, request.headers["authorization"])))
+    assert cards[0][:2] == (first, "openrouter@one") and cards[1] == cards[2]
+    assert notices and set(notices) == {first}  # only the first connection received a refusal
+    refusal, answer = usage["llm_call_refs"]
+    assert refusal["model"] == first and refusal["refused_key"] and answer["usable_reply"]
+    assert waits == [(API_KEY_BILLING, model, "main", refusal["physical_attempt_id"], True, 1) for model in (first, second)]
+    target = "chosen" if resume in ("switch", "owner") else "second"
+    assert posts == [("first", "Bearer shared"), (target, "Bearer replacement" if resume == "repair" else "Bearer shared")]
+    assert text == ANSWER and not usage.get("resource_refusal")
+
+
+@pytest.mark.parametrize("edit", ["repair", "routing"])
+def test_key_wait_observes_alias_edit_before_card_entry(scenario, monkeypatch, edit):
+    from ouroboros import llm_substitution
+
+    first, second = "openrouter@one::first", "openrouter@two::second"
+    entry, watch = route_choice.wait_watch_entry, route_choice.wait_watch_change
+    cards, notices, posts = [], [], []
+
+    def prepare(path):
+        document = json.loads(path.read_text("utf-8"))
+        document["OUROBOROS_CONNECTIONS"] = [
+            {"kind": "openrouter", "name": name, "api_key": "shared"} for name in ("one", "two")]
+        _write_recorded_settings(document)
+
+    def enter(waiter, role, model, use_local, **kw):
+        if model == second:  # the loop already matched the refused key, the new card has no baseline yet
+            document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+            two = document["OUROBOROS_CONNECTIONS"][1]
+            if edit == "repair":
+                two["api_key"] = "replacement"
+            else:
+                two["provider_routing"] = {"ignore": ["small"]}
+            _write_recorded_settings(document)
+        return entry(waiter, role, model, use_local, **kw)
+
+    def poll(waiter, state, **kw):
+        card, = (row for row in waiter.read_rows().values() if row["state"] == "waiting")
+        cards.append((card["model"], card["connection"]))
+        if len(cards) == 1:
+            document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+            _write_recorded_settings({**document, "OUROBOROS_MODEL": second})
+        elif len(cards) == 3 and edit == "routing":
+            document = json.loads(config.SETTINGS_PATH.read_text("utf-8"))
+            document["OUROBOROS_CONNECTIONS"][1]["api_key"] = "replacement"
+            _write_recorded_settings(document)
+        elif len(cards) > 2:
+            pytest.fail("the replacement key was already saved before this poll")
+        return watch(waiter, state, **kw)
+
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0)
+    monkeypatch.setattr(route_choice, "wait_watch_entry", enter)
+    monkeypatch.setattr(route_choice, "wait_watch_change", poll)
+    monkeypatch.setattr(llm_substitution, "announce_api_connection_refusal",
+                        lambda *args, **kw: notices.append(kw["model"]))
+    rows = {"first": (403, _error(403, metadata={"limit_source": "openrouter_key_limit"}))}
+    _, waits, text, usage = scenario(rows, primary=first, real_wait=True, prepare_settings=prepare,
+                                     on_post=lambda request, post: posts.append((post.model, request.headers["authorization"])))
+    assert cards == [(first, "openrouter@one")] + [(second, "openrouter@two")] * (2 if edit == "routing" else 1)
+    assert notices and set(notices) == {first}
+    refusal, answer = usage["llm_call_refs"]
+    assert refusal["model"] == first and refusal["refused_key"] and answer["model"] == second
+    assert waits == [(API_KEY_BILLING, model, "main", refusal["physical_attempt_id"], True, 1) for model in (first, second)]
+    assert posts == [("first", "Bearer shared"), ("second", "Bearer replacement")] and text == ANSWER
+
+
+def test_lost_fallback_keeps_a_partial_key_refusal_until_the_owner_chooses(monkeypatch):
+    from ouroboros import loop_routes, route_health
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_cost import binding_for_target
+
+    model = "openrouter::vendor/primary"
+    stamp = route_health._payer("p", binding_for_target(resolve_target(model, api_key_override="fixture")))
+    refusal = dict(round_id="work:round:1", physical_attempt_id="p", model=model, provider_body_error=True,
+                   refused_key=stamp, ts="2026-10-01")
+    lost = dict(round_id="work:round:1", model="lost", physical_attempt_id="q", failure_code="provider_outcome_unknown")
+    usage = dict(execution_id="work", llm_call_refs=[refusal, lost])
+    ctx = SimpleNamespace(round_idx=1, llm=LLMClient(api_key="fixture"), accumulated_usage=usage, active_model=model,
+                          active_use_local=False, messages=[], drive_logs=None, task_id=TASK, emit_progress=None)
+    episode, tools = SimpleNamespace(wait_cause="provider_outcome_unknown"), SimpleNamespace(_ctx=SimpleNamespace())
+    monkeypatch.setattr(loop, "_continue_unknown_transport", lambda *a, **k: True)
+
+    def skipped():
+        return loop._skip_acting_round_call(episode, ctx, tools, active_model=model, active_use_local=False, passive_move=False)
+
+    loop_routes.note_owner_choice(usage, model, False, ts="2026-10-02", kept=loop_routes.FOLLOWED_MOVES_KEY)
+    assert skipped() and usage["_last_llm_error_kind"] == "quota_exhausted"
+    loop_routes.note_owner_choice(usage, model, False, ts="2026-10-03")
+    assert not skipped() and loop._recap_uses_refused_key(ctx)
 
 
 @pytest.mark.parametrize("change,origin,key", [

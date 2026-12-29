@@ -332,15 +332,10 @@ def _own_unsent_refusal(usage: Any, round_idx: Any, plan: Any, own: Dict[str, An
 
 def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[str, Any], clock: int, held: int,
                           count: Any, with_book: bool = False) -> Optional[_Admission]:
-    """The next round's admission of ``rows``, as that round prepares and checks its send: its sealed rows with a fresh
-    facts row, measured on its own basis in the window it resolves (``loop_round_limits._measure_trial_candidate``),
-    then ``llm_attempt.main_context_fit_refusal`` of that request: its rows as its send carries them
-    (``vision_routing.priced_as_sent``) with the clock line it stamps, the reply it asks (no less than this round's
-    refused request was charged, ``held``) charged as that check charges it. A directly required handbook is left out
-    of the request unless ``with_book``. ``count(rows)`` is the built-in server's ``(tokens, window)`` of the rows a
-    send carries, ``(0, window)`` where none is taken (``rows=None``: none asked), ``window`` the one it last answered
-    in, 0 where it answered none: a count replaces the estimate in its own window, and an estimate it did not count is
-    judged in the window it answered last. None where that round cannot be prepared here."""
+    """Price the next send's sealed rows, fresh facts and clock, including any shrink a measured refusal still
+    requires after notices. Hold at least the refused reply (``held``). Omit a required handbook unless ``with_book``.
+    ``count(rows)`` returns the built-in server's exact tokens or zero (None requests no count) and its last
+    answered window or zero. That window also judges uncounted estimates. Return None if preparation fails."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.context_measurement import (_ordinary_rows, _physical_context_for_fit, measured_book_placement,
                                                required_book_addition)
@@ -366,16 +361,18 @@ def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[st
                  - (required_book_addition(plan, measured.rendered_mode) if book and placement is None else 0))
     tokens, window = count(sent if placement is not None or not book else None)
     physical = _physical_context_for_fit(fit, plan)
+    size = tokens or math.ceil(estimated * (physical.measurement_density or 1.0))
+    if trial.retry_input_limit is not None and not tokens and estimated > trial.retry_input_limit:
+        return _Admission(size, False, False, physical.capacity_total_tokens, True)
     if not (window or physical.capacity_total_tokens):
-        return _Admission(math.ceil(estimated * (physical.measurement_density or 1.0)), None, False, None, True)
+        return _Admission(size, None, False, None, True)
     refusal = main_context_fit_refusal(AttemptRequest(
         plan.model, plan.provider, physical_context=physical, candidate_measurement_kind="canonical_json_v1",
         max_completion_tokens=max(int(measured.reply_allowance_tokens or 0), held),
         prompt_tokens_bounded_estimate=estimated, prompt_tokens_exact=tokens or None,
         context_window_tokens_exact=window or None))
     inferred = bool(refusal) and not window and _inferred_alone(getattr(physical, "window_record", None), refusal)
-    return _Admission(tokens or math.ceil(estimated * (physical.measurement_density or 1.0)), refusal is None,
-                      bool(tokens), window or physical.capacity_total_tokens, True, inferred)
+    return _Admission(size, refusal is None, bool(tokens), window or physical.capacity_total_tokens, True, inferred)
 
 
 def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False) -> bool:
@@ -471,6 +468,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False
     usable = capacity - reserve if capacity is not None else None
     refusal = size_refusal(usage, limit_ctx.round_idx) or {}
     refusal = refusal if plan is not None and refusal.get("route_fp") == plan.route_fp else {}  # this route's own
+    trial.retry_input_limit = refusal.get("retry_input_limit")
     held = max(int(refusal.get("reserve") or 0), int(refusal.get("reply_limit") or 0))  # the reply it was charged
     refused_window = int(refusal.get("local_window") or 0) or capacity  # the window that refused this view, with the
     refused_reply = held if refusal.get("local_window") and held else reserve  # reply it charged there (else ours)

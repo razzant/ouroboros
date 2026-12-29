@@ -1158,7 +1158,7 @@ def wait_after_tools(ctx: Any, messages: list, trace: dict, usage: dict,
             outcome = callback(ctx, checkpoint)
         finally:
             slept = model_sleep.end(ctx)  # through capacity reacquisition: the task runs again now
-        messages.append(model_sleep.wake_notice(sleep, str(outcome or ""), slept))
+        messages.append(model_sleep.wake_notice(sleep, str(outcome or ""), slept, ctx=ctx))
         model_sleep.append_question_notice(ctx, str(outcome or ""), messages)
         ctx._model_sleep = None
     else:
@@ -1549,7 +1549,7 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     # The same absolute bound and wake semantics survive a cold return.
     if (cold_checkpoint or {}).get("reason") == "sleep":
         messages.append(model_sleep.wake_notice(cold_checkpoint.get("sleep") or {}, str(outcome or ""),
-                                                max(0.0, time.time() - started) if started is not None else None))
+                                                max(0.0, time.time() - started) if started is not None else None, ctx=ctx))
         model_sleep.append_question_notice(ctx, str(outcome or ""), messages)
     else:
         append_wake_notice(ctx, cold_checkpoint or {}, outcome, messages)

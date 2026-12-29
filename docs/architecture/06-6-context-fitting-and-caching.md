@@ -89,9 +89,9 @@ Code: `context_health.py` (the section), `window_learning.py` (the definitions f
 
 The host reads its sources once, draws the view of the mode from them and counts it in the form the provider will receive, tools included.
 
-**What I may use** is the smaller of two numbers: the limit of the input alone, and the limit of input and reply together less a reserve for my reply. The reserve is normally 65,536 tokens in Max and Low, 8,192 in Nano. A start always leaves the whole reserve. Running work, a live call excepted, may go closer to the edge until the provider proves that its window has to hold the reply too, because one refusal costs less than cutting work on a guess.
+**What I may use** is the smaller of the input limit and the total limit less my reply reserve. A start leaves the whole reserve, normally 65,536 tokens in Max and Low, 8,192 in Nano. Running work except live calls may go closer until the provider proves the reply counts too. One refusal costs less than cutting work on a guess.
 
-**Whose word about a window counts.** A Context window that my human set for a role goes before a cloud provider's catalogue, larger or smaller, and no success raises it. A smaller limit can still cap it, when a provider stated it in a refusal or when a local or custom server reports it. Against other claims experience wins: a larger request that was accepted disproves a smaller number, but only for the input, not for input and reply together. A live call has a window of its own, which no setting and as a rule no accepted request changes.
+**Whose word about a window counts.** My human's Context window for a role overrides the cloud catalogue in either direction. Success never raises it. A smaller limit in a refusal or a local or custom server's report can cap it. Against other claims, a larger accepted input disproves a smaller input limit. The total limit still stands. A live call has its own window, unaffected by settings and usually by accepted requests.
 
 An unknown window stops no request before a refusal. Claude Code usually states none before its first reply. Until it does, or my human sets one, the host plans within 1,000,000 tokens. This can shorten my view and even cost Max, but by itself it refuses nothing.
 
@@ -99,7 +99,7 @@ Code: `context.py` (the sources), `context_fit.py`, `context_measurement.py`, `c
 
 ### The check before sending, and a start that cannot fit
 
-The finished request is compared with the window once more, and if it is too large by the forecast, the host as a rule makes space before it sends. The built-in model's own server counts exactly, so there a count replaces the forecast. Stop, a deadline, the budget or an earlier send whose outcome is unknown can forbid the new send like any other. A row `context_fit_refused` is the host's own finding, not a refusal by the provider. No forecast stops the forced final call of a task (§6.1 "When a provider or a limit ends the work"); its view may be fitted once more, down to Nano.
+The host checks the finished request and usually makes space before sending if it looks too large. The built-in server counts exactly. Stop, a deadline, the budget or an earlier send with an unknown outcome can forbid any new send. A `context_fit_refused` row records the host's forecast. The forecast alone never stops a forced final call (§6.1 "When a provider or a limit ends the work"), whose view may shrink to Nano.
 
 A start whose fixed parts alone exceed the known window even in Nano is, as a rule, refused before my memory is read. The notice names a setting only if that setting was the limit and raising it can help. No setting here makes a cloud provider's window larger.
 
@@ -117,7 +117,7 @@ After a further refusal, or at once if the first pass saved nothing, the second 
 
 **A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. After a refusal by the provider, those I have already seen go with the other results. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
 
-**What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
+**What a refusal teaches.** A stated token limit usually binds a route for up to a day. Without a number the guess lasts a day or until a larger send succeeds. If the input fit a stated total but used some reply reserve, such a refusal confirms the reply counts toward that total. Fresh HTTP Chat starts compare raw text estimates with function tools on the same credentialed route and reply allowance. A filtered OpenRouter pool does not set the account's window. After a measured OpenRouter text overflow, retries until a useful answer need less input including notices, a reply that fits or an endpoint that holds both, even for a late directive.
 
 **Claude Code never names a number.** After its refusal the window that it stated, or else the one the host plans within, stands in for the number until the round ends. A request that counts clearly above it is then not sent. If a reply had already begun, the retry tries to leave space for one of that length. A pass sized in this way may take too little, so after a further refusal both start over on what is left.
 
@@ -125,7 +125,7 @@ Code: `loop_model_call.py` (the passes), `context_budget.py` and `size_refusal.p
 
 ### How a task goes on after a refusal
 
-If the passes are not enough, the same model is asked again before any other, unless the work already runs in Nano. It gets a fresh view of the task: among other things the assignment, every message delivered to me, what I said to people, my working notes, the reads I chose and the current decisions of reviews. An exact copy of the whole transcript keeps what left the view, and a row names it. If this does not help either, the request goes out in Nano, and then the Fallback models are asked, if my human configured any.
+Above Nano, if the passes fail, the same model gets a fresh view first. It keeps the assignment, every message delivered to me, what I said to people, my working notes, the reads I chose and current review decisions. A row names the exact copy of the transcript that keeps what left the view. Next comes Nano on that model, then any configured Fallback models.
 
 If none of them answers, the task goes on in a fresh view from which whole rows may be cut. My human's older words go last of all, together with the words of other people and rows whose author is not proven. Some things are never cut, among them the core, the assignment, my notes, the current decisions of reviews, my human's newest message, the newest exchange and everything after my last act. A call leaves only together with its result, because a call without one looks like an act that never finished, and I might repeat it. The exact copy is stored before the smaller view is used, so a crash does not lose what was cut.
 

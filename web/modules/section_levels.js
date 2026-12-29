@@ -11,6 +11,7 @@
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
 import { fmt, patchChromeAttribute, translateNow } from './i18n.js';
+import { LIVE_LEVEL } from './live_pages.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { focusWaits } from './selection_lifecycle.js';
 import { settingsPageFor } from './settings_pages.js';
@@ -182,7 +183,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
                 layered.delete(id);
             }
             const beforeOf = (level, at) => {
-                const targets = new Set([owed(level)]);
+                const targets = new Set([owed(level), LIVE_LEVEL]);  // the shown page's own level lies over them all
                 for (const higher of wanted.slice(at + 1)) {
                     targets.add(higher.id);
                     targets.add(owed(higher));

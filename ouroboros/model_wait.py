@@ -1,13 +1,7 @@
-"""Task-local custody of model quota/auth waits and role-specific continuation.
-
-The existing task owns its worker, writer lane, mailbox and durable result.
-This module keeps only the live call's wait and role overrides. It neither
-schedules work nor records physical attempts: every resumed call still goes
-through LLMClient and the ordinary physical-attempt ledger.
-
-Resource recovery tries Auto rotation, configured routes, then the owner (a held primary can wait first).
-``ResourceDeferral`` binds the question to the refused send. Nothing sleeps to a reset;
-an inline Presence turn never waits for a resource or the owner.
+"""Task-local model waits and role overrides. The task keeps its worker, writer lane, mailbox
+and durable result. Resumed calls use LLMClient and its ledger. Auto rotation precedes configured
+routes and the owner (a held primary can wait first). ResourceDeferral binds the question to the
+refused send. Nothing sleeps to a reset. Inline Presence never waits for resources or the owner.
 
 It also owns the one execution clock (#939) every finite execution bound reads:
 the narrower of the global ceiling and a task's API/CLI ``execution_timeout_sec``
@@ -587,6 +581,7 @@ class ResourceDeferral:
 
     def __init__(self, role: str, *, defer_allowed: bool = True):
         self.role, self.defer_allowed = role, defer_allowed
+        self.defer_key_limit = defer_allowed
         self.fact: dict = {}
         self._retained: tuple | None = None
         self.after_wait = False  # a subsequent refusal belongs to the send that followed an in-call wait
@@ -1163,6 +1158,9 @@ class TaskModelWait:
                     if busy: time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
                     continue
                 passive, rebind, keep_verified, admitted_pin = *llm_route_options.wait_watch_with_save_guard(self, wait_id, role, watch_state, ignored_slot=ignored_slot), False, account_intent
+                if (passive == CONNECTION_UPDATED_WAKE and getattr(capture, "refused_key", "")
+                        and route_health.same_refused_key(capture.refused_key, capture.attempt_id, kwargs["model"], llm)):
+                    passive = ""  # editing routing alone cannot repair this key
                 now, next_check = time.monotonic(), (0.0 if row.pop("_check_now", False) else next_check)
                 if not passive and source and now >= next_check:
                     try:
@@ -1488,7 +1486,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks
         allowed = owner_wait_allowed(context, model_wait_reason(error, caller_reason=False), caller_reason=reason)
         if (deferral := _deferral(role)) is not None:
-            if deferral.defer_allowed or not allowed:
+            key_limit = getattr(getattr(error, "physical_attempt_capture", None), "refused_key", "")
+            if not allowed or (deferral.defer_key_limit if key_limit else deferral.defer_allowed):
                 deferral.retain(receiver, error, values)
                 return False
             deferral.after_wait = True

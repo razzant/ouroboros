@@ -360,8 +360,11 @@ def task_execution_observation(
             return {**observation, **queue_seen, "kind": "pooled", "state": archive, "status": queued,
                     "reason": "archive_recovery" if archive == "waiting" else "archive_recovery_held"}
     if queue_seen["fresh"] and queued in {STATUS_RUNNING, STATUS_SCHEDULED} and (kind != "presence" or not carried):
-        return {**observation, **queue_seen, "kind": "pooled", "state": "active",
-                "reason": "queue_ownership", "status": queued}
+        # The matching pulse already indexes requests. Never walk the running list for each task on a page.
+        waits = queue_stamp(snapshot).get("row_waits", {}) if queued == STATUS_RUNNING else {}
+        request = waits.get(tid, {}).get("model_request")
+        return {**observation, **queue_seen, "kind": "pooled", "state": "active", "reason": "queue_ownership",
+                "status": queued, **({"model_request": request} if request else {})}
     if local := _local_execution_kind(root, tid, live):
         return {**observation, "kind": local, "state": "active", "source": f"local_{local}", "reason": "local_execution"}
     return {**observation, **own_folder_wait(result), "queue_snapshot": queue_seen}

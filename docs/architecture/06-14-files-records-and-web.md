@@ -118,7 +118,7 @@ Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision
 
 **After a refusal that allows a media retry** the round first leaves out originals that no answer received, in every image mode, while keeping its pictures. An answer keeps those originals out for the task. If the engine proves it sent nothing and names a file, the retry omits it, then all originals if required; if it names a picture, the retry omits the picture while keeping the other admissible media. An unnamed engine refusal drops originals before pictures, with a final attempt carrying neither. A picture refused beside an original is held only when a request carries one (`vision_routing.retry_refused_image_round`).
 
-**`vlm_query(file_path=…)`** sends only to my human's chosen Vision recipient, selected in Settings or on the work's wait card. A named model must match; there is no fallback. The adapter and recipient must be confirmed; subscription input still needs engine proof, but the tool makes no separate model-catalog check. The reply names the recipient, choice and digest. A PDF through public OpenRouter explicitly uses native file input to avoid paid text recognition.
+**`vlm_query(file_path=…)`** sends only to the Vision recipient chosen in Settings or on the wait card. A named model must match; no fallback. Retry and Switch copy the original bytes, not the live task: the parent reads its clocks and Stop anew. Confirm the adapter and recipient; subscriptions need engine proof, with no separate model catalog check. The reply names the recipient, choice and digest. Public OpenRouter PDFs use native input to avoid paid text recognition.
 
 ### Cuts of recordings and PDFs
 

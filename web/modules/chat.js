@@ -919,10 +919,8 @@ export function createChatInstance({
     // Durable cancel state wins over legacy status; only settled truth closes the card.
     function reconcileCancelCardFromDetail(record, taskId, stored) {
         if (!stored || !record || record.finished && !isPortal(record)) return false;
-        if (taskCancelPending(stored)) {
-            return markLiveCardCancelPending(taskId, taskSoftStopPending(stored));
-        }
-        if (record.isSubagent && isTerminalTaskDetail(stored)) return settleChildFrom(taskId, stored);
+        if (taskCancelPending(stored)) return markLiveCardCancelPending(taskId, taskSoftStopPending(stored));
+        if (record.isSubagent && isTerminalTaskDetail(stored)) return !stored.subagent_event && settleChildFrom(taskId, stored);
         if (taskDoneIsTerminal(stored)) return appendTaskSummaryToLiveCard({ ...stored, task_id: taskId, task_phase: undefined });
         if (isPortal(record)) return portals.observeDetail(record, stored);
         return stored.task_phase === 'finalizing' && markLiveCardFinalizing(taskId, stored);

@@ -53,13 +53,15 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
 
     // Helpers are named as the list Start would save has them, so by nobody while there is no such list.
     function signinRow(read) {
-        const { thinks, catalog, agents: { without, question, previewError, unchecked } } = read;
+        const { thinks, catalog, agents: { without, question, previewError, unchecked, asking } } = read;
         const list = question || previewError || without.skip || catalog?.enabled === false ? [] : (catalog?.items || []).filter((row) => row.enabled !== false);
         const names = programs([...new Set(list.map((row) => routeModelFields(row.route).harness))].filter((id) => id && !isMain(id, read) && !without.leftOut.includes(id)), read);
         const said = (contract.providerFields || []).map(({ stateKey }) => trim(state[stateKey]) && keySaid(stateKey)).find(Boolean);
+        // While the list is asked for, the one at hand is not the one Start saves: nobody is named, and the line stays.
+        const note = [thinks?.error, said, thinks?.before && fmt('before: {name}', { name: thinks.before.name }),
+            !asking && names.length && fmt('helpers: {names}', { names: names.join(', ') }), unchecked && tx('accounts not checked')].filter(Boolean).join(' · ');
         return { icon: 'key', title: 'Sign-in', value: thinks?.name || tx('Not chosen'), authored: Boolean(thinks?.name), step: 'accounts',
-            note: [thinks?.error, said, thinks?.before && fmt('before: {name}', { name: thinks.before.name }),
-                names.length && fmt('helpers: {names}', { names: names.join(', ') }), unchecked && tx('accounts not checked')].filter(Boolean).join(' · ') };
+            note: note || (asking && names.length ? '\u00a0' : '') };
     }
 
     const html = ({ step, ...row }) => reviewRowHtml({ ...row, change: step ? `data-review-change="${escapeHtml(step)}"` : '' });

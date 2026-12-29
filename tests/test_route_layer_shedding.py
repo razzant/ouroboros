@@ -177,6 +177,11 @@ def test_shedding_402_rescues_without_durable_mark_and_baseline_failure_blames_n
 @pytest.mark.parametrize("raised", [False, True], ids=["body", "raised-http"])
 @pytest.mark.parametrize("status, metadata, billed, expected_posts", [
     pytest.param(402, {"limit_source": "openrouter_in_flight_budget"}, False, 1, id="in-flight-limit"),
+    pytest.param(402, {"limit_source": "openrouter_key_limit", "scope": "key_limit"}, False, 1, id="key-limit"),
+    pytest.param(403, {"limit_source": "openrouter_key_limit"}, False, 1, id="key-limit-403"),
+    pytest.param(402, {"scope": "key_limit"}, False, 2, id="scope-alone"),
+    pytest.param(403, {"previous_errors": [{"metadata": {"limit_source": "openrouter_key_limit"}}]}, False, 1,
+                 id="previous-key-limit"),
     pytest.param(402, {"limit_source": "credit_balance"}, True, 1, id="work-before-billing-error"),
     pytest.param(402, {"limit_source": "credit_balance"}, False, 2, id="clean-billing-refusal"),
     pytest.param(403, {"error_type": "content_policy_violation"}, False, 1, id="policy-second-code"),
@@ -215,12 +220,101 @@ def test_baseline_send_requires_an_uncontradicted_routing_refusal(isolated_root,
                 sdk.chat.completions.create, {"model": target["resolved_model"], "messages": [{"role": "user", "content": "hi"}],
                                               "extra_body": {"provider": routing}}, target)
     assert len(posts) == expected_posts and posts[0]["only"] == ["Anthropic"]
+    if "previous_errors" in metadata:  # uncertain work rules out shedding, but the current key did not refuse
+        assert not ua.last_physical_attempt_capture().refused_key
     if expected_posts == 2:
         assert "only" not in posts[1] and response.model_dump()["choices"][0]["message"]["content"] == "done"
     elif raised:
         assert failure.value.response.json()["error"] == error["error"]
     else:
         assert response.model_dump()["error"] == error["error"]
+
+
+@pytest.mark.parametrize("raised", [False, True], ids=["body", "raised-http"])
+@pytest.mark.parametrize("alternative", [None, 12_000, 16_384], ids=["unknown", "short", "fits"])
+def test_oversize_input_reaches_fit_unless_the_owner_pool_adds_room(isolated_root, monkeypatch, raised, alternative):
+    from ouroboros import loop_llm_call, pricing
+    from ouroboros.size_refusal import refusal_measure
+    from tests._openrouter_wire import _socket_wire, completion
+    from tests._usage_store_testing import ledger_rows
+
+    def endpoint(size):
+        return pricing.PricingSchedule((1, None, None, 2), source={"context_length": size})
+
+    model, posts = "vendor/test-stream", []
+    catalog = {"small": endpoint(8192), "other": endpoint(alternative)} if alternative else {}
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", lambda *a, **kw: catalog)
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", lambda *a, **kw: {"stream": False})
+    sp.save_serving_preference(model, {"only": ["small"]}, by="mind", drive_root=isolated_root)
+    message = ("This endpoint's maximum context length is 8192 tokens. However, you requested about 13000 tokens "
+               "(9000 of text input, 1000 of tool input, 3000 in the output).")
+
+    def respond(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        posts.append(json.loads(request.content))
+        if len(posts) == 2 and alternative == 16_384:
+            return httpx.Response(200, json=completion())
+        return httpx.Response(400 if raised else 200, json={"error": {"code": 400, "message": message}, "choices": []})
+
+    _socket_wire(monkeypatch, respond)
+    usage = {}
+    with ua.usage_scope(ua.UsageScope(drive_root=isolated_root, task_id="fit", root_task_id="fit")):
+        reply, _ = loop_llm_call.call_llm_with_retry(LLMClient(api_key="fixture"),
+            [{"role": "user", "content": "hello"}], model, None, "low", 1, isolated_root / "logs",
+            "fit", 1, None, usage, max_tokens=3000)
+    assert posts[0]["provider"]["only"] == ["small"]
+    assert len(ledger_rows(isolated_root)) == len(posts)
+    if alternative == 16_384:
+        assert reply["content"] == "done" and len(posts) == 2 and "only" not in posts[1].get("provider", {})
+        assert posts[0]["messages"] == posts[1]["messages"]
+        assert posts[0]["max_tokens"] == posts[1]["max_tokens"] == 3000
+    else:
+        assert [post["max_tokens"] for post in posts] == [3000]
+        assert reply is None and usage["_last_llm_error_kind"] == "context_overflow"
+        assert refusal_measure(usage, 65536) == (8192, 3000, 10000)
+        assert "observed_refusal" not in sp.get_serving_preference(model, drive_root=isolated_root)
+
+
+@pytest.mark.parametrize("message,cap,window,alternative,expected", [
+    ("prompt is too long: 140000 tokens > 131072 maximum", 32_768, 131_072, 1_000_000, 2),
+    ("This model's maximum context length is 400000 tokens. However, you requested 410000 tokens.",
+     20_000, 400_000, 409_999, 1),
+    ("This model's maximum context length is 400000 tokens. However, you requested 410000 tokens.",
+     20_000, 400_000, 410_000, 2),
+])
+def test_larger_endpoint_must_hold_the_finalized_ask(isolated_root, monkeypatch, message, cap, window, alternative, expected):
+    from ouroboros import pricing, response_limits
+    from ouroboros.llm_stream import AssembledResponse
+
+    catalog = {name: pricing.PricingSchedule((1, None, None, 2), source={"context_length": size, "max_completion_tokens": cap})
+               for name, size in (("small", window), ("other", alternative))}
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", lambda *_a, **_kw: catalog)
+    monkeypatch.setattr(response_limits, "response_limit_for_target",
+                        lambda *_a, **_kw: response_limits.ResponseLimit(cap, "confirmed", "owner_ack"))
+    monkeypatch.setattr("ouroboros.context_fit.bounded_prompt_tokens_for_payload", lambda *_: 90_000)
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    target = _openrouter_target()
+    sp.save_serving_preference(target["usage_model"], {"only": ["small"]}, by="mind", drive_root=isolated_root)
+    routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
+    sent = []
+
+    def create(**payload):
+        sent.append(payload)
+        if len(sent) == 1:
+            return AssembledResponse({"error": {"code": 400, "message": message}, "choices": []})
+        return _OkResponse()
+
+    response = LLMClient(api_key="fixture")._create_chat_completion_with_retries(create, {
+        "model": target["resolved_model"], "max_tokens": 65_536, "messages": [{"role": "user", "content": "hi"}],
+        "extra_body": {"provider": routing}}, target)
+    assert [post["max_tokens"] for post in sent] == [cap] * expected
+    assert sent[0]["extra_body"]["provider"]["only"] == ["small"]
+    if expected == 2:
+        assert "only" not in sent[1]["extra_body"]["provider"] and "error" not in response.model_dump()
+    else:
+        assert response.model_dump()["error"]["message"] == message
 
 
 @pytest.mark.parametrize("routed", [False, True], ids=["owner-baseline", "router-reask"])

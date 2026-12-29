@@ -64,7 +64,7 @@ from ouroboros.usage_accounting import UsageAccountingError, last_physical_attem
 from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
-    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
+    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish,
     response_reported_price, stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
@@ -607,10 +607,7 @@ class _AnthropicLaneMixin:
             usage["cache_write_tokens_by_ttl"] = write_split
         if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
             usage["wire_layout"] = dict(target["wire_layout"])
-        if isinstance(wire_response, AssembledResponse):
-            amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
-        else:
-            amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
+        amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
         if basis:
             usage["cost_basis"] = basis
         if amount is not None:

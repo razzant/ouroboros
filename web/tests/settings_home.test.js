@@ -194,6 +194,14 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.deepEqual(['costs', 'consciousness', 'updates', 'models', 'rules'].map((to) => answers[to].owner),
         [true, true, true, false, false]);
     assert.equal(text('consciousness'), 'Stopped by its spending limit');
+    // While a monthly limit rules Costs says how long it lasts, in the colour the same state gives it; no month, or a
+    // spend the ledger could not say, keeps the header's words.
+    const month = { zone: 'UTC', limit_usd: 40000, spent_usd: 27800, left_usd: 12200, starts_at: '2026-12-01T00:00:00Z',
+        resets_at: '2027-01-01T00:00:00Z', lasts_until: '2026-12-20T10:00:00Z' };
+    const costsWith = (patch) => homeAnswers({ state: { ...state, spent_usd: 27800, budget_limit: 40000, accounting: { available: true, ...patch } } }).costs;
+    assert.deepEqual(costsWith({ month }), { text: 'Lasts until about Dec\u00a020', owner: true });
+    assert.equal(costsWith({ month: { ...month, limit_usd: null } }).text, '$27,800 of $40,000');
+    assert.equal(costsWith({ month, available: false }).text, 'Unavailable');
     // The same rows without the trouble carry no mark; an empty rules text says Empty.
     const calm = homeAnswers({ settings: { ...settings, OUROBOROS_SAFETY_OWNER_RULES: '' },
         state: { ...state, main_attention: [], bg_consciousness_state: { status: 'idle', detail: 'Awake' } }, update: { managed: true, check_ok: true, current_version: '7.10.2' } });
