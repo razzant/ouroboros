@@ -1560,7 +1560,7 @@ def _run_custodied_review_slots(
 
             owned.append(entry)
             try:
-                start_observed(copy_wait_context().run, worker, name=f"ouroboros-review-{request.surface}-{slot_id}",
+                start_observed(worker, context=copy_wait_context(), name=f"ouroboros-review-{request.surface}-{slot_id}",
                                report_uncaught=True, unstarted=lambda: worker_unstarted(entry, slot, retry_state if exact_recovery else {},
                                                                  pending_attempts, usage_ctx, result_queue))
             except ReviewThreadUnstarted:

@@ -502,9 +502,11 @@ def task_wall_origin(frame: Any) -> Optional[float]:
     """The wall origin of the task frame (#4917): a frozen review frame's ``started_wall``, else the task's
     ``task_started_at``. A continuation preserves the original start; a fresh pool worker shares the
     supervisor's dispatch timestamp. ``None`` means the frame has no recorded wall origin."""
+    # Close publishes the origin before releasing the context. Read in the opposite order.
+    ctx = getattr(frame, "tool_context", None)
     origin = getattr(frame, "started_wall", None)
     if origin is None:
-        origin = getattr(getattr(frame, "tool_context", None), "task_started_at", None)
+        origin = getattr(ctx, "task_started_at", None)
     valid = isinstance(origin, (int, float)) and not isinstance(origin, bool) and math.isfinite(origin) and origin > 0
     return float(origin) if valid else None
 

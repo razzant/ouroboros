@@ -30,7 +30,7 @@ from supervisor.events import dispatch_event
 from supervisor.events_budget import budget_hold_fact, install_exact_budget_pause
 from supervisor.owner_pause_control import request_owner_pause
 from tests._budget_pause_exact_helpers import _loop_ctx
-from tests._execution_clock_seams import agent_start
+from tests._execution_clock_seams import capture_start
 from tests.test_context_fit_v664 import _plan
 from tests.test_loop_transport_wait import _loop_kwargs
 from tests.test_resume_handover import MARK, ProcessLost, _account_route, _dispatch_one, _has_mark, _stop_boot
@@ -73,9 +73,9 @@ def _admit(host, budget):  # noqa: F811
 
 
 def _worker_start(host, task, monkeypatch):  # noqa: F811
-    """The real worker start of ``task`` (origin decision and saved clocks); returns its wait owner."""
+    """The real worker start of ``task`` (origin decision and saved clocks); captures its wait and context before close."""
     with monkeypatch.context() as patched:
-        return agent_start(task, host.root, patched)
+        return capture_start(task, host.root, patched)
 
 
 def _metadata(task):
@@ -87,8 +87,8 @@ def _metadata(task):
 def _attempt_ctx(host, task, monkeypatch, *, attempt):  # noqa: F811
     """A loop context carrying the clock its real worker start restored, plus the loop's own
     restore of the saved working state (``ctx._budget_paused_sec``, read by a later pause row)."""
-    waiter = _worker_start(host, task, monkeypatch)
-    started = waiter.tool_context
+    captured = _worker_start(host, task, monkeypatch)
+    waiter, started = captured.waiter, captured.ctx
     ctx, limit = _loop_ctx(host.root, "held", attempt=attempt)
     ctx.model_wait_context, ctx.task_metadata = waiter, started.task_metadata
     ctx.task_started_at, ctx.working_recovery = started.task_started_at, started.working_recovery
@@ -310,7 +310,7 @@ def test_spent_time_crosses_pause_capacity_resume_handover_stop_and_boot(
     assert final.get("execution_timeout_sec") == budget and not final.get("_execution_consumed_sec")
     assert "_execution_handoff_sec" not in final
     assert _spent() == pytest.approx(RETURNED[bounded])
-    assert _worker_start(host, final, monkeypatch).executed_seconds() == pytest.approx(RETURNED[bounded])
+    assert _worker_start(host, final, monkeypatch).waiter.executed_seconds() == pytest.approx(RETURNED[bounded])
     restored = _loop_once(host, monkeypatch, final, plan=fresh)
     assert (restored["kind"], restored["task_attempt"], restored["round_idx"], restored["boundary"],
             _has_mark(restored["messages"])) == ("working", 2, 29, wc.RESUMED, True), "the latest cognition"
