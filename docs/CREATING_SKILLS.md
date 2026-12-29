@@ -819,6 +819,60 @@ starts in its own process group ends with it when the skill is turned off, and s
 does a server it put elsewhere on a declared port; on Windows that is everything it
 starts, so do not open a program for the person from a companion there.
 
+The host gives a companion its Host Service token as a plain environment string, so the
+companion can wrap it itself. An extension using PluginAPI instead uses
+`api.get_skill_token()` and reveals the value with `SkillToken.use_in_request()` only
+when building the request. The same rule applies to a wrapper or an opaque client:
+never print, log, serialize or persist the credential. For the HTTP call below, declare
+`net` alongside `companion_process` in the manifest. Here's a companion making a
+direct call to the origin the host supplies on `127.0.0.1`:
+
+```python
+import http.client
+import json
+import os
+from urllib.parse import urlsplit
+
+
+class HostToken:
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        self._value = value
+
+    def use_in_request(self):
+        return self._value
+
+    def __repr__(self):
+        return "<HostToken redacted>"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Host Service tokens are not serializable")
+
+
+def read_identity():
+    origin = urlsplit(os.environ["HOST_SERVICE_URL"])
+    port = origin.port
+    if (origin.scheme != "http" or not port or origin.netloc != f"127.0.0.1:{port}"
+            or origin.path not in ("", "/") or origin.query or origin.fragment):
+        raise ValueError("Expected the local Host Service origin")
+    token = HostToken(os.environ["HOST_SERVICE_TOKEN"])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/identity", headers={"x-skill-token": token.use_in_request()})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Host Service returned HTTP {response.status}")
+            return json.load(response)
+    finally:
+        connection.close()
+```
+
+`http.client` here reads no proxy settings and follows no redirects. With another
+client, disable proxy use for Host Service calls and follow a redirect only after
+verifying that it stays on loopback (item 12 of the
+[Skill Review Checklist](CHECKLISTS.md#skill-review-checklist)).
+
 ### Declaring MCP servers (Connect tools)
 
 A `script` or `extension` skill can ship stdio servers. Keep existing Node servers in
@@ -2046,6 +2100,30 @@ snapshot in its exact source and dates the observation: it is not proof that the
 still has those contents. No received snapshot means unknown, never an empty inbox. Posting facts
 neither dequeues nor executes the events; the transport retains its ordinary admission and outbox
 custody. A later arrival can still race the author's decision and delivery.
+
+#### Answering only the event that opened a turn
+
+Message B can join a turn that message A opened, even before the first tool call. In
+[Version 2](#version-2-early-answer-and-reply-anchor), `reply_anchor` can then point to B
+for an automatic reply. `ctx.task_metadata["presence"]["event"]` stays A for the whole turn.
+A tool that must answer only A reads it there through its handler's first `ctx` argument,
+in process or out of process.
+For this purpose alone, v7.14.8 and later compatible versions support five keys of that event,
+all strings: `source_event_id`, `provider`, `account_id`, `conversation_id` and `thread_id`
+(empty when A has no thread). The other keys are private and can change.
+
+For a tool dedicated to opening replies, require those keys to match a request your connector
+saved and still holds open, and require the call's
+[declared destination](#declaring-a-place-tool-effects-and-an-icon) to match it. Refuse this
+kind of reply on missing or mismatched context. A delegated child does not inherit the event.
+A Continue can lack it too; work handed off or scheduled by a turn can carry an earlier one.
+For a connector with a conversation-scoped `effect: message` tool as described under
+[ingress](#places-and-focus-transport-ingress), the ordinary final stays on the work card.
+
+The event identifies the request. Host checks still govern whether the connector may send
+now; a successful check does not attest uninterrupted permission since ingress. Record the
+attempt before delivery, and reconcile an unclear result with the provider instead of sending
+again ([receipts](#reporting-actual-presence-delivery)).
 
 #### Reporting actual Presence delivery
 
