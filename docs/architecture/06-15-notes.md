@@ -6,7 +6,9 @@ Projects (`start_task`, `move_to_project`), my notes (`knowledge_write`), agenda
 
 ### Project registry and lease
 
-A Project is one room with its own chat, journal, workpad and knowledge, and usually one folder. The registry keeps its name, room, folder and state (`active`, `deleting` or `tombstoned`). I can close a Project and open it again, and new work there opens it too; a late result of a skill addressed before a closing is not delivered after it. None of my tools deletes a Project; the app starts a deletion (`POST /api/projects/{project_id}/delete`). How names are matched: CLIENT_CONTRACT §6.
+A Project is one room with its own chat, journal, workpad, knowledge and usually a folder. The registry keeps its name, room, folder and state (`active`, `deleting` or `tombstoned`). I can close and reopen it. New work reopens it too. Closing bars late skill results addressed earlier. Only the app can delete a Project (`POST /api/projects/{project_id}/delete`). CLIENT_CONTRACT §6 covers name matching.
+
+Unlike display lists, strict reservation batches and addressed summaries require valid, unique Project and chat ids throughout to rule out ambiguity, but check only matched routes so a bad route cannot hide another room.
 
 **Folders.** If nobody has chosen a folder, the first `start_task` there that names neither a folder nor `workspace="none"` creates one with an empty Git repository, and it becomes the folder of the Project. If the choice No folder is recorded, each task gets a temporary area of its own, unless it works on my own repository. A single work can name a folder (`workspace_root`) or do without one (`workspace="none"`); a `source` becomes the Project's folder and ends No folder. Where nothing was chosen yet, a named folder becomes the Project's too, unless it is a temporary copy. `manage_project_folder` shows what is wrong with a folder and can attach another existing one or record No folder. It creates and moves nothing, and it refuses to replace a usable folder. A new clone never takes a folder that any Project has on record, even a deleted one.
 
@@ -22,7 +24,7 @@ This orders the start of background work and locks no files, so writers can stil
 
 **Deleting** closes the Project to new work, ends the work there, also what waits or sleeps, and leaves a tombstone. If some work cannot be ended, the Project stays `deleting` with the reason in `delete_error`, and the host tries again. The history, the folder and the memory stay, but a new Project of the same name does not get the old notes.
 
-**Bindings** in `state/current.sqlite` say which Project a task was placed in; a task without one follows its parents. If they cannot be read, an owed answer stays owed, a deletion waits and a fresh start is refused. The host reads a binding with `strict=True`, so that an unreadable one never counts as "no Project": the task would then answer in Main. Each task also carries a copy of its Project's row from admission through every retry, because the Project may have another folder by then.
+**Bindings** in `state/current.sqlite` place tasks in Projects. Unbound tasks follow their parents. The host reads with `strict=True` so a failed read cannot send an answer to Main. The answer stays owed, deletion waits and new starts are refused. Each task keeps its Project row from admission through every retry because the folder can change.
 
 Code: `projects_registry.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `project_admission.py`.
 

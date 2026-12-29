@@ -293,6 +293,84 @@ def test_restore_receipt_rules_out_first_use(tmp_path):
     assert not primary.exists() and receipt.read_bytes() == b"previously restored"
 
 
+def test_reservations_read_one_fresh_document_in_file_order_and_default_only_routing(tmp_path):
+    import json
+    from unittest.mock import patch
+
+    from ouroboros import project_admission as admission
+
+    path = projects._registry_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    legacy = project_chat_id("team-a")
+    raw = [{"id": "team-a", "closed": {"at": "then", "by": "owner", "note": ""}, "extra": [1],
+            "pinned": 1, "delete_error": 7, "visible_revision": "12"},
+           {"id": "gone", "chat_id": 7, "lifecycle": "tombstoned"},
+           {"id": "ending", "chat_id": 9, "lifecycle": "deleting"}]
+    original = json.dumps({"projects": raw + [{"id": "broken", "chat_id": 8, "working_dir": False}]})
+    path.write_text(original, encoding="utf-8")
+    expected = [{"routing_generation": 0, "working_dir": "", "lifecycle": "active", "chat_id": legacy, **row}
+                for row in raw]
+    for read, field, missing, bad in ((projects.by_ids, "id", ["missing", "Team/A"], "broken"),
+                                     (projects.by_chats, "chat_id", [0, -1, 33], 8)):
+        keys = [row[field] for row in expected]
+        for request, matches in (([], []), (missing, []), ([*reversed(keys), *missing, keys[0]], expected)):
+            with patch.object(admission, "read_document", wraps=admission.read_document) as parse:
+                result = read(tmp_path, iter(request))
+            parse.assert_called_once()
+            assert list(result.items()) == [(row[field], row) for row in matches]
+        with pytest.raises(ValueError, match="broken"):
+            read(tmp_path, [keys[0], bad])
+    assert projects.get_reserved_project(tmp_path, "Team/A", strict=True) == {
+        **expected[0], "pinned": False, "delete_error": "7", "visible_revision": 12}
+    assert admission.reserved_project_for_chat(tmp_path, legacy) == expected[0]
+    assert admission.reserved_project_for_chat(tmp_path, str(legacy)) == {}
+    assert admission.reserved_project_for_chat(tmp_path, 7.0) == expected[1]
+    assert path.read_text(encoding="utf-8") == original
+    held = admission.reserved_rooms(tmp_path)
+    path.write_text('{"projects":[]}', encoding="utf-8")
+    assert admission.reserved_project_for_chat(tmp_path, legacy, rows=held) == expected[0]
+    assert admission.reserved_project_for_chat(tmp_path, legacy) == {}
+    assert projects.by_ids(tmp_path, ["team-a"]) == {}
+
+
+def test_reservation_keys_are_checked_before_deduplication(tmp_path):
+    class Name(str):
+        pass
+
+    class Chat(int):
+        pass
+
+    for read, invalid in ((projects.by_ids, [["a", Name("a")], [7], [b"a"]]),
+                          (projects.by_chats, [[1, True], [0, False], [7, Chat(7)], [7, 7.0], ["7"]])):
+        for keys in ("a", b"a", bytearray(b"a"), *invalid):
+            with pytest.raises(TypeError):
+                read(tmp_path, keys)
+
+
+@pytest.mark.parametrize("read,keys", [(projects.by_ids, ["a"]), (projects.by_chats, [7])])
+def test_reservation_misses_require_a_proven_registry_and_unique_identities(tmp_path, read, keys):
+    import json
+    from supervisor.state_initialization import mark_pending
+
+    assert read(tmp_path, keys) == {}  # first use
+    path = projects._registry_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    projects._registry_witness_path(tmp_path).touch()
+    with pytest.raises(FileNotFoundError):
+        read(tmp_path, keys)
+    for neighbour in ({"id": "b", "chat_id": 9}, {"id": "c", "chat_id": 8}, {"id": "c", "chat_id": True}):
+        rows = [{"id": "a", "chat_id": 7}, {"id": "b", "chat_id": 8}, neighbour]
+        path.write_text(json.dumps({"projects": rows}), encoding="utf-8")
+        for request in (keys, []):
+            with pytest.raises(ValueError):
+                read(tmp_path, request)
+    path.write_text('{"projects":[{"id":"a","chat_id":7}]}', encoding="utf-8")
+    assert read(tmp_path, keys)
+    mark_pending(tmp_path, origin="owner_reset")
+    with pytest.raises(FileNotFoundError, match="Reset"):
+        read(tmp_path, keys)
+
+
 def test_a_binding_row_rules_out_first_use_and_an_empty_bindings_table_does_not(tmp_path):
     """The task bindings live in the current store: a row is Project history beside a missing registry (the registry
     stays unavailable to writers), a readable empty table is not, and a store that cannot answer is no proof of first

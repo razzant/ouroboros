@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.project_facts import (
@@ -228,12 +228,40 @@ def reserved_rooms(drive_root: Any) -> list:
     return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True)[0]["projects"]
 
 
+def _batch_keys(values: Iterable, kind: type) -> set:
+    """Check each address before deduplication: True and 1 would otherwise share a key."""
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError("Expected a collection of Project addresses")
+    keys = set()
+    for value in values:
+        if type(value) is not kind:
+            raise TypeError(f"Expected an exact {kind.__name__} Project address")
+        keys.add(value)
+    return keys
+
+
+def by_ids(root: Any, ids: Iterable[str]) -> dict[str, dict]:
+    """Exact reservations in file order, any lifecycle. Even an empty batch checks every identity.
+    Only matches get routing checks and defaults. A failed check refuses the entire read."""
+    wanted = _batch_keys(ids, str)
+    data, _ = _strict_admission_snapshot(root, allow_missing=True, identity_only=True, preserve_raw=True)
+    return {row["id"]: _routing_row(row) for row in data["projects"] if row["id"] in wanted}
+
+
+def by_chats(root: Any, chat_ids: Iterable[int]) -> dict[int, dict]:
+    """As by_ids, by reserved chat (including a legacy row's derived address). Nonpositive ids miss."""
+    wanted = _batch_keys(chat_ids, int)
+    return {row["chat_id"]: _routing_row(row) for row in reserved_rooms(root) if row["chat_id"] in wanted}
+
+
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
     """Strict execution chat routing: every row's identity, then the matched room's routing; ``rows`` is a
     ``reserved_rooms`` read the caller already holds.
 
     Only a root with no surviving registry or Project store can attest to absence.
     """
+    if rows is None and type(chat_id) is int:
+        return by_chats(drive_root, (chat_id,)).get(chat_id, {})
     rows = reserved_rooms(drive_root) if rows is None else rows
     return next((_routing_row(row) for row in rows if row["chat_id"] == chat_id), {})
 
