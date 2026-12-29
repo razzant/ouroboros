@@ -217,9 +217,10 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         retain_diagnostic_outputs(root, env, cwd=repo)
         # All ordinary UI producers already honour this explicit destination.
         env.setdefault("OUROBOROS_UI_EVIDENCE_DIR", str(evidence / "ui"))
-        source_gap = _record_source(repo, evidence / "source")
+        # Before the run writes anything: a job that compresses ended records asks it (``launcher_lives``).
         write_record(evidence / "owner.json", {"supervisor_pid": os.getpid(), "scratch": str(root),
                      "command": command, "state": "starting (not a terminal outcome)"})
+        source_gap = _record_source(repo, evidence / "source")
         print(f"SAFE_TEST_EVIDENCE {evidence}", file=sys.stderr, flush=True)
         output = FileOutput(root, "command")
         display = _LiveDisplay(output.root)

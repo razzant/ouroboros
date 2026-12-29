@@ -191,7 +191,7 @@ def test_a_file_that_only_begins_with_what_shrinks_stays_as_it_is(tmp_path):
         sparse.write(b"a line\n" * 20)
         sparse.truncate(64 << 20)  # it takes one block; its compressed form would take more
     before = [storage.file_identity(file.lstat()) for file in (path, holes)]
-    assert storage.compression_outcome(path) == storage.compression_outcome(holes) == "incompressible"
+    assert storage.compression_outcome(path) == storage.compression_outcome(holes) == "no_gain"
     assert [storage.file_identity(file.lstat()) for file in (path, holes)] == before
     assert sorted(tmp_path.iterdir()) == [holes, path]
 
@@ -211,7 +211,7 @@ def test_what_a_file_carries_beside_its_bytes_survives_and_its_own_resource_fork
     assert subprocess.run(["/usr/bin/xattr", "-p", "user.note", str(path)], check=True, capture_output=True,
                           text=True).stdout.strip() == "kept"
     assert path.stat().st_flags == stat.UF_COMPRESSED | stat.UF_HIDDEN
-    assert storage.compression_outcome(forked) == "incompressible"
+    assert storage.compression_outcome(forked) == "no_gain"
     with open(fork, "rb") as stream:
         assert stream.read() == b"the file's own" and forked.read_bytes() == raw
 

@@ -219,7 +219,7 @@ def in_scope(root: Any, path: Any) -> bool:
     where the system cannot count clones (``artifact_storage._clone_lives``).
     A log segment is no such place: that staging copies only what ``tool_access.lineage_read_roots`` names. Nor is
     ``_SAVED``: its writers compress it, and one an earlier version left plain can take gigabytes, which a stream would
-    ask of every start of a helper; a clone asks for nothing and keeps that one file plain while it lives. A path
+    ask of every start of a helper; a clone asks for nothing, and a pass that meets it alive leaves that one file. A path
     that cannot be resolved answers True: not knowing is no licence to share blocks, and a stream costs only time."""
     try:
         path, root = pathlib.Path(path).resolve(), pathlib.Path(root).resolve()
@@ -330,7 +330,8 @@ class _Run:
             outcome = artifact_storage.compression_outcome(path, owned=owned, serial=serial)
             if outcome not in artifact_storage.UNREAD_SKIPS:
                 self.left -= 1
-                self.bytes_left -= artifact_storage.FLOOR_BYTES if outcome == "incompressible" else before.st_size
+                self.bytes_left -= (artifact_storage.FLOOR_BYTES if outcome in artifact_storage.FIRST_BLOCK_SKIPS
+                                    else before.st_size)
             if outcome == "low_space" and plane in self.waiting:
                 self.waiting[plane].add(key)  # the largest files: worth most once there is room, and nothing else recalls them
             if outcome == "compressed":
@@ -367,7 +368,8 @@ class _Run:
             from ouroboros.task_store import terminal_writes_since
 
             written = terminal_writes_since(self.root, self.row["counter"])  # the owed begin where it stopped
-            names = list(dict.fromkeys([*((self.row.get("owed") or {}).get("evidence") or ()), *sorted(waiting), *written]))
+            asked = () if resume else sorted(waiting)  # once a pass: a full disk's files would else be asked for ever
+            names = list(dict.fromkeys([*((self.row.get("owed") or {}).get("evidence") or ()), *asked, *written]))
             if resume.get("plane") == "evidence" and resume.get("key") in written:
                 resume["path"] = []  # written terminal again since its cursor: walked from its start
         settled = _settled(self.root, names)
@@ -406,7 +408,8 @@ class _Run:
                         continue
         except FileNotFoundError:
             pass
-        wanted = set((self.row.get("owed") or {}).get("seats") or ()) | waiting
+        asked = set() if self.resume.get("plane") in ("seats", "logs") else waiting  # once a pass, as in ``evidence``
+        wanted = set((self.row.get("owed") or {}).get("seats") or ()) | asked
         wanted = (set(present) if since is None else wanted | {name for name, at in present.items() if at >= since}) & set(present)
         resume = self.resume  # the backlog resumes by name; a later pass owes its rest by name
         start = resume.get("key") if resume.get("plane") == "seats" and since is None else None

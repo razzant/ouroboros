@@ -43,6 +43,7 @@ STAT_SKIPS = ("not_regular", "dataless", "small", "linked", "compressed_already"
 # What is decided without reading the file (that lstat, or one more question to the volume): a paced pass
 # counts the last three, and none of these is part of what it may read in one run.
 UNREAD_SKIPS = (*STAT_SKIPS, "shared", "share_unknown", "read_only")
+FIRST_BLOCK_SKIPS = ("incompressible", "low_space")  # decided after one block; every later outcome read the whole file
 _SIBLING_TAG = "decmpfs"  # the compression sibling's own tag inside the atomic signature
 _SF_DATALESS = 0x40000000  # <sys/stat.h>: an evicted (File Provider) file; reading it would download it
 _REFUSES_TIMES = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
@@ -231,7 +232,7 @@ def compression_outcome(path: pathlib.Path, *, owned: Optional[Callable[[], bool
     a read-only one (``read_only``: its file control needs a writable handle); a first 64 KiB block zlib
     cannot shrink by one allocation block is ``incompressible``; free space below the file's size is
     ``low_space``. macOS writes a compressed sibling while it hashes (``compression_sibling``,
-    ``_write_compressed``), reads it back against that hash, fsyncs it, takes SERIAL (a context yielding whether it
+    ``_write_compressed``: nothing gained by the whole is ``no_gain``), reads it back against that hash, fsyncs it, takes SERIAL (a context yielding whether it
     holds the record's owner lock, the task's custody lock the owner's Storage release shares; else ``busy``)
     around asking OWNED (else ``not_owned``), the re-stat of the original (``file_identity``: else
     ``changed``) and the replace, then syncs the folder (``store.fsync_directory``); NTFS asks OWNED, compresses
@@ -403,7 +404,7 @@ def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[
     try:
         expected = _write_compressed(path, temporary, before)
         if expected is None:
-            return "incompressible"
+            return "no_gain"
         stream_artifact_file(temporary, expected=expected)  # as every reader will: through the system's own expansion
         # A record may already be someone's synced copy (an archive whose original was let go): its verified
         # replacement reaches the disk before it takes the name, as the record's own writer synced it.

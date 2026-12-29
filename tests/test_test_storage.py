@@ -701,7 +701,7 @@ def test_safe_test_checks_allocated_evidence_before_source_capture(tmp_path, mon
         parent = root / "evidence"
     elif placement == "held":  # a debug hold precedes the floor check and outlives it
         parent = tmp_path / "selected"
-    probed, captures = [], []
+    probed, captures, named = [], [], []
 
     def disk_usage(path):
         probed.append(path)
@@ -712,6 +712,7 @@ def test_safe_test_checks_allocated_evidence_before_source_capture(tmp_path, mon
 
     def capture(repo, destination):
         captures.append(destination)
+        named.append((destination.parent / "owner.json").is_file())
         return ""
 
     monkeypatch.setattr(shutil, "disk_usage", disk_usage)
@@ -725,6 +726,7 @@ def test_safe_test_checks_allocated_evidence_before_source_capture(tmp_path, mon
         record = json.loads((run / "result.json").read_text(encoding="utf-8"))
         if placement == "enough":
             assert status == 0 and record["execution"] == "executed" and captures == [run / "source"]
+            assert named == [True], "the launcher is named before its run writes anything (record_compression asks it)"
             assert not root.exists()
         else:
             assert status == 2 and record["execution"] == "not_run" and not captures

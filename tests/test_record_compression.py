@@ -384,19 +384,35 @@ def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, m
     assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == []
 
 
-def test_a_file_that_waits_for_room_is_asked_for_again(data, recorded, monkeypatch):
-    """A nearly full disk has no room to rewrite the largest files, the ones worth most once it has."""
+def test_a_file_that_waits_for_room_is_asked_for_once_a_pass(data, recorded, monkeypatch):
+    """A nearly full disk has no room to rewrite the largest files, the ones worth most once it has. Asked again in
+    every run of a pass, a few of them would keep it from ever ending, and the logs from being looked at."""
     from ouroboros.task_results import write_task_result
 
-    files, answers = _evidence(data, "done", live_files=False), artifact_storage.compression_outcome
+    files, homes, answers = set(), [], artifact_storage.compression_outcome
+    for task_id in ("a", "b", "c"):
+        files |= set(_evidence(data, task_id, live_files=False).values())
+        home, kept = _seat(data, task_id, "op-1")
+        files |= set(kept.values())
+        homes.append(home.name)
     monkeypatch.setattr(artifact_storage, "compression_outcome", lambda *_args, **_kw: "low_space")
-    _run(data)
-    assert maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == ["done"]
-    monkeypatch.setattr(artifact_storage, "compression_outcome", answers)
+    monkeypatch.setattr(job, "BYTES_PER_RUN", len(files) * artifact_storage.FLOOR_BYTES)
+
+    def whole_pass():
+        for _ in range(2 * len(files)):
+            if _run(data)["state"] == "done":
+                return maintenance_jobs.job(data, job.JOB)["waiting"]
+        raise AssertionError("the pass asks for the same files again and again")
+
+    waiting = {"evidence": ["a", "b", "c"], "seats": sorted(homes)}
+    assert _run(data)["state"] == "done", "what one block decides costs one block"
+    assert maintenance_jobs.job(data, job.JOB)["waiting"] == waiting
+    monkeypatch.setattr(job, "FILES_PER_RUN", 1)
     write_task_result(data, "other", "completed")  # the next pass
-    _run(data)
-    assert {path for path, _owned in recorded} == set(files.values())
-    assert maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == []
+    assert whole_pass() == waiting
+    monkeypatch.setattr(artifact_storage, "compression_outcome", answers)
+    write_task_result(data, "another", "completed")
+    assert whole_pass() == {"evidence": [], "seats": []} and {path for path, _owned in recorded} == files
 
 
 def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(data, recorded):
