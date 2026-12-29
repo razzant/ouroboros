@@ -97,9 +97,9 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
         gateway.close()
 
 
-def prepare_processing_target(target: dict, slot: Any = None) -> dict:
+def prepare_processing_target(target: dict) -> dict:
     """Capture the source's advertised transport preference before building bytes, and the cache options of a Claude Code
-    call beside it (``with_cache_options``; ``slot``: the call's ``model_turn_state``).
+    call beside it (``with_cache_options``).
 
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
@@ -108,7 +108,7 @@ def prepare_processing_target(target: dict, slot: Any = None) -> dict:
     answered it (the same before and after the read); a failed read, a missing list, an unknown build or one replaced
     during the read is asked again.
     """
-    target = with_cache_options(target, slot)
+    target = with_cache_options(target)
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
     connection = str(target.get("connection") or "")
@@ -1466,7 +1466,7 @@ def _note_reissued(invocation: _ModelInvocation, cause: str) -> None:
 
 def chat_claudexor(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
     """Released repairs and received tier refusals keep separate accounting."""
-    given, began, target = target, time.monotonic(), prepare_processing_target(target, parameters.get("model_turn_state"))
+    given, began, target = target, time.monotonic(), prepare_processing_target(target)
     payload = _request(target, messages, tools, parameters)
     retry_preparation, repaired = None, set()
     if ((replacement := PROCESSING_REPLACEMENT.get()) is not None
@@ -1492,7 +1492,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     messages, invocation.target = bind_rebuilt(invocation, prepared)
                     target = invocation.target
                     if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
-                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]}, prepared.get("model_turn_state") or parameters.get("model_turn_state"))
+                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]})
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
                     invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)
