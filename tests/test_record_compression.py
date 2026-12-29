@@ -346,28 +346,33 @@ def test_evidence_files_ask_their_own_task_serial_and_the_other_planes_still_run
     assert set(seat.values()) <= set(recorded.serials), "the seat plane is still offered its files"
 
 
-def test_a_test_run_that_still_writes_keeps_its_ended_task_waiting(data, recorded):
-    """Somebody may start a run in the kept copy of an ended task. It is no process of that task, its output goes to
-    the task's evidence, and what it writes after a replacement would go to a file that has no name any more."""
+@pytest.mark.parametrize("place", ["task", "a folder in it", "seat"])
+def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, place):
+    """Somebody may start a run in the kept copy of an ended task or of a reviewer. It is no process of that task, and
+    on macOS what it writes after a replacement would go to a file that has no name any more."""
     import subprocess
     from ouroboros.task_results import write_task_result
 
     files = _evidence(data, "done", live_files=False)
-    run, launcher = files["test"].parent, json.dumps({"supervisor_pid": os.getpid()}).encode()
-    _write(run / "owner.json", launcher)
-    _run(data)
-    assert not recorded and maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == ["done"]
-    _write(run / "result.json", b"{}")  # written once its streams are closed
-    write_task_result(data, "other", "completed")  # the next pass
-    _run(data)
-    owned = dict(recorded)
-    assert set(files.values()) <= set(owned) and maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == []
-    later = _write(run.with_name("run-2") / "owner.json", launcher)
-    assert owned[files["evidence"]]() is False, "a run begun meanwhile: asked again right before the replacement"
+    home, _ = _seat(data, "done", "op-1")
+    folder = {"task": files["test"].parents[1], "a folder in it": files["test"].parents[1] / "again",
+              "seat": home / ".test-evidence"}[place]
+    plane, key = ("seats", home.name) if place == "seat" else ("evidence", "done")
+    going, killed, other = ({_write(folder / name / "command-1" / "stdout.bin")} for name in ("going", "killed", "other"))
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait()
-    _write(later, json.dumps({"supervisor_pid": ended.pid}).encode())
-    assert owned[files["evidence"]]() is True, "a launcher that died without a result writes no more"
+    for name, record in (("going", {"supervisor_pid": os.getpid()}), ("killed", {"supervisor_pid": ended.pid}), ("other", {})):
+        _write(folder / name / "owner.json", json.dumps(record).encode())
+    _run(data)
+    offered = {path for path, _owned in recorded}
+    assert not offered & going and killed | other | {files["evidence"]} <= offered, "its folder alone: the rest is over"
+    assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == [key]
+    recorded.clear()
+    _write(folder / "going" / "result.json", b"{}")  # written once its streams are closed
+    write_task_result(data, "another", "completed")  # the next pass
+    _run(data)
+    assert going <= {path for path, _owned in recorded}
+    assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == []
 
 
 def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(data, recorded):

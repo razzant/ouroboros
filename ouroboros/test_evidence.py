@@ -345,6 +345,21 @@ def _record_or_none(path):
     return value
 
 
+def launcher_lives(run) -> bool | None:
+    """Whether the test run whose folder is ``run`` still goes, by its own records: ``False`` once its ``result.json``
+    is written (after its streams are closed) or its launcher is provably gone, ``True`` while that launcher may
+    live, ``None`` where no launcher's record says (a run of another owner, any other folder)."""
+    from ouroboros.platform_layer import pid_provably_gone
+
+    if (Path(run) / "result.json").is_file():
+        return False
+    try:
+        pid = (_record_or_none(Path(run) / "owner.json") or {}).get("supervisor_pid")
+    except ValueError:
+        return None
+    return not pid_provably_gone(pid) if type(pid) is int else None
+
+
 def _run_facts(run: Path, command: list, result) -> dict:
     """What one run's ``result.json`` states (``None``: not written, the run still going or stopped before it),
     each fact only when recorded: whether the command started (``execution`` ``not_run`` or a launch error alone:

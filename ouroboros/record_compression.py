@@ -12,8 +12,7 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   digest: a reader's ref keeps its path, size and sha256), a live call's ``conversation-wire.jsonl`` and what a
   work's end saved of its folder and of a helper's memory (``_SAVED``, at the top and in ``captures/<id>/``; the
   writers compress it themselves, so one found plain is older than that or was refused then), its row read
-  again right before each replace; a terminal task not proven over yet, or one a test run still writes into
-  (``_test_still_runs``), waits and is asked again on later passes;
+  again right before each replace; a terminal task not proven over yet waits and is asked again on later passes;
 - ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers ``in_place`` (copy gone,
   task proven over the same way; a home another home's copy still names is kept from removal, never from this
   job: its receipt is read by the same paths and bytes): their ``evidence*`` and ``.test-evidence`` folders,
@@ -35,6 +34,9 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   confirm that the previous generation's workers ended: every chain) and ``closed_set_changed`` (another
   number of names no newer than the witness, as after a clock step back: that chain). They wait for the
   next start too.
+
+A test run that still goes writes into its folder, and one somebody started in a kept copy is no process of the
+task: such a folder is passed by (``test_evidence.launcher_lives``), and its task or home waits like one not over.
 
 Never ``area``/``area.noindex`` or a ``.git`` path; every file passes the one floor
 (``artifact_storage.compression_outcome``). The job reaps only its own interrupted siblings
@@ -197,20 +199,6 @@ def _has_evidence(base: pathlib.Path) -> bool:
     return False
 
 
-def _test_still_runs(base: pathlib.Path) -> bool:
-    """Whether a test run that keeps its output in this task's evidence still goes. One that somebody started in the
-    task's kept copy is no process of the task: its launcher's record (``owner.json``) alone shows it, and a run
-    without that record is the task's own. A folder that cannot be listed answers no: the walk passes it by too."""
-    from ouroboros.storage_free import _run_finished
-
-    try:
-        with os.scandir(base / "source_handles" / "test-evidence") as listing:
-            runs = [pathlib.Path(entry.path) for entry in listing]
-    except OSError:
-        return False
-    return any((run / "owner.json").exists() and not _run_finished(run) for run in runs)
-
-
 def _seat_part(parts: Tuple[str, ...], directory: bool) -> bool:
     """A home's ``evidence``, ``evidence-<capture>`` and ``.test-evidence`` folders (never its copy)."""
     return (parts[0].startswith("evidence") or parts[0] == ".test-evidence") and (directory or len(parts) > 1)
@@ -244,20 +232,26 @@ def _linked(entry: os.DirEntry) -> bool:
 
 
 def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], after: Tuple[str, ...],
-           counts: Dict[str, int], serial: Optional[Callable[[], Any]] = None) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
+           counts: Dict[str, int], serial: Optional[Callable[[], Any]] = None) -> Iterator[Tuple[Tuple[str, ...], Optional[os.DirEntry]]]:
     """Regular files under BASE that WANTED keeps, in the order of their parts (siblings by name, a folder
     in its place among them), strictly after AFTER; never through a link, never into ``.git``. This job's
     own interrupted sibling is reaped under SERIAL (whoever holds that lock may be writing it), any other
     atomic-signature name passed by, and a folder that cannot be listed is counted (COUNTS ``reaped``,
-    ``unreadable``), never taken for empty."""
-    def walk(directory: str, parts: Tuple[str, ...]) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
+    ``unreadable``), never taken for empty. The folder of a test run that still goes comes with None for its files."""
+    from ouroboros.test_evidence import launcher_lives
+
+    def walk(directory: str, parts: Tuple[str, ...]) -> Iterator[Tuple[Tuple[str, ...], Optional[os.DirEntry]]]:
         try:
             with os.scandir(directory) as listing:
                 entries = sorted(listing, key=lambda entry: entry.name)
+            runs_on = any(entry.name == "owner.json" for entry in entries) and launcher_lives(directory)
         except (FileNotFoundError, NotADirectoryError):
             return
         except OSError:
             counts["unreadable"] += 1
+            return
+        if runs_on:
+            yield parts, None
             return
         for entry in entries:
             here = (*parts, entry.name)
@@ -314,6 +308,9 @@ class _Run:
         resume, tally = self.resume, self.planes[plane]
         after = tuple(resume.get("path") or ()) if (resume.get("plane"), resume.get("key")) == (plane, key) else ()
         for parts, entry in _files(base, wanted, after, self.counts, serial):
+            if entry is None:
+                self.waiting[plane].add(key)
+                continue
             if self.should_stop() or self.left <= 0:
                 return False
             try:
@@ -367,13 +364,12 @@ class _Run:
             if not settled.get(task_id) or not _has_evidence(base):
                 waiting.discard(task_id)  # not terminal (its next terminal write brings it back) or nothing here
                 continue
-            if not self.proven_over(task_id) or _test_still_runs(base):  # terminal, a process may still write: asked again
+            if not self.proven_over(task_id):  # terminal, a process may still write: asked again on a later pass
                 waiting.add(task_id)
                 continue
             waiting.discard(task_id)
             if not self.files("evidence", task_id, base, _evidence_part,  # serial: the owner's release (payload_release)
-                              owned=lambda task_id=task_id, base=base: (
-                                  _settled(self.root, [task_id])[task_id] and not _test_still_runs(base)),
+                              owned=lambda task_id=task_id: _settled(self.root, [task_id])[task_id],
                               serial=lambda task_id=task_id: task_custody_lock(self.root, task_id, timeout_sec=0)):
                 return names[index:]
         self.cursor = {"plane": "seats", "key": "", "path": []}  # the plane is done for this pass
