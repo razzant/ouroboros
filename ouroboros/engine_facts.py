@@ -101,7 +101,7 @@ def _primary_clause(root: Path) -> str:
                 (category, now - _PRIMARY_WINDOW_SEC, now, provider, model))]
     except (OSError, ValueError, RuntimeError):  # unreadable ledger or a route the sender cannot resolve
         return unknown
-    key = f"primary (Main) in this runtime ledger: {provider}, {model}"
+    key = f"primary (Main) {provider}, {model}"
     if not rows:
         return f"{key}: 0 updates/10m"
     counts, durations = {}, []
@@ -119,7 +119,7 @@ def _primary_clause(root: Path) -> str:
     for name in sorted(set(counts) - {"settled", "released", "reserved", "dispatched", "unresolved"}):
         if name:
             parts.append(f"{counts[name]} {name}")
-    text = f"{key} (all roles/accounts), updated last 10 min: " + ", ".join(parts)
+    text = f"{key} (all roles/accounts), updated in this runtime ledger over 10 min: " + ", ".join(parts)
     median, p90 = _percentile(durations, 0.5), _percentile(durations, 0.9)
     if median is not None and p90 is not None:
         text += f"; dispatch→settlement (n={len(durations)}) median {_seconds(median)}, p90 {_seconds(p90)}"

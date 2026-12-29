@@ -81,7 +81,7 @@ def test_row_renders_ledger_snapshot_and_stored_engine_without_a_daemon(tmp_path
     _seed(tmp_path)
     with live_route_scope(read_only_settings={"OUROBOROS_MODEL": "claudexor::codex=primary"}):
         line = engine_pool_line(tmp_path)
-    assert "claudexor::codex=primary (all roles/accounts), updated last 10 min: 2 settled, 1 released, 1 unresolved" in line
+    assert "claudexor::codex=primary (all roles/accounts), updated in this runtime ledger over 10 min: 2 settled, 1 released, 1 unresolved" in line
     assert "dispatch→settlement (n=2) median 60.0s, p90 84.0s" in line
     assert "Claudexor engine: loop utilisation 0.97, delay p50 12ms p99 80ms samples 20, observed 2026-11-04T12:00:00+00:00" in line
     assert "Claudexor control latency: discovery 0.012s, accounts 0.040s, total 0.080s, observed 2026-11-04 12:00:00,000" in line

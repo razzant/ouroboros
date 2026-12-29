@@ -858,7 +858,7 @@ def _machine_sample(machine: Any) -> str:
     cpu = (f'{rate:.3g}% over {_sec(elapsed)} (100% = one core)' if measured(rate) and measured(elapsed) and elapsed > 0
            else 'unknown')
     count = cpus if type(cpus) is int and cpus > 0 else 'unknown'
-    return f'; server CPU {cpu}; host logical CPUs {count}, load avg 1/5/15m {averages}'
+    return f'; server CPU {cpu}; reported logical CPUs {count}, load avg 1/5/15m {averages}'
 
 
 def _busy_minute(row: Dict[str, Any], today: Any) -> str:
