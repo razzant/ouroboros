@@ -844,7 +844,7 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
     carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
     mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
-    model_seg = model_fact_words(tool_ctx, ctx.active_model)
+    model_seg = model_fact_words(tool_ctx, ctx.active_model, ctx)
     delta_state: Dict[str, Any] = {}
     round_seg = _round_fact(ctx, tool_ctx)
     gloss = round_seg[len(f"round {ctx.round_idx}"):] if round_seg.endswith(")") else ""
@@ -1272,6 +1272,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.lead_fact import model_fact_words
     from ouroboros.main_room_state import main_room_due, main_room_part
     from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
@@ -1289,7 +1290,8 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     main_room, main_room_term = main_room_part(sent)  # Main room facts, change-only for non-owner-Main roots
     source = [{k: v for k, v in m.items() if k != "cache_control"} for m in ctx.messages if m.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME]
     source.append({"role": "system", "content": json.dumps(ctx.tool_schemas, ensure_ascii=False, sort_keys=True)})
-    key = (ctx.round_idx, ctx.active_model, ctx.active_context_mode, ctx.active_effort,
+    key = (ctx.round_idx, model_fact_words(getattr(getattr(ctx, "tools", None), "_ctx", None), ctx.active_model, ctx),
+           ctx.active_context_mode, ctx.active_effort,  # who chose the model too: a card's Switch may keep the same one
            str(getattr(plan, "route_fp", "")), str(getattr(plan, "status", "")),
            bool(getattr(plan, "stale", False)), int(getattr(plan, "window_tokens", 0) or 0),
            context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx),

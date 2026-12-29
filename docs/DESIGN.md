@@ -2969,13 +2969,13 @@ late outcome and after a reload: the flat word `Retried on Standard` in the tele
 pressable, changing no phase, offer or place and lent to no other attempt: a newer attempt's start or own state retires it. Details' `Retry` row says one call of the work (a search too), not necessarily the last that
 `Processing` holds, was refused at the requested tier and ran again on Standard. A reply with no card on screen carries
 it as a quiet note; a Place history row, as `Ouroboros retried on Standard` on the incoming event that opened the work.
-In this band a growing fact can wrap and move
-`Stop…` down rather than clip. An inherited basis (`follows Main`, `this room's initial model`, `follows Consciousness`)
-is the sheet's head, the accessible name and Details' `Agent model` row. The sheet quotes
-the citation after `you asked for it` (owner's words) or `you pressed this option` (label), the primary's too while
-the work runs elsewhere. The pending arrow marks a primary awaiting application. Authored text keeps its exact case
-and whitespace and is never translated. CSS alone clips a long quotation, the shared `Show all` / `Show less` control
-exposes the complete published span by press or tap, and an excerpt marked by the server is labelled as an excerpt.
+Facts can wrap and move `Stop…` down. A cited choice's face names Ouroboros, a direct one `you chose it`.
+The sheet's head, accessible name and Details' `Agent model` row give the full basis, inherited (`follows Main`,
+`this room's initial model`) or cited.
+The sheet quotes the owner's words or option, even while another model runs, each on its own choice's line (a waiting
+one takes only `pending.cited`; an unleft primary reads `Primary: {model}`). A same-route pending choice names its
+chooser, not the model. Quotes keep case, whitespace and language; only CSS clips them (`Show all` / `Show less`);
+excerpts are marked.
 When the next step will run on another route the fact shows both, `→ glm-5.3 at the next step` (`when it starts` for
 a queued work), qualifying both sides with short source names when they share one short model name. Where the server
 offers the `model` control, the fact is the shared quiet control `.btn.btn-sm.btn-ghost` (words on the card's column,
@@ -2989,10 +2989,10 @@ is one act, and its answer says when it applies: `Switches at the next step; the
 queued work, `Applies when it starts.`; a tier act moves nothing else (its fallback, wait, account and window stay);
 new subagents without a tier of their own take the tier the work runs on, Main's included, started ones keep theirs. A
 refused act is said in the popover by the server's reason; when only its delivery failed, `Retry` sends the same
-request. Without the offered control the fact is plain text: a control is the server's decision and is never guessed.
-On a narrow card any shown source prefix gives way before the model's name. An owner move on a wait card uses ordinary
-ink, names the unchanged primary it left, and offers the ordinary model list; a pending line appears only when the
-published fact carries one.
+request. Without the offered control the fact is plain text, never a guessed control.
+On a narrow card any shown source prefix gives way before the model's name. An owner's wait-card move uses ordinary
+ink, says `your temporary choice`, names the primary left and offers the list, inferring no pending line. The same
+route then chosen for the work is pending as `your choice for this work`.
 
 **A work on a fallback is amber until that is resolved**: its pressable capsule uses `.btn-warn` (`--tone-amber`,
 `--status-warn-fg`, `--elev-rest`, wrapping as a rounded inner rectangle rather than clipping; plain amber text when
@@ -3000,9 +3000,10 @@ uncontrolled) and reads `fallback from Settings claude-opus-5.5 since 02:14`; wh
 any non-Standard tier follow outside it, parted by gaps, wrapping, never clipped. Its popover says when it left
 and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
 `Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, a refusal in words, else the
-server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
-paid calls until it answers — omitted when the control sets `can_wait: false`, e.g. Presence turns that cannot park on
-a wait card) and **Keep** (the fallback becomes the work's own choice). Amber ends when the server's fact says so,
+server's code — and offers **Return** (try the named target next step, `Main` if followed), **Wait** (hold for it
+through quota and temporary failures; a bad request may still take the configured, maybe paid, recovery; no button when
+`can_wait: false`, e.g. on Presence) and **Keep** (the fallback becomes the work's own choice).
+Return and Wait toasts name only the accepted receipt's target. Amber ends when the server's fact says so,
 never on a timer here; nothing about it is written to the Main chat; the amber line carries no money figure (one money
 line per card; per-route spend is in Details).
 

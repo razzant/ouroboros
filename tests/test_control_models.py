@@ -244,7 +244,7 @@ def room_start(configured_model_start, tmp_path, monkeypatch):
     ({"project_name": "Orchard Plans"}, "orchard-plans"), ({"project_id": "orchard"}, "orchard"), ({"source": "folder"}, "")])
 def test_a_start_names_its_model_for_the_room_it_will_register(room_start, named, event_room, cited, scope):
     """A room no Project holds yet is the start's destination, whichever argument names it: nothing there binds and the
-    work keeps its own basis. The room begins on the same model, and it is my human's choice there only where the start
+    work keeps its own basis. The room begins on the same model, and the cited choice binds there only where the start
     says the words it cites are about the new room; ``work`` gives the room nothing, and an empty scope is none. Nothing
     is registered before the supervisor admits the start."""
     ctx, start = room_start
@@ -255,8 +255,8 @@ def test_a_start_names_its_model_for_the_room_it_will_register(room_start, named
     first = {"model_choice": FAST_ONE, **({} if chosen else {"model_choice_copied": True})}
     assert event["metadata"] == {"lead": _lead(cited), **({} if scope == "work" else {"room_choice": first})}
     assert event["project_id"] == event_room and event.get("model_scope") == (scope or None)
-    assert ("keeps this model as your human's choice" in text) is chosen
-    assert ("which your human has not chosen there" in text) is (scope != "work" and not chosen)
+    assert ("your cited choice binds the room too" in text) is chosen
+    assert ("without a binding choice" in text) is (scope != "work" and not chosen)
     assert ("Only this work takes this model" in text) is (scope == "work")
     assert not (ctx.drive_root / "state/projects.json").exists()
 
@@ -349,7 +349,7 @@ def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_pr
     assert offered["model"]["description"] not in lead and offered["model_scope"]["description"] not in lead
     clauses = re.split(r"[.;] ", lead)
     for mode, meaning in (("room this start creates", "begins on the model I name too, unless model_scope='work'"),
-                          ("'new_room'", "about that room, which keeps it as my human's choice"),
+                          ("'new_room'", "for that room, so my cited choice binds there too"),
                           ("room that exists", "keeps its own")):
         assert any(mode in clause and meaning in clause for clause in clauses), mode
     assert offered["context_requires_development"]["description"] in wire
@@ -1047,7 +1047,8 @@ def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near,
 
     told = _switch_model(two_near, model=asked)
     assert said in told and "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
-    for road in ("owner_words", "'room' for its room", "primary='set'", "Every call checks whether this work may"):
+    for road in ("Your choice of another model binds like your human's", "words or press in owner_words",
+                 "'room' for its room", "primary='set'", "Each call checks permission"):
         assert road in told
     assert told.startswith("⚠️ Nothing was switched") is bool(asked) and two_near.active_model_override is None
 

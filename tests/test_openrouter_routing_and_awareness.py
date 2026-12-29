@@ -721,6 +721,9 @@ def test_inspect_route_cross_lane_and_gateway_api(tmp_path, monkeypatch):
     client = TestClient(app)
     obs = client.get("/api/route-observation?route=openai::gpt-5&period=24h")
     assert obs.status_code == 200 and obs.json()["ok"] is True
+    from ouroboros.gateway.management_contracts import RouteObservationResponse
+    assert "context_window" in RouteObservationResponse.__annotations__
+    assert isinstance(obs.json()["context_window"], dict)
     assert client.get("/api/route-observation?period=bad").status_code == 400
 
     cb = client.get("/api/cost-breakdown")

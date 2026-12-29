@@ -37,10 +37,13 @@ def work_choice(lead: Mapping | None) -> bool:
 
 
 def primary_choice_id(control: Mapping) -> str:
-    """Address the primary's explicit choice receipt, which Return/Wait leave intact; my own choice (``own``) is none."""
+    """Only a choice with owner authority protects the work and takes precedence over routing rules."""
+    return "" if control.get("own") is True else _primary_request_id(control)
+
+
+def _primary_request_id(control: Mapping) -> str:
+    """The primary to bind, including one I chose myself. Return and Wait carry the same receipt."""
     action = control.get("action")
-    if control.get("own") is True:
-        return ""
     if action in _PRIMARY_CHOICES:
         request_id = control.get("request_id")
     elif action in ("return", "wait"):
@@ -49,6 +52,23 @@ def primary_choice_id(control: Mapping) -> str:
         return ""
     receipts = control.get("receipts")
     return request_id if isinstance(request_id, str) and isinstance(receipts, Mapping) and request_id in receipts else ""
+
+
+def replaces_primary(control: Mapping, applied: str | None) -> bool:
+    """Does this act carry a primary the reader has yet to apply?
+
+    A Return or Wait can reach the worker before the Set it carries. Compare receipt
+    identities, including an earlier Return or Wait for that same choice, across restarts.
+    """
+    if control.get("request_id") == applied:
+        return False
+    if control.get("action") in _PRIMARY_CHOICES:
+        return True
+    choice = _primary_request_id(control)
+    if not choice or choice == applied:
+        return False
+    prior = control["receipts"].get(applied) or {}
+    return prior.get("_primary_request_id") != choice
 
 
 def _mirror_route_metadata(task: dict, stored: Mapping, keys: tuple[str, ...] = _MODEL_METADATA_KEYS,
@@ -309,14 +329,25 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                     if not mine:  # my own choice lifts nothing of their rules
                         owner_chose(metadata)
                         row = {key: value for key, value in row.items() if key != LOCAL_KEY}
-                elif prior_choice := primary_choice_id(control):
+                elif prior_choice := _primary_request_id(control):
                     act["primary_request_id"] = prior_choice
-            projected = project_lead(fact, {"metadata": metadata, "owner_model": act}, queued=not running)
+                    if control.get("own") is True:
+                        act["own"] = True  # the primary remains mine even when my human asks to retry it
+                    # Older Return/Wait records kept this link only on the current act. Preserve
+                    # that evidence when a repeat replaces it, including after a cold upgrade.
+                    prior_id = control.get("request_id")
+                    if prior_id != prior_choice and prior_id in receipts and "_primary_request_id" not in receipts[prior_id]:
+                        receipts = {**receipts, prior_id: {**receipts[prior_id], "_primary_request_id": prior_choice}}
+            view = {"metadata": metadata, "owner_model": {**act, "receipts": receipts},
+                    "_lead_request_id": (meta or {}).get("_lead_request_id")}
+            projected = project_lead(fact, view, queued=not running)
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
             receipt = {"ok": True, "task_id": task_id, "applied": "next_step" if running else "at_start",
                        "decided_at": utc_now_iso(),  # the decision's own time: a later handover is dated by it
                        "lead": projected, **({"_media_only": True} if media_only else {})}
+            if not media_only and act.get("primary_request_id"):
+                receipt["_primary_request_id"] = act["primary_request_id"]
             return {**row, "metadata": metadata, "owner_model": {**act, "receipts": {**receipts, request_id: receipt}}}
 
         stored = patch_document(root, task_id, mutate)
@@ -325,6 +356,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             task.pop(LOCAL_KEY, None)
         task["owner_model"] = copy.deepcopy(stored["owner_model"])
         result = copy.deepcopy(stored["owner_model"]["receipts"][request_id])
+        result.pop("_primary_request_id", None)
         current = copy.deepcopy(task)
     if not result.get("_media_only") and not stored["owner_model"].get("recent_recorded", True):
         from ouroboros.gateway.ui_preferences import record_model_recent
@@ -426,15 +458,29 @@ def preserve_carrier(existing: Mapping, fields: dict) -> dict:
     return fields
 
 
+def current_primary(ctx: Any, settings: Mapping | None = None) -> dict:
+    """Read the primary as at round entry, before any wait-card override, without settling exclusions on the work."""
+    from types import SimpleNamespace
+    from ouroboros.compatible_profiles import isolate_preview_exclusions
+
+    primary = dict(ctx.primary_route)
+    if isinstance(getattr(ctx, "route_choice", None), dict) and (role := route_choice.follows(route_choice.opening_choice(ctx))):
+        preview = SimpleNamespace(task_metadata=getattr(ctx, "task_metadata", {}), model_wait_context=SimpleNamespace())
+        with route_choice.live_route_scope(read_only_settings=settings):
+            isolate_preview_exclusions(preview, ctx, {})
+            route_choice.refresh_primary(preview, primary, role)
+    return primary
+
+
 def primary_target(ctx: Any) -> tuple[str, bool, str]:
     """Exact ``(model, use_local, role)`` that ``primary_action`` binds, honoring ``waiter.overrides[role]``."""
-    route = ctx.primary_route
+    route = current_primary(ctx)
     waiter = getattr(ctx, "model_wait_context", None)
     chosen = ((getattr(waiter, "overrides", None) or {}).get(route["role"]) or {})
     return str(chosen.get("model") or route["model"]), bool(chosen.get("use_local", route["use_local"])), route["role"]
 
 
-def primary_action(ctx: Any, action: str) -> str:
+def primary_action(ctx: Any, action: str, *, target: tuple[str, bool, str] | None = None) -> str:
     """The same symbolic return/wait for the mind's tool and the owner's card."""
     from ouroboros.lead_fact import requested_return
 
@@ -442,7 +488,7 @@ def primary_action(ctx: Any, action: str) -> str:
     route = ctx.primary_route
     waiter = getattr(ctx, "model_wait_context", None)
     chosen = ((getattr(waiter, "overrides", None) or {}).get(route["role"]) or {})
-    ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = primary_target(ctx)
+    ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = target or primary_target(ctx)
     ctx.route_wait_on_primary = action == "wait"
     ctx.route_choice = route_choice.explicit("wait_card") if chosen else route_choice.opening_choice(ctx)
     return (f"primary route {local_lane_label(ctx.active_model_override, ctx.active_use_local_override)}"
@@ -495,18 +541,24 @@ def apply_current(ctx: Any) -> bool:
     Prepares the ordinary round handover. Its successful rebind marks the request
     applied, so a checkpoint cannot acknowledge a handover that never happened.
     """
+    from ouroboros.lead_fact import CITING, requested_return
     from ouroboros.route_rules import APPROVAL_KEY, SOURCE, owner_chose
 
     row = read_current(ctx)
     tier_words = _apply_processing(ctx, row)
     control = row.get("owner_model") or {}
     request_id = control.get("request_id")
-    if not request_id or request_id == getattr(ctx, "_owner_model_applied_id", None):
+    applied = getattr(ctx, "_owner_model_applied_id", None)
+    if not request_id or request_id == applied:
         # No new primary to hand over; a new tier still reaches the next call, and the mind hears of it.
         if tier_words:
             ctx._route_facts_pending = " ".join(filter(None, [getattr(ctx, "_route_facts_pending", ""), tier_words]))
     if not request_id:
         return False
+    replacing = replaces_primary(control, applied)
+    if request_id != applied and getattr(ctx, "primary_route", None):
+        # The tool batch can checkpoint before this act binds. A later Wait still needs the original departure.
+        requested_return(ctx, replacing=replacing)
     row_meta = row.get("metadata") or {}
     raw_lead = row_meta.get("lead")
     carrier = route_choice.lead_snapshot(raw_lead)
@@ -529,7 +581,7 @@ def apply_current(ctx: Any) -> bool:
     ctx.task_metadata.pop(APPROVAL_KEY, None)
     if carrier and carrier["source"] == SOURCE and APPROVAL_KEY in row_meta:
         ctx.task_metadata[APPROVAL_KEY] = row_meta[APPROVAL_KEY]
-    mine = control.get("own") is True
+    mine = control.get("own") is True and control.get("action") in _PRIMARY_CHOICES
     if primary_choice_id(control):
         owner_chose(ctx.task_metadata)  # Return/Wait still keep the owner's preceding choice over the rules
     if "started_recipient" in row_meta:
@@ -541,12 +593,12 @@ def apply_current(ctx: Any) -> bool:
     ctx.task_route_source = (carrier["source"] if carrier else "presence") if not following else None
     ctx.primary_route = primary
     ctx._route_binding = None
-    if request_id == getattr(ctx, "_owner_model_applied_id", None):
+    if request_id == applied:
         ctx._owner_model_request_id, ctx._owner_model_primary_changed = None, False
         return False
     action = control["action"]
-    changed_primary = action in _PRIMARY_CHOICES
-    if changed_primary:
+    if replacing:
+        ctx._primary_view = None
         waiter = getattr(ctx, "model_wait_context", None)
         if waiter is not None:
             # An older wait-card choice belongs to the primary it replaced.
@@ -555,12 +607,14 @@ def apply_current(ctx: Any) -> bool:
             if isinstance(getattr(waiter, "recipients", None), dict):
                 waiter.recipients.pop("lead", None)
                 waiter.recipients.pop(role, None)
+    changed_primary = action in _PRIMARY_CHOICES
+    if changed_primary:
         ctx.route_choice = route_choice.opening_choice(ctx)
         ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = model, local, role
         ctx.route_wait_on_primary = False
-        ctx._lead_return_from = ctx._lead_episode = ctx._lead_role = ctx._primary_view = None
     else:
         primary_action(ctx, action)
+        model, local = ctx.active_model_override, ctx.active_use_local_override
     if ctx.active_model_override != getattr(ctx, "active_model", None):
         # The same durable writer serves the card and the mind's work switch, with a stamped cite or its own.
         by_tool = action == "set" and carrier and carrier["source"] in ("mind", *route_choice.CITED_LEAD_SOURCES)
@@ -573,10 +627,20 @@ def apply_current(ctx: Any) -> bool:
     told = getattr(ctx, "_owner_processing_notice", "") or ""
     pending = getattr(ctx, "_route_facts_pending", "") or ""
     tier_said = tier_words or (told if told and told in pending else "")  # a tier act told in an earlier drain
-    who = "I" if mine else "My human"
+    # My ``switch_model`` on my human's word is my act; Follow, Return, Wait and Keep stay theirs over a cited primary.
+    citing = CITING.get(carrier["source"]) if action == "set" and carrier else None
+    who = "I" if mine or citing else "My human"
     ctx._route_facts_pending = " ".join(filter(None, [
-        f"[ROUTE FACTS] {who} {words}: {local_lane_label(model, local)}.", tier_said]))
+        f"[ROUTE FACTS] {who} {words}{', ' + citing if citing else ''}: {local_lane_label(model, local)}.", tier_said]))
     return True
+
+
+def primary_bound(ctx: Any, request_id: str) -> None:
+    """A successful rebind retires a replaced lead. A retry keeps it until an accepted answer."""
+    if getattr(ctx, "_owner_model_primary_changed", False):
+        ctx._lead_return_from = ctx._lead_episode = ctx._lead_role = None
+    ctx._owner_model_applied_id = request_id
+    ctx._owner_model_request_id, ctx._owner_model_primary_changed, ctx._owner_model_decided_at = None, False, None
 
 
 def _apply_processing(ctx: Any, row: Mapping) -> str:
