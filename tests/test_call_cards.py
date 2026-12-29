@@ -145,7 +145,7 @@ def test_a_listing_that_crosses_the_move_names_every_card(tmp_path, monkeypatch)
 @pytest.mark.parametrize("stands", ["no folder", "a link that leads nowhere"])
 def test_what_stands_there_and_cannot_be_read_is_no_folder_without_cards(tmp_path, stands):
     """The audit of sent requests asks folders alone: a file beside them (``.DS_Store``) is none of its business."""
-    written(tmp_path, TASK)
+    cards = written(tmp_path, TASK)
     card = _path(tmp_path, "safety_1.json")
     if stands == "no folder":
         card.parent.rename(tmp_path / "aside")
@@ -155,9 +155,31 @@ def test_what_stands_there_and_cannot_be_read_is_no_folder_without_cards(tmp_pat
     else:
         card.unlink()
         card.symlink_to(tmp_path / "nowhere")
-    with pytest.raises(OSError):
-        call_cards.CallFolder(card.parent).names()
+    if stands == "no folder":
+        with pytest.raises(NotADirectoryError):
+            call_cards.CallFolder(card.parent).names()
+    else:  # the others are read, and it is no silence
+        names = call_cards.CallFolder(card.parent).names()
+        assert names.keys() == cards.keys() and max(names, key=names.get) == card.name
+        assert saved_state_retirement._call_records(tmp_path, TASK)
+        (card.parent / "llm_link_response.json").symlink_to(tmp_path / "nowhere")
+        assert observability.latest_llm_response_text(tmp_path, TASK) == "", "an older text is never the last"
     assert model_send_seal.reconcile_model_send_seals(tmp_path)["status"] == ("completed" if stands == "no folder" else "unknown")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+@pytest.mark.parametrize("away", ["the container", "the folder of all containers"])
+def test_records_whose_link_leads_nowhere_now_are_unknown_and_never_absent(tmp_path, away):
+    """A person can keep that folder on another disk; the disk is not there."""
+    folded(tmp_path, TASK)
+    place = tss.call_container_path(tmp_path, TASK)
+    place = place if away == "the container" else place.parent
+    place.rename(tmp_path / "aside")
+    place.symlink_to(tmp_path / "nowhere")
+    for read in (lambda: call_cards.read(_path(tmp_path, "safety_1.json")), lambda: call_cards.size(_path(tmp_path, "safety_1.json")),
+                 lambda: observability.read_call_manifest(tmp_path, task_id=TASK, call_id="safety_1")):
+        with pytest.raises((EvidenceCorrupt, EvidenceUnavailable)):
+            read()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")

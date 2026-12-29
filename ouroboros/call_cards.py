@@ -14,26 +14,30 @@ import fnmatch
 import os
 import pathlib
 import sqlite3
+import sys
 from functools import partial
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import task_source_dense as dense
 
 
-def _too_large() -> ValueError:
+def _too_large(size: int) -> ValueError:
     from ouroboros.task_source_store import SourceSizeExceeded
 
-    return SourceSizeExceeded("observability call manifest exceeds byte limit")
+    refusal = SourceSizeExceeded("observability call manifest exceeds byte limit")
+    refusal.size = size
+    return refusal
 
 
 def file_bytes(path: pathlib.Path, max_bytes: Optional[int] = None) -> bytes:
-    """The bytes of the card file at PATH, wherever else the card may lie; ``SourceSizeExceeded`` past MAX_BYTES."""
+    """The bytes of the card file at PATH, wherever else the card may lie; ``SourceSizeExceeded``, with the card's
+    ``size``, past MAX_BYTES."""
     if max_bytes is None:
         return path.read_bytes()
     with path.open("rb") as handle:
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
-        raise _too_large()
+        raise _too_large(path.stat().st_size)
     return raw
 
 
@@ -80,8 +84,8 @@ class CallFolder:
         if self._conn is None and self.folder.parts[-3:-1] == ("observability", "calls"):
             try:
                 ask = dense.may_hold_cards(_read_header(place))
-            except FileNotFoundError:
-                ask = place.is_symlink()  # one that leads nowhere is refused as any other
+            except FileNotFoundError:  # a link that leads nowhere, to it or to its folder, says nothing of what it held
+                ask = any(path.is_symlink() and not path.exists() for path in (place, place.parent))
             except OSError as exc:
                 raise _translate_container_error(exc, label) from exc
             if ask and self._admit is not None:
@@ -105,8 +109,9 @@ class CallFolder:
     def names(self, pattern: str = "*.json") -> Dict[str, int]:
         """``{file name: mtime_ns}`` of the cards whose names match PATTERN, in either place. The container is asked before
         and after the folder: a card that moves one way or the other meanwhile is in one of the answers. A name that stands
-        in the folder and leads to no card in either place raises, as does what stands at the folder's place and is none."""
-        moved, files, lost = self.moved_names(), {}, None
+        there without the facts of a file is as new as can be: whoever reads it learns why. What stands at the folder's
+        place and is none raises."""
+        moved, files, bare = self.moved_names(), {}, {}
         try:
             listing = os.scandir(self.folder)
         except FileNotFoundError:
@@ -116,14 +121,10 @@ class CallFolder:
                 if fnmatch.fnmatchcase(entry.name, pattern):
                     try:
                         files[entry.name] = entry.stat().st_mtime_ns
-                    except FileNotFoundError as exc:  # it moved just now
-                        files[entry.name], lost = None, exc
+                    except OSError:  # it moved just now, or is a link that leads nowhere
+                        bare[entry.name] = sys.maxsize
         moved.update(self.moved_names())
-        found = {name: at for name, (at, _) in moved.items() if fnmatch.fnmatchcase(name, pattern)}
-        found.update((name, at) for name, at in files.items() if at is not None)
-        if files.keys() - found.keys():
-            raise lost
-        return found
+        return {**bare, **{name: at for name, (at, _) in moved.items() if fnmatch.fnmatchcase(name, pattern)}, **files}
 
     def moved_names(self) -> Dict[str, Tuple[int, int]]:
         """``{file name: (mtime_ns, size)}`` of the cards that moved."""
@@ -147,7 +148,7 @@ class CallFolder:
             fact = dense.card_fact(conn, name) if conn is not None else None
             raw = dense.card(conn, name) if fact and (max_bytes is None or fact[1] <= max_bytes) else None
         if fact and raw is None:
-            raise _too_large()
+            raise _too_large(fact[1])
         return raw
 
     def read(self, name: str, *, max_bytes: Optional[int] = None, look: Optional[Callable[[], bytes]] = None) -> bytes:
@@ -174,8 +175,11 @@ def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
         if calls.is_relative_to(path):
             try:
                 names = sorted(os.listdir(containers))
+            except FileNotFoundError:
+                unread.update([containers] if containers.is_symlink() else [])  # it leads nowhere
+                continue
             except OSError as exc:
-                if os.path.lexists(containers) or not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                if not (isinstance(exc, NotADirectoryError) and drive.is_file()):  # but in one file nothing lies
                     unread.add(containers)
                 continue
             yield from (calls / name[:-len(".sqlite")] for name in names if name.endswith(".sqlite"))
