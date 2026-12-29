@@ -925,7 +925,7 @@ def prospective_wrapup_attempt_request(
         from ouroboros.llm_claudexor import _request, cache_key_for_model, prepare_processing_target
         from ouroboros.model_wait import ModelWaitInterrupted
 
-        target = prepare_processing_target(target, model_turn_state)
+        target = prepare_processing_target(target)
         params = {"reasoning_effort": reasoning_effort, "model_role": model_role,
             "model_account_override": model_account_override, "model_turn_state": model_turn_state,
             "processing_preference": processing_preference, "prospective": True,

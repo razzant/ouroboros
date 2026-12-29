@@ -42,8 +42,9 @@ _LAID_OUT_KEY = "_laid_out"  # and the rows through the changing context, with t
 SPLIT, UNSPLIT = "split", "unsplit"  # the two forms of a start (``ModelTurnState.layouts``)
 _ASK_AGAIN_SEC, _ASK_TIMEOUT_SEC = 300.0, 30.0
 _REACH_BLOCKS = 19  # how many content blocks back from a boundary the provider still finds an earlier entry
-_OFFERED: Dict[str, tuple] = {}  # connection -> (engine build, when it was asked, {model id: its cache options})
-_LISTED: Dict[str, tuple] = {}  # the same of its last whole answer, less what any row read since no longer offers
+# connection -> (engine build, when it was last asked, {model id: its cache options} of that build's last whole list, less
+# what any row read since no longer offers)
+_OFFERED: Dict[str, tuple] = {}
 
 
 def carry(env: MutableMapping[str, str]) -> Optional[str]:
@@ -153,30 +154,17 @@ def replayable_continuation(message: MutableMapping[str, Any], source: str, inde
     return None
 
 
-def with_cache_options(target: Dict[str, Any], slot: Any = None) -> Dict[str, Any]:
+def with_cache_options(target: Dict[str, Any]) -> Dict[str, Any]:
     """``target`` with the cache options the engine offers for its model, one answer for every attempt of the call.
 
     A name the catalog does not list (``opus`` beside a row ``opus[1m]``, a typed model id) has the options every
-    listed model has: Claude Code offers them by its installed version, not by model. Without evidence it has none.
-    Only a start (``slot``) that already went out split keeps them through a silence of the catalog, for one period more
-    than others (``_LISTED``), and only while that list still offers it ``cacheSystemMessages``: its rows stay where they
-    are, and without the options its memory and conversation would be written anew every round."""
+    listed model has: Claude Code offers them by its installed version, not by model. Without evidence it has none."""
     if target.get("source") != SOURCE_ID or CACHE_OPTIONS_KEY in target:
         return target
-    connection, model = str(target.get("connection") or ""), target.get("resolved_model")
-    offer = _offer(_offered_options(connection), model)
-    if _SHARED not in offer[CACHE_OPTIONS_KEY] and _form(slot, target) == SPLIT:
-        kept = _offer(_remembered(_LISTED, connection, 2 * _ASK_AGAIN_SEC), model)
-        offer = kept if _SHARED in kept[CACHE_OPTIONS_KEY] else offer
-    return {**target, **offer}
-
-
-def _offer(answer: Optional[tuple], model: Any) -> Dict[str, Any]:
-    """What a kept ``answer`` (``_remembered``) puts on the target of a call to ``model``; an empty one names no build."""
-    rows, build = answer or ({}, None)
-    own = rows.get(model)
+    build, _asked, rows = _offered_options(str(target.get("connection") or "")) or (None, 0.0, {})
+    own = rows.get(target.get("resolved_model"))
     listed = list(rows.values()) if own is None else [own]
-    return {CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)],
+    return {**target, CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)],
             _OFFERED_BY_KEY: build if rows else None}
 
 
@@ -198,7 +186,7 @@ def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, An
 
     A row's options come from that program version. For a typed name absent from the picker the common options
     of a complete list apply. Invalid or missing rows cannot turn a partial intersection into permission: such a list
-    offers nothing, and its readable rows only take away from the last whole one of the same build. A row that one did
+    gives nothing, and its readable rows only take away from the last whole one of the same build. A row that one did
     not have counts among them with no more than they had in common.
     """
     from ouroboros.gateways.claudexor_metadata import serving_build
@@ -215,28 +203,30 @@ def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, An
             continue
         offered = set(_CACHE_OPTIONS).intersection(options)
         rows[model] = rows.get(model, offered) & offered
-    _OFFERED[connection] = answer = (build, time.monotonic(), rows if whole else {})
-    if whole and rows:
-        _LISTED[connection] = answer
-    elif (earlier := _LISTED.get(connection)) and earlier[0] == build:
-        common = set.intersection(*earlier[2].values())
-        _LISTED[connection] = (*earlier[:2], {**earlier[2], **{
-            model: earlier[2].get(model, common) & offered for model, offered in rows.items()}})
+    if not (whole and rows):
+        earlier = _OFFERED.get(connection) or (None, 0.0, {})
+        kept = earlier[2] if earlier[0] == build else {}
+        common = set.intersection(*kept.values()) if kept else set()
+        rows = {**kept, **{model: kept.get(model, common) & offered for model, offered in rows.items()}} if kept else {}
+    _OFFERED[connection] = (build, time.monotonic(), rows)
 
 
-def _remembered(answers: Mapping[str, tuple], connection: str, kept_sec: float) -> Optional[tuple]:
-    """``(rows, build)`` of this connection's kept answer: only while the build that gave it serves, and only so long."""
+def _remembered(connection: str) -> Optional[tuple]:
+    """This connection's kept entry, only while the build that gave it serves."""
     from ouroboros.gateways.claudexor_metadata import serving_build
 
-    build, asked, rows = answers.get(connection) or (None, 0.0, None)
-    return (rows, build) if build and build == serving_build(connection) and time.monotonic() - asked < kept_sec else None
+    entry = _OFFERED.get(connection)
+    return entry if entry and entry[0] == serving_build(connection) else None
 
 
 def _offered_options(connection: str) -> Optional[tuple]:
     """Reuse the fit's catalog. Calls without a fit can ask one selected catalog, never the all-accounts view.
 
     Without a selector, Auto need not try every account to find an alias. The regular fit refreshes the options
-    on every fresh read; otherwise their age is bounded since the CLI can change without an engine upgrade.
+    on every fresh read; otherwise they are asked for again in time, since the CLI can change without an engine upgrade.
+    Only an answer changes them. An engine busy for longer than the question waits has withdrawn nothing, and a request
+    without them writes its whole conversation anew. A list that has grown old meanwhile harms no request of the same
+    build: the engine itself compares the installed CLI at each launch and passes over an option it cannot use there.
     """
     from ouroboros import llm_claudexor as transport
     from ouroboros.context_timing import timed
@@ -244,7 +234,9 @@ def _offered_options(connection: str) -> Optional[tuple]:
     from ouroboros.gateways.claudexor_metadata import reached_build
     from ouroboros.llm_capability_policy import read_optional_operations
 
-    if (kept := _remembered(_OFFERED, connection, _ASK_AGAIN_SEC)) is None:
+    if (kept := _remembered(connection)) is None or time.monotonic() - kept[1] >= _ASK_AGAIN_SEC:
+        if kept:  # one question a period, answered or not: a silent engine costs no later call the wait again
+            _OFFERED[connection] = (kept[0], time.monotonic(), kept[2])
         try:
             gateway = transport.metadata_gateway(connection, timeout_sec=_ASK_TIMEOUT_SEC)
             try:  # an operation catalog nobody could read (``[]``) is no older engine's: it is asked again
@@ -256,7 +248,7 @@ def _offered_options(connection: str) -> Optional[tuple]:
                 gateway.close()
         except (ClaudexorUnavailable, TimeoutError, OSError, ValueError) as exc:
             log.debug("Claude Code cache options unavailable (%s)", type(exc).__name__)
-        kept = _remembered(_OFFERED, connection, _ASK_AGAIN_SEC)
+        kept = _remembered(connection)
     return kept
 
 
