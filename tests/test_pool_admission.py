@@ -266,6 +266,8 @@ def test_a_starts_price_is_its_worker_and_the_view_job_that_loads_it(assigning, 
     reading = {"rss_bytes": GIB, "rss_measure": "current", "loaded": True, "pid": slot.proc.pid, "at": 10.0}
     conversation_lane.note_loaded_rss(slot, {**reading, "view_job_bytes": GIB}, slot.busy_task_id, handoff(slot))
     assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB
+    conversation_lane.note_loaded_rss(slot, {**reading, "at": 10.5, "view_job_bytes": GIB // 4}, slot.busy_task_id, handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB, "a helper's small read lowers no known price"
     conversation_lane.note_loaded_rss(slot, {**reading, "at": 9.0, "view_job_bytes": 5 * GIB}, slot.busy_task_id, handoff(slot))
     conversation_lane.note_carrier_rss(slot, {**reading, "pid": 7, "at": 11.0, "phase_generation": handoff(slot),
                                               "view_job_bytes": 4 * GIB}, slot.busy_task_id, generation=handoff(slot))
@@ -1160,6 +1162,8 @@ def test_an_unsized_process_owes_its_view_job_until_a_beat_of_its_own_handoff_sa
     charged(3 * GIB - small, 1, "no job named: it may still be reading")
     beating(slot, small, at=20, job=GIB)
     charged(2 * GIB - small, 2, "its job has ended")
+    beating(slot, small, at=15)
+    charged(2 * GIB - small, 2, "an earlier beat delivered late takes nothing back")
     beating(slot, small, at=30, job=GIB)
     charged(2 * GIB - small, 2, "and every later beat says so")
     assigning.meta["phase_generation"] = "g2"  # the same task handed on: the job on the slot is the last handoff's

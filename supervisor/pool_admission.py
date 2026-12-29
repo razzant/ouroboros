@@ -170,7 +170,7 @@ def typical_size(slots: Iterable[Any], live: Optional[list] = None) -> Tuple[Opt
 
 
 def view_job_size(slots: Iterable[Any]) -> int:
-    """What a start takes while its memory view is read (``memory_view_job``): the largest peak a live worker's last job
+    """What a start takes while its memory view is read (``memory_view_job``): the largest peak a job of a live worker
     measured of itself, 0 before any ran. The job is gone when its read is, so no process's own size holds it: a
     measure of its own, beside the workers' typical size and never inside it."""
     from supervisor.worker_pool_lifecycle import is_worker_slot
