@@ -698,6 +698,32 @@ def test_a_room_with_a_part_over_its_pages_keeps_both_and_names_the_heaviest_rec
         "tool": "memory_read", "arguments": {"node_id": "part-0", "revision": "part-0@2"}}
 
 
+def test_a_room_says_what_stands_untold_in_it_by_day_and_in_words_its_heaviest_days_first():
+    """Where the weight lies in time: rows as the renderer drew them, by the UTC day they began. My tellings and marks are no
+    day's talk, a room with nothing untold names no day, and the facts row says the days of the heaviest room alone."""
+    from ouroboros.context_view_facts import heaviest_rooms, kind_chars
+
+    def on(day, i, kind, text, **facts):
+        return {**syn.said(i, kind, text, **facts), "ts": f"2026-12-{day}T23:59:00+00:00"}
+    lane = [on(25, 0, "ouroboros", "Kept. "), on(26, 1, "ouroboros", "First. " * 60), on(27, 2, "ouroboros", "The long day. " * 400),
+            on(28, 3, "human", "Go on.", owner_side=True), on(28, 4, "ouroboros", "Again. " * 200)]
+    snap = syn.snapshot(room_facts=syn.room("1", lane1=lane), story=syn.placed_pages(2, 900), mark_count=2,
+                        conversations=[syn.conversation(1, words=2, owner=True)])
+    rooms = _rooms(snap)
+    days = rooms["1"]["untold_by_day"]
+    assert list(days) == ["2026-12-28", "2026-12-27", "2026-12-26", "2026-12-25"]  # the newest first
+    for day, tokens in days.items():
+        drawn = [mv.json_chars(row["line"]) for row in lane if row["ts"].startswith(day)]
+        assert 0 <= tokens - mf.tokens_of(sum(drawn)) <= len(drawn)  # each row and the line break it joins with
+    [far] = {word["ts"][:10] for word in snap.conversations[0]["rooms"][0]["words"]}
+    assert set(rooms["2001"]["untold_by_day"]) == {far}
+    said = heaviest_rooms(kind_chars(snap)[2])
+    assert (f"untold talk {sum(days.values()):,}, most on 2026-12-27 {days['2026-12-27']:,}, 2026-12-28 {days['2026-12-28']:,}, "
+            f"2026-12-26 {days['2026-12-26']:,}; ") in said and said.count("untold talk") == 1 and "2026-12-25" not in said
+    told = _rooms(syn.snapshot(room_facts=syn.room("1"), story=syn.placed_pages(2, 900), mark_count=2))
+    assert not any("untold_by_day" in row for row in told.values())
+
+
 def test_threads_of_one_place_keep_their_own_rows_and_share_the_lines_that_name_both():
     """Two rooms of one conversation, and a thread beside the very thread this focus sits in."""
     both = _shared_place(syn.conversation(1, words=2, owner=True), syn.conversation(2, words=1, owner=True))

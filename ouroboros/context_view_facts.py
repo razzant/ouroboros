@@ -831,7 +831,8 @@ _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lin
 _PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
 _RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
 ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "
-               "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs")
+               "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs; untold_by_day: what "
+               "stands there that no telling of mine holds, by the UTC day it began; rows=true with period={from, to} reads a day")
 
 
 def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int, chars: Optional[Tuple[Any, ...]] = None) -> List[List[Any]]:
@@ -867,7 +868,7 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
         blocks = memory_composition(snapshot, level)["blocks"]
     except ValueError:  # the parts do not cover the renderer's text: no itemized measure, never a guessed one
         return None
-    ledger, records = ({}, {}), {}  # each block's characters by kind and room; each room's heaviest standing record
+    ledger, records, days = ({}, {}), {}, {}  # each block's characters by kind and room; a room's heaviest record; its days
     gaps = {entry["id"] for entry in (*snapshot.story, *(snapshot.room or {}).get("legacy", ())) if entry.get("gap")}
     for kinds, block, last in zip(ledger, (blocks["story"], blocks["room"]), ("", "this room's headings and facts")):
         for row in block["parts"]:
@@ -881,8 +882,11 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
                 records[home] = row["json_chars"], sources[0]
             homes = kinds.setdefault(last, {})
             homes[home] = homes.get(home, 0) + row["json_chars"]
+            if day := next((str(source["ts"])[:10] for source in sources if source.get("ts")), ""):  # a row, a work or a task
+                held = days.setdefault(home, {})
+                held[day] = held.get(day, 0) + row["json_chars"]
     story, room = ({kind: sum(homes.values()) for kind, homes in kinds.items()} for kinds in ledger)
-    return story, room, _room_rows(snapshot, ledger, records)
+    return story, room, _room_rows(snapshot, ledger, records, days)
 
 
 def _part_room(row: Mapping[str, Any], piece: Any, snapshot: mv.MemoryViewSnapshot) -> Optional[str]:
@@ -898,10 +902,11 @@ def _part_room(row: Mapping[str, Any], piece: Any, snapshot: mv.MemoryViewSnapsh
     return named.pop() if len(named) == 1 else None
 
 
-def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[Any, Any]) -> List[Dict[str, Any]]:
+def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[Any, Any],
+               days: Mapping[Any, Mapping[str, int]]) -> List[Dict[str, Any]]:
     """The ledger by room, the heaviest first and last what no one room owns, in tokens split as the kinds are: the rooms
     of a kind sum to that kind, all rows to the two blocks (``ROOMS_BASIS``). A room names its heaviest standing record
-    with its reader."""
+    with its reader, and what stands untold in it by day, the newest first."""
     names = {str(entry["room_id"]): entry["label"] for entry in snapshot.story
              if entry["kind"] != "account" and entry.get("scope") != "across"}
     names |= {str(room["room_id"]): room["label"] for room in (*([snapshot.room] if snapshot.room else ()), *(
@@ -922,16 +927,22 @@ def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[An
             chars, source = records[home]
             row["heaviest_record"] = {"id": source["id"], "estimated_tokens": floor.tokens_of(chars),
                                       "read": source.get("read") or source.get("navigation")}
+        if home in days:
+            row["untold_by_day"] = {day: floor.tokens_of(chars) for day, chars in sorted(days[home].items(), reverse=True)}
         rows.append(row)
     return sorted(rows, key=lambda row: (row["room_id"] is None, -row["estimated_tokens"], str(row["room_id"])))
 
 
 def heaviest_rooms(rows: Iterable[Mapping[str, Any]]) -> str:
-    """The three heaviest rooms of ``_room_rows`` in words, the first with the way into its heaviest record."""
+    """The three heaviest rooms of ``_room_rows`` in words, the first with its heaviest untold days and the way into its
+    heaviest record."""
     said: List[str] = []
     for row in [row for row in rows if row["room_id"] is not None][:3]:
         his, record = sum(n for kind, n in row["kinds"].items() if kind.startswith("my human's words")), row.get("heaviest_record")
+        days = row.get("untold_by_day") or {}
+        heavy = ", ".join(f"{day} {days[day]:,}" for day in sorted(days, key=lambda day: -days[day])[:3])
         facts = ([f"my human's words {his:,}"] if his else []) + ([
+            f"untold talk {sum(days.values()):,}, most on {heavy}"] if heavy and not said else []) + ([
             f"heaviest record {record['estimated_tokens']:,}: memory_read(node_id='{record['id']}')"] if record and not said else [])
         said.append(f"{row['label']} {row['estimated_tokens']:,}" + (f" ({'; '.join(facts)})" if facts else ""))
     return ", ".join(said)
