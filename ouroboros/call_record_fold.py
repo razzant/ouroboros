@@ -141,10 +141,15 @@ def _prepare(conn: sqlite3.Connection, folder: pathlib.Path, task_id: str,
 def _at_home(root: pathlib.Path, *folders: str) -> bool:
     """Whether the records, those of the call folders FOLDERS too, lie in the data root itself. Behind a link they are
     another drive's (a light copy of a data root links its heavy folders), whose writers hold another lock and whose
-    program may not know the dense form: nothing is taken from there, and nothing put there."""
-    home = os.path.join(os.path.realpath(root), "observability")
-    places = [os.path.join(home, *parts) for parts in (("call_containers",), ("calls",), *(("calls", name) for name in folders))]
-    return all(os.path.normcase(os.path.realpath(place)) == os.path.normcase(place) for place in places)
+    program may not know the dense form: nothing is taken from there, and nothing put there. A place that refuses the look
+    is an ``OSError``."""
+    home = root / "observability"
+    for place in (home, home / "call_containers", home / "calls", *(home / "calls" / name for name in folders)):
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            facts = place.lstat()
+            if stat.S_ISLNK(facts.st_mode) or getattr(facts, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+    return True
 
 
 def fold(root: pathlib.Path, task_id: str, should_stop: Callable[[], bool] = lambda: False) -> Tuple[str, int]:
@@ -252,6 +257,8 @@ def unfold(root: pathlib.Path, task_id: str) -> bool:
         os.utime(path, ns=(mtime_ns, mtime_ns))
 
     place, folder = tss.call_container_path(root, task_id), call_manifest_directory(root, task_id)
+    if not _at_home(root, folder.name):  # before an open that may already write
+        raise OSError(f"its records lie behind a link: put their folder itself back into {root} first")
     with task_custody_lock(root, task_id) as custody:
         if not custody:
             raise CustodyBusy(f"somebody else is writing the history of {task_id}")
@@ -262,8 +269,6 @@ def unfold(root: pathlib.Path, task_id: str) -> bool:
             with contextlib.closing(conn):
                 if not dense.here(conn):
                     return False
-                if not _at_home(root, folder.name):
-                    raise OSError(f"its records lie behind a link: put their folder itself back into {root} first")
                 # The ordinary form takes no more than its raw text, the journal no more than the file as it is.
                 raw = conn.execute("SELECT start + size FROM frame ORDER BY start DESC LIMIT 1").fetchone() or (0,)
                 if shutil.disk_usage(place.parent).free < raw[0] + place.stat().st_size:
@@ -438,6 +443,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     root, done, left, unread = args.data_root.resolve(), 0, 0, set()
     with contextlib.ExitStack() as held:
         if not args.tasks:
+            if not _at_home(root):
+                print(f"The records lie behind a link. Put their folder itself back into {root} first.")
+                return 1
             try:
                 held.enter_context(store.name_lock(root, LOCK_NAME, timeout_sec=_WAIT_SEC))
             except store.StoreBusy:

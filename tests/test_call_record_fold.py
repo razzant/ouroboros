@@ -563,6 +563,8 @@ def test_the_records_a_light_copy_only_links_to_are_never_taken_from_the_origina
 def test_the_way_back_puts_nothing_behind_a_link_and_keeps_what_the_container_holds(tmp_path, linked):
     for root in ("original", "copy"):
         folded(tmp_path / root, TASK)
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(tmp_path / "original", TASK))) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")  # as an old body left it: the first open for writing would change it
     copy, original = _light_copy(tmp_path, linked)
     before = original()
     with pytest.raises(OSError, match="behind a link"):
@@ -714,6 +716,10 @@ def test_the_command_for_every_task_goes_by_what_a_container_holds_and_not_by_it
     containers.write_text("", encoding="utf-8")  # it stands there, and nobody can list it
     assert call_record_fold.main(command) == 1 and "could not be listed" in capsys.readouterr().out
     containers.unlink()
+    if os.name != "nt":  # a link asks for a privilege there
+        containers.symlink_to(install / "nowhere")
+        assert call_record_fold.main(command) == 1 and "behind a link" in capsys.readouterr().out
+        containers.unlink()
     aside.rename(containers)
     assert maintenance_jobs.job(install, call_record_fold.NAME)["began"]
     assert call_record_fold.main([*command, "nobody"]) == 0 and "0 tasks" in capsys.readouterr().out, "it keeps no container"
