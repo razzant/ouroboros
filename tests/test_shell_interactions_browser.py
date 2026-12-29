@@ -18,11 +18,11 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import shot, tap_center, telegram_page
 from tests._shell_navigation import PROJECTS, open_drawer, open_nav, open_project, rest, settle
 from tests._skills_page_harness import open_rows
+from tests._subscription_browser_shared import PREVIEW_SCOPE
 from tests.settings_browser_helpers import open_settings
 from tests.settings_section_helpers import extensions_door, open_extensions
 from tests.test_design_system_gate_browser import save_evidence, seed_page, sidebar_metrics
 from tests._work_projection_shared import work_fields
-from tests._shared import answer_projects
 from tests.ui_motion_samples import SAMPLE_TRANSITION
 
 subscription_ui = setup_browser.subscription_ui
@@ -891,6 +891,24 @@ def live_state(project_ids, pins=()):
             'active_chat_activities_complete': True, 'active_chat_activities': rows, **work_fields(rows)}
 
 
+def answer_find_page(route, projects, query, matches):
+    """Both small catalogs fit on one page. The matches lead, then the other feed rows requested in keep."""
+    request = route.request
+    body = request.post_data_json
+    assert request.method == 'POST' and (body['mode'], body['query'], body['after']) == ('find', query, None)
+    assert set(body['keep']) == {p['chat_id'] for p in projects}
+    rows = sorted(projects, key=lambda p: p['id'] not in matches)
+    route.fulfill(json={'projects': rows, 'basis': 'message', 'profile_scope': PREVIEW_SCOPE,
+                        'catalog_revision': 'shell', 'complete': True, 'total': len(matches), 'remaining': 0, 'next_key': None})
+
+
+def wait_for_matches(page, matches):
+    # The local filter can already show these rows before the page has been accepted.
+    page.wait_for_function('wanted => document.querySelector(".nav-find-status").textContent'
+                           ' === `${wanted.length} projects found`'
+                           ' && JSON.stringify((' + ROWS + ')()) === JSON.stringify(wanted)', arg=matches)
+
+
 MOVING = "n => document.querySelectorAll('#nav-projects-list .status-mark[data-shape=\"moving\"]').length === n"
 SIDEBAR_FACTS = """() => {
     const side = document.getElementById('primary-sidebar');
@@ -939,7 +957,7 @@ def test_filtering_projects_keeps_the_pins_rail_and_version_in_place(shell_ui, t
 
     try:
         page.route('**/api/state', lambda route: route.fulfill(json=state))
-        page.route('**/api/projects*', lambda route: answer_projects(route, state['projects']))
+        page.route('**/api/projects/page', lambda route: answer_find_page(route, state['projects'], 'matched pin', pins))
         # Load the shipped document but defer app.js for the measurement of its pre-Projects layout.
         page.route('**/static/app.js', defer_app)
         page.goto(shell_ui['url'] + '/')
@@ -950,8 +968,9 @@ def test_filtering_projects_keeps_the_pins_rail_and_version_in_place(shell_ui, t
             open_drawer(page)
         facts['open'] = page.wait_for_function('() => { const s = (' + SIDEBAR_FACTS + ')();'
                                               ' return s.moving.length === 2 && s; }', timeout=20_000).json_value()
-        page.locator('.nav-find-input').fill('matched pin')
-        page.wait_for_function('wanted => JSON.stringify((' + ROWS + ')()) === JSON.stringify(wanted)', arg=pins)
+        with page.expect_response('**/api/projects/page'):
+            page.locator('.nav-find-input').fill('matched pin')
+        wait_for_matches(page, pins)
         settle(page)
         facts['filtered'] = page.evaluate(SIDEBAR_FACTS)
         setup_browser.capture(page, f'shell-sidebar-filtered-{width}-{shell_ui["engine"]}')
@@ -2106,17 +2125,22 @@ def test_collapsed_projects_ignore_the_census_and_the_open_one(shell_ui, tmp_pat
     facts = {'engine': shell_ui['engine']}
     try:
         page.route('**/api/state', lambda route: route.fulfill(json=current['state']))
-        page.route('**/api/projects*', lambda route: answer_projects(route, current['state']['projects']))
+        page.route('**/api/projects/page', lambda route: answer_find_page(
+            route, current['state']['projects'], 'match fixture', matched))
         boot(page, shell_ui)
         page.wait_for_function(MOVING, arg=1, timeout=20_000)
-        page.locator('.nav-find-input').fill('match fixture')
-        page.wait_for_function('wanted => JSON.stringify((' + ROWS + ')()) === JSON.stringify(wanted)', arg=matched)
+        with page.expect_response('**/api/projects/page'):
+            page.locator('.nav-find-input').fill('match fixture')
+        wait_for_matches(page, matched)
         facts['one'] = page.evaluate(ROWS)
         for name, ids_now in (('three', [PROJECTS[3]['id'], PROJECTS[5]['id'], PROJECTS[9]['id']]), ('none', [])):
             current['state'] = state_for(ids_now)
-            page.evaluate("() => window.__ouroWs.emit('projects_changed', {})")
+            with page.expect_response('**/api/projects/page') as refreshed:
+                page.evaluate("() => window.__ouroWs.emit('projects_changed', {})")
+            refreshed.value.finished()
             page.wait_for_function(MOVING, arg=len(set(ids_now) & set(matched)), timeout=20_000)
             settle(page)
+            wait_for_matches(page, matched)
             facts[name] = page.evaluate(ROWS)
         # Opening a room by id does not change the field's words or force its row into the results.
         open_project(page, 12)

@@ -24,6 +24,7 @@ import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from ouroboros.store_capture import capture
 from ouroboros.subagent_messages import DELIVERY_KINDS, is_conversation_card_content, is_task_card_message
 
 log = logging.getLogger(__name__)
@@ -95,7 +96,6 @@ def _legacy_roles(rooms: Any, task_ids: Iterable[str]) -> Optional[Dict[str, Dic
     cannot answer now (a body that is not JSON among them, too), except that a strict reader keeps contention typed,
     as the lineage read does (``projects_registry._read_lineage``)."""
     from ouroboros.store import StoreBusy, open_store
-    from ouroboros.store_capture import capture
 
     try:
         with open_store(rooms.root, write=False) as txn:
@@ -147,20 +147,68 @@ def shown(entries: Iterable[Any], projects: Any, rooms: Any) -> List[Tuple[int, 
     return pairs
 
 
+def _date_table(conn):
+    """The caller's dialogue snapshot. A dated history can still lack the lazily created table."""
+    from ouroboros import dialogue_store as ds
+
+    if ds._meta(conn, GENERATION_KEY) != GENERATION:
+        return False, None
+    revision = f"{GENERATION}.{int(ds._meta(conn, REVISION_KEY) or 0)}"
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_messages'").fetchone()
+    return bool(table), revision
+
+
+def _dates_by_chat(dates, revision, wanted=None):
+    if revision is None:
+        return None
+    if dates is None:
+        return {}
+    return {int(chat): str(at) for chat, at in dates.tuples() if wanted is None or chat in wanted}
+
+
 def read(root: Any, *, chat_id: Optional[int] = None) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
     """``(times by chat id, revision)``, both ``None`` until this generation has dated the history.
     A chat address narrows the times only. The revision moves whenever any time does and when history is dated."""
     from ouroboros import dialogue_store as ds
 
+    where, params = ("", ()) if chat_id is None else (" WHERE chat_id=?", (chat_id,))
     with ds.transaction(root, write=False) as conn:
-        if ds._meta(conn, GENERATION_KEY) != GENERATION:
-            return None, None
-        revision = f"{GENERATION}.{int(ds._meta(conn, REVISION_KEY) or 0)}"
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_messages'").fetchone():
-            return {}, revision
-        sql = "SELECT chat_id, at FROM room_messages"
-        rows = conn.execute(sql) if chat_id is None else conn.execute(sql + " WHERE chat_id=?", (chat_id,))
-        return {int(row["chat_id"]): str(row["at"]) for row in rows}, revision
+        table, revision = _date_table(conn)
+        dates = (capture(conn, "SELECT chat_id, at FROM room_messages" + where, params, ("chat_id", "at"))
+                 if table else None)
+    return _dates_by_chat(dates, revision), revision
+
+
+def project_snapshot(root: Any, chat_ids: Iterable[int]) -> Tuple[Optional[Dict[int, str]], Dict[int, dict]]:
+    """Dates and room facts from the same commit of the existing store, decoded after release.
+    A page derives its own revision from these Projects alone. The store's includes Main."""
+    from ouroboros import dialogue_store as ds
+
+    wanted = set(chat_ids)
+    encoded = json.dumps(list(wanted))
+    # Each table can be sparse independently (a binding can date a room without
+    # a row in rooms). Probe at most one key per four requests. A smaller range
+    # can be captured whole and filtered after release. Text bounds also accept
+    # legacy ids wider than a SQLite integer parameter.
+    budget = len(wanted) // 4
+    bounds = (str(min(wanted)), str(max(wanted))) if budget else None
+
+    def take(conn, table, columns):
+        span = f"{table} WHERE chat_id BETWEEN ? AND ?"
+        probe = f"SELECT 1 FROM {span} LIMIT 1 OFFSET ?"
+        if bounds and conn.execute(probe, (*bounds, budget - 1)).fetchone() is None:
+            source, params = span, bounds
+        else:
+            # Drive integer primary key lookups even when most stored rooms are foreign.
+            source, params = f"json_each(?) AS q CROSS JOIN {table} ON chat_id=q.value", (encoded,)
+        return capture(conn, f"SELECT {', '.join(columns)} FROM {source}", params, columns)
+
+    with ds.transaction(root, write=False, existing_only=True) as conn:
+        table, revision = _date_table(conn)
+        dates = take(conn, "room_messages", ("chat_id", "at")) if table else None
+        rooms = take(conn, "rooms", ("chat_id", "revision", "last_seq", "activity_at"))
+    facts = {row["chat_id"]: row for row in rooms.rows() if row["chat_id"] in wanted}
+    return _dates_by_chat(dates, revision, wanted), facts
 
 
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:

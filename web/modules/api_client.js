@@ -1,10 +1,7 @@
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
 
-/**
- * Single browser-side gateway client. Keep backend calls here so UI modules
- * depend on named boundary helpers rather than raw transport details.
- */
+/** The browser's gateway client. Keep transport here and give UI modules named helpers. */
 export async function apiFetch(url, init = {}) {
     return fetch(url, init);
 }
@@ -816,12 +813,14 @@ export const apiClient = {
         items, ...(expectedContentHash ? { expected_content_hash: expectedContentHash } : {}),
         ...(enableAfterGrant ? { enable_after_grant: true } : {}),
     }, { headers: { Prefer: 'respond-async' } }),
-    /** Every active and deleting Project, uncapped (the sidebar reads it only when asked to look beyond its feed).
+    /** Every active and deleting Project (Costs, Show all and older servers).
      *  @returns {Promise<Object>} — Python contract: `ouroboros/gateway/client_contracts.py::ProjectListResponse`. */
     projectList: ({ signal } = {}) => fetchJson('/api/projects?all=1', { cache: 'no-store', signal }),
-    /** One room's spend on each day of the last `days` (7 or 30): `selector` is `project:<id>`, `main` or `unassigned`. The
-     *  breakdown's `view=project_days` answers that view alone (its rows and span total, or a typed refusal), never
-     *  reading the page's totals again for it.
+    /** ProjectPageRequest → ProjectPageResponse. Refuse redirects so only this endpoint can signal an older server. */
+    projectPage: (request, { signal } = {}) => fetchJson('/api/projects/page', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal, redirect: 'error',
+    }, { requireBody: true }),
+    /** Daily spend and span total for project:<id>, main or unassigned (7 or 30 days), independent of page totals.
      *  @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::CostProjectDaysResponse`. */
     costProjectDays: (selector, days, { signal } = {}) => fetchJson(`/api/cost-breakdown?${new URLSearchParams({
         view: 'project_days', project_days: selector, days: String(days) })}`, { cache: 'no-store', signal }),

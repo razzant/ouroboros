@@ -1,13 +1,7 @@
-"""Human/test-visible HTTP endpoint index for the browser gateway ABI.
+"""Gateway ABI index, re-exported by contracts.py and checked against the router.
 
-Routers own the executable Route objects; this tuple is the reviewable
-contract index consumed by the parity/reliability suites. It lives apart from
-the TypedDict envelopes in ``gateway/contracts.py``, which re-exports it.
-
-``HTTP_SHAPES`` and ``WS_SHAPES`` bind contract TypedDicts (by name) to entries
-of the two frozen index tuples; ``GET /api/contract`` derives the published
-ABI from them (``gateway/schema.py::contract_document``). A token without a
-shape is published as untyped: an explicit gap, never an empty schema.
+HTTP_SHAPES and WS_SHAPES bind route and message names to TypedDicts for
+GET /api/contract (schema.contract_document). Missing shapes publish as untyped.
 """
 
 from __future__ import annotations
@@ -151,6 +145,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/evolution-data",
     "GET /api/projects",
     "POST /api/projects",
+    "POST /api/projects/page",
     "POST /api/projects/resolve-folder",
     "POST /api/projects/from-task",
     "POST /api/projects/{project_id}/update",
@@ -640,6 +635,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "DELETE /api/chat/upload": Shape("200:ChatUploadDeleteResponse 400,404,409:ErrorResponse", "ChatUploadDeleteRequest",
                                      note="pending uploads only; a repeat answers 404"),
     "GET /api/projects": Shape("200:ProjectListResponse 500:ErrorResponse", query="all chat_id id"),
+    "POST /api/projects/page": Shape(
+        "200:ProjectPageResponse 400,409,503:ErrorResponse", "ProjectPageRequest",
+        note="read-only. Restart without after on 409 error_code project_catalog_changed"),
     "POST /api/projects": Shape("200:ProjectCreateResponse 400,401,409,500,503:ErrorResponse", "ProjectCreateRequest",
                                 note="401 error_code auth_required: the git clone needs credentials (not the network gate); "
                                      "503 error_code project_folder_unsettled: no project registered; "

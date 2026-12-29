@@ -305,7 +305,7 @@ def test_terminal_leaves_an_open_socket_when_its_data_profile_changes(transcript
 def test_terminal_keeps_its_draft_when_the_project_folder_changes(transcript):
     with Gateway() as gateway:
         project = {"id": "notes", "name": "Notes", "chat_id": 53,
-                   "working_dir": "/synthetic/old", "lifecycle": "active"}
+                   "working_dir": "/synthetic/old", "lifecycle": "active", "routing_generation": 7}
         gateway.projects.append(project)
 
         async def run():

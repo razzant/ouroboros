@@ -314,6 +314,7 @@ def collect_routes(
         Route("/api/model-catalog", endpoint=api_model_catalog),
         Route("/api/projects", endpoint=projects.api_projects_list, methods=["GET"]),
         Route("/api/projects", endpoint=projects.api_projects_create, methods=["POST"]),
+        Route("/api/projects/page", endpoint=projects.api_projects_page, methods=["POST"]),
         Route("/api/projects/resolve-folder", endpoint=projects.api_projects_resolve_folder, methods=["POST"]),
         Route("/api/projects/from-task", endpoint=projects.api_project_from_task, methods=["POST"]),
         Route("/api/projects/{project_id}/update", endpoint=projects.api_project_update, methods=["POST"]),
