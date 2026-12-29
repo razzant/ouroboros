@@ -60,11 +60,10 @@ async function jobEnds(of) {
 }
 
 async function turnSkill(part, on, { turn, read, ask, tell }) {
-    const told = [];
-    let result, lost = null;
-    try { result = await turn(part.name, on, { ask, shown: part.shown, say: (words, tone) => { if (tone !== 'ok' && tone !== 'muted') told.push(words); } }); }
+    let result, lost = null, warned = '';
+    try { result = await turn(part.name, on, { ask, shown: part.shown, say: (words, tone) => { if (tone !== 'ok' && tone !== 'muted') warned = words; } }); }
     catch (error) { if (!error.lost) throw error; lost = error; }
-    if (result?.enabled === on) return told.at(-1) || '';
+    if (result?.enabled === on) return warned;
     if (result?.pending) tell(String(result.message || ''));
     // A queued answer is no switch yet, and a lost one says nothing: the job ends first, its own or whichever runs for this skill,
     // and the listing read after it says where the switch stands.
@@ -73,7 +72,7 @@ async function turnSkill(part, on, { turn, read, ask, tell }) {
     const rows = await read(), listed = rows?.find((skill) => skill.name === part.name);
     if (rows && !listed) throw Object.assign(new Error(tx('Skill not found in the current list.')), { moved: true });
     if (listed?.enabled !== on) throw lost || new Error(tx(rows ? 'It did not finish.' : 'Not confirmed yet'));
-    return told.at(-1) || '';
+    return warned;
 }
 
 /**
