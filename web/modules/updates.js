@@ -8,7 +8,7 @@ import { fmt, isEnglish, lookupString, tx, withPassiveLookups } from './i18n.js'
 import {
     ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, announceableTarget,
     assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, bodyOwner, dashboardInstallFacts, checkedSince, failureWords,
-    unfinishedRecovery, updateAttemptView, updateReadTicket,
+    unfinishedRecovery, updateAttemptView, updateReadTicket, awaitsStart, mountRestoreRefusal, writerRefusal,
     updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
     bindUpdateRefreshEvents, heldStatusOutranks, newerStamp, sameHead, shareLocalRestart, shareStatusRead, statusReadFailed,
     staleRestartCheckoutRefusal, updateCheckoutUnverified,
@@ -69,12 +69,16 @@ function unconfirmedApply(sent, err) {
         && !(body?.reason || body?.outcome || body?.restart_required || body?.rollback || body?.stash_note)));
 }
 
+/** Last attempt keeps a writer refusal's source rooms and ids, so its notice stays short. */
 export function applyFailureText(err) {
     const body = err?.body || {};
+    const busy = writerRefusal(body, { brief: true }) || (awaitsStart(body) && failureWords(err));
+    if (busy) return [busy, body.stash_note].filter(Boolean).join(' ');
     const parts = [failureWords(err)];
     if (body.reason) parts.push(fmt('reason: {code}', { code: body.reason }));
     if (Array.isArray(body.blockers) && body.blockers.length) {
-        parts.push(fmt('blocked by: {blockers}', { blockers: body.blockers.slice(0, 5).join(', ') }));
+        const n = body.blockers.length - 5;
+        parts.push(fmt(n > 0 ? 'blocked by: {blockers} and {n} more' : 'blocked by: {blockers}', { blockers: body.blockers.slice(0, 5).join(', '), n }));
     }
     if (body.rolled_back) parts.push(tx('the update was rolled back'));
     if (body.smoke) parts.push(tx('the post-update smoke check failed'));
@@ -356,7 +360,7 @@ export function updateVerdict(data = {}, phase = '', appVersion = '', checkFaile
         action: verdict.action?.id === 'restart' ? verdict.action : null };
 }
 
-const hintWords = (verdict) => tx(verdict.hint, '', verdict.reported ? { said: 'server' } : {});
+const hintWords = (verdict) => verdict.composed ? verdict.hint : tx(verdict.hint, '', verdict.reported ? { said: 'server' } : {});  // `composed`: its sentences are already said
 
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
 // available range or Restore target can be inferred from it.
@@ -475,6 +479,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     </div>
                     <p class="updates-branch" id="updates-current"></p>
                     <h4 class="updates-subhead">Restore an earlier version</h4>
+                    <div class="updates-attempt" id="updates-restore-refusal" hidden></div>
                     <div id="updates-commits" class="updates-restore-list scroll-fade-y"></div>
                     <button type="button" class="btn btn-ghost btn-sm ui-list-more" id="updates-commits-more" hidden></button>
                     <h4 class="updates-subhead">Official releases</h4>
@@ -507,39 +512,22 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const factsMore = page.querySelector('#updates-facts-more');
     const facts = page.querySelector('#updates-facts');
     const attemptSection = page.querySelector('#updates-attempt');
-    const attemptHeadline = page.querySelector('#updates-attempt-headline');
-    const attemptWhen = page.querySelector('#updates-attempt-time');
-    const attemptText = page.querySelector('#updates-attempt-text');
-    const attemptFacts = page.querySelector('#updates-attempt-facts');
-    const attemptRestore = page.querySelector('#updates-attempt-restore');
-    const attemptRaw = page.querySelector('#updates-attempt-raw');
-    const attemptRawLabel = page.querySelector('#updates-attempt-raw-label');
-    const attemptRawText = page.querySelector('#updates-attempt-raw-text');
+    const [attemptHeadline, attemptWhen, attemptText, attemptFacts, attemptRestore, attemptRaw, attemptRawLabel, attemptRawText] =
+        ['headline', 'time', 'text', 'facts', 'restore', 'raw', 'raw-label', 'raw-text'].map((part) => page.querySelector(`#updates-attempt-${part}`));
     const meta = page.querySelector('#updates-meta');
     const actionNote = page.querySelector('#updates-action-note');
-    const current = page.querySelector('#updates-current');
-    const commitsDiv = page.querySelector('#updates-commits');
-    const commitsMore = page.querySelector('#updates-commits-more');
-    const officialTagsDiv = page.querySelector('#updates-official-tags');
+    const [current, refusalSection, commitsDiv, commitsMore, officialTagsDiv] =
+        ['current', 'restore-refusal', 'commits', 'commits-more', 'official-tags'].map((part) => page.querySelector(`#updates-${part}`));
     // Both Recovery lists are panel-lifetime vertical scrollers; Official releases has no focusable rows inside,
     // so it becomes a named keyboard scroll region whenever it overflows.
     bindScrollFade(commitsDiv);
     bindScrollFade(officialTagsDiv, { region: 'Official releases' });
     const letterSection = page.querySelector('#updates-letter');
-    const letterLabel = page.querySelector('#updates-letter-label');
-    const letterMeta = page.querySelector('#updates-letter-meta');
-    const letterMore = page.querySelector('#updates-letter-more');
-    const letterAction = page.querySelector('#updates-letter-action');
-    const letterRewrite = page.querySelector('#updates-letter-rewrite');
-    const letterNote = page.querySelector('#updates-letter-note');
-    const letterNoteLine = page.querySelector('#updates-letter-note-line');
-    const letterTask = page.querySelector('#updates-letter-task');
-    const letterBody = page.querySelector('#updates-letter-body');
-    const letterProvenance = page.querySelector('#updates-letter-provenance');
-    const letterOver = page.querySelector('#updates-letter-over');
-    const letterOverNames = page.querySelector('#updates-letter-over-names');
+    const letterParts = (...parts) => parts.map((part) => page.querySelector(`#updates-letter-${part}`));
+    const [letterLabel, letterMeta, letterMore, letterAction, letterRewrite] = letterParts('label', 'meta', 'more', 'action', 'rewrite');
+    const [letterNote, letterNoteLine, letterTask, letterBody] = letterParts('note', 'note-line', 'task', 'body');
+    const [letterProvenance, letterOver, letterOverNames, letterError] = letterParts('provenance', 'over', 'over-names', 'error');
     let letterOverHtml = '';
-    const letterError = page.querySelector('#updates-letter-error');
     let pendingDescription = ''; // latest, check, write or rewrite, shared by both places a press can start
     let pendingRefreshRevision; // Only the partial text visible at this window's press.
     let letterRefreshError = null;
@@ -564,6 +552,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const factLine = (chip) => `<span${chip.label === 'Official repo' ? ' data-i18n-authored' : ''}>${escapeHtml(chip.label === 'App' ? `App ${chip.value}` : chip.label === 'Channel' ? `${chip.value} channel` : chip.value)}</span>`;
     const factRowHtml = (row) => (row.head ? `<dt class="updates-facts-head">${escapeHtml(row.head)}</dt>`
         : `<dt${row.commit ? ' data-i18n-authored' : ''}>${escapeHtml(row.label)}</dt><dd${row.commit || row.authored ? ' data-i18n-authored' : row.said ? ' data-i18n-skip' : ''}>${factValueHtml(row.value)}</dd>`);
+
+    const showRestoreRefusal = mountRestoreRefusal(refusalSection, factRowHtml);
+    let restoreTicket = 0;
+    function clearRestoreRefusal() {
+        showRestoreRefusal(null);
+        return ++restoreTicket;  // only the latest sent request may put a refusal back
+    }
 
     // The letter body hosts rendered markdown, so its enhancement owns real
     // resources (Chart instances, mermaid timers, a click handler). Release
@@ -1007,6 +1002,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     }
 
     function enterRestarting() {
+        clearRestoreRefusal();
         restartRefresh.beginRestarting();
         setPhase('restarting');
     }
@@ -1189,6 +1185,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             danger: true,
         });
         if (!confirmed) return;
+        const ticket = clearRestoreRefusal(), reveal = !refusalSection.closest('details').open;
         try {
             const resp = await apiFetch('/api/git/rollback', {
                 method: 'POST',
@@ -1196,22 +1193,28 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 body: JSON.stringify({ target, label }),  // the commit shown in Details, named by what was chosen
             });
             const data = await resp.json();
+            const stale = ticket !== restoreTicket;
+            if (data.stash_note && (stale || ['ok', 'restart_required'].includes(data.status))) {
+                showToast(data.stash_note, 'warn', { ttl: 0, translate: false });
+            }
             if (data.status === 'ok') {
                 showToast(fmt(`Rollback ${data.switch_deferred ? 'requested' : 'successful'}: {message}. Server is restarting...`, { message: data.message }), 'success');
                 enterRestarting();
-            } else if (data.status === 'restart_required') {
-                // A ROLLBACK, not an update: the update-specific restart_required headline
-                // would lie here. A store-less target moves only at the restart exit.
+            } else if (data.status === 'restart_required') { // A store-less target moves only at the restart exit.
                 showToast(fmt(`Rollback ${data.switch_deferred ? 'recorded' : 'completed'}: {message}. Restart Ouroboros to finish.`, { message: data.message }), 'error');
+            } else if (!stale) {
+                // Only the notice names any other failure, so that one stays until dismissed.
+                const refused = showRestoreRefusal(data, reveal && inView());
+                showToast(fmt('Restore failed: {error}', { error: refused ? `${refused} ${tx('See Recovery.')}`
+                    : `${applyFailureText({ message: data.error || 'unknown error', body: data })}${restartSuffix(data)}` }), 'error', { ...(!refused && { ttl: 0 }), translate: false });
+            }
+            // A late answer can still require a restart. Restore never proves an update landed.
+            if (data.restart_required || data.status === 'restart_required') {
                 restartNeeded = true;
-                setPhase('restart_needed');
-            } else {
-                // A Restore leaves no attempt in the panel: only this notice names what blocked it, so it stays until dismissed.
-                showToast(fmt('Rollback failed: {error}', { error: `${applyFailureText({ message: data.error || 'unknown error', body: data })}${restartSuffix(data)}` }), 'error', { ttl: 0 });
-                if (data.restart_required) { restartNeeded = true; setPhase('restart_needed'); }
+                if (phase !== 'restarting') setPhase('restart_needed');
             }
         } catch (err) {
-            showToast(fmt('Rollback failed: {error}', { error: failureWords(err) }), 'error');
+            if (ticket === restoreTicket) showToast(fmt('Restore failed: {error}', { error: failureWords(err) }), 'error');
         }
     }
 
@@ -1298,7 +1301,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             if (recovery?.()) return replaceWithOfficial({ preflight, remote, current });
             if (proceed !== true) return cancelUpdate();
             setPhase('updating');
-            sent = true;
+            sent = true; clearRestoreRefusal();
             const data = await apiClient.updateApply(strategy, plan);
             if (data.status === 'assisted_started') {
                 // Said of the admission, which a later status read may already have outlived.
@@ -1316,7 +1319,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             if (unconfirmedApply(sent, err)) showToast('Update outcome unconfirmed. Checking update status.', 'error');
             else if (err?.status === 409 && err.body?.reason === 'assisted_confirmation_required') {
                 showToast([tx(err.message, '', { said: 'server' }), err.body.stash_note].filter(Boolean).join(' '), 'warn', { translate: false });
-            } else showToast(fmt('Update request did not complete: {error}', { error: applyFailureText(err) }), 'error');
+            } else showToast(fmt('Update request did not complete: {error}', { error: applyFailureText(err) }), 'error', { translate: false });
             // An error carrying restart_required does NOT mean the update landed (a failed writer fence or a failed
             // rollback also sets it): re-read the durable transaction state, and when no marker survived (writer-fence
             // refusals leave none) keep an honest restart continuation instead of restoring the ordinary action.
@@ -1329,8 +1332,6 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (replaceInFlight || (!pinned && replaceBtn.disabled)) return;
         const newest = captureQuestionTurn(), current = pinned?.current ?? captureUpdateChoice();
         let sent = false;
-        // In-flight latch, not a bare .disabled: a tab reopen re-renders the panel mid-request, and render() would
-        // otherwise re-enable Replace while this destructive recovery is still pending (final-review finding, round 3).
         replaceInFlight = true;
         render();
         try {
@@ -1357,7 +1358,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 return;
             }
             if (pinned) setPhase('updating');
-            sent = true;
+            sent = true; clearRestoreRefusal();
             const data = await apiClient.updateApply('replace', plan, { confirmRecovery: true });
             if (data.status === 'restart_required') {
                 showToast('Recovery needs a restart that could not be requested. Restart Ouroboros to finish.', 'error');
@@ -1370,11 +1371,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             }
         } catch (err) {
             if (unconfirmedApply(sent, err)) showToast('Recovery outcome unconfirmed. Checking update status.', 'error');
-            else showToast(fmt('Recovery failed: {error}', { error: `${failureWords(err)}${restartSuffix(err?.body)}` }), 'error');
+            else showToast(fmt('Recovery failed: {error}', { error: `${applyFailureText(err)}${restartSuffix(err?.body)}` }), 'error', { translate: false });
             if (err?.body?.restart_required) restartNeeded = true;
-            // Fail-closed: ANY replace failure (the tx-active 409 included)
-            // re-reads durable state, and render() alone owns the Replace
-            // gate — the catch never re-enables it over stale/unknown state.
+            // Only render() can re-enable Replace, after rereading its gate even on a tx-active 409.
             await loadStatus({ preservePhase: false });
         } finally {
             replaceInFlight = false;
@@ -1384,6 +1383,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     }
 
     async function restartNow() {
+        clearRestoreRefusal();
         primaryBtn.disabled = true;
         try {
             const resp = await apiFetch('/api/command', {
@@ -1464,7 +1464,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             unrefreshedReceipt?.taskId].filter(Boolean),
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
-    window.addEventListener('ouro:language-changed', () => { if (latestStatus) withPassiveLookups(render); });  // the lines said here follow the language
+    window.addEventListener('ouro:language-changed', () => withPassiveLookups(() => { if (latestStatus) render(); showRestoreRefusal(); }));
     // A whole read taken here: the held channel's last confirmed reading if it is one, which a read that fails afterwards
     // shows as seen then (channelVerdict); this page's own (`ticket`) is the other surfaces' news too (`own`). `confirmed`
     // keeps the installed revision of the latest read asked, confirming or not (`words` only where a check confirmed it):

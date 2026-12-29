@@ -1,8 +1,8 @@
 """Process custody: supervised spawning plus a durable orphan ledger.
 
-Every long-lived OS process Ouroboros spawns should go through
-``spawn_supervised`` so its identity lands in ``data/state/process_ledger.jsonl``
-BEFORE it can be orphaned. The reaper (server startup + periodic tick) then
+``spawn_supervised`` records a child in ``state/process_ledger.jsonl`` after Popen.
+Pool workers record themselves under the ledger lock before taking work.
+The reaper (server startup + periodic tick) then
 kills ledger entries whose owning generation is gone, and only the process a
 row proves by its birth (``_recorded_identity``) — never by command-line
 class, so a dev instance can never reap a packaged instance's processes (or
@@ -142,6 +142,7 @@ def record_process(
     owner_task_id: str = "",
     reap_process_group: bool = True,
     scope_marker: str = "",
+    lock_timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Record a child just after Popen. Self-registration must hold the lock: a concurrent rewrite could lose the row.
 
@@ -178,8 +179,12 @@ def record_process(
 
         measured = _fingerprint_birth(entry, at_spawn=True) if singleton else None
         entry["kernel_birth"] = measured or process_kernel_birth(pid) or ""
-    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True, require_lock=pid == os.getpid()):
-        raise OSError("process custody record could not be written")
+    outcome = {}
+    options = {} if lock_timeout_sec is None else {"lock_timeout_sec": lock_timeout_sec, "outcome": outcome}
+    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True,
+                        require_lock=pid == os.getpid(), **options):
+        reason = outcome.get("lock_refusal")
+        raise OSError("process custody record could not be written" + (f": {reason}" if reason else ""))
     from ouroboros.owned_shutdown import record_ledgered_process
 
     # The ledger stays the reaper's custody; the installation's ownership set names the row too. A kept launch
@@ -573,7 +578,8 @@ def _rewrite_ledger(
         lock_path = jsonl_append_lock_path(path)
         lock_fd = acquire_exclusive_file_lock(lock_path, timeout_sec=2.0, stale_sec=10.0, owner_aware_stale=True)
         if lock_fd is None:
-            log.warning("process ledger rewrite skipped: append lock unavailable")
+            from ouroboros.platform_lock_stamp import stamped_pid
+            log.warning("process ledger rewrite skipped: append lock unavailable (stamp_pid=%s)", stamped_pid(lock_path))
             return
         try:
             observed: Dict[tuple, List[Dict[str, Any]]] = {}

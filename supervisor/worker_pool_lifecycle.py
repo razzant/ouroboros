@@ -1,21 +1,10 @@
 """Keeping the pool populated: readiness gate, measured births, reaping, respawn.
 
-A spawned or respawned slot is installed unassignable (``reaping=True``) and opens
-only when the child's own ``worker_ready`` row is observed, which is also where the
-checkout SHA sampled after initialization is compared with the managed baseline;
-a child alive but silent past the readiness window is
-torn down and replaced through the same respawn path, a bounded number of times;
-a stop it cannot confirm keeps the slot charged with that attempt until the reaper
-observes the death. Its own entry-progress row permits one extension, still bounded
-from its birth. Each worker records itself once as it starts (``worker_process``), so an
-orphan surviving a restart can be reaped; a replaced worker's queue is closed under the
-lock before the new one takes its slot.
-
-Assignment and free counts need a live current PID/birth-bound ``worker_ready``:
-``_births_agree`` compares births only when both sides measured one, else the PID
-(``_measure_worker_births``). SHA equality proves neither loaded code nor review.
-``worker_starting`` grants one bounded extension (``runtime_limits``); watcher
-errors use bounded replace/park. Readiness finiteness is ``pool_admission``'s rule.
+Each worker records itself at start (``worker_process``) for orphan recovery.
+Assignment and free counts need a live current ``worker_ready`` row. Both spawn
+paths use ``_verify_worker_sha_after_spawn`` below. ``_births_agree`` compares
+births when both sides measured one, else the PID. A replacement closes the
+old queue once nothing can route to it.
 
 The lifecycle serializer lives here too: it is a decorator, so it is applied at
 import time and cannot be reached through a call-time handle. It is a primitive,
@@ -34,6 +23,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.config import WORKER_READY_CEILING_SEC, WORKER_READY_MAX_ATTEMPTS, WORKER_READY_WINDOW_SEC
 from ouroboros.launch_roots import package_git_answer
@@ -81,9 +71,10 @@ def _table_items(pool: Any = None) -> list:
     return list(pool.items())
 
 
-def pool_member_count(pool: Any = None) -> int:
-    """How many ``WORKERS`` entries belong to the pool (``provides_pool``): negative Host slots are none."""
-    return sum(1 for wid, _ in _table_items(pool) if provides_pool(wid))
+def pool_member_count(pool: Any = None, *, physical_only: bool = False) -> int:
+    """Inline turns can own a pool address but end with their thread, so retirement counts only processes."""
+    return sum(1 for wid, slot in _table_items(pool)
+               if provides_pool(wid) and (not physical_only or is_worker_slot(slot)))
 
 
 def project_slots(pool: Any = None) -> list:
@@ -169,13 +160,7 @@ def project_fenced(slot: Any) -> bool:
 
 
 def _pool():
-    """The parent module, read at call time.
-
-    The parent owns the rebindable module state and the members tests
-    monkeypatch there; reading them through the module at each call keeps
-    one binding, where a from-import would freeze the value this leaf saw
-    at import time (the owner-approved D18/D33 mechanical exception).
-    """
+    """Read the parent's rebindable state and test substitutions at call time (D18/D33)."""
     from supervisor import workers
 
     return workers
@@ -191,7 +176,11 @@ _LEFT_RUNNING: Dict[int, Dict[int, str]] = {}
 _LEFT_SETTLE_SEC = 2.0  # how long an update looks for the end of whom it asked, as ``windows_end_tree`` does
 
 
-class SpawnRefusedInMarkerWindow(RuntimeError):
+class SpawnDeferred(RuntimeError):
+    """The launch door closed before a start was tried. Keep the attempt for reopening."""
+
+
+class SpawnRefusedInMarkerWindow(SpawnDeferred):
     """No child starts inside an assisted update's conflict-marker window: a worker spawned now would import the
     tree's markers. The dead slot keeps its place and the reaper's refusal episode retries it each tick until the
     window ends (``task_reaper._respawn_refused``); the degraded executor covers the lane's turns meanwhile."""
@@ -453,17 +442,14 @@ def _verify_worker_sha_after_spawn(
 ) -> None:
     """Hold freshly spawned slots unassignable until each child confirms ready.
 
-    The ONE readiness seam for both spawn paths: ``spawn_workers`` and ``respawn_worker`` install a
-    slot with ``reaping=True`` (the marker the assignment path, the crash detector and the reaper
-    already honour) and hand it here. A slot opens only when the child's own ``worker_ready`` row
-    (supervisor/worker_process.py) names its pid. That row samples the checkout after
-    initialization; comparison with ``current_sha`` is diagnostic only, not loaded-code attestation,
-    authorship or review evidence. A child that is alive but silent past ``WORKER_READY_WINDOW_SEC``
+    Both spawn paths set ``reaping=True`` until the child's own ``worker_ready`` names its PID.
+    Its checkout SHA after initialization is diagnostic only. Equality with ``current_sha``
+    proves neither loaded code, authorship nor review. A child silent past ``WORKER_READY_WINDOW_SEC``
     is torn down and replaced; its own ``worker_starting`` row permits one extension to
     ``WORKER_READY_CEILING_SEC`` from birth. Replacement still runs through ``respawn_worker`` — at
     most ``WORKER_READY_MAX_ATTEMPTS`` consecutive times for one slot, then the slot is parked and
-    reported. Registration failures count too. Other boot deaths go to the crash detector, which owns
-    process death (``worker_dead_detected``, the one retry). This is a contract
+    reported. Registration failures and all conversation boot deaths count. Other project boot
+    deaths go to the crash detector (``worker_dead_detected``, the one retry). This is a contract
     distinct from process liveness and from the task idle rail: a deadlocked child is alive and
     holds no task. ``spawned_at`` is the instant before ``proc.start()``: the window and the
     reported wait count from the child's birth, not from this thread's start.
@@ -525,8 +511,11 @@ def _watch_booting_slots(
                 from supervisor.worker_process import WORKER_CUSTODY_FAILED
 
                 code = getattr(slot.proc, "exitcode", None)
-                if code == WORKER_CUSTODY_FAILED and _booting_slot_current(wid, slot):
-                    # A persistently unwritable ledger must not start a fresh series on every crash tick.
+                if (code == WORKER_CUSTODY_FAILED or is_lane_slot(slot)) and _booting_slot_current(wid, slot):
+                    # A failed carrier (including a probe) cannot restart its series through the crash detector.
+                    _supervisor_row({"type": "worker_ready_exit", "reason": "died_during_boot", "worker_id": wid,
+                                     "pid": _slot_pid(slot), "attempt": attempt, "exitcode": code,
+                                     "waited_sec": round(time.time() - started, 2)})
                     _replace_or_park_unready_slot(wid, slot, owner_chat_id, started, attempt)
                 else:
                     _release_booting_slot(wid, slot, started, attempt, "died_during_boot", exitcode=code)
@@ -570,7 +559,7 @@ def _own_ready_row(slot: Any, rows: Any) -> Optional[Dict[str, Any]]:
     received the pid.
     """
     birth, kernel = str(getattr(slot, "process_birth", "") or ""), getattr(slot, "kernel_birth", "")
-    agreeing = [row for row in rows if _births_agree(slot, row)]
+    agreeing = [row for row in rows if row.get("worker_id", slot.wid) == slot.wid and _births_agree(slot, row)]
     same = [row for row in agreeing if same_birth(kernel, row.get("kernel_birth")) is True]
     exact = [row for row in agreeing if birth and str(row.get("process_birth") or "") == birth]
     return (same or exact or agreeing or [None])[-1]
@@ -624,22 +613,13 @@ def _worker_sha_relation(expected_sha: str, observed_sha: str) -> Dict[str, Any]
             "relation_error": result.stderr.strip()}
 
 
-def _open_ready_slot(
-    wid: int, slot: Any, row: Dict[str, Any], expected_sha: str, owner_chat_id: int,
-    started: float, attempt: int, *, expected_branch: str = "",
-) -> bool:
-    """Open the ready slot before the diagnostic checkout comparison.
-
-    Ancestry of the observed checkout against the baseline is diagnostic only:
-    a descendant stays in the supervisor log; a non-descendant or an unavailable
-    check warns the owner chat once per distinct condition; no baseline skips.
-    """
+def _accept_ready(wid: int, slot: Any, row: dict) -> bool:
     with _queue_lock:
         pid = _slot_pid(slot)
         owned = (_pool().WORKERS.get(wid) is slot
                  and slot.booting and not slot.retiring
                  and not getattr(slot, "readiness_exhausted", False)
-                 and pid > 0 and row.get("pid") == pid
+                 and pid > 0 and row.get("pid") == pid and row.get("worker_id", wid) == wid
                  and _births_agree(slot, row)
                  and slot.proc.is_alive())
         if owned:
@@ -650,8 +630,29 @@ def _open_ready_slot(
             slot.booting = False
             slot.reaping = False
             pool_admission.note_ready(row)  # growth after a readiness park resumes; this generation's fresh size
-    if not owned:
-        return False
+        return owned
+
+
+def _open_ready_slot(
+    wid: int, slot: Any, row: Dict[str, Any], expected_sha: str, owner_chat_id: int,
+    started: float, attempt: int, *, expected_branch: str = "",
+) -> bool:
+    """Open the ready slot before the diagnostic checkout comparison.
+
+    Only a successful probe retires the other dead conversation slots. Serialize
+    membership across that opening and cleanup, without holding Q across IPC cleanup.
+    """
+    probe = getattr(slot, "readiness_probe", False)
+    with _WORKER_LIFECYCLE_LOCK if probe else nullcontext():
+        if not _accept_ready(wid, slot, row):
+            return False
+        if probe:
+            from supervisor.conversation_lane import lane_carriers
+
+            for old in lane_carriers():
+                if old.readiness_exhausted and old.busy_task_id is None:
+                    retire_worker(old.wid, old)
+            slot.readiness_probe = False
     observed_sha = str(row.get("git_sha") or "").strip()
     ok = (bool(observed_sha) and observed_sha == expected_sha) if expected_sha else None
     wait_sec = round(time.time() - started, 2)
@@ -672,7 +673,7 @@ def _open_ready_slot(
         "worker_id": wid,
         "wait_sec": wait_sec,
         "attempt": attempt,
-        "slot_opened": owned,
+        "slot_opened": True,
         **relation,
     })
     if owner_chat_id and rel_kind in {"equal", "descendant"}:
@@ -918,32 +919,47 @@ def finish_unready_teardown(job: dict) -> None:
 
 
 def _replace_or_park_unready_slot(wid: int, slot: Any, owner_chat_id: int, started: float, attempt: int) -> None:
-    """After a confirmed stop: retry or park; only the first park since a ready notifies the owner."""
-    if attempt < WORKER_READY_MAX_ATTEMPTS:
+    """After a confirmed stop: retry or park. Each lane reports its own first park."""
+    while attempt < WORKER_READY_MAX_ATTEMPTS:
         try:
             respawn_worker(wid, ready_attempt=attempt + 1, expected_worker=slot)
-        except Exception:
-            log.warning("Respawn of unready worker %d failed; clearing reaping for recovery", wid, exc_info=True)
+            return
+        except Exception as exc:
+            if not isinstance(exc, SpawnDeferred):
+                log.warning("Respawn of unready worker %d failed", wid, exc_info=True)
+                if is_lane_slot(slot):
+                    attempt += 1  # a physical refusal spends just this start
+                    continue
             with _queue_lock:
                 if _pool().WORKERS.get(wid) is slot:
-                    slot.booting = False
-                    slot.reaping = False  # the crash detector recovers the dead slot
-        return
-    log.error("Worker %d never confirmed ready in %d attempts; slot parked until restart", wid, attempt)
+                    slot.replacement_ready_attempt = attempt + 1
+                    slot.booting = slot.reaping = False  # retry the same replacement after reopening
+            return
     with _WORKER_LIFECYCLE_LOCK, _queue_lock:
         if (_pool().WORKERS.get(wid) is not slot or project_fenced(slot)
-                or slot.proc.is_alive()):
+                or slot.readiness_exhausted or slot.proc.is_alive()):
             return
         slot.readiness_exhausted = slot.reaping = True
         slot.booting = False
-        pool_admission.note_park(slot)  # count this park until the next successful worker_ready
-        first_park = pool_admission.parked(_pool().WORKERS.values()) == 1
+        if is_lane_slot(slot):
+            from supervisor.conversation_lane import park_carrier
+
+            first_park = park_carrier(slot)
+        else:
+            pool_admission.note_park(slot)
+            first_park = pool_admission.parked(project_slots()) == 1
+    log.error("Worker %d never confirmed ready in %d attempts; slot parked", wid, attempt)
+    if first_park and not owner_chat_id:  # the watcher may have failed before it could read the owner
+        try:
+            owner_chat_id = int(_pool().load_state().get("owner_chat_id") or 0)
+        except Exception:
+            log.warning("Could not address the worker readiness notice", exc_info=True)
     if owner_chat_id and first_park:
         from ouroboros.host_notice import fields, fixed_source
 
         _pool().send_with_budget(  # the slot, its attempts and its wait are the notice's details
             owner_chat_id, fixed_source("worker_slot_parked"),
-            progress_meta=fields("worker_slot_parked", step="restart", details=(
+            progress_meta=fields("worker_slot_parked", step="retry_self" if is_lane_slot(slot) else "restart", details=(
                 f"worker slot {wid}: {attempt} attempts, {time.time() - started:.0f} s on the last one")),
             role="system", system_type="worker_readiness_notice")
     if is_project_slot(slot):
@@ -1148,6 +1164,19 @@ def respawn_worker(wid: int, *, ready_attempt: int = 1, expected_worker: Any = N
                 return False
         if not is_worker_slot(old):
             return retire_worker(wid, old)
+        if is_lane_slot(old):
+            from supervisor.conversation_lane import carrier_start
+
+            with _queue_lock:
+                refusal, probe = carrier_start()
+            if getattr(old, "readiness_probe", False):
+                return False  # its readiness owner must confirm exit and park it first
+            if getattr(old, "readiness_exhausted", False):
+                if probe is not old or ready_attempt != WORKER_READY_MAX_ATTEMPTS:
+                    return False
+            elif probe is not None or refusal == "carrier_readiness_exhausted":
+                # Another dead slot already owns recovery. Do not start a second series beside it.
+                return retire_worker(wid, old)
         if not getattr(old, "active_capacity", True):
             return bool(retire_or_replace_worker(wid, old, reading=reading))
         ready_attempt = max(ready_attempt, getattr(old, "replacement_ready_attempt", 1))
@@ -1174,7 +1203,7 @@ def _replacement_waits(wid: int, slot: Any, reading: Any, ready_attempt: int = 1
     with _queue_lock:
         if _pool().WORKERS.get(wid) is not slot or project_fenced(slot) or slot.proc.is_alive():
             return True
-        last = provides_pool(wid) and pool_member_count() == 1
+        last = provides_pool(wid) and pool_member_count(physical_only=True) == 1
         kept = last or (critical and ready_attempt > 1)
         if kept:
             slot.booting = slot.reaping = slot.retiring = False
@@ -1218,22 +1247,28 @@ def retire_worker(wid: int, slot: Any) -> bool:
 
 
 def retire_or_replace_worker(wid: int, slot: Any, *, reading: Any = None) -> str:
-    """Forget a confirmed-dead slot, but replace an enabled pool's last member in place.
+    """Keep a last physical address for dispatch. Caller holds the lifecycle serializer, outside Q.
+    An armed lane needs its own address because a project stop can remove every project worker."""
+    from supervisor.conversation_lane import armed, lane_carriers
 
-    Growth needs a member (an empty pool is stopped); a fence forgets and starts nothing. Serializer held, not Q."""
     with _queue_lock:
-        last = (provides_pool(wid) and pool_member_count() == 1
+        count = len(lane_carriers()) if is_lane_slot(slot) and armed() else pool_member_count(physical_only=True)
+        last = (provides_pool(wid) and is_worker_slot(slot) and count == 1
                 and _pool().WORKERS.get(wid) is slot and not slot.proc.is_alive())
         fenced = project_fenced(slot)
     if not last:
         return "retired" if retire_worker(wid, slot) else ""
-    if not fenced and is_worker_slot(slot) and _replacement_waits(wid, slot, reading):
+    if fenced or _replacement_waits(wid, slot, reading):
         return ""  # a critical verdict holds the start; the dead last member stays for the tick after it
     try:
-        return ("replaced" if not fenced and is_worker_slot(slot)
-                and _spawn_worker_slot(wid, slot, lane=getattr(slot, "lane", LANE_PROJECT)) else "")
-    except SpawnRefusedInMarkerWindow:
-        return ""  # the window forbids the child; the dead last member stays for the tick after it
+        replaced = _spawn_worker_slot(wid, slot, lane=getattr(slot, "lane", LANE_PROJECT),
+                                      ready_attempt=getattr(slot, "replacement_ready_attempt", 1))
+        return "replaced" if replaced else ""
+    except SpawnDeferred:
+        with _queue_lock:
+            if _pool().WORKERS.get(wid) is slot and not slot.readiness_exhausted:
+                slot.retiring = slot.reaping = False  # the health tick must be able to take it back
+        return ""
 
 
 def request_worker_quiescence(slot: Any) -> None:
@@ -1370,8 +1405,7 @@ def reconcile_worker_capacity(residual_demand, reading: Any = None) -> None:
     # replenished and its awaiting turns dispatched whatever the project fence says.
     reconcile_conversation_lane()
     with _queue_lock:
-        members = pool_member_count()
-        if not members or _pool()._WORKER_POOL_DISABLED_REASON:
+        if _pool()._WORKER_POOL_DISABLED_REASON or not pool_member_count():
             return
         demand = residual_demand()
         if demand is None or (_pool().repo_writer_admission_closed() and not demand):
@@ -1383,7 +1417,9 @@ def reconcile_worker_capacity(residual_demand, reading: Any = None) -> None:
         missing = min(max(0, wanted - len(idle) - usable_booting()), admissible_starts(reading))
         # An empty table stops growth: a pool whose lane spare is absent keeps its last
         # idle slot, as it did before the lane existed.
-        keep = wanted if members > len(idle) else max(1, wanted)
+        keep = wanted
+        if not wanted and idle and pool_member_count(physical_only=True) == len(idle):
+            keep = 1
         # Ask all surplus candidates: a resident with late duties is not the spare.
         if len(idle) > keep:
             for slot in idle:
@@ -1409,6 +1445,17 @@ def reconcile_worker_capacity(residual_demand, reading: Any = None) -> None:
             break
 
 
+def _completed_boot_rollback(reason: str) -> bool:
+    """Only restart custody remains. A spare can be replaced, but the writer gate stays closed."""
+    from supervisor.update_merge import MARKER_CLEANUP_RETRY_PHASE, read_update_tx_strict
+
+    if reason not in ("managed_update:rollback", f"managed_update_tx:{MARKER_CLEANUP_RETRY_PHASE}"):
+        return False
+    status, tx = read_update_tx_strict()
+    return (status == "valid" and tx.get("phase") == MARKER_CLEANUP_RETRY_PHASE
+            and tx.get("gate_blocked_reason") == "rollback_restart_pending")
+
+
 def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lane: str = LANE_PROJECT) -> bool:
     """Create or replace a slot under the lifecycle serializer, outside queue lock.
 
@@ -1423,6 +1470,15 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     # request (each child still checks its base in Git); a slot once ready, growth and a new generation start untold.
     told = ({"preload_base": old.preload_base} if old is not None and getattr(old, "preload_base", "")
             and getattr(old, "ready_identity", None) is None else {})
+    if lane == LANE_CONVERSATION:
+        from supervisor.conversation_lane import stopping
+
+        # Only the assisted start's own replacement may boot on its attested clean base before staging.
+        closed = _pool().repo_writer_admission_closed()
+        allowed = (not closed or (told and closed.startswith("managed_update:assisted:"))
+                   or (old is not None and _completed_boot_rollback(closed)))
+        if not allowed or stopping():
+            raise SpawnDeferred("Conversation worker start deferred during update or shutdown")
     ctx = _pool()._get_ctx()
     in_q = ctx.Queue()
     events_cursor, spawned_at = events_log_cursor(), time.time()
@@ -1443,6 +1499,8 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
                 and not (_pool()._WORKER_POOL_DISABLED_REASON and lane == LANE_PROJECT)):
             fresh = _pool().Worker(wid=wid, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
                                    lane=lane, **told)
+            if lane == LANE_CONVERSATION and getattr(old, "readiness_exhausted", False):
+                fresh.readiness_probe = True
             _pool().WORKERS[wid] = fresh
             installed = True
     if not installed:
@@ -1474,10 +1532,14 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
         except Exception:
             log.debug("Failed to close old worker queue on respawn", exc_info=True)
     # The readiness thread measures the child first (``_verify_worker_sha_after_spawn``).
-    threading.Thread(
-        target=_pool()._verify_worker_sha_after_spawn,
-        args=({wid: fresh}, events_cursor, int(ready_attempt), spawned_at), daemon=True,
-    ).start()
+    try:
+        threading.Thread(
+            target=_pool()._verify_worker_sha_after_spawn,
+            args=({wid: fresh}, events_cursor, int(ready_attempt), spawned_at), daemon=True,
+        ).start()
+    except Exception:
+        _defer_unready_teardown(wid, fresh, 0, spawned_at, ready_attempt)
+        raise
     # Do not reset _LAST_SPAWN_TIME here; respawn grace would hide a dying pool's deaths.
     return True
 

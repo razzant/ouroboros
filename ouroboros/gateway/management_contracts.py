@@ -13,6 +13,7 @@ from ouroboros.gateway.mcp_contracts import (
 )
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
+from ouroboros.gateway.update_contracts import ActiveWriter
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -1070,6 +1071,7 @@ class UpdateProgress(TypedDict, total=False):
     concluded_by: Literal["executor", "boot"]
     reason: str
     blockers: List[str]
+    active_writers: Dict[str, ActiveWriter]
     work_stop: Literal["", "none", "invoked"]
     base_sha: str
     target_sha: str

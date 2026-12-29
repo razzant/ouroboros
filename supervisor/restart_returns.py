@@ -96,23 +96,6 @@ def read_selected_return_result(read, root, task_id):
         return _retry_return_read(None, task_id, 0.0, read, root, task_id, strict=True)
 
 
-def update_list_taken() -> bool:
-    """Under Q: this process took its update's list, and nothing handed the work back yet."""
-    from supervisor import restart_retention
-
-    return bool(restart_retention._update_returns)
-
-
-def note_update_carrier(meta: dict, slot: Any) -> None:
-    """Under Q: a turn that still awaited its carrier when this update took its list runs in this process: an update
-    that fails hands the turn back only once that process is proved dead."""
-    from supervisor import restart_retention
-
-    for captured in (restart_retention._update_returns.get("rows") or {}).values():
-        if captured["meta"] is meta and captured["proc"] is None:
-            captured["proc"] = slot.proc
-
-
 def its_places_alone(task: dict, root: Any) -> bool:
     """A correspondent's turn, proved not moved to a Project: nobody in its place could press Resume. A binding that
     cannot be read now proves nothing, for the caller ends or keeps nothing of what this says."""

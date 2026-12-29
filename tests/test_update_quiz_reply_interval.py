@@ -16,6 +16,7 @@ from ouroboros.projects_registry import bind_task_to_project, create_project
 from supervisor import message_bus
 from supervisor.update_quiz_turn import post_answer_context
 from tests._dialogue import confirm_first_use
+from tests._restart_saved_work_helpers import _ack, _stop_and_boot, runtime as runtime
 
 
 def _address(row):
@@ -58,6 +59,367 @@ def _waiting(root, bridge, publication):
     task = {"id": "waiting", "chat_id": publication, "origin_message_ref": origin,
             "metadata": {"late_answer": late, WAITING_ANSWER_SEQ: accepted_row(root, publication, opening_id).seq}}
     return task, questions, request
+
+
+def test_local_apply_quiz_takes_one_decision_before_the_resolver_finishes(runtime, ingress, monkeypatch):
+    from supervisor import conversation_lane, update_merge, worker_chat_lane
+
+    root, pool = runtime.root, runtime.workers
+    monkeypatch.setattr(runtime.queue, "RETURNS_NAMED", {})
+    pool.RUNNING.clear()
+    answer, _, _ = _waiting(root, ingress, 1)
+    tx = {"task_id": "resolver", "phase": "committing_assisted", "attempt_id": "apply"}
+    monkeypatch.setattr(pool, "_repo_writer_gate_reason", update_merge.assisted_writer_gate_reason(tx))
+    monkeypatch.setattr(pool, "_repo_writer_return_id", "apply")
+    monkeypatch.setattr(pool, "repo_writer_admission_closed", lambda: pool._repo_writer_gate_reason)
+    monkeypatch.setattr(pool, "send_with_budget", lambda *a, **kw: None)
+    observed = []
+
+    def read():
+        current = dict(tx)
+        observed.append((current["phase"], runtime.queue._queue_lock._is_owned()))
+        tx.update(phase="pending_boot_smoke")
+        return "valid", current
+
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", read)
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)
+    metadata = {"origin_message_ref": answer["origin_message_ref"], "late_answer": answer["metadata"]["late_answer"]}
+    turn = worker_chat_lane.admit_owner_turn(1, "1. Yes", task_metadata=metadata)
+    assert turn and turn["worker_id"] is None and not pool.PENDING
+    assert turn["task"]["metadata"][WAITING_ANSWER_SEQ] == answer["metadata"][WAITING_ANSWER_SEQ]
+    assert observed == [("committing_assisted", False), ("pending_boot_smoke", False)]
+    [saved] = runtime.queue.name_queue_returns(pool.PENDING, "planned_restart", update_return_id="apply")
+    assert saved["metadata"][WAITING_ANSWER_SEQ] == answer["metadata"][WAITING_ANSWER_SEQ]
+
+
+def _assisted_lane(runtime, monkeypatch):
+    from queue import Queue
+    from supervisor import conversation_lane, update_merge
+    from tests.conversation_carrier_support import install_lane_spare
+
+    pool = runtime.workers
+    pool.RUNNING.clear()
+    tx = {"task_id": "resolver", "phase": "committing_assisted", "attempt_id": "apply"}
+    monkeypatch.setattr(pool, "_repo_writer_gate_reason", update_merge.assisted_writer_gate_reason(tx))
+    monkeypatch.setattr(pool, "_repo_writer_return_id", "apply")
+    monkeypatch.setattr(pool, "repo_writer_admission_closed", lambda: pool._repo_writer_gate_reason)
+    monkeypatch.setattr(pool, "send_with_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(pool, "get_event_q", lambda **kw: Queue())
+    monkeypatch.setattr(pool, "REPO_DIR", runtime.root)
+    monkeypatch.setattr(pool, "_get_chat_agent", lambda: pytest.fail("a changing checkout started a writer"))
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", dict(tx)) if tx else ("absent", {}))
+    monkeypatch.setattr(runtime.queue, "RETURNS_NAMED", {})
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)
+    return tx, install_lane_spare(pool)
+
+
+def _move(runtime, tid):
+    from ouroboros.gateway.projects import _prepare_conversion
+    from ouroboros.project_placement import move_task_to_project
+
+    root, pool = runtime.root, runtime.workers
+    source, basis, *_ = _prepare_conversion(root, tid, "reports", "Reports", False)
+    return move_task_to_project(root, tid, "reports", origin=source, basis=basis, initiated_by="owner",
+                                running=pool.RUNNING, pending=pool.PENDING)
+
+
+@pytest.mark.parametrize("case", ["answer", "message", "late-message-hurry", "stop", "older-reader", "barrier",
+                                  "receipt", "late-stop", "hurry", "hurry-older", "hurry-stop", "move", "move-hurry",
+                                  "late-hurry", "late-move", "late-move-other-stop", "late-other-stop",
+                                  "late-panic", "transferred-stop"])
+def test_resolver_finishes_while_the_turn_publishes(runtime, ingress, monkeypatch, case):
+    """No carrier took the opening, even if a control already created its first card."""
+    from ouroboros import cancel_intents, delegate_restart_records
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.task_results import load_task_result
+    from supervisor import conversation_lane, restart_retention, worker_assignment, worker_chat_lane
+    from supervisor.events_budget import budget_hold_fact
+    from tests.conversation_carrier_support import carry, install_lane_spare
+
+    root, q, pool = runtime.root, runtime.queue, runtime.workers
+    tx, spare = _assisted_lane(runtime, monkeypatch)
+    moved = "move" in case
+    destination = create_project(root, "reports")["chat_id"]
+    room = 1 if moved else destination
+    answered, _, _ = _waiting(root, ingress, room)
+    answer = "message" not in case
+    origin = (answered["origin_message_ref"] if answer else
+              owner_row_source(_web(root, ingress, room, "new", "Write a report."))[0])
+    metadata = {"origin_message_ref": origin}
+    if not moved:
+        metadata["project_id"] = "reports"
+    if answer:
+        metadata["late_answer"] = answered["metadata"]["late_answer"]
+    publish = conversation_lane.publish_awaiting_rows
+    seen = []
+    controls = []
+    other_stops = []
+
+    def hurry(tid):
+        from ouroboros.gateway.task_hurry import _admit_hurry_locked
+        from ouroboros.owner_hurry import record_requested
+
+        task, refusal, attempt = _admit_hurry_locked(tid)
+        assert task and not refusal and attempt == 1
+        record_requested(root, tid, request_id="hurry", attempt=attempt, requested_at="2026-12-29T09:00:00Z")
+        controls.append(load_task_result(root, tid, strict=True))
+
+    def move(tid):
+        _move(runtime, tid)
+        assert pool.RUNNING[tid]["task"]["chat_id"] == destination
+        assert not load_task_result(root, tid, strict=True)
+        with pytest.raises(ValueError, match="Project move"):
+            post_answer_context(root, {**pool.RUNNING[tid]["task"], "placement_applied_at": "stale"})
+
+    def finish_merge():
+        assert not q._queue_lock._is_owned()
+        saved = publish()
+        [tid] = pool.RUNNING
+        seen.append(tid)
+        assert not load_task_result(root, tid, strict=True)
+        tx.update(phase="pending_boot_smoke", pre_restart_smoke="passed", merge_commit="b" * 40)
+        if moved and not case.startswith("late-"):
+            move(tid)
+        if "hurry" in case and not case.startswith("late-"):
+            hurry(tid)
+        if case in ("stop", "hurry-stop"):
+            cancel_intents.request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation_lane, "publish_awaiting_rows", finish_merge)
+        worker_chat_lane.admit_owner_turn(room, "1. Yes" if answer else "Write a report.", task_metadata=metadata)
+    [tid] = seen
+    assert not spare.in_q
+    _web(root, ingress, room, "later", "Keep it private.")
+    if moved:
+        _web(root, ingress, destination, "ambient", "Unrelated discussion in the Project.")
+    pool.WORKERS.clear()  # only the imitated idle carrier was present
+    from supervisor import task_admission
+    with monkeypatch.context() as fault:
+        if case == "barrier":
+            publish_snapshot = q.publish_queue_snapshot
+            fault.setattr(q, "publish_queue_snapshot", lambda *, reason: False if reason == "agent_restart_admission"
+                          else publish_snapshot(reason=reason))
+        elif case == "receipt":
+            fault.setattr(task_admission, "write_task_result", lambda *a, **kw: None)
+        elif case.startswith("late-"):
+            enqueue = q.enqueue_with_admission_receipt
+
+            def control_before_transfer(*a, **kw):
+                if case == "late-stop":
+                    cancel_intents.request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+                elif case == "late-panic":
+                    fault.setattr("ouroboros.server_control._restart_stop_requested", True)
+                elif moved and pool.RUNNING[tid]["task"]["chat_id"] == 1:
+                    move(tid)
+                elif "other-stop" in case:
+                    other = f"other-{len(other_stops)}"
+                    other_stops.append(cancel_intents.request_cancel(root, other, source="owner", requested_by="owner"))
+                elif not moved:
+                    hurry(tid)
+                return enqueue(*a, **kw)
+
+            fault.setattr(q, "enqueue_with_admission_receipt", control_before_transfer)
+        cut = q.name_queue_returns(pool.PENDING, "planned_restart", update_return_id="apply")
+    if "other-stop" in case:
+        assert other_stops and not cancel_intents.has_active_intent(root, tid)
+    if controls:
+        assert load_task_result(root, tid, strict=True) == controls[0]
+    if case in ("barrier", "receipt"):
+        assert [item["id"] for item in cut] == [tid] and cut[0].get(task_admission.ADMISSION_RECEIPT_HOLD)
+        assert tid not in pool.RUNNING
+    if case == "transferred-stop":
+        assert [item["id"] for item in cut] == [tid] and tid not in pool.RUNNING
+        cancel_intents.request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+    restart_retention.prepare_restart_returns(root, pool.RUNNING, cut, transaction_id="apply",
+                                               quiz_reader=case not in ("older-reader", "hurry-older"))
+    receipt = delegate_restart_records.RestartLook(root).decision()
+    if case == "late-panic":
+        assert tid in pool.RUNNING and not cut and not spare.in_q
+        assert tid not in delegate_restart_records.return_task_names(receipt)
+        return
+    _ack(root, "apply")
+    q.RETURNS_NAMED.clear()
+    pool.open_repo_writer_admission()
+    _stop_and_boot(q, pool)
+    if case in ("stop", "late-stop", "hurry-stop", "transferred-stop"):
+        assert tid not in delegate_restart_records.return_task_names(receipt)
+        assert not pool.PENDING and not pool.RUNNING and not spare.in_q
+        if case in ("late-stop", "transferred-stop"):
+            assert q.drive_cancel_intent_scope(tid, deliver=False) == "cancelled"
+        assert load_task_result(root, tid)["status"] == "cancelled"
+        return
+    [row] = pool.PENDING
+    assert row["id"] == tid and row["origin_message_ref"] == origin and row["project_id"] == "reports"
+    assert row["chat_id"] == destination and origin["chat_id"] == room
+    assert row["_project_admission"]["frozen"] and not pool.RUNNING
+    if answer:
+        assert row["metadata"]["late_answer"] == metadata["late_answer"]
+        assert row["metadata"][WAITING_ANSWER_SEQ] == answered["metadata"][WAITING_ANSWER_SEQ]
+        assert [(word["answer_room"], word["text"]) for word in post_answer_context(root, row)] == [
+            (room, "Keep it private.")]
+    if case in ("older-reader", "hurry-older", "barrier", "receipt"):
+        assert budget_hold_fact(row) and tid not in receipt.get("queue_ids", [])
+        return
+    assert receipt["queue_ids"] == [tid] and not receipt["return_ids"] and not budget_hold_fact(row)
+    if controls:
+        assert task_admission.prestart_returned_unsent(row, controls[0])["seed_return"]
+        with q._queue_lock:
+            task_admission.revalidate_project_holds()  # the tick checks the original running card before assignment
+        assert not row.get("_project_admission_restore_hold")
+    spare = install_lane_spare(pool)
+    ran = []
+    for _ in range(2):
+        assert worker_assignment._assign_returned_turns(q, 10., set())
+        carry(pool, spare, SimpleNamespace(handle_task=lambda task: ran.append(task) or []))
+    assert [task["id"] for task in ran] == [tid] and not pool.PENDING
+    assert ran[0]["chat_id"] == destination
+    binding = project_binding_for_task(root, tid)
+    assert ran[0]["origin_message_ref"] == origin and binding["project_id"] == "reports"
+    if moved:
+        assert ran[0]["placement_applied_at"] == binding["bound_at"]
+
+
+@pytest.mark.parametrize("gate", ["ordinary", "assisted", "recovered"])
+def test_available_carrier_still_takes_the_project_answer_immediately(runtime, ingress, monkeypatch, gate):
+    from ouroboros.projects_registry import project_binding_for_task
+    from supervisor import update_quiz_turn, worker_chat_lane
+    from tests.conversation_carrier_support import carry
+
+    root, pool = runtime.root, runtime.workers
+    tx, spare = _assisted_lane(runtime, monkeypatch)
+    if gate != "assisted":
+        pool.open_repo_writer_admission()
+    if gate == "ordinary":
+        tx.clear()
+    chat = create_project(root, "reports")["chat_id"]
+    answer, _, _ = _waiting(root, ingress, chat)
+    reads = []
+    opening = update_quiz_turn._opening
+
+    def read(*args):
+        reads.append(runtime.queue._queue_lock._is_owned())
+        return opening(*args)
+
+    monkeypatch.setattr(update_quiz_turn, "_opening", read)
+    turn = worker_chat_lane.admit_owner_turn(chat, "1. Yes", task_metadata={
+        "origin_message_ref": answer["origin_message_ref"], "project_id": "reports",
+        "late_answer": answer["metadata"]["late_answer"]})
+    assert turn and turn["worker_id"] == spare.wid and not pool.PENDING
+    assert reads == ([] if gate == "ordinary" else [False])
+    [sent] = carry(pool, spare, SimpleNamespace(handle_task=lambda task: []))
+    assert project_binding_for_task(root, sent["id"])["project_id"] == "reports"
+    assert (WAITING_ANSWER_SEQ in sent["metadata"]) == (gate != "ordinary")
+
+
+@pytest.mark.parametrize("case", ["before-bind", "bound", "bound-hurry", "bound-older", "bound-hurry-older",
+                                  "bound-stop", "rollback"])
+def test_main_withdrawal_follows_a_late_answer_through_a_project_move(runtime, ingress, monkeypatch, case):
+    """Hold a real move across Restart's selection, or roll the merge back without stopping this server."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from ouroboros import cancel_intents, delegate_restart_records, project_placement
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.task_results import load_task_result
+    from supervisor import conversation_lane, restart_retention, task_admission, update_merge, worker_assignment, worker_chat_lane
+    from supervisor.events_budget import budget_hold_fact
+    from supervisor.update_quiz_turn import append_post_answer_context
+    from tests.conversation_carrier_support import carry, install_lane_spare
+
+    root, q, pool = runtime.root, runtime.queue, runtime.workers
+    tx, spare = _assisted_lane(runtime, monkeypatch)
+    destination = create_project(root, "reports")["chat_id"]
+    answer, _, _ = _waiting(root, ingress, 1)
+    origin = answer["origin_message_ref"]
+    metadata = {"origin_message_ref": origin, "late_answer": answer["metadata"]["late_answer"]}
+    publish = conversation_lane.publish_awaiting_rows
+
+    def close_gate():
+        assert publish()
+        tx.update(phase="pending_boot_smoke", pre_restart_smoke="passed", merge_commit="b" * 40)
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation_lane, "publish_awaiting_rows", close_gate)
+        turn = worker_chat_lane.admit_owner_turn(1, "1. Yes", task_metadata=metadata)
+    tid = turn["task"]["id"]
+    assert not spare.in_q and not load_task_result(root, tid, strict=True)
+    if case == "rollback":
+        binding = _move(runtime, tid)["binding"]
+        tx.clear()
+        monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+        assert pool.open_repo_writer_admission_after_update_abort()
+    else:
+        stage = "_place" if case == "before-bind" else "_prepare_current_turn"
+        proceed, paused = Event(), Event()
+        original = getattr(project_placement, stage)
+
+        def suspend(*args):
+            assert not q._queue_lock._is_owned()
+            paused.set()
+            assert proceed.wait(15)
+            return original(*args)
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(1) as jobs:
+            patch.setattr(project_placement, stage, suspend)
+            move = jobs.submit(_move, runtime, tid)
+            try:
+                assert paused.wait(10)
+                if "hurry" in case:
+                    from ouroboros.gateway.task_hurry import _admit_hurry_locked
+
+                    assert _admit_hurry_locked(tid)[1:] == ("", 1)
+                if case == "bound-stop":
+                    cancel_intents.request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+                cut = q.name_queue_returns(pool.PENDING, "planned_restart", update_return_id="apply")
+                restart_retention.prepare_restart_returns(root, pool.RUNNING, cut, transaction_id="apply",
+                                                         quiz_reader="older" not in case)
+            finally:
+                proceed.set()
+            binding = move.result()["binding"]
+        receipt = delegate_restart_records.RestartLook(root).decision()
+        _ack(root, "apply")
+        q.RETURNS_NAMED.clear()
+        pool.open_repo_writer_admission()
+        pool.WORKERS.clear()
+        _stop_and_boot(q, pool)
+        if case == "bound-stop":
+            assert not pool.PENDING and load_task_result(root, tid)["status"] == "cancelled"
+            return
+        [row] = pool.PENDING
+        assert row["id"] == tid and row["metadata"][WAITING_ANSWER_SEQ] == answer["metadata"][WAITING_ANSWER_SEQ]
+        assert row["origin_message_ref"] == origin and row["project_id"] == "reports"
+        if "older" in case:
+            assert budget_hold_fact(row) and tid not in receipt["queue_ids"]
+            return
+        assert not budget_hold_fact(row) and receipt["queue_ids"] == [tid]
+        with q._queue_lock:
+            task_admission.revalidate_project_holds()
+        spare = install_lane_spare(pool)
+
+    _web(root, ingress, 1, "withdraw", "Do not publish.")
+    _web(root, ingress, destination, "other", "Unrelated Project words.")
+    heard = []
+
+    def read(task):
+        assert task["id"] == tid and task["chat_id"] == destination and task["origin_message_ref"] == origin
+        assert task["placement_applied_at"] == binding["bound_at"] and task["_project_admission"]["frozen"]
+        assert OuroborosAgent._persist_running_record(SimpleNamespace(env=SimpleNamespace(drive_root=root)), task)
+        ctx = SimpleNamespace(task_id=tid, task_attempt=task.get("_attempt"), drive_root=root,
+                              current_chat_id=task["chat_id"], project_id=task["project_id"],
+                              budget_drive_root=root, task_metadata=task["metadata"])
+        messages = []
+        append_post_answer_context(ctx, messages)
+        heard.extend(messages)
+        return []
+
+    for _ in range(2):
+        conversation_lane.dispatch_awaiting_turns()
+        assert worker_assignment._assign_returned_turns(q, 10., set())
+        carry(pool, spare, SimpleNamespace(handle_task=read))
+    [notice] = heard
+    assert "Do not publish." in notice["content"] and "Unrelated Project words." not in notice["content"]
 
 
 @pytest.mark.parametrize("moved", [None, "asker", "waiting"], ids=["project-mirror", "moved-asker", "moved-waiting-task"])

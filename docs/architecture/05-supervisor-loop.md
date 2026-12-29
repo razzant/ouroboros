@@ -38,7 +38,7 @@ Code: `supervisor/event_taxonomy.py` (the table of all kinds), `supervisor/event
 
 **Program notes** keep their author, no owner authority. They cannot reopen a Project at any start. Recovery keeps the binding from that attempt's row, result or pause event. Replies default to local; connectors cannot join. `program_turn_admission` names failures. One immediate retry only for a busy source read or rolled-back bind.
 
-**An answer to a question** goes to the work that asked, while that work lives, with the part of the card it quotes, if any, in a line of the host's. It can end a wait or a sleep, but lifts no Pause or hold. If the work ended without reading the answer, it goes to the work's Continue, else into the chat as my human's message; if nobody can prove that it was not read, it stays owed. After a crash it is delivered again unless a saved state of the reader already holds it. If an update kept it waiting, the turn that it opens first reads what my human wrote in that conversation since, because they may have withdrawn it. Those words can only narrow the answer, and if they cannot be read, the turn does not run and my human is asked again.
+**An answer to a question** goes to the live work that asked. The host names the quoted part of the card, if any. An answer can end a wait or a sleep but lifts no Pause or hold. If the work ended without reading it, the answer goes to its Continue, else into the chat as my human's message. If reading is uncertain, it stays owed. After a crash it is delivered again unless the reader's saved state holds it. A turn opened by a late answer during an update first reads my human's newer words in the original conversation, even after a Project move or rollback. They can narrow or withdraw the answer. If unreadable, the turn does not run and my human is asked again.
 
 **Which model may see an original file.** At acceptance the host fixes the recipient of video, audio and PDF: the same model name can mean another account. Browser and terminal use the displayed choice (`composer_cognition.accepted_web_choices`); following Main can use its pinned account where the same model by name uses Auto. An addressed Reply uses the work's recorded main model before the mailbox is locked. The bundled bot's verified private Telegram intake uses the accepting room; a file answering a question uses the live work or, if none, the card's room. A later reader gets no grant.
 
@@ -106,19 +106,21 @@ Code: `supervisor/dispatch_choice.py`, `supervisor/worker_assignment.py`, `super
 
 ### Workers: how many, and when one is ready
 
-**Room for another.** Assignment checks memory once a tick at most, only for work beyond idle and starting project workers. Each start keeps its share of that reading above a reserve of a tenth of the machine. `OUROBOROS_MAX_WORKERS`, blank by default, limits acting workers and claims. Growth also counts idle and starting project workers. Waiting in place frees a place (§5.1). If no project worker acts or is starting, one may start without room so even small machines can work. Critical pressure bars even that start despite a Restart or higher cap. Running work, conversation and idle reuse go on. Surplus workers exit after their late duties to free memory.
+**Room for another.** Only demand beyond idle and starting project workers calls for a memory check, once per tick at most. Starts share that reading and reserve a tenth of the machine. `OUROBOROS_MAX_WORKERS`, blank by default, limits acting workers and claims. Growth also counts idle and starting workers. Waiting in place frees a place (§5.1). To serve small machines, one project worker may start without room if none acts or starts. Critical pressure bars even that start despite a Restart or higher cap. Running work, conversation and idle reuse go on. Surplus workers exit after their last duties.
 
-**A worker is ready when it says so.** It first records itself in the process ledger (§9) or exits. Three silent starts or registration failures close its slot until Restart; other deaths at start have no such limit. If all project slots close, new work is refused with `worker_pool_unavailable`, and queued work that never started fails with advice to restart. Paused work is kept; conversation and update recovery go on.
+**A worker is ready when it says so.** It waits up to 30 seconds for the process ledger lock (§9) and exits if registration fails. Three silent starts or registration failures close a project slot until Restart. Other early exits have no such limit there. If all close, new project work gets `worker_pool_unavailable` and unstarted work fails with advice to restart. Paused work stays. Conversation and update recovery continue.
 
 Code: `supervisor/pool_admission.py`, `supervisor/worker_pool_lifecycle.py`, `host_memory.py`, `process_overload.py`.
 
 ### Conversation lane
 
-Turns of my human, my wakes, turns in outside chats and the turn that resumes me after a restart as a rule run in workers kept for conversation. The worker cap, the memory check and the rule of one writer per folder do not bind them, so a person never waits for a worker behind project work.
+My human's turns, wakes, outside chats and my return after Restart have separate workers and one spare, outside the cap, memory check and folder limit.
 
-**Preparing** stands on the card until the row of the turn is saved and a worker has taken it. No worker may hold a turn whose row is not on disk, because after a crash nothing would name a turn that has already acted. While an update changes the files, my human's new words are saved in the queue, and wakes and calls are refused.
+Healthy workers keep serving. A refused spawn delays growth 90 seconds. After three failed starts of a slot, early exits included, one replacement tries every five minutes until ready. A closed gate costs no attempt.
 
-**Turns inside the server.** A live call runs on a thread of the server, because its connection exists only there. Any other turn does so only when no worker can start, and a notice in the chat says so. A thread has no process to kill, so a Stop asks it to end at its next step.
+**Preparing** ends at handoff after a save and a fresh admission check. While an update changes files, words wait and calls and wakes are refused. Restart can queue my human's unassigned words without a task record. A Project move or missing folder delays their start (§6.15).
+
+**Turns inside the server.** Calls need a thread. Other turns use one with a notice only if no worker can start, including Presence after a failed pool start. Stop acts at the next step.
 
 Code: `supervisor/conversation_lane.py`, `supervisor/inline_carrier.py` (turns inside the server).
 
