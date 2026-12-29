@@ -117,8 +117,10 @@ def test_repair_button_records_owner_intent_and_runs_the_installed_skill(tmp_pat
                     assert not [row for row in rows if row.get("direction") == "in"], "no owner row speaks the prompt"
                     assert stored["task_constraint"]["allow_enable"] is False
                     assert admission["base_content_hash"] == initial_hash
-                    actions = [row for row in oracle.events("owner_api_action") if row.get("task_id") == task_id]
-                    enabled = next(row for row in actions if row.get("action") == "skill_enable" and row.get("ok"))
+                    # The worker's rows reach the event log a moment after its result does.
+                    enabled = wait_until(lambda: next((row for row in oracle.events("owner_api_action") if row.get("task_id") == task_id
+                                                       and row.get("action") == "skill_enable" and row.get("ok")), None), 30)
+                    assert enabled, oracle.events("owner_api_action")
                     assert enabled["source_ref"] == {"kind": "control", "control": "skill_repair", "ts": press["pressed_at"]}
                     assert enabled["actor"] == "agent_tool"
                     ref = enabled["source_ref"]
