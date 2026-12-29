@@ -185,8 +185,10 @@ def read_attempt(root: Path, task_id: str, attempt_id: str, *, max_bytes: int | 
                 root, ref, task_id=task_id, max_bytes=record_limit, admit=_admit_record(record_limit),
                 call_types=("physical_llm_candidate",), with_raw=True,
             )
-        except SourceSizeExceeded:  # a card its finished task's container holds is refused by its size alone
-            raise _RecordTooLarge(call_cards.size(observability.call_manifest_path(root, task_id, attempt_id)) or 0) from None
+        except SourceSizeExceeded as exc:  # a card its finished task's container holds is refused by its size alone
+            if not (size := getattr(exc, "size", 0)):
+                raise
+            raise _RecordTooLarge(size) from None
         seal = manifest.get("model_send_seal")
         digest, size, basis = (row.get(k) for k in (
             "candidate_raw_sha256", "candidate_raw_size_bytes", "candidate_measurement_kind"))

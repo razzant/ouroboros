@@ -80,7 +80,6 @@ from ouroboros.observability import call_manifest_directory, read_blob_ref, read
 from ouroboros.openrouter_attribution import (  # noqa: E402
     OPENROUTER_APP_HEADERS, context_compression_fields, is_openrouter_endpoint, openrouter_base_url,
 )
-from ouroboros.tool_call_log import dispatch_times  # noqa: E402
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES  # noqa: E402
 from ouroboros.tool_policy import BUILTIN_NAMESPACE, known_builtin_names, tool_namespace  # noqa: E402
 from ouroboros.tools.tool_discovery import gateway_target  # noqa: E402
@@ -262,8 +261,7 @@ class _ServerRecords:
         try:
             folder = call_manifest_directory(self.data_root, task)
             with CallFolder(folder) as cards:
-                moved = sum(name.startswith("tool_dispatch_") and not (folder / name).exists() for name in cards.moved_names())
-            return moved + sum(1 for _ in dispatch_times(self.data_root, task, "")) if folder.is_dir() else None
+                return len(cards.names("tool_dispatch_*.json")) if folder.is_dir() else None
         except (OSError, ValueError):
             return None
 

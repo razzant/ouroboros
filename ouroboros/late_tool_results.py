@@ -52,6 +52,7 @@ import logging
 import os
 import pathlib
 import re
+import stat
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import call_cards
@@ -131,12 +132,12 @@ def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
             path = call_manifest_path(root, task_id, call_id)
         except ValueError:  # not an absolute drive root: nothing can live under it
             continue
-        if admit is not None:
-            admit(path)
 
-        def look() -> bytes:  # what stands there and is no file is no record
+        def look() -> bytes:  # by ADMIT's leave each time; what stands there and is no file is no record
+            if admit is not None:
+                admit(path)
             try:
-                if path.is_file():
+                if stat.S_ISREG(path.stat().st_mode):
                     return call_cards.file_bytes(path, _MANIFEST_BYTES)
             except PermissionError as exc:
                 raise OSError(f"{path.name}: PermissionError") from exc
