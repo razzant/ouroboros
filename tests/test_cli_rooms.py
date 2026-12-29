@@ -19,6 +19,7 @@ from ouroboros.project_facts import folder_owner
 
 FOLDER, CONTRACT = ("POST", "/api/projects/resolve-folder"), ("GET", "/api/contract")
 LIST, CREATE = ("GET", "/api/projects?all=1"), ("POST", "/api/projects")
+PAGE = ("POST", "/api/projects/page")
 CLOSED = {"at": "2026-12-14", "by": "owner", "note": "Closed by owner."}
 AGES = pytest.mark.parametrize("older", [False, True], ids=["resolver", "older-gateway"])
 
@@ -33,6 +34,15 @@ def published(*calls):
     return {"abi_version": "7.0", "http": [{"method": method, "path": path, "typed": True} for method, path in calls]}
 
 
+def page_request(**params):
+    return (*PAGE, {"mode": "cli", "limit": 30, **params})
+
+
+def page(rows, **fields):
+    return {"projects": rows, "basis": "message", "next_key": None, "complete": True,
+            "remaining": None, "total": None, "catalog_revision": None, **fields}
+
+
 class ProjectGateway:
     """Only JSON gateway shapes; no server, socket, launcher or installation data."""
 
@@ -41,7 +51,7 @@ class ProjectGateway:
     def __init__(self, rows=(), *, older=False, scope="", replies=None):
         self.rows = list(rows)
         self.binding = {"host": "127.0.0.1", "port": 8765, "pid": 23, "fingerprint": {"start_time": "first"}}
-        self.older = older  # without the folder question: a plain 404, and a contract that does not publish it
+        self.older = older  # no folder lookup or pages, confirmed by the contract
         self.profile = {"profile_scope": scope} if scope else {}
         self.replies = replies or {}  # by call, instead of the answers below; an exception is raised
         self.requests = []
@@ -60,9 +70,19 @@ class ProjectGateway:
                 raise refusal(404)
             return self.whole_answer(data["path"])
         if call == CONTRACT:
-            return published(("GET", "/api/projects"), CREATE, *([] if self.older else [FOLDER]))
+            return published(("GET", "/api/projects"), CREATE, *([] if self.older else [FOLDER, PAGE]))
         if call == LIST:
             return {"projects": self.rows, "complete": True, **self.profile}
+        if call == PAGE:
+            if self.older:
+                raise WireError("Missing route", 404)
+            needle = data.get("query", "").casefold()
+            matches = [r for r in self.rows if r["lifecycle"] == "active" and not r.get("closed")
+                       and (needle in r["name"].casefold() or needle in r["id"].casefold())]
+            start = int(data.get("after", "key/0").removeprefix("key/"))
+            end = start + data["limit"]
+            return page(matches[start:end], total=len(matches), remaining=max(0, len(matches) - end),
+                        next_key=f"key/{end}" if end < len(matches) else None, **self.profile)
         if call == CREATE:
             return {"project": row("new-room", data["path"], data["name"], chat=108)}
         pytest.fail(f"unexpected gateway request: {method} {path}")
@@ -178,20 +198,189 @@ def test_ambiguous_names_have_distinct_exact_ids_and_no_automatic_match(tmp_path
 
 
 @pytest.mark.parametrize("answers, expected", [
-    (("app", ">", "1"), "app"),
+    (("APP", ">", "1"), "app"),
     ((">", ">", "1"), "1"),  # ID 1 also spells the first page's quick choice
     ((">", "<", "1"), "app-00"),
+    (("1",), "app-00"),
+    (("99", "1"), "other-00"),
+    (("２", "1"), "1"),  # Unicode digits in the name are a search, not a row number.
     (("app", ">", None), None),
 ])
-def test_project_picker_reaches_late_matches_and_numeric_ids(answers, expected):
+@pytest.mark.parametrize("old_server", [None, 404, 405])
+def test_project_picker_reaches_late_matches_and_numeric_ids(answers, expected, old_server):
     gateway = ProjectGateway([row(f"app-{i:02}", "", f"App {i}", chat=20 + i) for i in range(rooms.PICK_LIMIT)]
                              + [row("app", "", "App", chat=51)]
-                             + [row(f"other-{i:02}", "", chat=52 + i) for i in range(rooms.PICK_LIMIT - 1)]
-                             + [row("1", "", "Numeric ID", chat=92)])
+                             + [row(f"other-{i:02}", "", "99" if i == 0 else "Other", chat=52 + i)
+                                for i in range(rooms.PICK_LIMIT - 1)]
+                             + [row("1", "", "２", chat=92)], older=bool(old_server),
+                             replies={PAGE: WireError("Missing route", old_server)} if old_server else {})
     placement = rooms.Placement(options=(rooms.PICK_OPTION,))
     result, _ = choose(gateway, placement, "1", *answers, None)
     assert (result.project_id if result else None) == expected
-    assert gateway.requests == [("GET", "/api/projects?all=1", None)]
+    if old_server:
+        assert gateway.requests == [page_request(), (*CONTRACT, None), (*LIST, None)]
+    else:
+        assert gateway.requests[0] == page_request()
+        assert all(call[:2] == PAGE for call in gateway.requests)
+
+
+def pick(replies, *answers):
+    client = SimpleNamespace(request=Mock(side_effect=replies), local=False)
+    result, lines = choose(client, rooms.Placement(options=(rooms.PICK_OPTION,)), "1", *answers, None)
+    return result, lines, [c.args for c in client.request.call_args_list]
+
+
+def test_project_picker_reads_only_requested_pages_and_keeps_a_search_on_back():
+    first = page([row("other", "/remote/work")], next_key="unfiltered", total=1_000_000)
+    one = page([row("one", "", "Straße")], next_key="?k=α/+")
+    two = page([row("two", "", "Straße plan", chat=52)], next_key="opaque #2")
+    last = page([row("three", "", "Straße budget", chat=53)])
+    selected, lines, calls = pick([first, one, two, last, two], "STRASSE", ">", ">", "<", "1")
+    assert selected.chat_id == 52
+    assert calls == [page_request(), page_request(query="STRASSE"),
+                     page_request(query="STRASSE", after="?k=α/+"),
+                     page_request(query="STRASSE", after="opaque #2"),
+                     page_request(query="STRASSE", after="?k=α/+")]
+    assert any("of 1000000 · > next" in line for line in lines)
+    assert any("2–2 · < previous · > next" in line for line in lines)
+    assert all("of None" not in line for line in lines)
+
+
+def test_project_picker_resets_search_cursor_and_renumbers_after_catalog_change():
+    old = page([row("old-99", "")], next_key="stale", catalog_revision="old")
+    changed = WireError("Changed", 409, {"error_code": "project_catalog_changed"})
+    new = page([row("new-99", "", chat=82)], catalog_revision="new")
+    selected, lines, calls = pick([old, old, changed, new], "99", ">", "<", "1")
+    assert selected.project_id == "new-99"
+    assert any("Projects changed" in line for line in lines)
+    assert calls == [page_request(), page_request(query="99"), page_request(query="99", after="stale"),
+                     page_request(query="99")]
+
+
+def test_project_picker_partial_results_do_not_prove_absence_or_hide_later_rooms():
+    first = page([row("first", "")])
+    missing = page([], basis="activity", complete=False)
+    hidden = page([row("app-deleting", "", lifecycle="deleting"), row("app-gone", "", lifecycle="tombstoned"),
+                   row("app-closed", "", closed={"by": "owner"})], complete=False, next_key="more")
+    found = page([row("app-open", "", chat=52)], complete=False)
+    selected, lines, calls = pick([first, missing, hidden, found], "absent", "app", ">", "1")
+    assert selected.project_id == "app-open"
+    assert calls == [page_request(), page_request(query="absent"), page_request(query="app"),
+                     page_request(query="app", after="more")]
+    assert any("incomplete" in line for line in lines)
+    assert "No Project matches." not in lines and "There are no open Projects." not in lines
+    assert all(all(pid not in line for pid in ("app-deleting", "app-gone", "app-closed")) for line in lines)
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_empty_first_page_only_proves_absence_with_coverage(complete):
+    selected, lines, calls = pick([page([], complete=complete)])
+    assert selected is None and calls == [page_request()]
+    assert ("There are no open Projects." in lines) is complete
+    assert any("incomplete" in line for line in lines) is not complete
+
+
+@pytest.mark.parametrize("coverage", [{"complete": False}, {}])
+def test_older_list_with_uncertain_coverage_can_offer_only_the_rooms_it_read(coverage):
+    listed = {"projects": [row("visible", "")], **coverage}
+    selected, lines, calls = pick([WireError("Missing", 405), published(("GET", "/api/projects")), listed],
+                                  "absent", "visible", "1")
+    assert selected.project_id == "visible"
+    assert "No returned Project matches." in lines and "No Project matches." not in lines
+    assert any("incomplete" in line for line in lines)
+    assert calls == [page_request(), CONTRACT, LIST]
+
+
+def test_project_picker_discards_the_old_cursor_and_rejects_an_unfiltered_search_reply():
+    first = page([row("one", "")], next_key="later")
+    second = page([row("two", "", chat=82)])
+    selected, lines, calls = pick([first, second, first], ">", "other")
+    assert selected is None and any("outside the search" in line for line in lines)
+    assert calls == [page_request(), page_request(after="later"), page_request(query="other")]
+
+
+@pytest.mark.parametrize("status", [0, 400, 401, 403, 409, 503])
+def test_project_picker_does_not_read_all_on_other_errors(status):
+    selected, lines, calls = pick([WireError("Unavailable", status, {"error_code": "other"})])
+    assert selected is None and any("Unavailable" in line for line in lines)
+    assert calls == [page_request()]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+@pytest.mark.parametrize("contract", [
+    published(("GET", "/api/projects"), PAGE), published(CREATE), {"http": []}, WireError("Unavailable", 503),
+])
+def test_missing_page_requires_a_contract_without_that_post(status, contract):
+    selected, _, calls = pick([WireError("Missing", status), contract])
+    assert selected is None and calls == [page_request(), CONTRACT]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_interrupted_page_refusal_is_not_an_older_gateway(status):
+    error = WireError("Lost response", status)
+    error.__cause__ = refusal(status, StreamInterruptedCLIError)  # Gateway wraps the local transport failure.
+    selected, lines, calls = pick([error])
+    assert selected is None and any("Lost response" in line for line in lines)
+    assert calls == [page_request()]
+
+
+@pytest.mark.parametrize("before, after", [({}, {"profile_scope": "b"}), ({"profile_scope": "a"}, {}),
+                                            ({"profile_scope": "a"}, {"profile_scope": "b"})])
+@pytest.mark.parametrize("step", ["search", "next", "restart"])
+def test_project_picker_keeps_the_first_profile_without_a_folder_answer(before, after, step):
+    replies = [page([row("old", "")], next_key="opaque", **before)]
+    if step == "restart":
+        replies.append(WireError("Changed", 409, {"error_code": "project_catalog_changed"}))
+    replies.append(page([row("new", "")], **after))
+    with pytest.raises(WrongProfile):
+        pick(replies, "new" if step == "search" else ">", "1")
+
+
+@AGES
+@pytest.mark.parametrize("answer", ["1", "Search"])
+def test_a_socket_change_while_choosing_prevents_selection_or_another_search(older, answer):
+    gateway = ProjectGateway([row("notes", "")], older=older, scope="a")
+    match = AsyncMock(side_effect=[None, WrongProfile("socket changed")])
+    with pytest.raises(WrongProfile, match="socket changed"):
+        choose(gateway, rooms.Placement(options=rooms.ROOM_OPTIONS), "2", answer, match=match)
+    assert [call.args for call in match.await_args_list] == [({"profile_scope": "a"},)] * 2
+    assert gateway.requests == [page_request(), *([(*CONTRACT, None), (*LIST, None)] if older else [])]
+
+
+@pytest.mark.parametrize("reply", [
+    WireError("Unavailable", 503), WireError("Missing", 404), {"projects": []}, None,
+    page([row("wrong", "", chat=1)]), page([row("wrong", "", chat=-1)]),
+    page([row("wrong", "")], profile_scope=None), page([row("wrong", "")], next_key=123),
+    page([row("wrong", "")], next_key="next"), page([row("wrong", "", routing_generation=None)]),
+    page([row("wrong", "")] * 31), page([], complete=1), page([], error="Unavailable"),
+])
+def test_failed_page_never_uses_old_choices_or_switches_to_another_list(reply):
+    selected, lines, calls = pick([page([row("old", "")], next_key="next"), reply], ">")
+    assert selected is None and any("That did not work" in line for line in lines)
+    assert sum("Project name [old]" in line for line in lines) == 1
+    assert calls == [page_request(), page_request(after="next")]
+
+
+def test_confirming_a_remote_search_still_requires_the_original_connection():
+    gateway = ProjectGateway([row("first", "")])
+    ask = AsyncMock(side_effect=["2", "/private/path", "yes"])
+
+    def check_connection():
+        if ask.await_count == 3:
+            raise WrongProfile("connection changed during confirmation")
+
+    with pytest.raises(WrongProfile, match="during confirmation"):
+        asyncio.run(rooms.choose(gateway, rooms.Placement(options=rooms.ROOM_OPTIONS), ask, Mock(),
+                                 AsyncMock(), check_connection))
+    assert gateway.requests == [page_request()]
+
+
+def test_project_picker_keeps_pasted_paths_local_until_explicit_remote_search():
+    first = page([row("a", "/server/root")])
+    found = page([row("b", "", "A/B", chat=81)])
+    selected, _, calls = pick([first, found], "/local/root", None, r"C:\work\repo", "n", "A/B", "y", "1")
+    assert selected.project_id == "b"
+    assert calls == [page_request(), page_request(query="A/B")]
 
 
 @pytest.mark.parametrize("reply", [
@@ -348,8 +537,9 @@ def test_another_data_profile_neither_opens_nor_offers_what_it_answered(tmp_path
     same.assert_awaited_once_with({"profile_scope": scope})  # Main and a listed room are checked as they open
 
 
-def test_picker_must_still_serve_the_profile_which_offered_it(tmp_path, monkeypatch):
-    gateway = ProjectGateway(scope="profile-a")
+@AGES
+def test_picker_must_still_serve_the_profile_which_offered_it(tmp_path, monkeypatch, older):
+    gateway = ProjectGateway(scope="profile-a", older=older)
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     client = resolve(monkeypatch, gateway)
     placement = rooms.place(client, str(tmp_path))
@@ -385,7 +575,8 @@ def test_no_match_can_choose_main_another_room_or_create_once(tmp_path, monkeypa
     assert '"Previous work" is closed' in lines[0] and "reopen" in lines[0] and "/room" in lines[0]
     other, _ = choose(gateway, placement, "2", "elsewhere", "1")
     assert other.project_id == "elsewhere"
-    assert gateway.requests == [*reads(folder, older), (*LIST, None)]  # only the picker reads a current server's list
+    following = [(*CONTRACT, None), (*LIST, None)] if older else [page_request(query="elsewhere")]
+    assert gateway.requests == [*reads(folder, older), page_request(), *following]
     created, _ = choose(gateway, placement, "3")
     assert created.chat_id == 108 and created.root == str(folder)
     assert [call for call in gateway.requests if call[:2] == CREATE] == [
@@ -476,10 +667,10 @@ def test_unverified_origin_never_receives_caller_path(tmp_path, monkeypatch, url
     placement = rooms.place(remote, str(tmp_path))
     assert placement.room is None and all(option.attach is None for option in placement.options)
     assert remote.requests == []
-    room, lines = choose(remote, placement, "2", "1")
+    room, lines = choose(remote, placement, "2", "RemoTE", "1")
     assert room.project_id == "remote" and room.root == "/remote/repo"
     assert all("\x1b" not in line and "\n" not in line and str(tmp_path) not in line for line in lines)
-    assert remote.requests == [("GET", "/api/projects?all=1", None)]
+    assert remote.requests == [page_request(), page_request(query="RemoTE")]
 
 
 def test_verified_binding_owner_is_rechecked_before_create(tmp_path, monkeypatch):

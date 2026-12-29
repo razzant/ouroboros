@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 MAIN_CHAT_ID = 1
 PICK_LIMIT = 30
+PROJECT_PAGE = "/api/projects/page"
 RESOLVE_FOLDER = "/api/projects/resolve-folder"
 
 
@@ -481,44 +482,144 @@ def _selection(answer: str, count: int) -> int | None:
     return None
 
 
+@dataclass(frozen=True)
+class _ProjectPage:
+    rooms: list[Room]
+    complete: bool
+    next_key: str | None
+    total: int | None
+    profile: str
+
+    def context(self, start: int, previous: bool) -> PromptContext:
+        lines = [(f"  {index:>2}  {safe_text(_room_label(room))}", "") for index, room in enumerate(self.rooms, 1)]
+        if previous or self.next_key is not None:
+            count = f"{start + 1}–{start + len(self.rooms)}" if self.rooms else "No open Projects on this page"
+            if self.rooms and self.total is not None:
+                count += f" of {self.total}"
+            back = " · < previous" if previous else ""
+            more = " · > next" if self.next_key is not None else ""
+            lines.append((f"  {count}{back}{more}", ""))
+        return tuple(lines)
+
+
+def _matches(room: Room, needle: str) -> bool:
+    return needle in room.name.casefold() or needle in room.project_id.casefold()
+
+
+def _legacy_choices(client: Any, profile_scope: str | None) -> tuple[list[Room], bool, str]:
+    rows, _, complete, profile = open_projects(client, profile_scope=profile_scope)
+    return list(map(room_of, rows)), complete, profile
+
+
+def _project_page(client: Any, query: str, after: str | None, profile_scope: str | None) -> _ProjectPage:
+    body: dict[str, Any] = {"mode": "cli", "limit": PICK_LIMIT}
+    if query:
+        body["query"] = query
+    if after is not None:
+        body["after"] = after
+    reply = client.request("POST", PROJECT_PAGE, body)
+    if (not isinstance(reply, dict) or not isinstance(reply.get("projects"), list)
+            or len(reply["projects"]) > PICK_LIMIT or reply.get("basis") not in ("message", "activity")
+            or not {"next_key", "total", "remaining", "catalog_revision"} <= reply.keys()
+            or type(reply.get("complete")) is not bool or reply.get("error")):
+        raise ValueError("The server did not return a Projects page.")
+    profile = _profile_of(reply, profile_scope)
+    key, revision = reply["next_key"], reply["catalog_revision"]
+    if ((key is not None and (not isinstance(key, str) or not key or key == after))
+            or (revision is not None and not isinstance(revision, str))
+            or any(n is not None and (type(n) is not int or n < 0) for n in (reply["total"], reply["remaining"]))):
+        raise ValueError("The server returned an invalid Projects page.")
+    needle, rooms = query.casefold(), []
+    for row in reply["projects"]:
+        if isinstance(row, dict) and ("closed" in row or row.get("lifecycle") in ("deleting", "tombstoned")):
+            continue
+        room = room_of(row)
+        if (row.get("lifecycle") != "active" or not isinstance(row.get("working_dir"), str)
+                or not isinstance(row.get("name"), str) or room.routing_generation is None or room.routing_generation < 0):
+            raise ValueError("The server did not identify an open Project and its folder.")
+        if not _matches(room, needle):
+            raise ValueError("The server returned a Project outside the search.")
+        rooms.append(room)
+    complete = reply["complete"]
+    return _ProjectPage(rooms, complete, key, reply["total"] if complete else None, profile)
+
+
 async def pick_project(client: Any, ask: Ask, say: Callable[[str], None], *, profile_scope: str | None = None,
                        match_profile: Callable[[dict], Awaitable[None]] | None = None) -> Room | None:
-    """Choose among the server's rooms, treating paths as display strings, not local paths."""
-    rows, _closed, complete, profile = await detachable_io(lambda: open_projects(client, profile_scope=profile_scope))
-    if match_profile is not None:
-        await match_profile({"profile_scope": profile})
-    if not complete:
-        say("The Projects list is incomplete; only the rooms we could read are shown.")
-    if not rows:
-        if complete:
-            say("There are no open Projects.")
-        return None
-    rooms = [room_of(row) for row in rows]
-    shown = rooms
-    start = 0
+    """Keep only the displayed choices and a way back to each earlier page of this search."""
+    query = ""
+    pages: list[tuple[str | None, int]] = [(None, 0)]
+    page: _ProjectPage | None = None
+    legacy: list[Room] | None = None
     while True:
-        page = shown[start:start + PICK_LIMIT]
-        context = tuple((f"  {index:>2}  {safe_text(_room_label(room))}", "") for index, room in enumerate(page, 1))
-        if len(shown) > PICK_LIMIT:
-            previous = " · < previous" if start else ""
-            following = " · > next" if start + PICK_LIMIT < len(shown) else ""
-            context += ((f"  {start + 1}–{start + len(page)} of {len(shown)}{previous}{following}", ""),)
-        answer = ((await ask("Project number, name or id (Esc goes back): ", context=context)) or "").strip()
-        if not answer:
-            return None
-        if (index := _selection(answer, len(page))) is not None:
-            return page[index]
-        if answer == ">" and start + PICK_LIMIT < len(shown):
-            start += PICK_LIMIT
-            continue
-        if answer == "<" and start:
-            start -= PICK_LIMIT
-            continue
-        needle = answer.casefold()
-        shown = [room for room in rooms if needle in room.name.casefold() or needle in room.project_id.casefold()]
-        start = 0
-        if not shown:
-            say("No returned Project matches." if not complete else "No Project matches.")
+        after, start = pages[-1]
+        if legacy is None:
+            try:
+                # A read even though the search text travels in a POST body.
+                page = await detachable_io(_project_page, client, query, after, profile_scope)
+            except WireError as exc:
+                # Only the first probe may discover an older gateway, even on a scoped connection.
+                if page is None and exc.status in (404, 405) and await detachable_io(
+                        _missing_post, client, exc, PROJECT_PAGE):
+                    legacy, complete, profile = await detachable_io(_legacy_choices, client, profile_scope)
+                    shown = legacy
+                    continue
+                if exc.status != 409 or exc.payload.get("error_code") != "project_catalog_changed":
+                    raise
+                say("Projects changed. Starting again on the first page.")
+                del pages[1:]
+                start = 0
+                page = await detachable_io(_project_page, client, query, None, profile_scope)
+        else:
+            end = start + PICK_LIMIT
+            page = _ProjectPage(shown[start:end], complete, str(end) if end < len(shown) else None,
+                                len(shown) if complete else None, profile)
+
+        # /room and an explicit remote connection may have no initial folder answer. Pin even an unscoped page.
+        profile_scope = page.profile
+        if match_profile is not None:
+            await match_profile({"profile_scope": profile_scope})
+        previous, following = len(pages) > 1, page.next_key is not None
+        if not page.complete:
+            say("The Projects list is incomplete. Some rooms may be missing.")
+        if not page.rooms and not previous and not following:
+            if not query:
+                if page.complete:
+                    say("There are no open Projects.")
+                return None
+            say("No Project matches." if page.complete else "No returned Project matches.")
+        context = page.context(start, previous)
+        remote_search = legacy is None and getattr(client, "local", False) is not True
+        hint = "search on server, " if remote_search else ""
+        while True:
+            answer = ((await ask(f"Project number, name or id ({hint}Esc goes back): ", context=context)) or "").strip()
+            if not answer:
+                return None
+            if remote_search and ("/" in answer or "\\" in answer):
+                # A pasted path used to stay in the terminal. Names can contain either separator too.
+                confirm = await ask("Send this text to the server as a Project search? [y/N] ",
+                                    context=((safe_text(answer), ""),))
+                if (confirm or "").strip().casefold() not in {"y", "yes"}:
+                    continue
+            if match_profile is not None:  # the socket may have changed while the prompt was open
+                await match_profile({"profile_scope": profile_scope})
+            if (index := _selection(answer, len(page.rooms))) is not None:
+                return page.rooms[index]
+            if answer == ">":
+                if not following:
+                    continue
+                pages.append((page.next_key, start + len(page.rooms)))
+            elif answer == "<":
+                if not previous:
+                    continue
+                pages.pop()
+            else:
+                if legacy is not None:
+                    needle = answer.casefold()
+                    shown = [room for room in legacy if _matches(room, needle)]
+                query = answer
+                del pages[1:]
+            break
 
 
 async def choose(client: Any, placement: Placement, ask: Ask, say: Callable[[str], None],

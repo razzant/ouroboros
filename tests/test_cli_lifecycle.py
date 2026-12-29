@@ -193,10 +193,16 @@ def local_gateway(monkeypatch):
 def test_exit_does_not_join_a_blocked_read(local_gateway, monkeypatch, during):
     blocked = _Blocked()
 
-    def request(_client, method, path, _body=None):
-        assert method == "GET" and path == ("/api/state" if during == "state" else "/api/projects?all=1")
+    def request(_client, method, path, body=None):
+        if during == "picker":
+            assert (method, path, body) == ("POST", "/api/projects/page", {"mode": "cli", "limit": 30})
+        else:
+            assert (method, path) == ("GET", "/api/state")
         blocked.read()
-        return {"projects": [], "works": [], "complete": True}
+        if during == "picker":
+            return {"projects": [], "basis": "message", "next_key": None, "complete": True,
+                    "remaining": 0, "total": 0, "catalog_revision": None}
+        return {"works": []}
 
     monkeypatch.setattr(cli_local_http.LocalOwnerClient, "request", request)
     if during == "matching":
