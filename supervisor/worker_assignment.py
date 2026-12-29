@@ -8,6 +8,7 @@ while the writer gate is closed.
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import logging
@@ -419,6 +420,44 @@ def _unsent(candidate) -> Optional[Dict[str, Any]]:
     witness = _COMMITTED_UNSENT.get(str(candidate.get("id") or ""))
     return (witness if witness is not None and witness["row"] is candidate
             and witness["attempt"] == candidate.get("_attempt") else None)
+
+
+def restart_holds_root(candidate: dict) -> bool:
+    """Under Q, a committed launch still owed its put is already past the new-root gate."""
+    from ouroboros.server_restart import agent_restart_root_hold
+
+    return bool(agent_restart_root_hold(candidate) and _unsent(candidate) is None)
+
+
+def pending_return_source(task: dict) -> dict | None:
+    """Under Q, freeze just the dispatch evidence for checking a queued return outside Q.
+
+    Resume can replace a hold or locator in place. A newer park supersedes any retained working source.
+    """
+    from ouroboros.work_stop import SELECTION_KEY, current_stop
+    from supervisor.restart_retention import exact_pause_row, never_started
+    from supervisor.task_admission import SEED_RETURN, governing_continuation
+
+    carrier = governing_continuation(task)
+    if exact_pause_row(task) or carrier in ("owner_wait", "exact_pause"):
+        # A first park can shed the lane owner that distinguished physical attempt 0 from 1.
+        if task.get("_attempt") != 1:
+            return None
+        keys = ("id", "_attempt", "_execution_owner", "_budget_pause", "_budget_pause_resume", "_owner_wait_resume")
+        return copy.deepcopy({key: task[key] for key in keys if key in task})
+    hold = task.get("_budget_pause_hold")
+    saved_hold = hold and current_stop(task).get("cause") in {"app_stop", "panic"}
+    paused = hold or task.get("_budget_pause") or SELECTION_KEY in task or task.get("budget_resumed_at")
+    possible = task.get("admitted_dispatch") == "possible" or task.get("_is_direct_chat") and "admitted_dispatch" not in task
+    if not (carrier or saved_hold or SEED_RETURN in task or possible and paused):
+        return None
+    keys = ("id", "_attempt", "_working_recovery", "_budget_pause_hold", "_budget_pause", SEED_RETURN,
+            "original_task_id", "timeout_retry_from", "budget_drive_root", SELECTION_KEY, "budget_resumed_at",
+            "_is_direct_chat", "_project_scope_none", "project_id", "_project_admission", "admitted_dispatch")
+    saved = copy.deepcopy({key: task[key] for key in keys if key in task})
+    saved["unstarted"] = (not carrier and SEED_RETURN not in task and never_started(task)
+                          and not task.get("_budget_pause") and not task.get("_execution_owner"))
+    return saved
 
 
 def _forget_departed_launches(pending) -> None:
@@ -967,7 +1006,6 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
-    from ouroboros.server_restart import agent_restart_root_hold
     from supervisor.conversation_lane import resumes_on_lane
     from supervisor.evolution_lifecycle import evolution_block_reason
     from supervisor.pool_admission import acting_children
@@ -983,7 +1021,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
             or claim and claim.get("token") != own_claim
-            or not own_claim and agent_restart_root_hold(candidate) and _unsent(candidate) is None):
+            or not own_claim and restart_holds_root(candidate)):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True

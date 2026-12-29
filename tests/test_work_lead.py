@@ -1,4 +1,4 @@
-"""One acting fact through the loop, host census, work projection and routing manifest."""
+"""One acting fact through the loop, host census, work projection, routing manifest and a split root's detail."""
 from __future__ import annotations
 
 import json
@@ -387,6 +387,60 @@ def test_fact_crosses_the_event_census_work_and_manifest_boundaries(tmp_path, mo
         if not queued:  # the preparing worker has a physical attempt before its lead is known
             expected_processing["task_attempt"] = meta["attempt"]
         assert activity["processing"] == work["processing"] == expected_processing
+
+
+@pytest.mark.parametrize("decided", [False, True])
+def test_a_split_roots_detail_pairs_each_choice_with_its_id(isolated_runtime, monkeypatch, decided):  # noqa: F811
+    """The execution drive keeps the model and tier its attempt started on; a later act changes CURRENT alone. A client
+    sends the detail's values back beside their ids (CLIENT_CONTRACT ``if_current``), so both are the act's."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.gateway.task_model import api_task_model
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.headless import prepare_task_drive
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    root = isolated_runtime
+    _q, _state, workers = _install_queue(root, monkeypatch)
+    save_owner({"OUROBOROS_MODEL": A})
+    drive = prepare_task_drive(root, "work", "empty")
+    started = {"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}
+    task = {"id": "work", "type": "task", "chat_id": 7, "root_task_id": "work", "_attempt": 1, "metadata": started,
+            "drive_root": str(drive), "child_drive_root": str(drive), "budget_drive_root": str(root)}
+    write_task_result(root, "work", "scheduled", **{key: value for key, value in task.items() if key != "id"})
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=drive, budget_drive_root=root))
+    assert OuroborosAgent._persist_running_record(agent, {**task, "metadata": {**started, "copy_only": "kept"}})
+    workers.RUNNING["work"] = {"task": task, "attempt": 1, "lead": {"model": A, "use_local": False, "basis": "main"}}
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get),
+                            Route("/api/tasks/{task_id}/model", api_task_model, methods=["POST"])])
+    app.state.drive_root = root
+    with TestClient(app) as client:
+        def act(request_id, action, **fields):
+            response = client.post("/api/tasks/work/model", json={"request_id": request_id, "action": action, **fields})
+            assert response.status_code == 200, response.text
+
+        if decided:
+            act("model", "set", model=B)
+            act("tier", "processing", processing="economy")
+        held = load_task_result(drive, "work")["metadata"]
+        assert {key: held[key] for key in started} == started  # no act reaches the copy
+        detail = client.get("/api/tasks/work").json()
+        lead, tier = detail["metadata"]["lead"], detail["metadata"]["processing"]
+        condition = {
+            "task_attempt": detail["task_attempt"], "source": tier["source"], "tier": tier.get("tier", ""),
+            "model": A if lead["source"] == "main" else lead["model"], "use_local": lead.get("use_local", False),
+            "model_request_id": (detail.get("owner_model") or {}).get("request_id"),
+            "processing_request_id": (detail.get("owner_processing") or {}).get("request_id")}
+        assert condition == {
+            "task_attempt": 1, "source": "owner" if decided else "room", "tier": "economy" if decided else "fast",
+            "model": B if decided else A, "use_local": False,
+            "model_request_id": "model" if decided else None, "processing_request_id": "tier" if decided else None}
+        assert detail["metadata"]["copy_only"] == "kept" and detail["execution_owner"]["task_attempt"] == 1
+        act("restore", "processing", processing="", restore_source="default", if_current=condition)
 
 
 def test_direct_turn_folds_only_its_live_attempt(tmp_path, monkeypatch):

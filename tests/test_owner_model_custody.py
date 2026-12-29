@@ -135,7 +135,10 @@ def test_non_roots_and_live_calls_are_refused(host, fields, code):
     assert response.status_code == 409 and response.json()["reason_code"] == code
 
 
-def test_unknown_finished_and_non_durable_turns_are_refused(host):
+def test_unknown_finished_and_non_durable_turns_are_refused(host, monkeypatch):
+    from ouroboros import remote_recipients
+
+    monkeypatch.setattr(remote_recipients, "judge_work_switch", lambda *a, **kw: pytest.fail("asked for consent"))
     assert act(host, model=B).json()["reason_code"] == "task_not_live"
     task = queued(host)
     write_task_result(host[0], "work", "completed")
@@ -151,6 +154,259 @@ def running(host, **fields):
     host[2].RUNNING["work"] = {"task": task, "attempt": 1, "lead": {"model": A, "use_local": False, "basis": "main"}}
     write_task_result(host[0], "work", "running")
     return task
+
+
+def _fallback_card(host, model=B):
+    running(host)
+    live = host[2].RUNNING["work"]
+    shown = {"model": model, "use_local": False, "role": "fallback:0"}
+    live["lead"] = {**shown, "basis": "fallback", "primary": live["lead"]}
+    return live, shown
+
+
+def test_fallback_condition_is_optional_and_only_describes_the_routes_on_the_card(host):
+    from ouroboros.gateway.schema import contract_document
+
+    contract = contract_document()
+    request = contract["schemas"]["TaskModelRequest"]
+    guard = request["properties"]["if_fallback"]
+    assert "if_fallback" not in request["required"] and set(guard["required"]) == {"model", "use_local"}
+    primary = guard["properties"]["primary"]
+    assert set(primary["required"]) == {"model", "use_local"} and primary["properties"]["basis"] == {"type": "string"}
+    lead = contract["schemas"]["TaskModelResponse"]["properties"]["lead"]
+    assert primary == lead["properties"]["retry_target"]
+    route = next(r for r in contract["http"] if r["path"] == "/api/tasks/{task_id}/model" and r["method"] == "POST")
+    assert set(route["responses"]["409"]["schemas"]) == {"TaskModelRecipientRefusal", "TaskModelSuccessor", "ErrorResponse"}
+    live, shown = _fallback_card(host)
+    target = live["lead"]["primary"]
+    before = load_task_result(host[0], "work")
+    for action, value in (
+        ("follow", shown), ("keep", None), ("keep", {"model": B}), ("keep", {**shown, "use_local": 1}),
+        ("keep", {**shown, "role": " "}), ("keep", {**shown, "model": ""}), ("keep", {**shown, "recipient": {}}),
+        ("keep", {**shown, "primary": {"model": A, "use_local": False}}), ("wait", shown),
+        ("return", {**shown, "primary": {"model": A}}), ("wait", {**shown, "primary": {**target, "basis": " "}}),
+        ("wait", {**shown, "primary": {**target, "basis": None}}), ("return", {**shown, "primary": {**target, "own": True}}),
+    ):
+        reply = act(host, action, if_fallback=value)
+        assert reply.status_code == 400 and reply.json()["reason_code"] == "task_model_invalid", reply.text
+    assert load_task_result(host[0], "work") == before
+    legacy = act(host, "keep")
+    assert legacy.status_code == 200 and legacy.json()["lead"]["model"] == B
+    live["lead"] = {**live["lead"], "model": C}
+    assert act(host, "keep").json() == legacy.json()
+    assert live["task"]["metadata"]["lead"]["model"] == B
+
+
+@pytest.mark.parametrize("receipt", ["first", "unsaved", "saved"])
+def test_keep_checks_the_displayed_executor_at_the_writer_even_without_a_preview(host, monkeypatch, receipt):
+    """Exercise the writer directly so an older HTTP schema can't mask the effect of another executor taking over."""
+    from ouroboros import owner_model
+
+    live, shown = _fallback_card(host)
+    body = {"action": "keep", "request_id": "press", "if_fallback": shown}
+    if receipt == "unsaved":
+        from ouroboros import task_store
+        from ouroboros.store import StoreBusy
+
+        with monkeypatch.context() as locked:
+            locked.setattr(task_store, "patch_document", _busy_writer)
+            with pytest.raises(StoreBusy):
+                owner_model.request("work", body)
+    elif receipt == "saved":
+        original = owner_model.request("work", body)
+    live["lead"] = {**live["lead"], "model": C}  # only the executor changed, even the chain row is the same
+    if receipt == "saved":
+        assert owner_model.request("work", body) == original
+        assert load_task_result(host[0], "work")["metadata"]["lead"]["model"] == B
+    else:
+        with pytest.raises(owner_model.ModelActRefused) as refusal:
+            owner_model.request("work", body)
+        assert (refusal.value.status, refusal.value.code) == (409, "model_action_state")
+        assert "owner_model" not in load_task_result(host[0], "work")
+    owner_model.request("work", {**body, "request_id": "fresh", "if_fallback": {**shown, "model": C}})
+    assert load_task_result(host[0], "work")["metadata"]["lead"]["model"] == C
+
+
+def _busy_writer(*args, **kwargs):
+    from ouroboros.store import StoreBusy
+
+    raise StoreBusy("writer is busy", reason="contention")
+
+
+def test_keep_rechecks_the_executor_if_it_changes_during_the_write(host, monkeypatch):
+    from ouroboros import remote_recipients
+
+    live, shown = _fallback_card(host)
+
+    def after_route_check(*args, **kwargs):
+        live["lead"]["model"] = C
+        return ""
+
+    monkeypatch.setattr(remote_recipients, "work_choice_refusal", after_route_check)
+    reply = act(host, "keep", if_fallback=shown)
+    assert live["lead"]["model"] == C
+    assert reply.status_code == 409 and reply.json()["reason_code"] == "model_action_state", reply.text
+    assert "owner_model" not in load_task_result(host[0], "work")
+
+
+@pytest.mark.parametrize("change", [{"model": C}, {"use_local": True}, {"role": "fallback:1"}],
+                         ids=["model", "local", "role"])
+def test_stale_first_keep_never_asks_for_a_different_route(host, monkeypatch, change):
+    from ouroboros import remote_recipients
+
+    live, shown = _fallback_card(host)
+    before = load_task_result(host[0], "work")
+    live["lead"] = {**live["lead"], **change}
+    monkeypatch.setattr(remote_recipients, "judge_work_switch", lambda *a, **kw: pytest.fail("asked for consent"))
+    refused = act(host, "keep", if_fallback=shown)
+    assert refused.status_code == 409 and refused.json()["reason_code"] == "model_action_state", refused.text
+    assert "recipients" not in refused.json() and load_task_result(host[0], "work") == before
+
+
+@pytest.mark.parametrize("action", ["keep", "wait", "return"])
+def test_unsaved_fallback_retry_refuses_a_new_executor_until_a_fresh_press(host, monkeypatch, action):
+    from ouroboros import owner_mailbox, task_store
+
+    live, shown = _fallback_card(host)
+    if action != "keep":
+        shown["primary"] = {"model": A, "use_local": False}
+    before = load_task_result(host[0], "work")
+    mail = []
+    monkeypatch.setattr(owner_mailbox, "write_owner_message", lambda *a, **kw: mail.append(kw) or True)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(task_store, "patch_document", _busy_writer)
+        refused = act(host, action, if_fallback=shown)
+    assert refused.status_code == 503 and refused.json()["reason_code"] == "model_control_busy", refused.text
+    live["lead"] = {**live["lead"], "model": C}
+    retry = act(host, action, if_fallback=shown)
+    assert retry.status_code == 409 and retry.json()["reason_code"] == "model_action_state", retry.text
+    assert not mail and load_task_result(host[0], "work") == before and "owner_model" not in live["task"]
+    current = {**shown, "model": C}
+    fresh = act(host, action, request_id="fresh", if_fallback=current)
+    assert fresh.status_code == 200 and fresh.json()["lead"]["model"] == C, fresh.text
+    assert fresh.json()["lead"]["pending"]["model"] == (C if action == "keep" else A)
+    assert set(live["task"]["owner_model"]["receipts"]) == {"fresh"}
+    assert len(mail) == 1 and mail[0]["msg_id"] == "owner_model:fresh" and "host_carried" not in mail[0]
+    # A reply lost after commit rejoins its receipt, even if the acting model changed again.
+    live["lead"] = {**live["lead"], "model": B}
+    assert act(host, action, request_id="fresh", if_fallback=current).json() == fresh.json()
+    assert set(live["task"]["owner_model"]["receipts"]) == {"fresh"}
+
+
+@pytest.mark.parametrize("action", ["wait", "return"])
+def test_retrying_the_primary_checks_the_target_even_on_the_same_fallback(host, action):
+    live, shown = _fallback_card(host)
+    shown["primary"] = {"model": A, "use_local": False}
+    assert act(host, model=C, request_id="new-primary").status_code == 200
+    assert live["lead"]["model"] == B and live["lead"]["primary"]["model"] == A  # call still in flight
+    refused = act(host, action, if_fallback=shown)
+    assert refused.status_code == 409 and refused.json()["reason_code"] == "model_action_state", refused.text
+    assert load_task_result(host[0], "work")["owner_model"]["request_id"] == "new-primary"
+
+
+@pytest.mark.parametrize("action", ["wait", "return"])
+def test_unsaved_fallback_retry_checks_the_shown_basis_on_the_same_model(host, monkeypatch, action):
+    from ouroboros import task_store
+    from ouroboros.model_slots import route_binding
+    from ouroboros.owner_model import recorded_primary
+
+    model = "claudexor::codex=example"
+    save_owner({"OUROBOROS_MODEL": model, "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "home"})})
+    live, fallback = _fallback_card(host)
+    main = live["lead"]["primary"] = {"model": model, "use_local": False, "basis": "main"}
+    shown = {**fallback, "primary": main}
+    assert route_binding(**recorded_primary(live["task"])) == (model, False, "home")
+    with monkeypatch.context() as locked:
+        locked.setattr(task_store, "patch_document", _busy_writer)
+        lost = act(host, action, if_fallback=shown)
+    assert lost.status_code == 503 and lost.json()["reason_code"] == "model_control_busy", lost.text
+
+    # A Set in another window has landed while the same fallback call is still in flight.
+    picked = act(host, model=model, request_id="set").json()["lead"]
+    assert picked["primary"] == main and picked["retry_target"] == {**main, "basis": "owner"}
+    assert route_binding(**recorded_primary(live["task"])) == (model, False, "")
+    before = load_task_result(host[0], "work")
+    retry = act(host, action, if_fallback=shown)
+    assert retry.status_code == 409 and retry.json()["reason_code"] == "model_action_state", retry.text
+    assert load_task_result(host[0], "work") == before
+
+    current = {**fallback, "primary": picked["retry_target"]}
+    saved = act(host, action, request_id="fresh", if_fallback=current)
+    assert saved.status_code == 200 and saved.json()["lead"]["retry_target"] == current["primary"], saved.text
+    legacy = {**fallback, "primary": {"model": model, "use_local": False}}
+    old = act(host, action, request_id="legacy", if_fallback=legacy)
+    assert old.status_code == 200 and old.json()["lead"]["retry_target"] == current["primary"], old.text
+    assert "retry_target" not in act(host, "follow", request_id="follow").json()["lead"]
+    assert act(host, action, request_id="legacy", if_fallback=legacy).json() == old.json()
+    assert act(host, action, request_id="fresh", if_fallback=current).json() == saved.json()
+    assert act(host, action, request_id="fresh", if_fallback=shown).json()["reason_code"] == "model_request_conflict"
+    assert act(host, action, request_id="stale", if_fallback=current).json()["reason_code"] == "model_action_state"
+    assert act(host, action, request_id="main", if_fallback=shown).status_code == 200
+
+
+@pytest.mark.parametrize("changed", ["target", "applied"])
+def test_return_rechecks_the_target_and_binding_at_commit(host, monkeypatch, changed):
+    from ouroboros import remote_recipients
+
+    live, shown = _fallback_card(host)
+    shown["primary"] = {"model": C, "use_local": False}
+    live["lead"]["retry_target"] = {**shown["primary"], "basis": "wait_card"}
+    before = load_task_result(host[0], "work")
+
+    def moved(*args, **kwargs):
+        if changed == "target":
+            live["lead"]["retry_target"]["model"] = A
+        else:
+            live["_lead_request_id"] = "newly-applied"
+        return ""
+
+    monkeypatch.setattr(remote_recipients, "work_choice_refusal", moved)
+    reply = act(host, "return", if_fallback=shown)
+    assert reply.status_code == 409 and reply.json()["reason_code"] == "model_action_state", reply.text
+    assert load_task_result(host[0], "work") == before
+
+
+def test_remote_keep_confirmation_and_saved_retry_stay_with_the_original_executor(host, monkeypatch):
+    from ouroboros import owner_mailbox, remote_recipients
+    from tests._remote_recipient_fixtures import THERE, THERE_TOO, _settings, _who
+
+    save_owner(_settings(main=A))
+    live, shown = _fallback_card(host, THERE)
+    preview = act(host, "keep", if_fallback=shown)
+    assert preview.status_code == 409 and preview.json()["reason_code"] == remote_recipients.UNCONFIRMED
+    answer = {"fingerprint": preview.json()["recipients"]["fingerprint"]}
+    invalid = act(host, "keep", if_fallback=shown, recipient_confirmation={"fingerprint": "invalid"})
+    assert invalid.status_code == 400 and invalid.json()["reason_code"] == "recipient_confirmation_invalid"
+    files = act(host, "keep", if_fallback=shown, recipient_confirmation={**answer, "media_scope": "work"})
+    assert files.status_code == 400 and files.json()["reason_code"] == "task_model_invalid"
+    live["lead"] = {**live["lead"], "model": THERE_TOO}  # same engine, source and chain row
+    refused = act(host, "keep", if_fallback=shown, recipient_confirmation=answer)
+    assert refused.status_code == 409 and refused.json()["reason_code"] == "model_action_state", refused.text
+    assert "owner_model" not in load_task_result(host[0], "work")
+    live["lead"] = {**live["lead"], "model": THERE}
+    with monkeypatch.context() as failed:
+        failed.setattr(owner_mailbox, "write_owner_message", lambda *a, **kw: False)
+        saved = act(host, "keep", if_fallback=shown, recipient_confirmation=answer)
+    assert saved.status_code == 503 and saved.json()["reason_code"] == "model_wake_failed", saved.text
+    row = load_task_result(host[0], "work")
+    assert row["metadata"]["lead"] == {"source": "owner", "model": THERE, "use_local": False,
+                                        "recipient": {**_who(), "purpose": "work"}}
+    receipt = row["owner_model"]["receipts"]["press"]
+    assert answer["fingerprint"] not in json.dumps(receipt)
+    live["lead"] = {**live["lead"], "model": THERE_TOO}
+    assert act(host, model=C, request_id="new-choice").status_code == 200
+    before = load_task_result(host[0], "work")
+    monkeypatch.setattr(remote_recipients, "judge_work_switch", lambda *a, **kw: pytest.fail("asked for consent"))
+    monkeypatch.setattr(owner_mailbox, "write_owner_message", lambda *a, **kw: pytest.fail("woke the new choice"))
+    retry = act(host, "keep", if_fallback=shown)
+    assert retry.status_code == 200 and retry.json() == {
+        "ok": True, "task_id": "work", "applied": "next_step", "lead": receipt["lead"]}
+    assert retry.json()["lead"]["model"] == THERE
+    for altered in ({"if_fallback": {**shown, "model": THERE_TOO}}, {}):
+        conflict = act(host, "keep", **altered)
+        assert conflict.status_code == 409 and conflict.json()["reason_code"] == "model_request_conflict"
+    assert load_task_result(host[0], "work") == before and live["task"]["metadata"]["lead"]["model"] == C
 
 
 def turn(host, monkeypatch, metadata=None):
@@ -361,7 +617,9 @@ def test_wait_retries_the_card_unless_it_carries_a_new_primary(host, monkeypatch
         old = copy.deepcopy(task["owner_model"])
         old["receipts"]["first"].pop("_primary_request_id")
         patch_document(host[0], "work", lambda row: {**row, "owner_model": old})
-    receipt = act(host, "wait", request_id="again").json()["lead"]
+    shown = {"model": C, "use_local": False, "role": "fallback:0",
+             "primary": {"model": target, "use_local": False}}
+    receipt = act(host, "wait", request_id="again", if_fallback=shown).json()["lead"]
     assert receipt == lead_fact.project_lead(live["lead"], {**task, "_lead_request_id": live["_lead_request_id"]})
     assert receipt["retry_target"]["model"] == receipt["pending"]["model"] == target
     drain_and_apply(host, tools, ctx)
@@ -402,8 +660,19 @@ def test_second_exit_retries_a_switch_on_the_held_primary_before_its_answer(host
     retry = {"model": B, "use_local": False, "basis": "wait_card"}
     assert live["lead"] == {**departure, "retry_target": retry}
     assert owner_model.primary_target(ctx) == (B, False, "main")
-    assert act(host, action, request_id="again").json()["lead"] == {
+    shown = {"model": C, "use_local": False, "role": "fallback:0"}
+    stale = {**shown, "primary": {"model": A, "use_local": False}}
+    current = {**shown, "primary": {"model": B, "use_local": False}}
+    refused = act(host, action, request_id="stale", if_fallback=stale)
+    assert refused.status_code == 409 and refused.json()["reason_code"] == "model_action_state"
+    accepted = act(host, action, request_id="again", if_fallback=current)
+    assert accepted.status_code == 200 and accepted.json()["lead"] == {
         **live["lead"], "pending": {"model": B, "use_local": False}}
+    assert "_primary_request_id" not in accepted.json() and "_fallback" not in accepted.json()
+    assert act(host, action, request_id="again", if_fallback=current).json() == accepted.json()
+    for altered in ({}, {"if_fallback": stale}):
+        conflict = act(host, action, request_id="again", **altered)
+        assert conflict.status_code == 409 and conflict.json()["reason_code"] == "model_request_conflict"
     assert act(host, "wait", request_id="first").json() == first
     drain_and_apply(host, tools, ctx)
     assert ctx.active_model == B and ctx.route_wait_on_primary is (action == "wait")
@@ -513,7 +782,11 @@ def test_exit_carries_an_unbound_own_primary_without_turning_it_into_an_owner_ch
     from ouroboros.gateway.work_projection import works_snapshot
 
     task, _, ctx, _, _ = _set_before_bind(host, monkeypatch, B, own=True)
-    response = act(host, action, request_id="retry").json()
+    shown = {"model": C, "use_local": False, "role": "fallback:0",
+             "primary": {"model": B, "use_local": False}}
+    response = act(host, action, request_id="retry", if_fallback=shown).json()
+    assert task["owner_model"]["own"] is True
+    assert "_primary_request_id" not in response and "_fallback" not in response
     raw, owners = {}, []
     _chat_activities_snapshot_safe(host[0], work_facts=raw, decision_owners=owners)
     [work] = works_snapshot(host[0], owners, raw)["works"]
@@ -782,7 +1055,7 @@ def test_fallback_exits_refuse_a_running_primary(host, action):
 
 
 @pytest.mark.parametrize("newer_act", [False, True])
-def test_only_the_decision_holds_the_queue_lock_and_recents_ack_its_own_act(host, monkeypatch, newer_act):
+def test_storage_never_holds_the_queue_lock_and_recents_ack_only_its_own_act(host, monkeypatch, newer_act):
     from ouroboros import owner_model, task_store
     from ouroboros.gateway import ui_preferences
 
@@ -805,7 +1078,7 @@ def test_only_the_decision_holds_the_queue_lock_and_recents_ack_its_own_act(host
     monkeypatch.setattr(ui_preferences, "record_model_recent", recent)
     first = act(host, model=B)
     assert first.status_code == 200
-    assert locks == ([True, True, False] if newer_act else [True, False])
+    assert locks == ([False, False, False] if newer_act else [False, False])
     stored = load_task_result(host[0], "work")
     assert stored["owner_model"]["recent_recorded"] is (not newer_act)
     assert stored["metadata"]["lead"]["model"] == (C if newer_act else B)

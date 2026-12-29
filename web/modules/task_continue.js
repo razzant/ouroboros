@@ -94,12 +94,14 @@ export async function continueTaskAction(taskId, { request = continueTask, stora
             const reason = typeof ack?.error === 'string' && ack.error ? ack.error : 'no acknowledgement';
             throw Object.assign(new Error(reason), { body: {} });
         }
-        // A held successor names what the census observed (#1721), never a generic wait. It starts by itself once
-        // that work settles: nothing for the owner to resume; Stop earlier attempt ends it sooner.
-        toast(ack?.held
-            ? `Continue accepted; it starts by itself when the earlier attempt's work finishes: ${
-                heldWorkFacts(ack.blockers) || 'earlier work is not proven settled'}.`
-            : 'Continue accepted.', 'ok');
+        // Pause or Panic can replace the writer wait before a retry. Only the current blockers explain an automatic start.
+        const earlier = ack.held === true && Array.isArray(ack.blockers) && heldWorkFacts(
+            ack.blockers.filter((b) => typeof b?.kind === 'string' && b.kind.trim()), 3, { localized: true });
+        if (earlier) toast(fmt("Continue accepted; it starts by itself when the earlier attempt's work finishes: {earlier}.",
+            { earlier }), 'ok', { translate: false });
+        else if (ack.status === 'scheduled' && typeof ack.held !== 'boolean') {
+            toast('Continue accepted. Current status unknown.', 'info');
+        } else toast(ack.held === true ? 'Continue accepted. Work stays on hold until resumed.' : 'Continue accepted.', 'ok');
         announceMembershipGap(ack.membership_gaps, 'continue', toast);  // a replay answers its admission's gap too
         return successor;
     } catch (exc) {

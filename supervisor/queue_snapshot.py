@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import spend_queue_return, unread_work_words
+from supervisor.restart_returns import restore_prepared_stop, spend_queue_return, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -1502,6 +1502,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 skipped_terminal += 1
                 log.debug("Snapshot restore result-authority check failed for %s", task.get("id"), exc_info=True)
                 continue
+            restore_prepared_stop(task, prior.get(task_id), existing)
             if task.get("suggested_name") and (existing or {}).get("suggested_name"):  # #2107: a lost frame left
                 task["suggested_name"] = existing["suggested_name"]  # the saved copy older than its result's name
             if (not _exact_pause_row(task) and not task.get("_owner_wait_resume")

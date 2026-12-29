@@ -12,7 +12,7 @@ The queue and Stop are in §5.1, shutdown and Panic in §9. **Warm** means that 
 | a technical pause | a record the host cannot read or save | the host's check, or Resume | is given up | stops |
 | a Pause of the tree | my human, or I with `pause_task` | Resume | is given up, or kept if reviewers finish in it | stops |
 | the next attempt after a crash or a restart | the host | nothing: the work runs again, or Resume (§5.1) | is assigned again | goes on with saved work or a limit of its own |
-| Continue after an ending | my human, or I with `continue_task` | nothing: the successor runs | a new task with a new id | goes on only with a limit of its own |
+| Continue after an ending | my human, or I with `continue_task` | publication, then release of any hold | a new task id | goes on only with its own limit |
 
 ### Quota and auth waits
 
@@ -70,7 +70,7 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 **How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm for conversation turns, service waits or a pending child Resume. Otherwise the host tries cold and names any blocker. Only `in_slot` works on turns the host cannot restore, such as outside replies. It keeps the process and time counts.
 
-**What wakes me.** My human's words, answers and controls, a Reply, outside mail marked to wake me, a helper's escalation or a new question from my ordinary delegated run end any sleep. When `await_messages` names tasks, runs or services, other ordinary mail stays unread until I wake and senders hear why. A failed service check or lost task record wakes me as `unknown` (`await_messages` ignores missing records). If nothing is ready, a held task returns `dependency_held` until I read it whole. A later hold wakes nothing.
+**What wakes me.** My human's words, answers and controls (except tier and bulk changes, §5.1), a Reply, outside mail marked to wake me, a helper's escalation or a new question of my ordinary delegated run end sleep. When `await_messages` names tasks, runs or services, other ordinary mail waits unread and senders are told so. A lost task record (unseen by `await_messages`) or an unreadable service wakes me as `unknown`, never as success. If nothing is ready, a named task's hold answers `dependency_held` once, until I read it whole. A later hold does not wake me.
 
 **A configured API helper's lost reply** (§6.3) wakes its parent's `delegate_wait` and, for the parent or verified Continue successor, any other wait naming the helper, even beside its end. Once shown, it wakes no other wait of that reader, even after Resume.
 
@@ -110,28 +110,30 @@ Code: `supervisor/owner_pause_control.py` (setting the Pause), `owner_pause.py` 
 
 ### Continue after interruption or an unfinished author stop
 
-Continue turns a root that ended unfinished into exactly one new root. The same request with the same nonce leads to the same successor, another nonce gets `already_continued`. My human or I start it, the host never does. The successor starts from the old result, notes and folder and never from the old saved state, so nothing is replayed. It keeps the room, or the Project the work was moved into, and its tie to an outside chat. It may continue a stopped delegated run (§6.9), but cannot steer the old helpers.
+Only my human or I may Continue an unfinished root, once. My task retries its nonce. Other nonces get `already_continued`. Rollback keeps rows with cards for Pause. A lone stop card must prove the binding, stop and undispatched first attempt to restore that id for Resume.
 
-**Which endings qualify:** a recorded technical interruption (a Restart, a failed return after one, a shutdown or a code in `TECHNICAL_REASON_CODES`), my own `finish_task` with `action=stop`, and, for the work of an outside chat in a Project's worker, a temporary refusal for quota where the records prove that nothing was sent in that round, no answer is ready and no effect is unknown. Everything else is refused, among others:
+**Eligible endings** include recorded interruptions (Restart, failed return, shutdown or `TECHNICAL_REASON_CODES`) and my `finish_task` with `action=stop`. A temporary quota refusal qualifies only for outside chats in Project workers with proof of no send that round, no ready answer and no unknown effect.
 
 | Refusal | Why |
 |---|---|
 | `predecessor_live` | the work still lives |
 | `author_finished` | it ended in the ordinary way |
-| `not_a_root_task` | only a root can be continued; a parent starts a new helper |
-| `stopped_by_owner` | my human chose the end: Stop, Wrap up or Panic |
-| `hard_limit_reached` | a new id must not extend a deadline, a money limit or the task's own time limit |
+| `not_a_root_task` | the parent starts a new helper instead |
+| `stopped_by_owner` | my human chose Stop, Wrap up or Panic |
+| `hard_limit_reached` | a new id cannot extend a deadline, runtime or money limit |
 | `final_answer_delivered`, `finalization_delivery_unconfirmed` | a second run could answer twice |
 | `deep_review_restart_required`, `realtime_restart_required` | a deep self-review and a live call save no midpoint |
 | `interruption_cause_unrecorded` | no recorded cause qualifies |
 | `late_result_continue_unsupported` | the task only assesses a skill's late result |
 | `billing_lineage_refused` | the record of who pays was refused |
 
-**What travels.** My human's words, read or not, go along word for word with their files, but an answer to a question card only if the old work had read it. What a schedule, a program or another task wrote never counts as theirs. If a source of their words is missing, Continue is refused (`owner_source_missing`). The successor has the same deadline, money cap with the spend so far, depth, tools, rights and the old work's choice of model. It gets a brief of the old result and my notes, but no approved plan or verdict.
+**What travels.** My human's exact words and files, even unread, except unread card answers. Schedules, programs and tasks never speak for them. Missing sources refuse (`owner_source_missing`). The successor keeps folder, room (including Project moves), outside chat link, deadline, money cap and spend, depth, tools, rights, model and tier (Default if absent). It gets a result brief and my notes without replaying saved state or inheriting plan approval or verdicts. It can continue stopped delegated runs (§6.9), never steer old helpers.
 
-**Two writers never share a folder.** If anything of the old work could still write, the successor is held (`continuation_writer_unsettled`, with `blockers`) and starts by itself once that has settled, never by a time limit. A call counts as ended when its process has provably ended, never because of its age, and what it started outside holds the successor until that is confirmed. A Stop cancels a held Continue for good; after a Pause, a Restart or a Panic it waits for a Resume.
+**Tier restores after work ends** change only inheritance under the claim lock. A prepared row can return, so restores await release or withdrawal, then follow the successor or update a verified card with no tier choice.
 
-**Going past what nobody can confirm.** For a Continue that never started, a Resume of this one task may accept acts of unknown outcome, named in `accept_unknown` with a reason: tool calls, model calls with a local receiver, merge requests that have ended, and delegated starts proved read-only. None of them is run again. A start counts as read-only only if every run it continued was. A run whose stop is unconfirmed and anything a worker known to live holds cannot be passed.
+**Two writers never share a folder.** Continue waits for the bound predecessor's writers (`continuation_writer_unsettled`, with `blockers`). Only proof that processes and outside work ended clears the wait automatically. Stop cancels it for good. Pause, Restart or Panic require Resume. If the card and queue were saved apart, a verified Panic wins on retry.
+
+**Unknown outcomes.** Resume of one unstarted Continue accepts `accept_unknown` with a reason for named tool calls, model calls to local receivers, ended merge requests and delegated starts proved read-only through their entire chain. None is repeated. Unconfirmed stops and what a live worker holds still block Resume.
 
 Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admission.py` (the one successor), `main_context_authority.py` (the brief), `supervisor/tree_census.py` (who may still write), `local_custody_repair.py`, `custody_owed.py` (ended calls), `delegate_resume.py` (accepted starts).
 

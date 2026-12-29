@@ -2049,7 +2049,8 @@ def test_continue_queue_publication_pending_is_not_an_invalid_snapshot(serving, 
 
 def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, monkeypatch):
     from ouroboros.owner_continue import binding_sha
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
     from supervisor import continuation_admission
     from tests._budget_pause_exact_helpers import _parked
 
@@ -2072,8 +2073,11 @@ def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, mo
         return work["convertible_to_project"]
 
     assert convertible() is True  # warm the previous proof and result memo
+    # Ordinary result writes preserve the admission. Damage only the stored receipt in the next revision.
+    damaged = {**admission, "binding_sha256": "bad"}
+    patch_document(serving.root, current, lambda row: {**row, "continuation_admission": damaged})
+    assert load_task_result(serving.root, current, strict=True)["continuation_admission"] == damaged
     heal = _fails_until_healed(monkeypatch, continuation_admission, "_stored_result", lambda _root, tid: tid == current)
-    write_task_result(serving.root, current, "scheduled", continuation_admission={**admission, "binding_sha256": "bad"})
     assert convertible() is False
     assert not serving.app.state.state_publication.held.census_reusable
     heal()

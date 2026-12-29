@@ -251,7 +251,7 @@ Code: `places_api.py`, `peer_letters_api.py`, `win_hosting.py`, `win_hosting_pas
 
 ### Routes: works, decisions, cards and schedules
 
-Most presses carry an id; sent again with it, a press joins the first. Resume, Keep, a new schedule and a command have none.
+Most presses have a retry id. Resume, file retention, new schedules and commands have none.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -268,7 +268,7 @@ Most presses carry an id; sent again with it, a press joins the first. Resume, K
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | One of its files |
 | POST | `/api/tasks/{task_id}/cancel` | Stops it, on 202 not yet; `cascade: true`: helpers too |
 | POST | `/api/tasks/{task_id}/hurry` | Asks it to finish soon |
-| POST | `/api/tasks/{task_id}/model` | Its main model or speed class |
+| POST | `/api/tasks/{task_id}/model` | Change model or tier. Conditions on fallback exits and restores in CLIENT_CONTRACT §5 |
 | POST | `/api/tasks/{task_id}/pause` | Asks it and its helpers to pause |
 | POST | `/api/tasks/{task_id}/continue` | A successor to unfinished work |
 | POST | `/api/tasks/{task_id}/resume` | Lets a paused work go on |
