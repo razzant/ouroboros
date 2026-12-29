@@ -17,9 +17,9 @@ import pytest
 from ouroboros import review_ledger
 from ouroboros.skill_loader import load_review_state
 from tests._delegated_transport_shared import Engine as HttpEngine
+from tests._skill_review_shared import _PhysicalSend, server_bus as _server_bus, skill_door as _skill_door
 from tests._skill_source_fixtures import write_skill
 from tests.review_pool_rosters import pool_seat
-from tests.test_skill_review_usage_events import server_bus as _server_bus, skill_door as _skill_door
 
 server_bus, skill_door = _server_bus, _skill_door  # fixtures by name
 URL = "/api/skills/weather/review"
@@ -167,7 +167,6 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     door = skill_door
     door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
     from tests._usage_store_testing import ledger_rows
-    from tests.test_skill_review_usage_events import _PhysicalSend
 
     extraction = _PhysicalSend(content="[]")  # what the light model is asked for when the story says "no findings"
     monkeypatch.setattr("ouroboros.review_substrate.LLMClient", lambda: extraction)

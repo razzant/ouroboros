@@ -1379,10 +1379,8 @@ def run_skill_review_lifecycle_blocking(
     repo_path = repo_path if repo_path is not None else get_skills_repo_path()
     selected = _current_skill(drive_root, skill_name, repo_path, binding)
     if selected is not None and bool(getattr(selected, "identity_collision", False)):
-        # A review/attestation is lifecycle state for one canonical identity.
-        # Collision placeholders are topology-only, so refuse before creating a
-        # review job, heartbeat, history row, grant, dependency, or enablement
-        # state for an ambiguous name.
+        # A collision placeholder names no unique skill. Refuse before creating a review job,
+        # heartbeat, history row, grant, dependency or enablement state for an ambiguous name.
         return _outcome_payload(
             unsent_review_outcome(skill_name, selected.load_error or "skill identity collision"),
             deps_status="not_run",
@@ -1455,6 +1453,8 @@ def run_skill_review_lifecycle_blocking(
 
                 with lend_lifecycle_lane():
                     record = await_skill_review_record(setup_ctx, outcome, still_owned)
+                if record is None:
+                    return outcome
                 reviewed = _current_skill(drive_root, skill_name, repo_path, binding)
                 if (not still_owned() or bound_content_hash["value"] != outcome.content_hash or not reviewed
                         or reviewed.load_error or reviewed.content_hash != outcome.content_hash):

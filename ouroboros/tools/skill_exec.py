@@ -990,8 +990,11 @@ def _handle_review_skill(
         if payload.get("other_author"):
             return markdown + "The task that started it can collect its result for free."
         markdown += ("To read this version at $0, pass its Review reference to skill_review as review_reference. "
-                     "Setup resumes automatically for the reviewed files. Repeating the original call can buy a new review if the files changed or the last review had no verdict. "
-                     "A settlement notice follows while this task runs. After it ends, the outcome stays in its record.")
+                     "Setup resumes automatically if this job finishes and the installed files pass the review gate. "
+                     "Only the original task can retry a continuation with the same review_reference and continue_seats. "
+                     "A manual review in Skills may start a new paid review. "
+                     "Repeating the original call can buy a new review if the files changed or the last review had no verdict. "
+                     "If the review settles while this task runs, you may get a notice. The outcome stays in its record.")
     if payload.get("awaiting_checkpoint"):
         return markdown + "\n\nCheck again after the review starts for its reference."
     if payload.get("job_id") and payload.get("content_hash"):

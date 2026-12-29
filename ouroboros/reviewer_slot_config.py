@@ -824,7 +824,8 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
             "capability_delta": usage.get("capability_delta") or [],
             "status": str(getattr(actor, "status", "") or ""),
             **review_cost_facts(reported_review_cost(usage), route=route_kind, model=str(getattr(slot, "model", "") or ""),
-                                observed=effective, incomplete=incomplete_review_cash(usage),
+                                observed=effective if dispatched else {"source": operation_state},
+                                incomplete=incomplete_review_cash(usage),
                                 credit_selected=dispatched and review_credit_observed(usage)),
             **({"review_record_id": str(record_id)} if record_id else {}),
         }

@@ -16,20 +16,12 @@ from ouroboros.review_state import load_state, update_state
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document
 from ouroboros.tools.preflight_review import _handle_review_status
-from tests._review_session_route_shared import FakeGateway, _terminal_detail
+from tests._review_session_route_shared import SUCCESSOR, FakeGateway, _child, _successor, _terminal_detail
 from tests.test_receptive_commit_review import _produce, until
 from tests.test_review_explicit_continuation import (  # noqa: F401 -- shared fixtures
     _commit_call, _commit_json, _git, _owned_gateway_uses_each_test_transport,
     _scope, author, fake_route, stopped_wave,
 )
-
-SUCCESSOR = "synthetic-successor"
-
-
-def _child(canonical, task):
-    root = canonical / "state" / "headless_tasks" / task / "data"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def _start(a, placement):
@@ -40,21 +32,6 @@ def _start(a, placement):
     write_task_result(root, predecessor, "running", chat_id=7)
     first = _commit_json(_commit_call(a))
     return canonical, predecessor, root, first
-
-
-def _successor(a, canonical, predecessor, root, *, separate=True, link="valid", successor=SUCCESSOR):
-    write_task_result(canonical, predecessor, "completed", chat_id=7)
-    write_task_result(canonical, successor, "running", chat_id=7)
-    binding = {"successor_task_id": successor}
-    patch_document(canonical, successor, lambda row: {**row, "metadata": {**(row.get("metadata") or {}),
-        "continuation": {"predecessor_task_id": predecessor}}})
-    if link != "missing":
-        patch_document(canonical, predecessor, lambda row: {**row, "continued_by": {
-            "successor_task_id": successor, "binding": binding,
-            "binding_sha256": binding_sha(binding) if link == "valid" else "tampered", "state": "admitted"}})
-    a.ctx.task_id = successor
-    a.ctx.drive_root = _child(canonical, successor) if separate else root
-    return a.ctx.drive_root
 
 
 @pytest.mark.parametrize("placement", ["child", "pooled"])
