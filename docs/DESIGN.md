@@ -3282,7 +3282,8 @@ An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Say what is unknown, underway or done. After Stop, show
 unconfirmed exit beside observed removals. Results lead with problems; every item is reachable.
 **Folders**: two columns (one on phones). Each measured place opens to its
-reason, removers if any and parts. Model calls have no remover. Free disk space is
+reason, removers if any and parts. Nothing removes model calls; their line says what
+is compressed. Free disk space is
 secondary, dated separately: a count never promises free space. An environment goes whole.
 `Folders of deleted projects`: a read-only fold under the groups, no key, share,
 headline or action. Folders sit under their place or outside the total; one row

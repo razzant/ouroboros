@@ -1272,7 +1272,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const { plan, strategy } = verified;
             const assisted = strategy === 'assisted';
             const description = preflightDescription(preflight);
-            const remote = await remoteImpactText(apiClient, plan.target_sha);
+            const answer = apiClient.updateRemoteImpact(plan.target_sha), impact = { updateRemoteImpact: () => answer };  // one read
+            const remote = await remoteImpactText(impact, plan.target_sha);
             const copy = () => ({
                 body: [preflightDescriptionNote(preflight, shownStatus, Boolean(description)),
                     tx(assisted ? 'The server restarts after the reviewed merge.' : 'Git applies this update directly and the server restarts.'),
@@ -1295,7 +1296,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 alternative: assisted && { label: 'Replace…', choose() { recovery = captureQuestionTurn(); } },
             }, assisted && current);
             if (assisted && (statusRefreshPromise || !current())) return cancelUpdate();
-            if (recovery?.()) return replaceWithOfficial({ preflight, remote, current });
+            if (recovery?.()) return replaceWithOfficial({ preflight, impact, current });
             if (proceed !== true) return cancelUpdate();
             setPhase('updating');
             sent = true;
@@ -1339,7 +1340,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             if (!plan.base_sha || !plan.target_sha) {
                 throw new Error(plan.error || 'Could not resolve an exact recovery target.');
             }
-            const remote = pinned?.remote ?? await remoteImpactText(apiClient, plan.target_sha);
+            const remote = await remoteImpactText(pinned?.impact ?? apiClient, plan.target_sha, { records: true });
             const copy = () => ({
                 body: [fmt('Reset to the official version ({range})?', { range: shortRange(plan) }),
                     tx('This removes all local work from the active checkout, including commits with no match.'),
