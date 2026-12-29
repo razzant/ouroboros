@@ -258,9 +258,9 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         ):
             press(door(server_id))
 
-    def back():
+    def back(service=None):
         """To the message whose button led here, by the window's ×; ‹ leads one level up, to the server's service."""
-        expect(header_back(page)).to_have_attribute("aria-label", f"Back to {page.locator(page_title).inner_text()}")
+        expect(header_back(page)).to_have_attribute("aria-label", f"Back to {service or page.locator(page_title).inner_text()}")
         close_place(page)
         expect(main.locator(".chat-links-title").last).to_be_visible()
 
@@ -393,7 +393,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     expect(claimed.locator("[data-mcp-to-list]")).to_be_visible()
     expect(twins.locator(".settings-card-lead")).to_be_in_viewport(ratio=1)
     capture(page, f"mcp-recovery-{engine}-twins")
-    back()
+    back(TWINS[0]["name"])
 
     # Same old notice after a successful opening: cached sign-in is not the answer to a 503.
     snapshot["http"] = 503
