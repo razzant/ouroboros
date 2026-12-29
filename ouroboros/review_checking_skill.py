@@ -242,7 +242,7 @@ class SkillCopies:
             return (ran and status == "error" and code in {"review_custody_lost", "review_custody_legacy_gap"}
                     and ids <= {"", target.run_id})
         details = seat.get("failure_details") or {}
-        if pending and ran and details.get("engine_claim") == "unknown":
+        if pending and ran and details.get("engine_claim") in {"unknown", "accepted"}:
             ids.discard("")  # An observation before binding has no run id yet.
         if code == UNREAD_OUTCOME or seat.get("late_result_pending") or ids - {target.run_id if ran else ""}:
             return False

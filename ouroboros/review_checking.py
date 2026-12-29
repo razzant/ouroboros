@@ -1040,6 +1040,10 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
     local_git = source.get("kind") == "git_tree" and not physical.get("remote")
     if prior.get("status") in _RECEIPTED:
+        # Pruning can leave a visible Skills receipt after a failed sync. Let it verify the files before release.
+        if (task_id == "api_skill_review" and source.get("kind") == "directory"
+                and not (thread_seat or physical.get("remote"))):
+            return prior
         return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker, home,
                                                                       local_git=local_git)
     if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too

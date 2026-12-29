@@ -224,6 +224,40 @@ def test_worker_died_before_the_first_outcome(tmp_path, terminal, additional):
         assert _pass(root)["released"] == 1 and not area.exists()
 
 
+def test_repeated_terminal_keeps_the_copy_after_a_failed_sync(tmp_path, monkeypatch):
+    root, source = _frozen(tmp_path)
+    area, _, record = _stop(root, source, capture=False, terminal="succeeded")
+    record.update(state="pending", rows=[_published_seat("pending")])
+    ledger.record_path(root, "wave").write_text(json.dumps(record))
+    with monkeypatch.context() as failed:
+        failed.setattr("ouroboros.utils.fsync_folder", _boom)
+        assert _pass(root, old=False)["capture_failed"] == 1
+    receipt = copies._receipt(root, TASK, "first-wave")
+    assert receipt["status"] == "retained"
+    saved = Path(receipt["evidence_dir"]) / "files" / "check.py"
+    saved.write_bytes(b"x" * len(EDIT))
+    terminal = {"summary": {"id": "wave", "state": "succeeded"}}
+    assert copies.terminal_seat_evidence(root, TASK, "first-wave", terminal) == receipt
+    assert (area / "check.py").read_bytes() == EDIT
+    assert _pass(root)["capture_failed"] == 1 and (area / "check.py").read_bytes() == EDIT
+    saved.write_bytes(EDIT)
+    assert _pass(root)["released"] == 1 and not area.exists()
+
+
+def test_expired_accepted_start_ignores_only_the_empty_run_id(tmp_path):
+    root, source = _frozen(tmp_path)
+    area, _, record = _stop(root, source, max_seconds=60, window_started_at="2000-01-01T00:00:00+00:00")
+    seat = _published_seat("pending", "")
+    seat.update(failure_code="accepted_start_unbound", failure_details={"engine_claim": "accepted"})
+    assert seat["outcome"]["usage_ref"]["delegated_run_id"] == ""
+    conflict = dict(seat, usage_ref={"delegated_run_id": "other"})
+    path = ledger.record_path(root, "wave")
+    path.write_text(json.dumps(dict(record, state="pending", rows=[conflict])))
+    assert not _pass(root)["released"] and area.exists()
+    path.write_text(json.dumps(dict(record, state="pending", rows=[seat])))
+    assert _pass(root)["released"] == 1 and not area.exists()
+
+
 @pytest.mark.parametrize("pending", [None, "same", "unknown"])
 def test_expired_choice_before_transfer_requires_no_outstanding_start(tmp_path, pending):
     root, source = _frozen(tmp_path)
