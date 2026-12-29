@@ -202,7 +202,7 @@ function mount(el, { path, ctx }) {
             leave();
             standing.add(at = row?.path || '');
         }
-        ctx.setLiteralTitle?.(row?.name);
+        if (row) ctx.setLiteralTitle?.(row.name);  // what is gone keeps the name it had
         const held = noteOf(facts, row ? [row] : []), read = Array.isArray(facts.skills) && facts.servers !== null;
         const note = held ? `<div class="connections-note" data-row-key="note"><span data-row-key="words">${escapeHtml(held.words)}</span>${
             held.retry ? pillHtml('act', 'data-service-retry', held.button) : pillHtml('act', 'data-service-door="tools"', held.button)}</div>` : '';

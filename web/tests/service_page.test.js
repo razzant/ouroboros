@@ -429,6 +429,11 @@ test('a service that is gone says so; its chats that are left keep a page with n
     const gone = await w.open('extensions/server/no_such');
     assert.equal(words(gone.find('.connection-none')), 'Nothing is connected here now.');
     gone.close();
+    const docs = await w.open('extensions/server/docs'), named = w.host.title;
+    w.host.servers = w.host.servers.filter((entry) => entry.id !== 'docs'); w.host.rows = w.host.rows.filter((row) => row.id !== 'docs'); w.host.revision += 1;
+    await w.shown('extensions/server/docs');
+    assert.deepEqual([words(docs.find('.connection-none')), w.host.title, Boolean(named)], ['Nothing is connected here now.', named, true], 'one taken away while its page stands keeps the name it had');
+    docs.close();
     w.host.skills = []; w.host.connectors = []; w.host.services = []; w.host.servers = [server('docs')]; w.host.rows = [listed('docs')];
     const left = await w.open('extensions/skill/slack_bot');
     assert.deepEqual([left.find('[data-service-switch]'), rows(left, 'data-place').length], [null, 3]);
