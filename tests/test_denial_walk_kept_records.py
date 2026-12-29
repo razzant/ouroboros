@@ -160,12 +160,10 @@ def test_a_spare_added_after_a_denial_beside_a_lost_reply_is_never_asked(main_ca
     assert [model for model, _account in sent] == [A] * redials + [B] and run.source == UNKNOWN, _facts(run, polls, probes)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="open: a passive edit between a quota card's own check and its send pairs the old model with the new account")
-def test_a_kept_quota_refusal_is_retried_on_its_own_account_after_an_edit_inside_its_card(main_call, monkeypatch):
+def test_an_edit_inside_a_kept_quota_card_never_pairs_the_old_model_with_the_new_account(main_call, monkeypatch):
     """No typed denial: the primary refuses, the first spare reports quota and the second refuses; the first spare's kept
-    refusal opens its card. Settings replaces that spare right after the card's own check returned: the retry should still
-    go to the refusal's own model and account. The base release has the same race."""
+    refusal opens its card. Settings replaces that spare right after the card's own check returned: as with an edit before
+    that check, the round starts again on the new route, and the old model is not paired with the new account."""
     polls, real = [], route_choice.wait_watch_change
 
     def watching(waiter, *args, **kwargs):
@@ -178,7 +176,6 @@ def test_a_kept_quota_refusal_is_retried_on_its_own_account_after_an_edit_inside
     monkeypatch.setattr(route_choice, "wait_watch_change", watching)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
                          {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_BAD]}, accounts=("account-b", "account-c"))
-    if not (run.cards == 1 and B in [model for model, _account in run.sent]):
-        raise RuntimeError(f"card not reached: cards={run.cards}, sent={run.sent}, notes={run.notes}")
+    assert run.cards == 1, (run.sent, run.notes)
     uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]
-    assert (B, "account-e") not in uploads and (B, "account-b") in uploads, (uploads, run.notes)
+    assert [row for row in uploads if row[0] == B] == [(B, "account-b")], (uploads, run.notes)
