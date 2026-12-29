@@ -424,9 +424,10 @@ def test_a_job_that_began_its_read_and_did_not_deliver_loses_the_attempt(tmp_pat
     monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
     monkeypatch.setattr(job, "_ENTRY", ("-c", entry))
     monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("a second capture followed a failed job"))
+    job.bind_turn("handed-row", lambda: pytest.fail("a job that delivered nothing was reported as ended"))
     with pytest.raises(job.ViewJobFailed, match=said) as lost:
         job.held_view(env.drive_root, dict(_TASK), _spec(env.drive_root))
-    assert lost.value.attempt_lost and not lost.value.stopped and not job._jobs
+    assert lost.value.attempt_lost and not lost.value.stopped and not job._jobs and not job.LAST_JOB
 
 
 def test_a_nested_capture_and_a_changed_source_stay_in_this_process(tmp_path, monkeypatch, caplog):
@@ -501,16 +502,22 @@ def test_a_job_published_after_the_stop_is_asked_to_end_and_one_whose_custody_fa
 
 def test_a_jobs_custody_owner_is_the_row_its_worker_was_handed(tmp_path, monkeypatch):
     """A retried Presence turn builds under another, physical id; the supervisor counts the handed row as living, so
-    that row owns the job (a reaper never takes a living turn's job for an orphan). Outside a turn, the task's own."""
+    that row owns the job (a reaper never takes a living turn's job for an orphan). Outside a turn, the task's own.
+    That row's heartbeat goes out once, as its job has ended, and says its size (its room is free for another start);
+    the job of an earlier turn is forgotten, or the new turn's first beat would say so before its own job began."""
     env, _memory, _rooms = world(tmp_path)
     root = env.drive_root
     job.held_view(root, dict(_TASK), _spec(root))
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
-    monkeypatch.setattr(job, "LAST_JOB", {})
-    job.bind_turn("handed-row")
+    monkeypatch.setattr(job, "LAST_JOB", {"peak_bytes": 7})
+    beats = []
+    job.bind_turn("handed-row", lambda: beats.append((job.LAST_JOB.get("peak_bytes", 0) > 7, len(job._jobs))))
+    assert not job.LAST_JOB and not beats
     job.held_view(root, {**_TASK, "id": "physical-retry"}, _spec(root))
+    assert beats == [(True, 0)]
     job.release_turn()
     job.held_view(root, {**_TASK, "id": "own-id"}, _spec(root))
+    assert len(beats) == 1, "an ended turn beats no more"
     rows = [json.loads(line) for line in (root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["owner_task"] for row in rows if row.get("purpose") == "memory_view"] == ["handed-row", "own-id"]
 

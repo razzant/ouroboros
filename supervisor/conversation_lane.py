@@ -147,8 +147,8 @@ def idle_carriers(pool: Any = None) -> list:
 
 def carrier_rss() -> Dict[str, Any]:
     """In a carrier: its own resident size now, measured in-process (``update_generation_facts._rss``:
-    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size its
-    last memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before one ran): that job is gone by
+    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size this
+    turn's memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before it ended): that job is gone by
     now, so no process's size holds what a start takes while it reads (``pool_admission.view_job_size``)."""
     try:
         from ouroboros.update_generation_facts import _rss

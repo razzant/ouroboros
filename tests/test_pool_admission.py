@@ -87,10 +87,12 @@ def loaded(slot, size):
                                       handoff(slot))
 
 
-def beating(slot, size, measure="current", *, at):
-    """A macOS heartbeat of the slot's own process and handoff, measured at a test-chosen monotonic time."""
+def beating(slot, size, measure="current", *, at, job=None):
+    """A macOS heartbeat of the slot's own process and handoff, measured at a test-chosen monotonic time; ``job``: the
+    peak its turn's memory-view job measured of itself, once that job has ended."""
     conversation_lane.note_carrier_rss(slot, {"rss_bytes": size, "rss_measure": measure, "pid": slot.proc.pid,
-                                              "phase_generation": handoff(slot), "at": at},
+                                              "phase_generation": handoff(slot), "at": at,
+                                              **({"view_job_bytes": job} if job else {})},
                                        slot.busy_task_id, generation=handoff(slot))
 
 
@@ -1137,6 +1139,51 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
     assert starts() == 3, "a carrier acting on a turn grows as a project worker does"
     booting_slot(5)
     assert starts() == 2 and pool_admission.facts()["unsized_processes"] == 1, "B takes the booting process's share"
+
+
+def test_an_unsized_process_owes_its_view_job_until_a_beat_of_its_own_handoff_says_it_ended(assigning, monkeypatch):
+    """A start's view job is gone long before its first Main call, and its room with it. 8 GiB above the reserve, T = 2 GiB,
+    J = 1 GiB, the parent unsized with 128 MiB: the one beat that says what this handoff holds releases J by naming its
+    job. Nothing else does: not a job this process ran before, another task's beat or a lifetime ``peak``."""
+    macos(monkeypatch)
+    slot, small = assigning.original, GIB // 8
+    worker = affirm_ready(workers.Worker(1, Process(501), InputQueue(), busy_task_id="loaded"))
+    workers.WORKERS[1] = worker
+    workers.RUNNING["loaded"] = {"task": task("loaded"), "worker_id": 1}
+    loaded(worker, 2 * GIB)
+    worker.view_job = {"bytes": GIB, "pid": worker.proc.pid, "at": 1.0}
+
+    def charged(expected, admitted, why):
+        assert (starts(), pool_admission.facts()["unsized_charge_bytes"]) == (admitted, expected), why
+
+    beating(slot, small, at=10)
+    charged(3 * GIB - small, 1, "no job named: it may still be reading")
+    beating(slot, small, at=20, job=GIB)
+    charged(2 * GIB - small, 2, "its job has ended")
+    beating(slot, small, at=30, job=GIB)
+    charged(2 * GIB - small, 2, "and every later beat says so")
+    assigning.meta["phase_generation"] = "g2"  # the same task handed on: the job on the slot is the last handoff's
+    charged(3 * GIB, 1, "no beat of this handoff yet")
+    beating(slot, small, at=40)
+    charged(3 * GIB - small, 1, "this handoff's job has not ended")
+    beating(slot, small, "peak", at=50, job=GIB)
+    charged(3 * GIB, 1, "a lifetime peak is no reading of now")
+    slot.busy_task_id = "short"
+    beating(slot, small, at=60, job=GIB)
+    slot.busy_task_id = "owner"
+    charged(3 * GIB, 1, "another task's job")
+    beating(slot, small, at=70)
+    sample = pool_admission.read()
+    assert starts(sample) == 1
+    beating(slot, small, at=80, job=GIB)
+    assert starts(sample) == 1, "that sample was taken while the job still held its room"
+    charged(2 * GIB - small, 2, "the next sample")
+    second = affirm_ready(workers.Worker(2, Process(502), InputQueue(), busy_task_id="second"))
+    workers.WORKERS[2] = second
+    workers.RUNNING["second"] = {"task": task("second"), "worker_id": 2}
+    beating(slot, small, at=90)
+    charged(6 * GIB - small, 0, "two starts whose jobs run keep their whole room")
+    assert pool_admission.facts()["reason"] == "memory_full"
 
 
 def test_loaded_process_growth_and_smaller_loads_across_handoffs_in_either_delivery_order(assigning, monkeypatch):

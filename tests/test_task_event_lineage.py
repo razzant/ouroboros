@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -240,6 +241,38 @@ def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(t
         assert [held() for held in contexts] == [None, None]
     finally:
         gc.enable()
+
+
+def test_a_view_jobs_end_leaves_as_one_heartbeat_of_the_handed_row(tmp_path, monkeypatch):
+    """The worker says at once that its memory-view job is over (admission frees that job's room): the agent's ordinary
+    heartbeat, on the turn's own endpoint, with the handed row's id and handoff and the job's size."""
+    from ouroboros import memory_view_job
+    from ouroboros.agent import OuroborosAgent
+    from supervisor import conversation_lane
+    from supervisor.worker_process import run_worker_task
+
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(conversation_lane, "IS_MACOS", True)
+    monkeypatch.setattr(memory_view_job, "LAST_JOB", {"peak_bytes": 5})
+    captured, inner = _capture()
+    agent = SimpleNamespace(_current_task_id=None, _current_task_metadata=None)
+    for name in ("_emit_task_heartbeat", "_subagent_progress_meta"):
+        setattr(agent, name, getattr(OuroborosAgent, name).__get__(agent))
+
+    def handle_task(_task):
+        assert not memory_view_job.LAST_JOB, "the job of the turn before is not this turn's"
+        memory_view_job.LAST_JOB.update(peak_bytes=9)
+        memory_view_job._turn_beat()
+        return []
+
+    agent.handle_task = handle_task
+    run_worker_task(agent, _task("handed-row", _phase_generation="g1", _execution_owner={"kind": "pooled", "lane": "project"}),
+                    wid=3, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+    beat, = [frame for frame in captured if frame.get("type") == "task_heartbeat"]
+    assert (beat["task_id"], beat["phase"]) == ("handed-row", "running")
+    size = beat["_carrier_rss"]
+    assert (size["view_job_bytes"], size["phase_generation"], size["pid"]) == (9, "g1", os.getpid())
+    assert memory_view_job._turn_beat is None
 
 
 @pytest.mark.parametrize("dispatch_evidence", [None, "started"])

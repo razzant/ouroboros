@@ -772,7 +772,7 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         runner.tools = catalog.copy_for(catalog._ctx)
     from ouroboros import memory_view_job
 
-    memory_view_job.bind_turn(task.get("id"))
+    memory_view_job.bind_turn(task.get("id"), lambda: runner._emit_task_heartbeat(str(task.get("id") or ""), "running"))
     try:
         try:
             with store_timing.metered() as meter:

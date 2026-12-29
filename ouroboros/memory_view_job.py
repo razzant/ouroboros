@@ -139,6 +139,7 @@ _ENTRY = ("-m", "ouroboros.memory_view_job")  # the job's program, after its int
 _EXIT_SEC = 5.0  # a job that delivered its whole view gets this long to exit by itself before its tree is ended
 _stopped = False  # Emergency Stop asked this process's jobs to end: from then on it reads nothing
 _turn_owner = ""  # the id of the row this worker was handed: its jobs' custody owner while that turn runs
+_turn_beat: Any = None  # sends that row's heartbeat now: called as its job ends, which frees the room charged for it
 
 
 class ViewJobFailed(RuntimeError):
@@ -173,19 +174,21 @@ def _published(proc: subprocess.Popen) -> None:
         request_process_tree_kill(proc)
 
 
-def bind_turn(task_id: Any) -> None:
+def bind_turn(task_id: Any, beat: Any = None) -> None:
     """A turn begins in this worker: ``task_id`` is the row it was handed, which the supervisor counts as living
-    (a retried Presence turn builds under another, physical id that no reaper knows)."""
-    global _turn_owner
-    _turn_owner = str(task_id or "")
+    (a retried Presence turn builds under another, physical id that no reaper knows); ``beat`` sends a heartbeat of that
+    row. The last turn's job is forgotten: a beat that names a job says that this turn's has ended."""
+    global _turn_owner, _turn_beat
+    _turn_owner, _turn_beat = str(task_id or ""), beat
+    LAST_JOB.clear()
 
 
 def release_turn() -> None:
     """A pool worker's turn ended: the story a tool of that turn captured here (``memory_view.capture_story`` keeps the
     last one for reuse within a process) goes with it, and so does what only the turn's own cycles still hold (its
     context, catalog copy and plan refer to each other; a build rests the collector). The server keeps its own."""
-    global _turn_owner
-    _turn_owner = ""
+    global _turn_owner, _turn_beat
+    _turn_owner, _turn_beat = "", None
     if JOBS_SINCE is not None:
         mv._STORIES.clear()
         gc.collect()
@@ -333,10 +336,11 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
     if rendered is not None:
         rendered[:] = head["rendered"]
     context_timing.join_window(head["window"])
-    LAST_JOB.clear()
     LAST_JOB.update(peak_bytes=ended.get("peak_bytes"), seconds=round(time.monotonic() - started, 3),
                     cpu_seconds=ended.get("cpu_seconds"))  # far under ``seconds``: it waited, for a processor or the disk
     object.__setattr__(view, "_job", dict(LAST_JOB))  # for this build's receipt (``context._record_memory_view``)
+    if _turn_beat is not None:  # now, not at the next tick: many a helper has made its first Main call by then
+        _turn_beat()
     return view
 
 
