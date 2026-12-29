@@ -36,6 +36,7 @@ from ouroboros.persistent_reasoning import sent_fact
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import resolve_path_allow_missing
+from ouroboros.workspace_copies import untracked_facts
 from ouroboros.workspace_patch_rules import head_moved, saved_file_paths as _saved_file_paths, unapplied_file_rows
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -575,15 +576,17 @@ _NESTED_REPOSITORIES_SHOWN = 20
 
 def _snapshot_facts(handle: Any) -> Dict[str, Any]:
     """Disclosure on the start receipt: how big the private snapshot is, how long it
-    took to provision (#1241) and which nested Git repositories it left out, so an
-    empty snapshot says why. Facts only — nothing refuses or truncates on them."""
+    took to provision (#1241), which files Git does not track it put into the project's
+    own store (#6854) and which nested Git repositories it left out, so an empty snapshot
+    says why. Facts only — nothing refuses or truncates on them."""
     if handle is None:
         return {}
     if getattr(handle, "adopted_from", ""):  # a continuation's predecessor snapshot
         facts: Dict[str, Any] = {"reused_from_run": handle.adopted_from}
     else:
         facts = {"entries": int(getattr(handle, "entry_count", 0) or 0),
-                 "provisioning_sec": float(getattr(handle, "provisioning_sec", 0.0) or 0.0)}
+                 "provisioning_sec": float(getattr(handle, "provisioning_sec", 0.0) or 0.0),
+                 **untracked_facts(getattr(handle, "untracked_files", None))}
     rows = [row for row in getattr(handle, "excluded_untracked", ()) or () if isinstance(row, dict)]
     nested = sorted(str(row.get("path") or "") for row in rows if row.get("reason") == "nested_repository")
     unlistable = sorted(str(row.get("path") or "") for row in rows if row.get("reason") == "unlistable_directory")
@@ -626,6 +629,7 @@ def _record_baseline_manifest(drive: pathlib.Path, task_id: str, invocation_id: 
             "target_head": handle.target_head,
             "execution_root": handle.path,
             "excluded_untracked": list(handle.excluded_untracked),
+            "untracked_files": handle.untracked_files or {},
             **extra,
         }, trailing_newline=True)
     except Exception:

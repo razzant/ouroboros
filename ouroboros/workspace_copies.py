@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.workspace_patch_rules import _PATCH_MAX_UNTRACKED_FILE_BYTES
 
 
 def copy_binding(value: Any) -> dict:
@@ -140,10 +141,34 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
-            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages") if key in row},
+            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages",
+                                         "untracked_files") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")
+
+
+_LARGEST_NAMED = 5
+_UNTRACKED_NOTE = (
+    "Git neither tracks nor ignores these files, so the copy took them into the repository's own Git store, where they "
+    "stay when it goes. A line in .gitignore or .git/info/exclude keeps out one that no helper needs; a helper then "
+    "neither gets such a file nor returns a new one by patch.")
+
+
+def weigh_untracked(sizes: Mapping[str, int]) -> dict:
+    """The files a copy took along that Git does not track, as its record keeps them: how many and their bytes, with the
+    largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``)."""
+    large = sorted((-size, path) for path, size in sizes.items() if size > _PATCH_MAX_UNTRACKED_FILE_BYTES)
+    named = [{"path": path, "bytes": -size} for size, path in large[:_LARGEST_NAMED]]
+    return {"count": len(sizes), "bytes": sum(sizes.values()), **({"largest": named} if named else {})} if sizes else {}
+
+
+def untracked_facts(weighed: Any) -> dict:
+    """``weigh_untracked``'s record as whoever ordered the copy reads it, on a run's start receipt and beside a helper's
+    result: the measure always, and for a named file what became of it and what an ignore rule would do. Small new files
+    are mostly the work itself, and Git's own upkeep, which counts files and not bytes, clears those (#6854)."""
+    return {"untracked_files": weighed,
+            **({"untracked_files_note": _UNTRACKED_NOTE} if weighed.get("largest") else {})} if weighed else {}
 
 
 # Records folder -> (its generation, the data root's folds, the drive layouts its records' sources lie in).

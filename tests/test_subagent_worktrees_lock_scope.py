@@ -480,9 +480,14 @@ def test_snapshot_facts_ride_the_start_receipt_as_disclosure_only(tmp_path):
     (target / "blob.bin").write_bytes(b"\x7fELF\x00" * 10)
     handle = _provision(target, tmp_path / "snaps", tmp_path / "data")
     facts = _snapshot_facts(handle)
-    assert set(facts) == {"entries", "provisioning_sec"}
+    assert set(facts) == {"entries", "provisioning_sec", "untracked_files"}
     # tracked.txt, staged.txt and the untracked untracked.txt, .env and blob.bin
     assert facts["entries"] == handle.entry_count == 5 and facts["provisioning_sec"] == handle.provisioning_sec
+    # Those three went into the project's own Git store too (#6854).
+    assert facts["untracked_files"] == handle.untracked_files and facts["untracked_files"]["count"] == 3
+    _git(target, "add", "-A")  # nothing untracked, nothing to say
+    assert set(_snapshot_facts(_provision(target, tmp_path / "snaps", tmp_path / "data", "snap2"))) == {
+        "entries", "provisioning_sec"}
     assert _snapshot_facts(None) == {}
     # Facts, not a threshold: no runtime module consumes them to refuse or truncate (``workspace_copies`` carries a
     # helper copy's time into its task row as it stands).

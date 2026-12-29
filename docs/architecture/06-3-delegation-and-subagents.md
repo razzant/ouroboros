@@ -115,6 +115,8 @@ Whoever writes in a shared folder, with `in_place`, or directly in a folder with
 
 **Copies are temporary.** The host removes one when nothing holds it any more, such as running work or a result not yet saved. It first saves the work that exists only there, but files that Git ignores are deleted with the copy and only listed (§6.14, PERSISTENCE §7).
 
+**What a copy leaves behind.** It holds every file of the project that Git neither tracks nor ignores, videos and archives too, and making it puts them into the project's own Git store, where each version stays when the copy goes. So the start receipt of a run and what I see of a helper with a copy of its own say how many such files it took and their size, and name the largest of those over 5 MiB, at most five. A line in `.gitignore` or `.git/info/exclude` keeps a file out from the next copy on; a helper then neither gets such a file nor returns a new one in its patch.
+
 Code: `tools/subagent_integration.py`, `tools/subagent_integration_delegated.py`, `tools/patch_staging.py` (apply and undo), `workspace_copies.py`, `ready_copy.py`, `workspace_file_outputs.py`, `delegate_folder_delivery.py`, `delegate_directory.py`.
 
 ### Terminal products

@@ -36,6 +36,7 @@ from ouroboros.task_carrier import reader_dispatch
 from ouroboros.project_admission import holds_for_reader
 from ouroboros.work_stop import task_current_stop
 from ouroboros.cost_projection import current_cost, current_costs
+from ouroboros.workspace_copies import copy_binding, untracked_facts
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
 
 
@@ -76,10 +77,13 @@ def _handoff_disclosures(data: Dict[str, Any]) -> Dict[str, Any]:
     """The SEMANTIC handoff facts that decide how far to trust a child's answer, for both parent surfaces
     (``[SUBTASK_OUTCOME]`` and the compact batch row a fan-out parent absorbs its children through), so the
     batch and the singleton cannot disagree: a capability reduction, a moved effort request and the receipt's
-    repeat of what differed from the request (``helper_receipt.task_result_line``)."""
+    repeat of what differed from the request (``helper_receipt.task_result_line``). Beside them, what the child's own
+    copy put into the project's Git store: the copy is made after scheduling, so that answer could not tell the parent."""
     from ouroboros.helper_receipt import task_result_line
 
-    facts = {"capability_delta": disclosable_capability_delta(data), "effort": disclosable_effort_fact(data)}
+    own = copy_binding(data) or data.get("workspace_copy") or {}
+    facts = {"capability_delta": disclosable_capability_delta(data), "effort": disclosable_effort_fact(data),
+             "own_copy": untracked_facts(own.get("untracked_files"))}
     return {key: value for key, value in {**facts, "receipt": task_result_line(data)}.items() if value}
 
 
