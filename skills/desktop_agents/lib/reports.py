@@ -133,15 +133,14 @@ _ESCALATE = ("If work or a decision depends on this, tell your human in Main now
 _CLAUDE_HOLD = ("A chat that bypasses permission prompts holds this sender's letters by "
                 "default. Desktop shows no approval dialog; they can expire unread. Only your human can choose to "
                 "switch that chat to ordinary prompting. The recipient's current policy is unknown.")
-_NEXT = {  # by the letter's fate: what is known, and whether its timing or arrival is in doubt
-    c.NOT_SENT: ("Nothing was sent by this call. Check the reason and any earlier attempt first.", True),
-    c.NOT_DELIVERED: ("The letter was never handed to the chat and no longer waits.", True),
-    c.UNCONFIRMED: (f"The chat has not confirmed taking this letter. It may still take it later. {_READ_ON}", True),
-    c.WATCH_ENDED: ("Observation ended without confirming receipt. Do not resend it.", True),
-    "held": (f"The chat holds this letter until its person goes on there. {_READ_ON}", True),
-    "queued": (f"The letter waits for the chat's next turn. {_READ_ON}", False),
-    "offered": (f"An offer is not a take: the original turn can still take this letter or end without it. {_READ_ON}",
-                True)}
+_NEXT = {  # The sender judges whether work depends on an untaken letter.
+    c.NOT_SENT: "Nothing was sent by this call. Check the reason and any earlier attempt first.",
+    c.NOT_DELIVERED: "The letter was never handed to the chat and no longer waits.",
+    c.UNCONFIRMED: f"The chat has not confirmed taking this letter. It may still take it later. {_READ_ON}",
+    c.WATCH_ENDED: "Observation ended without confirming receipt. Do not resend it.",
+    "held": f"The chat holds this letter until its person goes on there. {_READ_ON}",
+    "queued": f"The letter waits for the chat's next turn. {_READ_ON}",
+    "offered": f"An offer is not a take: the original turn can still take this letter or end without it. {_READ_ON}"}
 
 
 def _separate_input(record: dict, *, answered: bool = False) -> dict:
@@ -162,14 +161,14 @@ def guide(out: dict, program: str) -> dict:
     arrived, or came at another time than asked, says whom to tell; whether it mattered is the sender's judgment.
     Only the result itself is read: a take proven since belongs to the next read, not beside this status."""
     fate, timing = out.get("letter_fate"), out.pop("guidance", "")
-    said, doubt = _NEXT.get(fate, ("", False))
+    said = _NEXT.get(fate, "")
     if fate in (c.UNCONFIRMED, c.WATCH_ENDED) and program == "claude_code":
         clue = ("The last mode recorded before sending was bypass; it may have changed."
                 if out.get("bypass_seen_before_send") else "The chat may have been busy.")
         said += f" {clue} {_CLAUDE_HOLD}"
     if fate == c.TAKEN and out.get("missed_now") and not timing:
         timing = f"Receipt is confirmed. The earlier timing miss still stands. {_NO_RESEND}"
-    said = " ".join(part for part in (timing or said, _ESCALATE if doubt or out.get("missed_now") else "") if part)
+    said = " ".join(part for part in (timing or said, _ESCALATE if said or out.get("missed_now") else "") if part)
     first = {"status": out.get("status"), "letter_fate": fate, **({"guidance": said} if said else {})}
     return {**first, **out}
 

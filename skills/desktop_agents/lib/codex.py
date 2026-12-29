@@ -871,9 +871,9 @@ def observe_take(record: dict) -> bool:
     if record.get("codex_offer") or "steer_turn_id" in source:
         return False
     if record.get("state") == UNKNOWN:
-        # A dead sender left no submission receipt. Start at the witnessed native queue reservation only.
-        if (record.get("program") != PROGRAM or record.get("delivery") != c.NEXT_TURN
-                or not source.get("file") or type(source.get("offset")) is not int
+        # Before current-turn offers only the native queue reserved a letter, without a delivery field.
+        if (record.get("program") != PROGRAM or record.get("delivery", c.NEXT_TURN) != c.NEXT_TURN
+                or not source.get("file") or type(source.get("offset")) is not int or source["offset"] < 0
                 or not source.get("thread") or source["thread"] != record.get("session_id")):
             return False
     elif record.get("state") != EXPIRED and not (record.get("state") == FAILED and (

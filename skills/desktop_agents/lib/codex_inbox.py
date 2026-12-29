@@ -113,8 +113,9 @@ def send(service: Any, corr_id: str, text: str, wait_sec: int, tool_deadline: fl
                             **c.turn_facts({**record, "status": status})}, c.missed_now(record))
     if record.get("state") in (PENDING_SEND, WAITING):
         out["watched_until"] = record.get("expires_at")
-    elif record.get("carrier") == "inline":
-        # Only this worker observed the settled fact before returning. A lost worker leaves it due at lease end.
+    elif record.get("carrier") == "inline" and record.get("state") in (STEERED, FAILED):
+        # A take or a setup refusal ends here. An armed miss or lost ACK still owes the room its
+        # placement line after the lease, even if this worker loses its result on the way back.
         outbox.end_notice(f"peer-placement:{corr_id}")
     return out
 

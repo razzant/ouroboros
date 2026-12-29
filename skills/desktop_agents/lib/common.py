@@ -347,8 +347,17 @@ def letter_fate(record: dict, mark: Optional[dict] = None, *, observed: str = ""
     if state in ("pending_send", "waiting_reply") and not (observed == "lost" and withheld):
         # A look that saw no place, or failed, leaves no old queue position as if it were known now.
         return _PLACED.get(OBSERVED_STATUS.get(observed, SENT_UNCONFIRMED) if observed else status, UNCONFIRMED)
-    if state == "failed" and sent and sent not in _LAUNCHED:
-        return NOT_SENT
+    if state == FAILED:
+        # The first sidecar also reported a nonzero exit as failed. Neither its grant nor sent_at
+        # distinguishes that from a launch refusal. Both pre_send_state and delivery came later.
+        if (sent == FAILED and record.get("program") == "antigravity" and record.get("granted_at")
+                and "delivery" not in record and "pre_send_state" not in (record.get("pre_send_watermark") or {})):
+            return WATCH_ENDED
+        # Before 1.1.8 a stop between reservation and transport had neither receipt field.
+        stopped = (status == FAILED and "transport_status" not in record and "sent_at" not in record
+                   and not record.get("authority_epoch") and not record.get("granted_at"))
+        if stopped or sent and sent not in _LAUNCHED:
+            return NOT_SENT
     return NOT_DELIVERED if withheld else WATCH_ENDED
 
 

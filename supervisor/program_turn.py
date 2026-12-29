@@ -17,6 +17,51 @@ from supervisor.state import append_jsonl
 log = logging.getLogger(__name__)
 
 
+def carry_note_binding(meta: dict | None, attempt: int, target: dict, *sources: Any) -> None:
+    """Under Q, before replacing this RUNNING row. The pause event, row and reaper copy can learn
+    the binding at different times. Only this note's queue attempt may fill a missing or provisional one."""
+    if not target.get("admission_author"):
+        return
+    from supervisor.conversation_lane import conversation_row
+
+    if conversation_row(meta):
+        for source in sources:
+            _carry_note_task(target, source, attempt)
+
+
+def _carry_note_task(target: dict, source: Any, attempt: int) -> None:
+    from ouroboros.project_admission import returned_basis
+
+    if (isinstance(source, dict) and not source.get("_project_scope_none")
+            and source.get("admission_author") == target["admission_author"]):
+        target.update(returned_basis(target, {
+            "task_id": source.get("id"), "task_attempt": source.get("_attempt", 1),
+            "project_id": source.get("project_id"), "chat_id": source.get("chat_id"),
+            "_project_admission": source.get("_project_admission"),
+        }, attempt))
+
+
+def recover_note_binding(task: dict, stored: dict, attempt: int, *, physical_attempt: int | None = None) -> None:
+    """Reuse the result read at restore, worker death or Resume. Its pause may hold the only binding."""
+    from ouroboros.budget_pause import death_returns_to_pause
+    from ouroboros.project_admission import returned_basis
+
+    if (not task.get("admission_author") or stored.get("task_id") != task.get("id")
+            or type(attempt) is not int or attempt < 1):
+        return
+    if physical_attempt is None or stored.get("task_attempt") == physical_attempt:
+        task.update(returned_basis(task, stored, attempt))
+    pause = stored.get("budget_pause")
+    if (isinstance(pause, dict) and pause.get("pause_id") and type(pause.get("task_attempt")) is int
+            and death_returns_to_pause(pause, attempt)):
+        marker = task.get("_budget_pause")
+        if isinstance(marker, dict) and marker.get("exact_continuation"):
+            locator = marker.get("checkpoint")
+            if not isinstance(locator, dict) or locator.get("pause_id") != pause["pause_id"]:
+                return
+        _carry_note_task(task, stored.get("park_task"), attempt)
+
+
 def verify_late_turn(root: pathlib.Path, task: dict, report_ref: str, *, admit: bool = False, settling=()) -> None:
     """Verify the actual local note and the source allowance before publishing/taking this turn."""
     from ouroboros.dialogue_provenance import agent_note_text, declared_author

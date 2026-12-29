@@ -706,8 +706,7 @@ def enqueue_task(
                         project_admission["legacy_basis"] = True
             if project_admission is not None and project_admission["project_id"] != project_id:
                 raise ProjectAdmissionError("project_routing_fence_changed", "The prepared Project scope changed.")
-            # Preparation/allowance reads precede these short control locks.
-            # Restoring custody is not a new admission or permission to launch.
+            # Take control locks after preparation and allowance reads. Restore grants no permission to launch.
             lookup = "followup_control_wait"
             with (contextlib.nullcontext(True) if restoring_snapshot else scheduled_start(DRIVE_ROOT, t)) as allowed:
                 lookup = "project_routing_fence_lookup_failed"
@@ -716,8 +715,9 @@ def enqueue_task(
                     return t
                 with (project_admission_guard(DRIVE_ROOT, project_admission, admitted=accepted, bound=known_room) if project_id else contextlib.nullcontext(None)) as project:
                     if project_id:
-                        # Recovery keeps the resource actually admitted, without a
-                        # transient derived-selection census or current-folder substitution.
+                        if not accepted and t.get("admission_author") and "closed" in (project or {}):
+                            raise ProjectAdmissionError("project_routing_fence", "The Project is closed to agent notes.")
+                        # Keep the admitted folder across recovery, without the transient folder census.
                         t["_project_admission"] = {key: value for key, value in project_admission.items()
                                                    if key != "workspace_claims"}
                         t["_project_admission"]["frozen"] = True
