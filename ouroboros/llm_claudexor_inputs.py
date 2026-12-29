@@ -762,7 +762,7 @@ def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool
             if _same_route_dest(hd[1], route) and not pin_is_excluded(r_hd, route, hd[2], carried_ignored_slot(ctx, r_hd, reconcile=False)) and not _pin_retry_after_held(ctx, route, hd[2]): pin = hd[2]
         return {"model_role": role, "model_route": {}, "credential_profile_id": pin} if role else {"model_role": switched, "credential_profile_id": pin}
     if (model, use_local) != previous or ctx is None or plan is None or use_local: return None
-    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _same_route_dest, adopted_fallback_pin,
+    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
                                                is_adopted_fallback, live_slot_unusable, standing_carried_pin)
     from ouroboros.provider_models import provider_for_model
     if (not hasattr(plan, "account_pin") or plan.account_pin is None
@@ -770,26 +770,26 @@ def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool
             or (str(getattr(plan, "provider", "") or "") != "claudexor" and (getattr(plan, "provider", "") or provider_for_model(route[0], use_local=False) != "claudexor"))):
         return None
     from ouroboros.llm_route_options import slot_foreign_account; from ouroboros.model_slots import acting_model_role, kept_route_binding; from ouroboros.route_choice import live_route_scope
-    fit_pin, plan_prov = str(plan.account_pin), bool(getattr(plan, "account_pin_provisional", False) or getattr(plan, "account_pin_unverified", False))
+    plan_prov = bool(getattr(plan, "account_pin_provisional", False) or getattr(plan, "account_pin_unverified", False))
     act_role = str(getattr(plan, "model_role", "") or "") or acting_model_role(ctx) or "main"
     ov = (getattr(waiter, "overrides", None) or {}).get(act_role) or {}
     if ov and _same_route_dest((ov.get("model"), bool(ov.get("use_local"))), route) and "model_account_override" in ov:
         ov_pin = ov.get("model_account_override")
-        if ov_pin is not None and (str(ov_pin) != fit_pin or plan_prov):
+        if ov_pin is not None and (not _plan_pin_matches(plan, str(ov_pin)) or plan_prov):
             ctx._adopted_fallback_pin = None; return {"model_role": act_role, "model_route": {}, "credential_profile_id": ov_pin}
         return None
     with live_route_scope():
         if (carried := standing_carried_pin(ctx, act_role, route)) is not None:
-            if str(carried) != fit_pin or (plan_prov and not getattr(carried, "unsettled_provisional", False)):
+            if not _plan_pin_matches(plan, str(carried)) or (plan_prov and not getattr(carried, "unsettled_provisional", False)):
                 if isinstance(ap := getattr(ctx, "_adopted_fallback_pin", None), tuple) and len(ap) == 3 and ap[0] == act_role and str(ap[2]) != str(carried): ctx._adopted_fallback_pin = None
                 return {"model_role": act_role, "model_route": {}, "credential_profile_id": carried}
             return None
         if is_adopted_fallback(ctx, act_role, route[0], False):
             if slot_foreign_account(act_role, route[0], False, any_dest=True):
-                if (a_pin := adopted_fallback_pin(ctx, act_role, route)) is not None and (a_pin != fit_pin or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+                if (a_pin := adopted_fallback_pin(ctx, act_role, route)) is not None and (not _plan_pin_matches(plan, a_pin) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
                     return {"model_role": act_role, "model_route": {}, "credential_profile_id": a_pin}
                 return None
-            if (live := kept_route_binding(route[0], False, act_role)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (str(live[2]) != fit_pin or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+            if (live := kept_route_binding(route[0], False, act_role)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (not _plan_pin_matches(plan, str(live[2])) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
                 ctx._adopted_fallback_pin = None; return {"model_role": act_role, "model_route": {}, "credential_profile_id": live[2]}
         else:
             from ouroboros.compatible_profiles import task_binding_or_fallback
@@ -800,9 +800,9 @@ def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool
             if not ok:
                 return None
             if bound_acct is not None:
-                if str(bound_acct) != fit_pin or (plan_prov and not _has_unsettled_wait(ctx, act_role)):
+                if not _plan_pin_matches(plan, str(bound_acct)) or (plan_prov and not _has_unsettled_wait(ctx, act_role)):
                     return {"model_role": act_role, "model_route": {}, "credential_profile_id": str(bound_acct)}
-            elif (live := kept_route_binding(route[0], False, lookup)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (str(live[2]) != fit_pin or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+            elif (live := kept_route_binding(route[0], False, lookup)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (not _plan_pin_matches(plan, str(live[2])) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
                 return {"model_role": act_role, "model_route": {}, "credential_profile_id": live[2]}
     return None
 

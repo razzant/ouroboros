@@ -734,7 +734,7 @@ def resolve_carried_wrapup_account(owner: Any, role: str, route: tuple, account:
             from ouroboros.provider_models import provider_for_model
             if provider_for_model(str(route[0] or ""), use_local=bool(route[1])) == "claudexor": return _refuse()
         return _refuse() if live_excl else account
-from ouroboros.llm_claudexor_inputs import (check_active_forced_retry_after as check_active_forced_retry_after, forced_acting_account as forced_acting_account, forced_acting_account_fn as forced_acting_account_fn, forced_plan_account_matches as forced_plan_account_matches, rebind_forced_on_wake as rebind_forced_on_wake, reconcile_ultrafast_processing as reconcile_ultrafast_processing)  # noqa: E402
+from ouroboros.llm_claudexor_inputs import (adopted_verified_pin_ok as adopted_verified_pin_ok, check_active_forced_retry_after as check_active_forced_retry_after, forced_acting_account as forced_acting_account, forced_acting_account_fn as forced_acting_account_fn, forced_plan_account_matches as forced_plan_account_matches, rebind_forced_on_wake as rebind_forced_on_wake, reconcile_ultrafast_processing as reconcile_ultrafast_processing, resolve_adopted_foreign_pin as resolve_adopted_foreign_pin)  # noqa: E402
 def task_binding_or_fallback(task: dict, *, context_fit_plan: Any, overrides: dict | None, send_route: tuple[str, bool], fallback: Any) -> tuple[Any, bool]:
     from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import task_model_binding
     try: return task_model_binding(task, context_fit_plan=context_fit_plan, overrides=overrides, send_route=send_route)[1], True
@@ -773,6 +773,12 @@ def _row_unapplied_exclusion(role: str, canonical: Any, *, wait_id: str = "") ->
 def stamp_resolved_exclusion(value: dict, prior: Mapping, role: str, resolution: str) -> dict:
     if resolution != "model_switched" and (late_ex := _row_unapplied_exclusion(role, prior)): value["_unapplied_exclusion"], value["_unapplied_exclusion_prov"] = _serialize_slot_list(late_ex), _ser_prov(late_ex)
     return copy.deepcopy(prior)
+def _live_followed_configured(ctx: Any) -> bool:
+    if isinstance(getattr(ctx, "_primary_trial_follows", None), tuple): return True
+    from ouroboros import lead_fact, route_choice
+    followed = route_choice.follows(getattr(ctx, "route_choice", None))
+    return (not followed or followed != "main" or route_choice.route_settings_view() is not route_choice._ABSENT
+            or lead_fact._configured_following_primary("main") is not None)
 def reject_incompatible_pin(model: Any, pin: Any) -> None:
     if inc := getattr(pin, "incompatible_reason", ""):
         from ouroboros.llm_attempt import ConnectionUnavailable; raise ConnectionUnavailable(str(model or "")[:120], inc)
@@ -963,4 +969,4 @@ def watch_guard_slot(waiter: Any, wait_id: str, role: str, ignored_slot: tuple, 
     carried_ex, c_busy = carried_wait_exclusions(waiter, role, from_settings=from_settings)
     return ((), True) if c_busy else (_filter_invalidated_exclusions(getattr(waiter, "tool_context", None), merge_exclusions(extra, carried_ex, ignored_slot), check_live=False), False)
 from ouroboros.llm_claudexor_inputs import round_rebind_account_kwargs as round_rebind_account_kwargs  # noqa: E402
-from ouroboros.llm_helper_window import (isolate_preview_exclusions as isolate_preview_exclusions, mark_consumed_unsettled_waits as mark_consumed_unsettled_waits, resolve_wait_exit as resolve_wait_exit, restore_carried_excluded_pins as restore_carried_excluded_pins, restore_route_exclusions as restore_route_exclusions, restore_waiter_exclusions as restore_waiter_exclusions, serialize_carried_excluded_pins as serialize_carried_excluded_pins, serialize_waiter_exclusions as serialize_waiter_exclusions)  # noqa: E402
+from ouroboros.llm_helper_window import (isolate_preview_exclusions as isolate_preview_exclusions, mark_consumed_unsettled_waits as mark_consumed_unsettled_waits, resolve_wait_exit as resolve_wait_exit, restore_carried_excluded_pins as restore_carried_excluded_pins, restore_route_exclusions as restore_route_exclusions, restore_waiter_exclusions as restore_waiter_exclusions, serialize_carried_excluded_pins as serialize_carried_excluded_pins, serialize_waiter_exclusions as serialize_waiter_exclusions, validate_wait_entry_fallback as validate_wait_entry_fallback)  # noqa: E402

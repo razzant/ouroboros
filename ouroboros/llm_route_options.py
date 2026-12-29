@@ -157,17 +157,17 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
 from ouroboros.compatible_profiles import (  # noqa: E402
     _HELPER_CALL_KEYS, _SettingsBindingPin as _SettingsBindingPin, _carried_key, _carried_table, _effective_followed_role,
     _exclusion_key, _exclusion_role, _filter_invalidated_exclusions, _filter_self_exclusion, _fitted_plan_pin,
-    _ignored_switch_stands, _override_matches, _pin_retry_after_held, _plan_is_unverified, _plan_pin_matches, _reconcile_lock,
+    _ignored_switch_stands, _live_followed_configured, _override_matches, _pin_retry_after_held, _plan_is_unverified, _plan_pin_matches, _reconcile_lock,
     _reconcile_staged_unsettled, _record_pruned_exclusions, _record_recovery_scope, _rewrap_pin, _row_unapplied_exclusion,
-    _same_route_dest, _slots_differ, _switch_may_be_saved, _switch_slot_from_row, _tag_slot, adopted_fallback_pin,
+    _same_route_dest, _slots_differ, _switch_may_be_saved, _switch_slot_from_row, _tag_slot, adopted_fallback_pin, adopted_verified_pin_ok,
     carried_excluded_pin as carried_excluded_pin, carried_fallback_route as carried_fallback_route, carried_ignored_slot,
     carried_wait_exclusions, carry_excluded_pin, check_active_forced_retry_after, clear_carried_excluded_pin,
     drain_owed_custody, exclusion_slots, exclusion_stands, fallback_slot_binding, guard_provisional_plan, helper_call_scope as helper_call_scope,
     is_acting_forced_call, is_acting_round_call, is_adopted_fallback, live_slot_unusable, merge_exclusions, pin_is_excluded,
-    publish_wait_entry as publish_wait_entry, reconcile_dispatch_pin, remember_adopted_fallback_pin,
-    resolve_wait_exit as resolve_wait_exit, same_route_binding, settings_pin, slot_is_excluded,
+    publish_wait_entry as publish_wait_entry, reconcile_dispatch_pin, reject_incompatible_pin, remember_adopted_fallback_pin,
+    resolve_adopted_foreign_pin, resolve_wait_exit as resolve_wait_exit, same_route_binding, settings_pin, slot_is_excluded,
     stage_passive_exit as stage_passive_exit, standing_carried_pin as standing_carried_pin, task_binding_or_fallback,
-    watch_guard_slot,
+    validate_wait_entry_fallback as validate_wait_entry_fallback, watch_guard_slot,
 )
 def slot_foreign_account(role: str, model: str, use_local: bool, *, any_dest: bool = False) -> bool:
     """Whether ``role``'s slot points to another destination whose account ``model_role_option`` would not reject."""
@@ -217,7 +217,6 @@ def _prune_carried_fallback_exclusions(ctx: Any, role: str, watched_role: str, r
         if new_ex: ex_map[ex_key] = new_ex
         else: ex_map.pop(ex_key, None); (kgen.pop(ex_key, None) if not acting else None)
     if dropped: _record_pruned_exclusions(ctx, merge_exclusions(*dropped))
-from ouroboros.llm_helper_window import validate_wait_entry_fallback as validate_wait_entry_fallback  # noqa: E402
 def check_fallback_slot(ctx: Any, role: str, target_role: str, model: str, use_local: bool, *, overrides: Mapping | None = None, ignored: tuple = (), pin: Any = None, exact_binding: tuple | None = None, allow_excluded: bool = True, round_wake: bool | None = None, cause: Exception | None = None) -> tuple | None:
     """Validate a configured ``fallback:N`` slot inside an active ``live_route_scope``; raise ``ROUTE_MOVED_WAKE`` on drift."""
     if not target_role.startswith("fallback:") or is_acting_forced_call() or role in (overrides or {}) or is_adopted_fallback(ctx, role, model, use_local): return None
@@ -285,14 +284,13 @@ def _unwrapped_followed_moved(waiter: Any, ctx: Any, role: str, target_role: str
     from ouroboros.provider_models import provider_for_model
     ptf = getattr(ctx, "_primary_trial_follows", None)
     is_ptf = isinstance(ptf, tuple) and len(ptf) == 2 and bool(ptf[0])
-    if (not is_ptf and provider_for_model(route[0], use_local=route[1]) != "claudexor") or not (_checks_followed_route(waiter, role, round_wake=round_wake) and followed_route_moved(ctx, ignored_slot=ignored, reconcile=False)): return False
+    if (not is_ptf and (provider_for_model(route[0], use_local=route[1]) != "claudexor" or not _live_followed_configured(ctx))) or not (_checks_followed_route(waiter, role, round_wake=round_wake) and followed_route_moved(ctx, ignored_slot=ignored, reconcile=False)): return False
     from ouroboros.route_choice import following_route, follows
     fl = str(ptf[0]) if is_ptf else follows(getattr(ctx, "route_choice", None))
     return not fl or not _same_route_dest(following_route(fl), route)
 def _raise_stale_verified_route(waiter: Any, role: str, watched_role: str, model: str, use_local: bool, *,
                                 current_pin: str = "", round_wake: bool | None = None, pin: Any = None,
                                 follow_settings: bool = True, reconcile: bool = True) -> None:
-    from ouroboros.llm_claudexor_inputs import adopted_verified_pin_ok
     from ouroboros.model_slots import kept_route_binding; from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.route_choice import ROUTE_MOVED_WAKE, _slot_role_binding; from ouroboros.usage_accounting import current_physical_attempt_context
     ignored, ctx_w = getattr(pin, "ignored_slot", ()), getattr(waiter, "tool_context", None)
@@ -313,8 +311,7 @@ def send_account_pin(role: str, model: Any, override: Optional[str]) -> str:
     from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
     from ouroboros.route_choice import ROUTE_MOVED_WAKE, _slot_role_binding, live_route_scope
     with live_route_scope():
-        if inc := getattr(override, "incompatible_reason", ""):
-            from ouroboros.llm_attempt import ConnectionUnavailable; raise ConnectionUnavailable(str(model or "")[:120], inc)
+        reject_incompatible_pin(model, override)
         if isinstance(st := _HELPER_CALL_KEYS.get(), dict): st["frozen"] = True
         if (waiter := current_model_wait()) is not None and (override is None or getattr(override, "settings_binding", None) is not None or getattr(override, "unsettled_provisional", False) or getattr(override, "ignored_slot", ()) or getattr(override, "verified_retry", False)):
             override = reconcile_dispatch_pin(waiter, role, (str(model or ""), False), override, round_wake=is_acting_round_call(role), drain=False)
@@ -369,7 +366,6 @@ def send_account_pin(role: str, model: Any, override: Optional[str]) -> str:
         ovr_hit = waiter is not None and _override_matches(waiter, role, (str(model or ""), False), override)
         if waiter is not None: check_fallback_slot(ctx_w, role, target_role, str(model or ""), False, overrides=ov_w, ignored=ignored, pin=override)
         if waiter is not None and not ovr_hit and is_adopted_fallback(ctx_w, role, str(model or ""), False) and slot_foreign_account(target_role, str(model or ""), False, any_dest=True):
-            from ouroboros.llm_claudexor_inputs import resolve_adopted_foreign_pin
             if (a_pin := resolve_adopted_foreign_pin(waiter, ctx_w, role, str(model or ""), False, ignored)) is not None: return a_pin
         try: pin = model_role_option(MODEL_ACCOUNTS_KEY, target_role, model=model, use_local=False)
         except Exception as error:
@@ -387,8 +383,7 @@ def route_projection_pin(context: Any, role: str, model: str, use_local: bool, a
     drain_owed_custody()
     from ouroboros.model_wait import ModelWaitInterrupted; from ouroboros.route_choice import ROUTE_MOVED_WAKE, _slot_role_binding, live_route_scope
     with live_route_scope():
-        if inc := getattr(account, "incompatible_reason", ""):
-            from ouroboros.llm_attempt import ConnectionUnavailable; raise ConnectionUnavailable(str(model or "")[:120], inc)
+        reject_incompatible_pin(model, account)
         route = (str(model or ""), bool(use_local))
         account = reconcile_dispatch_pin(context, role, route, account, round_wake=round_wake, drain=False, follow_settings=follow_settings)
         ovr_hit = _override_matches(context, role, route, account)
@@ -449,7 +444,6 @@ def route_projection_pin(context: Any, role: str, model: str, use_local: bool, a
         ctx_c, ov_c = getattr(context, "tool_context", None), getattr(context, "overrides", None)
         fb_slot = check_fallback_slot(ctx_c, role, target_role, model, bool(use_local), overrides=ov_c, ignored=ignored, pin=account, round_wake=round_wake)
         if not ovr_hit and is_adopted_fallback(ctx_c, role, *route) and slot_foreign_account(target_role, model, bool(use_local), any_dest=True):
-            from ouroboros.llm_claudexor_inputs import resolve_adopted_foreign_pin
             if (a_pin := resolve_adopted_foreign_pin(context, ctx_c, role, model, bool(use_local), ignored)) is not None:
                 check_active_forced_retry_after(role, model, bool(use_local), a_pin); return a_pin, (model, bool(use_local), a_pin)
         try: pin = model_role_option(MODEL_ACCOUNTS_KEY, target_role, model=model, use_local=use_local)

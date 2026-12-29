@@ -569,7 +569,7 @@ def bind_send(ctx: Any, plan: Any) -> tuple[str, str | None] | None:
     """Strict send binding for ``_dispatch_round_model``. Records a pre-dispatch pin refusal as an unsent failure
     instead of letting ``ConnectionUnavailable`` escape the round as an unhandled exception."""
     from ouroboros.compatible_profiles import (
-        _exclusion_role, _has_unsettled_wait, _ignored_switch_stands, _pin_retry_after_held, _plan_pin_matches, _record_recovery_scope, _same_route_dest, adopted_fallback_pin, carried_excluded_pin,
+        _exclusion_role, _has_unsettled_wait, _ignored_switch_stands, _live_followed_configured, _pin_retry_after_held, _plan_pin_matches, _record_recovery_scope, _same_route_dest, adopted_fallback_pin, carried_excluded_pin,
         carried_ignored_slot, carry_excluded_pin, exclusion_stands, is_adopted_fallback, merge_exclusions,
         pin_is_excluded, remember_adopted_fallback_pin, same_route_binding, settings_pin, unsettled_provisional_pin,
     )
@@ -729,7 +729,8 @@ def bind_send(ctx: Any, plan: Any) -> tuple[str, str | None] | None:
                 if account is None:
                     route_binding(ctx.active_model, ctx.active_use_local, role)
                     if not role.startswith("fallback:") and (
-                            provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)) == "claudexor"
+                            (provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)) == "claudexor"
+                             and _live_followed_configured(ctx.tools._ctx))
                             or isinstance(getattr(ctx.tools._ctx, "_primary_trial_follows", None), tuple)):
                         raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
             if (account is None or inherited) and active_ignored:

@@ -887,7 +887,6 @@ def capture_vision_slot_options(vlm_model: str, *, requested_model: str = "",
                                 waiter: Any = None) -> dict[str, Any]:
     """Capture Vision's Settings slot provenance in the same ``live_route_scope`` as model selection."""
     from ouroboros.compatible_profiles import _rewrap_pin, _same_route_dest, settings_pin
-    from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_route_options import route_projection_pin
     from ouroboros.model_slots import kept_route_binding, route_binding
     from ouroboros.model_wait import current_model_wait
@@ -912,7 +911,9 @@ def capture_vision_slot_options(vlm_model: str, *, requested_model: str = "",
     if not from_vision_slot and not kept_route_binding(vlm_model, False, "vision"):
         try:
             route_binding(vlm_model, False, "vision")
-        except ConnectionUnavailable as exc:
+        except Exception as exc:
+            if type(exc).__name__ != "ConnectionUnavailable":
+                raise
             return {**base_opts, "model_account_override": settings_pin(
                 "", (vlm_model, False, ""), restore_none=True, follow_settings=False, acting_pin=False,
                 incompatible_reason=str(getattr(exc, "reason", "") or "account_pinned_on_another_engine"))}
