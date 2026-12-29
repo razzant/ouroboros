@@ -200,24 +200,19 @@ test('an explicit Reset recovery response leaves Settings reachable, another con
     }
 });
 
-test('a verified 204 takes the blocking overlay down, and it never dims a configured app', async () => {
+test('a verified 204 leaves a configured app as it stands: nothing covers it before the answer or after', async () => {
     const dom = installDom();
-    let scrimSeen = false;
+    let covered = null;
     try {
         globalThis.fetch = async () => {
-            // Observed mid-probe: the shell is already up (nothing can slip past
-            // it) but the dark scrim has not been painted, so a configured
-            // install does not flash a dimmed screen on every load.
-            const overlay = overlayIn(dom.body);
-            assert.ok(overlay, 'the shell exists before the answer');
-            scrimSeen = Boolean(overlay.querySelector('.onboarding-overlay-backdrop'));
+            covered = overlayIn(dom.body);  // seen while the answer is out
             return { status: 204, ok: true };
         };
 
         const readiness = [];
         await dom.init({ onReady: () => readiness.push(overlayIn(dom.body)) });
 
-        assert.equal(scrimSeen, false);
+        assert.equal(covered, null);
         assert.equal(overlayIn(dom.body), null, '204 means configured: no overlay is due');
         assert.deepEqual(readiness, [null], 'navigation can resume only after the overlay leaves');
     } finally {
@@ -300,8 +295,12 @@ test('the copied client can recover a broken selected setup without its iframe J
 
 // --- The app under setup --------------------------------------------------
 
-test('while setup stands the app under it is inert and setup has the focus; an answered probe gives both back', async () => {
-    for (const due of [true, false]) {
+test('until the answer the app is the owner\'s; setup that is due, or a failed check, takes it and its focus, and a check that passes gives both back', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const said = console.error;
+    console.error = () => {};
+    t.after(() => { console.error = said; });
+    for (const [due, status] of [[true, 200], [false, 204], [true, 502]]) {
         const dom = installDom({ coreOwned: true });
         try {
             const field = dom.app.appendChild(makeElement('textarea'));
@@ -310,11 +309,17 @@ test('while setup stands the app under it is inert and setup has the focus; an a
             globalThis.fetch = () => new Promise((resolve) => { answer = resolve; });
             const opened = dom.init();
             await tick();
-            assert.equal(dom.app.inert, true, 'from the first probe on');
-            answer({ status: due ? 200 : 204, ok: true });
+            assert.deepEqual([dom.app.inert, document.activeElement, overlayIn(dom.body)], [false, field, null], 'what is typed meanwhile stays');
+            answer({ status, ok: status < 300 });
             await opened;
             assert.equal(dom.app.inert, due);
-            assert.equal(document.activeElement, due ? dom.body.querySelector('iframe') : field);
+            assert.equal(document.activeElement, status === 200 ? dom.body.querySelector('iframe') : due ? dom.body.querySelector('[data-onboarding-retry]') : field);
+            if (status !== 502) continue;
+            t.mock.timers.tick(READINESS_RETRY_MS);
+            await tick();
+            answer({ status: 204, ok: true });
+            await tick();
+            assert.deepEqual([dom.app.inert, document.activeElement, overlayIn(dom.body)], [false, field, null]);
         } finally {
             dom.restore();
         }
