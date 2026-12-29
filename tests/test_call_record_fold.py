@@ -721,12 +721,10 @@ def test_the_command_for_every_task_goes_by_what_a_container_holds_and_not_by_it
         assert call_record_fold.main(command) == 1 and "behind a link" in capsys.readouterr().out
         containers.unlink()
     aside.rename(containers)
-    records, away = containers.parent, containers.parent.with_name("records-aside")
-    records.rename(away)
-    records.write_text("", encoding="utf-8")
-    assert call_record_fold.main(command) == 1 and "stay as they are" in capsys.readouterr().out
-    records.unlink()
-    away.rename(records)
+    refused = containers.parent
+    with monkeypatch.context() as disk:
+        disk.setattr(pathlib.Path, "lstat", refuses)
+        assert call_record_fold.main(command) == 1 and "stay as they are" in capsys.readouterr().out
     assert maintenance_jobs.job(install, call_record_fold.NAME)["began"]
     assert call_record_fold.main([*command, "nobody"]) == 0 and "0 tasks" in capsys.readouterr().out, "it keeps no container"
     assert call_record_fold.main(command) == 0 and _dense(install, "one") == [False]
