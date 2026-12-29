@@ -92,7 +92,7 @@ function firstStep(row, places, signInKnown) {
     const on = new Set(row.parts.filter((part) => part.kind === 'skill' && part.on).map((part) => part.name));
     const connector = row.connectors.find((each) => on.has(each.connector) && !isOwnerBotPair(each));
     if (row.group === 'talk' && !places) return null;  // unread: whether it has a chat is not known
-    if (row.services.length && !signInKnown) return null;
+    if (!signInKnown) return null;  // nor whether it has to be signed in to
     const bare = row.services.filter((each) => on.has(each.skill) && !each.admission && !list(each.accounts).length);
     const service = bare.find((each) => each.optional === false) || (row.services.some((each) => list(each.accounts).length) ? null : bare[0]);
     if (service) return { act: 'sign-in', skill: service.skill, service: service.service };
@@ -150,7 +150,7 @@ export function serviceRows({ skills, servers, token = '', status, signIn, place
     }
     for (const connector of list(places?.connectors)) home.get(connector.connector)?.connectors.push(connector);
     for (const each of list(signIn?.services)) home.get(each.skill)?.services.push(each);
-    const kept = rows.filter((row) => (row.group = groupOf(row))), read = status && statusPairs(status, token) ? status : null, signInKnown = !signIn?.stale;
+    const kept = rows.filter((row) => (row.group = groupOf(row))), read = status && statusPairs(status, token) ? status : null, signInKnown = Boolean(signIn) && !signIn.stale;
     for (const row of kept) {
         const own = row.parts.filter((part) => part.kind === 'server');
         for (const part of own) readServer(part, read, own.length === 1 ? row.name : part.name);  // a service's one server goes by its name

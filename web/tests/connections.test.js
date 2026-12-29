@@ -291,6 +291,9 @@ test('sign-ins that could not be read again keep their accounts and ask for noth
     const read = serviceRows({ skills, signIn: { services } }), stale = serviceRows({ skills, signIn: { services, stale: true } });
     assert.deepEqual([read.map((row) => rowWords(row).text), breakLines(read).length, read.map((row) => row.connect?.act || '')], [['Sign-in ended', ''], 1, ['', 'sign-in']]);
     assert.deepEqual([stale.map((row) => [row.name, rowWords(row).text]), breakLines(stale), stale.map((row) => row.connect)], [[['Calendar', ''], ['Mail', 'me@example.com']], [], [null, null]]);
+    // Never read at all, nobody knows whether a service has to be signed in to first: it offers no step.
+    const chat = { skills: [skill('chat', { connects: ['Chat'] })], places: places([connector('chat', 'Chat')]) };
+    assert.deepEqual([serviceRows(chat)[0].connect, serviceRows({ ...chat, signIn: { services: [] } })[0].connect?.act], [null, 'place']);
 });
 
 test('a server is not pressed while the saved list is not read, and one bound to a skill waits alone until the skills are', () => {
