@@ -5,7 +5,7 @@ ordinary invalid-request 400."""
 import json
 import sys
 
-from ouroboros import model_slots, primary_route_observation
+from ouroboros import lead_fact, primary_route_observation
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from tests._native_model_testing import A, B, _BAD, _says, _scripted_round  # noqa: F401 -- the shared scripted engine
 from tests._native_model_testing import SIBLING, THIRD, live_wait as live_wait, main_call as main_call, setup as setup  # noqa: F401 -- fixtures
@@ -20,7 +20,7 @@ def test_the_walk_ends_at_a_passed_deadline_without_reading_the_edited_route(mai
     ends on the deadline, as before the denial fallback: the spare is not named for a send, so the replaced route's
     account pin raises no refusal out of the walk, nothing is sent to the replacement and the spare never answers."""
     tools, bound, named = [], [], []
-    real_binding, real_words = model_slots.route_binding, primary_route_observation.fallback_route_words
+    real_binding, real_words = lead_fact.named_route_binding, primary_route_observation.fallback_route_words
 
     def binding(model, *args, **kwargs):
         value = real_binding(model, *args, **kwargs)
@@ -37,7 +37,7 @@ def test_the_walk_ends_at_a_passed_deadline_without_reading_the_edited_route(mai
             named.append(model)
         return real_words(tool_ctx, model, *args, **kwargs)
 
-    monkeypatch.setattr(model_slots, "route_binding", binding)
+    monkeypatch.setattr(lead_fact, "named_route_binding", binding)
     monkeypatch.setattr(primary_route_observation, "fallback_route_words", words)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
                          lambda registry: tools.append(registry) or {A: [_BAD, _says("never")], B: [_says("spare")],

@@ -895,8 +895,8 @@ def test_raw_fallback_waits_for_actual_reference_route_refusal(main_call, grants
 
 @pytest.mark.parametrize("replacement_granted", [False, True], ids=["no-grant", "separate-grant"])
 def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(main_call, grants, monkeypatch, replacement_granted):
-    """K4's existing passive Settings race may still address the old model on the new login. Its physical approval must
-    be freshly read for the new login and payer. No change to the upstream route replay behavior or its strict xfail."""
+    """Settings move while a spare waits for its quota: the waiting call is not asked again, the round starts again on the
+    new route, and what goes to the new login carries that login's own approval or none, never the old payer's."""
     from ouroboros import route_choice
     from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _QUOTA, _edit_settings, _says, _scripted_round
 
@@ -922,17 +922,17 @@ def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(
     monkeypatch.setattr(route_choice, "wait_watch_change", change_during_card)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
                           {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_BAD]})
-    assert run.cards == 1 and edited and run.text == "Spare answered"
+    assert run.cards == 1 and edited
     by_key = {key: payload for payload, key in gateway.uploads}
-    retries = [(key, options) for key, options in zip(gateway.creates, gateway.capture_requests)
-               if by_key[key]["model"] == B]
-    [(old_key, old_options), (new_key, new_options)] = retries
-    assert [old_key] == edited and old_key != new_key
-    assert [by_key[key]["account"] for key in (old_key, new_key)] == [
-        {"mode": "pin", "profileId": profile} for profile in ("account-b", "account-e")]
+    sent = [(key, by_key[key]["model"], by_key[key]["account"]["profileId"], options.get("credit_approval"))
+            for key, options in zip(gateway.creates, gateway.capture_requests)]
+    assert all(approval == _manifest(ctx.drive_root, key).get("creditApproval") for key, _model, _account, approval in sent)
+    assert [key for key, model, _account, _approval in sent if model == B] == edited
+    approvals = {account: approval for _key, _model, account, approval in sent}
+    assert approvals.pop("account-b") == {"client": CLIENT, "revisions": ["old-revision"]}
     expected = {"client": CLIENT, "revisions": ["new-revision"]} if replacement_granted else None
-    assert old_options["credit_approval"] == {"client": CLIENT, "revisions": ["old-revision"]}
-    assert new_options.get("credit_approval") == _manifest(ctx.drive_root, new_key).get("creditApproval") == expected
+    assert "account-e" in approvals and approvals.pop("account-e") == expected
+    assert not any(approvals.values())
 
 
 @pytest.mark.parametrize("pending", [True, False], ids=["cancel-a-live-operation", "keep-a-terminal-receipt"])
