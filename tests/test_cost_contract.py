@@ -1311,7 +1311,8 @@ _SQL_READERS = {"main", "dialogue", "results", "sidebar", "history", "questions"
 def _registry_consumer(stack):
     shared = {"read_document", "_registry_snapshot", "display_registry_snapshot", "_strict_admission_snapshot",
               "_load", "_registry_projects_snapshot", "list_reserved_projects", "list_projects", "reserved_rooms",
-              "reserved_project_for_chat", "reserved_project_chat_ids", "get_reserved_project", "get_project"}
+              "reserved_project_for_chat", "reserved_project_chat_ids", "get_reserved_project", "get_project",
+              "by_ids", "by_chats"}
     return next((".".join(name.split(".")[-2:]) for name in stack.split(" <- ")
                  if name.rsplit(".", 1)[-1] not in shared), "unknown")
 

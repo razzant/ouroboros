@@ -141,9 +141,9 @@ def shown(entries: Iterable[Any], projects: Any, rooms: Any) -> List[Tuple[int, 
     return pairs
 
 
-def read(root: Any) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
-    """``(times by chat id, revision)``, both ``None`` while this generation has not dated the history: the order
-    is then pending, never guessed. The revision moves whenever a time does and when the history is dated."""
+def read(root: Any, *, chat_id: Optional[int] = None) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
+    """``(times by chat id, revision)``, both ``None`` until this generation has dated the history.
+    A chat address narrows the times only. The revision moves whenever any time does and when history is dated."""
     from ouroboros import dialogue_store as ds
 
     with ds.transaction(root, write=False) as conn:
@@ -152,7 +152,9 @@ def read(root: Any) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
         revision = f"{GENERATION}.{int(ds._meta(conn, REVISION_KEY) or 0)}"
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_messages'").fetchone():
             return {}, revision
-        return {int(row["chat_id"]): str(row["at"]) for row in conn.execute("SELECT chat_id, at FROM room_messages")}, revision
+        sql = "SELECT chat_id, at FROM room_messages"
+        rows = conn.execute(sql) if chat_id is None else conn.execute(sql + " WHERE chat_id=?", (chat_id,))
+        return {int(row["chat_id"]): str(row["at"]) for row in rows}, revision
 
 
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
