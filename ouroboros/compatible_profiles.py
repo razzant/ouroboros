@@ -176,15 +176,17 @@ def _has_unsettled_wait(ctx: Any, role: str, *, waiter: Any = None) -> bool:
     with _reconcile_lock(w if w is not None else ctx):
         lw, st = (getattr(w, "waits", None) or {}), (getattr(w, "_settling_wait_ids", None) or ())
         return any(isinstance(it, Mapping) and it.get("from_settings") and not it.get("_consumed") and bool(it.get("round_wake", True)) and str(it.get("role") or "") == role and (not it.get("_restored") or f"model_wait_exit:{(wid := str(it.get('wait_id') or ''))}" in owed or wid in st or (isinstance(lw.get(wid), Mapping) and lw[wid].get("state") == "waiting")) for b in (getattr(w, "_unsettled_wait_exits", None), getattr(ctx, "_unsettled_wait_exits", None)) if isinstance(b, Mapping) for it in list(b.values()))
+def _plan_pin_bound(plan: Any) -> bool:
+    return bool(getattr(plan, "account_pin_bound", True) or getattr(plan, "account_pin", "") or getattr(plan, "account_pin_unverified", False) or getattr(plan, "account_pin_provisional", False))
 def _fitted_plan_pin(ctx: Any, role: str, route: tuple[str, bool]) -> str | None:
     if ctx is None or route[1] or (plan := getattr(ctx, "context_fit_plan", None)) is None: return None
-    if not hasattr(plan, "account_pin") or plan.account_pin is None or getattr(plan, "account_pin_unverified", False): return None
+    if not hasattr(plan, "account_pin") or plan.account_pin is None or not _plan_pin_bound(plan) or getattr(plan, "account_pin_unverified", False): return None
     if (getattr(plan, "model", "") and not _same_route_dest((plan.model, False), route)) or (getattr(plan, "model_role", "") and plan.model_role != role): return None
     from ouroboros.provider_models import provider_for_model
     if str(getattr(plan, "provider", "") or "") != "claudexor" and (getattr(plan, "provider", "") or provider_for_model(str(route[0] or ""), use_local=False) != "claudexor"): return None
     return str(plan.account_pin)
 def _plan_pin_matches(plan: Any, pin: str | None) -> bool:
-    if plan is None or pin is None or not hasattr(plan, "account_pin") or plan.account_pin is None: return True
+    if plan is None or pin is None or not hasattr(plan, "account_pin") or plan.account_pin is None or not _plan_pin_bound(plan): return True
     fit_pin = str(plan.account_pin)
     return pin == fit_pin or (not fit_pin and bool(pin) and str((getattr(plan, "model_route", None) or {}).get("credentialProfileId") or "") == pin)
 def _plan_is_unverified(ctx: Any, role: str, route: tuple[str, bool]) -> bool:
@@ -800,7 +802,7 @@ def publish_wait_entry(waiter: Any, row: dict, check_control: Any, before_retry:
             check_control(); time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC); check_control()
             if before_retry is not None: before_retry()
     except BaseException:
-        if not row.get("_canonical_published"):
+        if row.get("wait_id") not in (getattr(waiter, "_canonical_published_ids", None) or ()):
             row["state"] = "resolved"; waiter.quota_leave(row["wait_id"], str(row.get("_slot_id") or ""))
         raise
 def _read_unsettled_row(waiter: Any, item: Mapping) -> tuple[dict | None, bool]:

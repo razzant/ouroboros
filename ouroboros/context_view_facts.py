@@ -834,7 +834,7 @@ _UNTOLD = {"room_row", "work", "task_fact", "task_gist"}  # this room's rows and
 ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "
                "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs; untold_by_day, in "
                "this start's own room: the rows and works no telling holds, by the UTC day each began; memory_read(room_id='…', "
-               "rows=true, period={'from': '<day>T00:00Z', 'to': '<day>T23:59:59.999999Z'}) reads a day, told rows too")
+               "rows=true, untold=true, period={'from': '<day>T00:00Z', 'to': '<day>T23:59:59.999999Z'}) reads what is left of a day")
 
 
 def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int, chars: Optional[Tuple[Any, ...]] = None) -> List[List[Any]]:
