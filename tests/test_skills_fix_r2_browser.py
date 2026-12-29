@@ -5,7 +5,7 @@ import pytest
 
 from tests._skills_page_harness import (
     open_view,
-    URL, capture, fixture, no_overflow, open_skills, refresh, skills_browser as skills_browser,
+    URL, capture, fixture, no_overflow, open_rows, open_skills, refresh, skills_browser as skills_browser,
 )
 from tests._shared import press_native_clear
 
@@ -44,6 +44,7 @@ def _open(browser, engine, width, theme):
     page.goto(URL, wait_until="networkidle", timeout=120_000)
     page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
     page.locator('.skills-card[data-skill="rejected_newer"]').wait_for()
+    open_rows(page)
     return page, skills, errors
 
 
@@ -215,9 +216,9 @@ def test_publication_says_actual_visibility_through_confirmation_and_task(skills
                 assert ("becomes public" in payload[field]) == (target != "private")
             toast = page.locator(".toast", has_text=f"publication task publish-{target} started")
             toast.wait_for()
-            # This harness mounts Extensions alone. A successful publication hands the task to chat.
+            # This harness mounts Settings alone. A successful publication hands the task to chat.
             assert page.evaluate("window.shownPage") == "chat"
-            assert page.locator("#page-skills").is_hidden()
+            assert page.locator("#page-settings").is_hidden()
             toast.wait_for(state="detached")
         assert errors == []
     finally:

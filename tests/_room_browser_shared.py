@@ -126,7 +126,7 @@ def _read_older(page, pid):
 
 
 def _nav(page, name):
-    press_nav(page, name)  # Extensions through Settings' door (owner 24.11)
+    press_nav(page, name)
     page.wait_for_function("name => document.getElementById(`page-${name}`)?.classList.contains('active')", arg=name)
     page.evaluate(_SETTLE_RESTORE_FRAMES)
 

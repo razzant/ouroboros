@@ -1005,8 +1005,9 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
     assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');
     assert.equal(rowById('nope'), null);
-    assert.deepEqual(HOME_ROWS.filter((row) => isDoorId(row.to)).map((row) => [row.to, row.reads]), [['page:circles', undefined], ['page:skills', undefined]],
-        'doors leave Settings before their pages are shown');
+    assert.deepEqual(HOME_ROWS.filter((row) => isDoorId(row.to)).map((row) => [row.to, row.reads]), [['page:circles', undefined]],
+        'a door leaves Settings before its page is shown');
+    assert.deepEqual(HOME_ROWS.find((row) => row.to === 'extensions').reads, [], 'a skill\'s change and a status of the servers reach the list as they happen');
     // The pages both lists show open here: their answers are read again when their page is left or saved, as any row's.
     // Updates reads none of its own: the home takes the status every reader shares (update_status.js shareStatusRead).
     assert.deepEqual(HOME_ROWS.filter((row) => isLivePage(row.to)).map((row) => [row.to, row.reads]),

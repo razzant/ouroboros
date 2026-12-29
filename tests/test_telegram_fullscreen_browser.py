@@ -16,6 +16,7 @@ from tests._phone_room_shared import (
     VIEWPORT, boot, facts, history, offer_update, shot, tap_center, telegram_page, telegram_sdk,
 )
 from tests._shell_navigation import close_place
+from tests.settings_section_helpers import open_extensions
 from tests.test_design_system_gate_browser import open_nav, rest, seed_page, settle
 from tests.test_shell_interactions_browser import open_drawer, open_project, shell_ui
 from tests.test_subscription_setup_browser import subscription_ui
@@ -899,21 +900,21 @@ def test_page_notices_keep_each_sides_own_inset_in_either_direction(shell_ui, di
     page.close()
 
 
-# Each visible command of Extensions (the rows of its list, which the tabs were, and the actions that end the band of
-# the open page), and what a press at its centre reaches.
-PRESSES = """() => [...document.querySelectorAll('#page-skills [data-extensions-open], #page-skills > .app-page-header .app-page-toolbar button')]
+# Each visible command of Extensions (its rows and their buttons, and the actions that end the band over Skills), and what a
+# press at its centre reaches.
+PRESSES = """() => [...document.querySelectorAll('#page-settings [data-extensions-open], #page-settings > .app-page-header .app-page-toolbar button')]
     .filter(n => n.getClientRects().length).map(n => { const r = n.getBoundingClientRect();
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return {name: (n.querySelector('.section-row-title') || n).textContent.trim(), reached: n === hit || n.contains(hit),
+        return {name: (n.querySelector('.connection-name') || n).textContent.trim(), reached: n === hit || n.contains(hit),
                 top: r.top, left: r.left, right: r.right, within: r.left >= 0 && r.right <= innerWidth}; })"""
 
 
 @pytest.mark.parametrize('root', [16, 24])
 def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_the_row(shell_ui, root):
     """Grok r2: at 320 px Skills' Update (prepended into its toolbar) and Refresh stood over the third tab, so Sources
-    could not be pressed. Extensions (#3921) has no tabs: a phone shows its list alone, and the Skills row opens the page
-    whose head ends with Update and Refresh, below Telegram's row. A press at the centre of each row, then of each
-    action, reaches that control inside the screen, at either root size."""
+    could not be pressed. Extensions, a page of Settings, has no tabs: its rows stand alone on a phone, and the count of skills
+    opens the page whose head ends with Update, Browse the one whose head ends with Refresh, below Telegram's row. A press at the
+    centre of each row, then of each action, reaches that control inside the screen, at either root size."""
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 13}, content={'top': 46})
     page = telegram_page(seed_page, shell_ui, 320, 700, sdk)
     page.route('**/api/extensions', lambda route: route.fulfill(json={'skills': [
@@ -924,20 +925,23 @@ def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_t
     page.add_init_script(f"document.addEventListener('DOMContentLoaded', () => {{ document.documentElement.style.fontSize = '{root}px'; }})")
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
-    open_nav(page, 'skills')
-    skills_row = page.locator('#page-skills [data-extensions-open="installed"]')
+    skills_row = open_extensions(page).locator('[data-extensions-open="extensions/skills"]').first
     skills_row.wait_for()
     rest(page)
     rows = page.evaluate(PRESSES)
     shot(page, f'telegram-extensions-list-320-{root}-{shell_ui["engine"]}')
-    skills_row.click()  # one column: the list stands first; the Skills row opens the page that holds Update and Refresh
+    skills_row.click()  # the page that holds Update
     page.locator('#skills-update-all').wait_for()
     rest(page)
     actions = page.evaluate(PRESSES)
     shot(page, f'telegram-skills-header-320-{root}-{shell_ui["engine"]}')
+    page.evaluate("() => void window.__ouroSettings.open('browse')")  # and the one that holds Refresh
+    page.locator('#skills-refresh').wait_for()
+    rest(page)
+    actions += page.evaluate(PRESSES)
     facts(f'telegram-extensions-presses-320-{root}-{shell_ui["engine"]}',
           {'list': rows, 'page': actions})
-    assert [p['name'] for p in rows] == ['Skills', 'MCP servers', 'Browse', 'Sources'], rows
+    assert [p['name'] for p in rows][-3:] == ['2 on', '0 switched off', 'Browse more'], rows
     assert [p['name'] for p in actions] == ['Update 2', 'Refresh'], actions
     assert all(p['reached'] and p['within'] for p in rows + actions), (rows, actions)
     assert all(p['top'] >= 13 + 46 for p in rows + actions), ("clear of Telegram's own row", rows, actions)

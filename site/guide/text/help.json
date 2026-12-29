@@ -150,8 +150,8 @@
         "An MCP server fails to connect or lists no tools"
       ],
       "a": [
-        "Выключен сам сервер или общий переключатель, не завершён вход или нет локальной команды. Откройте сервер в `Settings` → `Extensions` → `MCP servers` и нажмите `Test`, а незавершённый вход закончите кнопкой `Finish sign-in`.",
-        "Global MCP or the server is off, sign-in is incomplete, or a local command is missing. Open the server in `Settings` → `Extensions` → `MCP servers` and click `Test`, or complete the sign-in with `Finish sign-in`."
+        "Выключен сам сервер или общий переключатель, не завершён вход или нет локальной команды. Откройте сервер в `Settings` → `Extensions`, затем `Server settings`, и нажмите `Test`, а незавершённый вход закончите кнопкой `Finish sign-in`.",
+        "Global MCP or the server is off, sign-in is incomplete, or a local command is missing. Open the server in `Settings` → `Extensions`, then `Server settings`, and click `Test`, or complete the sign-in with `Finish sign-in`."
       ]
     }
   ],

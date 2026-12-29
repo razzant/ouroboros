@@ -95,10 +95,12 @@ class InstalledSkill(TypedDict, total=False):
     widget_title: str  # the title its manifest's widget declares (ui_tab.title); "" none
     search_names: List[str]  # other full names for search (place labels, this folder's live widget headers, a ClawHub row's registry name); absent: none
     connects: List[str]  # the services it connects ("Slack"), [] none
+    destination: str  # the word at the top of its manifest: device, host or vendor:<Name>, the service it belongs to; absent: none
     icon: Dict[str, str]  # its icon_spec; {} the fallback
     category: List[str]  # the category ids of the entry presenting it (catalog_id), [] none
     catalog_id: Optional[str]  # <source_id>/<name> of the item listing its own source's entry, read at the address its record names (never another source's, nor a reused id's other repository); null: none, no catalog sheet
     catalog_title: str  # that entry's title; absent: none
+    catalog_pitch: str  # that entry's short line; absent: none
     # A deployment policy requires this name: the server's requirement row with its when_unmet (client
     # SettingsDeploymentRequirement); the switch is the organization's and no removal, update or repair is offered.
     deployment: Dict[str, Any]
@@ -153,7 +155,8 @@ class SkillToggleRequest(TypedDict):
 
 
 class SkillRevisionRequest(TypedDict, total=False):
-    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``)."""
+    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``,
+    ``POST /api/skills/{skill}/uninstall``)."""
 
     expected_content_hash: str
 

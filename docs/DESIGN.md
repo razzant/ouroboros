@@ -504,8 +504,8 @@ project's Initialize Git says what it does in a help line under the box,
 readable before the choice on every surface.
 
 **A search field has one look across the app**: a capsule a row high in the composer field's material, the search
-glyph at its start and a placeholder that names what it searches (`Find a project`, `Search settings`, `Find an
-installed skill`), no hairline; an action that belongs beside it (the sidebar's +) stands beside it at the same
+glyph at its start and a placeholder that names what it searches (`Find a project`, `Search settings`, `Find a
+skill`), no hairline; an action that belongs beside it (the sidebar's +) stands beside it at the same
 height, never inside. What the field matches and what it does with the words is its owner's (Navigation, §7
 "Settings").
 
@@ -876,7 +876,8 @@ keyboard-reachable × only hides it, an action (Open, a way back) is its own but
 only while it shows whole, without hover or focus. The page's stack stands `--space-2` under the bar in view or a
 row it would cover (`noticesBelow`), right in an LTR interface, clears a docked room's sidebar and ends above a composer
 it crosses, scrolling there; a blocking surface (the document reader, a file dialog, the Model sheet) shows its own
-notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. A toast wears
+notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. What a page of
+Settings can undo (a skill removed, a chat switched off) is one line at its foot, with `Undo`: the page ends above it. A toast wears
 the shared float material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top
 corner, one line of words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
@@ -2115,7 +2116,7 @@ stands before `Save` (`Save, allow and turn on <skill>` while nothing was chosen
 key; a long name ellipsizes). `Save` keeps primary and Enter. The note names skill, keys, installation and file
 fingerprint. Unadmitted bytes await passing review or explicit acceptance; the press never approves files.
 Other grants and Off stand. Extensions › Skills shows an enabled skill's unset (or unreadable) declared secret as one
-neutral tray with `Open Accounts and keys`; an unset one also lists it under Needs you. The form reads status when it opens and saves with the state it showed: a key set or cleared since is
+neutral tray with `Open Accounts and keys`; an unset one puts it first, marked Needs you. The form reads status when it opens and saves with the state it showed: a key set or cleared since is
 refused, the form re-renders as Replace or Save and keeps the draft and focus. Close, Escape and a click outside hide
 the form, but wait for a save in flight, whose reply settles it (both Close buttons and `Enter secret…` are
 disabled while a save or cancel is in flight, for at most 15 s as on a quiz card: a save with no reply or no readable body by then is shown as unconfirmed (Save blocked, `Check status` offered, Close available, nothing resent), a stalled cancel frees the card's actions and a stalled status read offers `Check status`; the call itself is never abandoned, and its late reply still settles the request but never rewrites a form it was not made for); only the card's `Cancel request` cancels. A finished task's card keeps both actions and says that saving
@@ -3360,8 +3361,8 @@ a server entry):
    rendered at secondary ink reads as disabled: its label is `--text-primary` (a
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
 
-An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
-and ⋯ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+An installed skill is a row of its column, its name, source, state and switch, that a press opens into its card: marks
+and ⋯ join that line, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
 skill's sheet) and provenance run the card's width below.
 
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
@@ -3613,9 +3614,9 @@ is heads: a press opens the entry's page, Add an unsaved one. The card speaks in
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
 
-**An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
-and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
-`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+**An MCP server that does not work says so with its cause and one button**, alike on the card, on top of Extensions and of its
+service's page, first on its own page and on its line of the list; Extensions' row in Settings names it before its counts
+(`Slack stopped`) and wears the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
 answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
 first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
 same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
@@ -4017,8 +4018,7 @@ Update indicator (§4) ending it, and the update check (no Check button): beside
 glyph turns as it checks, its answer a tick or a warning in that glyph's place, a failure's reason its tooltip and
 description (on touch Updates' check); the Update indicator (§4) or an install with no check leaves it plain. A version too long for
 the column ellipsizes, the check's name whole. Where the rail's controls do not fit, the rail scrolls with the sidebar
-so keyboard focus can reach its foot. Extensions opens through Settings › Extensions (the Connections group), Settings
-chosen meanwhile. A Project row is two
+so keyboard focus can reach its foot. Extensions is a page of Settings (the Connections group). A Project row is two
 lines within equal insets: the name and its time, then one line with the row's mark (a name with no such line may
 take both, centred if markless): the opening words of the question that waits for the owner, or the sentence that
 says what waits where it has no words of its own (an action only the owner can take, an answer whose delivery is
@@ -4059,14 +4059,15 @@ are this row; a list groups it under a quiet group name, on a phone one card of 
 
 ### A section with pages
 
-Settings, Dashboard and Extensions share a list and page layout. From a 40rem section box, the list is a rail
-(`--section-rail-w`) beside its page; in Settings, Dashboard and MCP servers its first card stands level with the rail's first row.
+Settings and Dashboard share a list and page layout. From a 40rem section box, the list is a rail
+(`--section-rail-w`) beside its page, whose first card stands level with the rail's first row.
 The band holds list controls (Settings' search; on phones, in the list) and
 page controls. The chosen row names its page; the heading stays for readers, deeper levels keep their names, and a page reached by a
 jump from another place shows its name after the named Back.
-A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
+A page is always open: initially Models in Settings; later the device's last choice, never one of Extensions after a reload.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
+Extensions is one sheet: a search, what stopped with the button that mends it, then services by what they are for, a row with one fact each, and a row for all MCP servers.
+An address deep in a section lies over the pages it belongs to; Back goes one page at a time, to the control pressed.
 Narrower, the list stands under the section name, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 
@@ -4121,7 +4122,7 @@ it. Reduced motion keeps the finger tracking and drops the rest.
 
 ### Moving between places
 
-Settings, the Dashboard, Circles, Files, Widgets and Extensions open in one window over everything, the icons included:
+Settings, the Dashboard, Circles, Files and Widgets open in one window over everything, the icons included:
 at most 1104 × 900 px (the board 1408 wide) over a blurred veil, on a phone and in Telegram a sheet from below that a
 finger pulls down by its head (`web/modules/place_window.js`). Nothing outside it can be used; ×, Escape, Back or a
 press outside closes it, and the room, its draft, caret, marked words and everything opened stand as they were. It
@@ -4192,7 +4193,7 @@ and More use the shared glyphs (`web/modules/page_icons.js`).
 ### Page header
 
 The shared header (`web/modules/page_header.js`) draws one row, without decorative icons. Its first control is Back,
-its destination in its name: the top layer's, peeled one by one (“Back to Extensions › Skills”). A return to another
+its destination in its name: the top layer's, peeled one by one (“Back to Settings › Models”). A return to another
 place shows that destination after the arrow on a desk, in the same capsule (`‹ Settings`), and the page's own name
 follows it (Telegram draws that Back: the page's name stands alone). The page's name and controls win the row: the return yields first, its words ending in an ellipsis, and a
 narrow row keeps the round arrow, as do a level's Back, a move inside one place and the stack layout. Two panes put it over the page column. A model role names its destination (Consciousness model), distinct from its
@@ -4218,7 +4219,7 @@ state. Panic and × never yield (audit №2, owner 2026-10-28T22:09Z; sidebar na
 Beside Main on a desk, alike in every status, only a name showing fewer than three letters and an ellipsis takes the
 chip's word, then, if needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and
 place (#5001; the three letters are an implementation choice).
-In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
+Each page owns its actions: `Update N` ends the head of Skills, `Refresh` that of Browse and Sources; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
 stand above the list: the actions and the Hidden files switch end the header's row after its name and scroll sideways

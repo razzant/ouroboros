@@ -4,6 +4,7 @@ import json
 import pytest
 
 from tests._shell_navigation import close_place, open_nav
+from tests._skills_page_harness import open_rows
 from tests._task_map_shared import pick_on_map
 from tests.settings_browser_helpers import commit_row, open_settings, setting_row
 from tests.settings_section_helpers import open_extensions
@@ -201,7 +202,8 @@ def test_settings_cost_warnings_skip_review_and_authored_widget(direct_server_wi
         assert status.get_attribute('data-tone') == 'warn'
         assert len(writes) == 2, writes
         page.screenshot(path=str(evidence / 'costs-warning.png'))
-        open_extensions(page)
+        open_extensions(page, 'extensions/skills')
+        open_rows(page, 'emoji-own')
         card = page.locator('.skills-card[data-skill="emoji-own"]')
         # What the skill needs is one sentence in a tray, its actions beside it, no glyph prefix.
         tray = card.locator('.skills-tray').first

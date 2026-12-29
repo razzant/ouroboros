@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { PAGES, ZONES, leadHeadWithFind, mountNavRail, navRowFor, pageById, pageLabel, pagesInZone, renderNavRail, renderNavRow, renderNavRows, renderProjectsHeader } from '../modules/pages.js';
+import { PAGES, ZONES, leadHeadWithFind, mountNavRail, pageById, pageLabel, pagesInZone, renderNavRail, renderNavRow, renderNavRows, renderProjectsHeader } from '../modules/pages.js';
 import { PAGE_ICONS, SHELL_ICONS } from '../modules/page_icons.js';
 import { appendHtml, domDouble } from './dom_double.js';
 import { statusMarkHtml } from '../modules/status_mark.js';
@@ -10,30 +10,24 @@ import { statusMarkHtml } from '../modules/status_mark.js';
 // stack layout's header titles. The parity with app.js's init map and the page sections is pinned statically
 // (tests/test_pages_registry_static.py).
 
-test('the registry: unique ids, today\'s order, Main in the head, the tools in the rail, Extensions behind its door', () => {
+test('the registry: unique ids, today\'s order, Main in the head, the tools in the rail', () => {
     // Circles leads the tools: the one home of the places Ouroboros lives in (DESIGN "Circles").
-    assert.deepEqual(PAGES.map((p) => p.id), ['chat', 'circles', 'files', 'skills', 'widgets', 'dashboard', 'settings']);
-    assert.deepEqual(PAGES.map((p) => p.label), ['Main Chat', 'Circles', 'Files', 'Extensions', 'Widgets', 'Dashboard', 'Settings']);
+    assert.deepEqual(PAGES.map((p) => p.id), ['chat', 'circles', 'files', 'widgets', 'dashboard', 'settings']);
+    assert.deepEqual(PAGES.map((p) => p.label), ['Main Chat', 'Circles', 'Files', 'Widgets', 'Dashboard', 'Settings']);
     assert.deepEqual(pagesInZone('head').map((p) => p.id), ['chat']);
     assert.deepEqual(pagesInZone('rail').map((p) => p.id), ['circles', 'files', 'widgets', 'dashboard', 'settings']);
-    assert.deepEqual(ZONES, ['head', 'rail', 'door']);
+    assert.deepEqual(ZONES, ['head', 'rail']);
     // The rail (owner 24.11, «Рельс снаружи»): the sections at its top, then the system rows at its foot.
     assert.deepEqual(pagesInZone('rail').map((p) => p.group), ['sections', 'sections', 'sections', 'system', 'system']);
-    // Extensions has no row of its own (owner 24.11, «как задумано»): it opens through Settings' door, and Settings'
-    // row stands for it while it shows; every other place stands for itself.
-    assert.deepEqual(pagesInZone('door').map((p) => [p.id, p.door]), [['skills', 'settings']]);
-    assert.deepEqual(PAGES.map((p) => navRowFor(p.id)), ['chat', 'circles', 'files', 'settings', 'widgets', 'dashboard', 'settings']);
-    assert.equal(navRowFor('nowhere'), 'nowhere');
+    // Extensions has no row and is no place (owner 24.11, «как задумано»; 26.12): it is a page of Settings.
+    assert.equal(pageById('skills'), null);
     for (const page of PAGES) {
         assert.ok(PAGE_ICONS[page.icon], `${page.id} names an icon the registry holds`);
         assert.ok(ZONES.includes(page.zone));
-        assert.equal(Boolean(page.door), page.zone === 'door', `${page.id}: only a place behind a door names it`);
-        if (page.door) assert.equal(pageById(page.door)?.zone, 'rail', `${page.id}: its door's place has a row`);
         assert.match(page.init, /^init[A-Z]/);
         assert.ok(Object.isFrozen(page));
     }
     assert.equal(pageLabel('chat'), 'Main Chat');
-    assert.equal(pageLabel('skills'), 'Extensions', 'a place behind a door keeps its title');
     assert.equal(pageLabel('nowhere'), '');
     assert.equal(pageById('files').label, 'Files');
 });

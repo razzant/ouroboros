@@ -92,7 +92,7 @@ const FAMILIES = [
         },
     },
     {
-        id: 'skills', label: 'Skills page', source: 'skills.js initSkills (Skills page shown) over GET /api/extensions',
+        id: 'skills', label: 'Skills page', source: 'skills.js initSkills in settings.js initSettings (Skills shown) over GET /api/extensions',
         corpus: 'card_gallery.skills',
         states: {
             empty: 'No installed skills.',
@@ -507,21 +507,20 @@ const SCENES = {
         };
     },
     async skills(stage) {
+        const { initSettings } = await import('/static/modules/settings.js');
         const { initSkills } = await import('/static/modules/skills.js');
         stage.id = 'content';
-        initSkills({ ws: quietWs(), state: { activePage: 'skills' } });
-        const page = stage.querySelector('#page-skills');
+        const ws = quietWs(), state = { activePage: 'settings' };
+        const showPage = async (_page, { enter }) => { enter(); return true; };
+        const settings = initSettings({ ws, state, showPage });
+        initSkills({ ws, state, showPage, openSettings: settings.open, hold: settings.hold });
+        const { page } = settings;
         page.classList.add('active');
         page.dataset.gallerySubject = '';
         return {
             frames: 1,
             async apply() {
-                window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'skills' } }));
-                await settle();
-                // The installed list is the subject: open it with its own row, as the owner does.
-                const installed = await until(() => page.querySelector('[data-extensions-open="installed"]'),
-                    'the Skills page\'s Installed row');
-                installed.click();
+                await settings.open('extensions/skills');  // the installed list is the subject, a page of Settings
                 const list = page.querySelector('#skills-list');
                 const empty = page.querySelector('#skills-empty');
                 const status = page.querySelector('#skills-status');
@@ -529,7 +528,7 @@ const SCENES = {
                     if (status?.dataset.tone === 'danger' && status.textContent.trim()) {
                         throw new Error(`the Skills page says: ${status.textContent.trim()}`);
                     }
-                    return list?.childElementCount || empty?.hidden === false;
+                    return list?.hidden === false || empty?.hidden === false;
                 }, 'the Skills page to draw its installed list');
             },
         };

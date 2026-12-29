@@ -3,9 +3,7 @@
  * Every place the sidebar offers is declared here once: its id (the `page-<id>` section app.js shows and the
  * `data-nav-page` of its row), the label the row and the stack layout's header title say verbatim, its icon key in
  * page_icons.js, and its zone: the pinned head holds Main; the rail beside the Projects (owner 24.11, «Рельс
- * снаружи») holds the sections at its top and the system rows at its foot, in this order, each with its group; a place
- * whose zone is `door` has no row of its own and opens through a door of the place it names (Extensions is a
- * Settings row under Connections, owner 24.11, «как задумано»).
+ * снаружи») holds the sections at its top and the system rows at its foot, in this order, each with its group.
  * The rows are rendered from this list (app.js), the headers read their titles from it (page_header.js), and the
  * gate lane walks it; index.html keeps no nav markup of its own (tests/test_pages_registry_static.py). */
 
@@ -17,23 +15,15 @@ export const PAGES = Object.freeze([
     Object.freeze({ id: 'chat', label: 'Main Chat', icon: 'chat', zone: 'head', hint: 'Main Ouroboros chat', init: 'initChat' }),
     Object.freeze({ id: 'circles', label: 'Circles', icon: 'circles', zone: 'rail', group: 'sections', init: 'initCircles' }),
     Object.freeze({ id: 'files', label: 'Files', icon: 'files', zone: 'rail', group: 'sections', init: 'initFiles' }),
-    Object.freeze({ id: 'skills', label: 'Extensions', icon: 'skills', zone: 'door', door: 'settings', init: 'initSkills' }),
     Object.freeze({ id: 'widgets', label: 'Widgets', icon: 'widgets', zone: 'rail', group: 'sections', init: 'initWidgets' }),
     Object.freeze({ id: 'dashboard', label: 'Dashboard', icon: 'dashboard', zone: 'rail', group: 'system', init: 'initDashboard' }),
     Object.freeze({ id: 'settings', label: 'Settings', icon: 'settings', zone: 'rail', group: 'system', init: 'initSettings' }),
 ]);
 
-export const ZONES = Object.freeze(['head', 'rail', 'door']);
+export const ZONES = Object.freeze(['head', 'rail']);
 
 export function pageById(id) {
     return PAGES.find((page) => page.id === String(id || '')) || null;
-}
-
-/** The sidebar row that stands for a place: its own, or for a place behind a door, the row of the place that holds the
- * door (Extensions' is Settings'). */
-export function navRowFor(id) {
-    const page = pageById(id);
-    return page?.zone === 'door' ? page.door : String(id || '');
 }
 
 /** The label a header says in the stack layout: the registry's words, verbatim. */

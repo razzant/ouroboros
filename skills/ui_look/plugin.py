@@ -68,7 +68,7 @@ SCHEMA = {
         "changed": {"type": "array", "items": {"type": "string"},
                     "description": "Changed interface files (e.g. web/modules/skills.js), instead of the diff."},
         "places": {"type": "array", "items": {"type": "string"},
-                   "description": "Places to look at instead of the diff's (ids of web/modules/pages.js), or [\"all\"]."},
+                   "description": "Places of web/modules/pages.js, or one page (settings/extensions), or [\"all\"]."},
         "themes": {"type": "array", "items": {"type": "string", "enum": list(THEMES)}},
         "engines": {"type": "array", "items": {"type": "string", "enum": list(ENGINES)}},
         "frames": {"type": "string", "enum": ["none", "first", "all"],

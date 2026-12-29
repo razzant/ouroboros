@@ -170,13 +170,13 @@ def test_saved_secret_show_preserves_settings_and_drafts(direct_server_with_data
             mcp.locator('[data-mcp-field="name"]').fill("Reveal proof")
             assert "Saved" in press_editor_save(page)
             assert saves[-1]["MCP_SERVERS"][0]["auth_token"] == MCP[:8] + "..."
-            # The server's page stands in Extensions; leaving Extensions puts its revealed credential away, as leaving
-            # Settings does for Settings' own pages (extensions.js setBeforePageLeave).
+            # Leaving Settings puts a server's revealed credential away with every other (settings.js setBeforePageLeave).
             if not mcp.locator(".settings-secret-value").is_visible():
                 mcp.locator("[data-mcp-header-toggle]").click()
             expect(mcp.locator(".settings-secret-value")).to_have_text(MCP)
+            close_place(page)
+            assert MCP not in page.locator("#page-settings").evaluate("el => el.textContent"), "a hidden Settings keeps no revealed secret"
             listing = open_settings(page, "accounts")
-            assert MCP not in page.locator("#page-skills").evaluate("el => el.textContent"), "a hidden Extensions keeps no revealed secret"
             reveal_row = listing.locator('[data-setting-row="TEST_REVEAL_KEY"]')  # its field may stand open from above
             if reveal_row.locator("[data-secret-open]").get_attribute("aria-expanded") != "true":
                 reveal_row.locator("[data-secret-open]").click()

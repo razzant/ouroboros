@@ -9,6 +9,7 @@ import vm from 'node:vm';
 
 import * as readAhead from '../modules/read_ahead.js';
 import { IDLE_SUMMARY, pictureOwner } from '../modules/project_activity.js';
+import { isDoorId, settingsAddress } from '../modules/settings_pages.js';
 import { markView, paintStatusMark } from '../modules/status_mark.js';
 
 const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
@@ -566,6 +567,7 @@ function pageHarness({ unread = 0, page = 'files', project = null, sheet = false
         roomCoversMain: () => true,
         document: { hidden: false, querySelectorAll: () => [], getElementById: () => ({ classList: { add() {} } }) },
         pageNavigation: { go: async (_key, commit) => { commit(() => context.turned()); return true; } }, turned() {},
+        isDoorId, settingsAddress,
         window: { dispatchEvent() {} },
         CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
         updateUnreadBadge() {}, acknowledgeMainAfterPaint() {},

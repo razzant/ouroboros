@@ -165,7 +165,7 @@ test('the page retries a failed first field read when shown again', async () => 
         page = await settingsPageFor(path).mount(container, { path, ctx: { onScreen: () => true } });
         assert.match(host.innerHTML, /type="submit" disabled>Save/);
         assert.equal(page.unsaved(), false);
-        win.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+        win.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(reads, 2);
         assert.match(host.innerHTML, /name="chat_id"[^>]* value="stored"/);

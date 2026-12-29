@@ -19,6 +19,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shell_navigation import close_place, CROWD, NEED, open_drawer, settle
+from tests.settings_section_helpers import extensions_door, extensions_page, header_back
 from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
 from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
@@ -812,45 +813,43 @@ CHOSEN = """() => ({page: document.querySelector('.page.active')?.id || '',
     rows: document.querySelectorAll('#primary-sidebar [data-nav-page="skills"]').length})"""
 
 
-def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_path):
-    """Extensions has no place in the rail (owner 24.11, «как задумано»), but every way in still opens it: its own
-    address `#skills`, the app's own `ouro:open-skills`, and Settings › Connections' door, whose ordinary Back returns
-    to Settings. The window of a place chooses nothing in the sidebar: Main stays the room chosen."""
+def test_extensions_keeps_its_addresses_and_is_a_page_of_settings(shell_ui, tmp_path):
+    """Extensions has no place in the rail (owner 24.11, «как задумано»): it is a page of Settings, and every way in opens
+    it there: its old address `#skills`, the app's own `ouro:open-skills`, the icon of Settings, which opens where Settings
+    was left, and the list's own row. Extensions is the current row of that list, for the pages over it too, whose Back
+    leads to it; in the rail Main stays the chosen one, for a place in its window chooses none."""
     page = seed_page(shell_ui, 1280, 860, touch=False)
     facts = {'engine': shell_ui['engine']}
+    row = page.locator('#page-settings [data-settings-open="extensions"]')
+
+    def shown(way, path):
+        extensions_page(page, path).wait_for(state='visible')
+        settle(page)
+        facts[way] = {**page.evaluate(CHOSEN), 'row': row.get_attribute('aria-current')}
     try:
         page.goto(shell_ui['url'] + '/#skills')
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['address'] = page.evaluate(CHOSEN)
+        shown('address', 'extensions')
         close_place(page)
         page.locator('#page-chat').wait_for(state='visible')
         page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {}}))")
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['event'] = page.evaluate(CHOSEN)
+        shown('event', 'extensions/browse')
         close_place(page)
         page.locator('#primary-sidebar [data-nav-page="settings"]').click()
-        page.locator('#page-settings').wait_for(state='visible')
-        settle(page)
-        facts['settings'] = page.evaluate(CHOSEN)
-        page.locator('#page-settings [data-settings-open="page:skills"]').click()
-        page.locator('#page-skills').wait_for(state='visible')
-        settle(page)
-        facts['door'] = page.evaluate(CHOSEN)
-        back = page.locator('#page-skills > .app-page-header [data-shell-back]')
-        facts['back'] = back.get_attribute('aria-label')
-        back.click()
-        page.locator('#page-settings').wait_for(state='visible')
-        settle(page)
-        facts['returned'] = page.evaluate(CHOSEN)
+        shown('icon', 'extensions/browse')
+        row.click()
+        shown('row', 'extensions')
+        extensions_door(page, 'extensions/skills').click()
+        shown('skills', 'extensions/skills')
+        facts['back'] = header_back(page).get_attribute('aria-label')
+        header_back(page).click()
+        shown('returned', 'extensions')
     finally:
-        evidence(tmp_path, f'sidebar-rail-extensions-door-{shell_ui["engine"]}', facts)
+        evidence(tmp_path, f'sidebar-rail-extensions-page-{shell_ui["engine"]}', facts)
         page.close()
-    under = {'page': 'page-skills', 'chosen': [['chat', 'page']], 'rows': 0}
-    assert facts['address'] == facts['event'] == facts['door'] == under, facts
-    assert facts['settings'] == facts['returned'] == {**under, 'page': 'page-settings'}, facts
-    assert facts['back'] == 'Back to Settings', facts
+    here = {'page': 'page-settings', 'chosen': [['chat', 'page']], 'rows': 0, 'row': 'page'}
+    assert {way: facts[way] for way in ('address', 'event', 'icon', 'row', 'skills', 'returned')} == dict.fromkeys(
+        ('address', 'event', 'icon', 'row', 'skills', 'returned'), here), facts
+    assert facts['back'] == 'Back to Extensions', facts
 
 
 RAIL_CROWD_HOLDS = """async () => {
