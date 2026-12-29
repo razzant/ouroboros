@@ -12,7 +12,9 @@ The supervisor is one thread of the server. One pass of its loop, a **tick**, ch
 
 **The lock `Q`** (`supervisor.queue._queue_lock`) guards the queue. Whoever adds, moves or removes a waiting or running task holds it. It is meant for decisions in memory, because one slow disk would hold up every start, every Stop and every new message. So files and stores are written after its release, and the decision is checked again when the lock is retaken. The rule has known exceptions, such as a pass over the schedules (issue #3787), and new code must add none. `tests/test_queue_lock_io_inventory.py` and `tests/test_launch_outside_q.py` list most of them.
 
-**Where a stall is recorded:** in `logs/supervisor.jsonl`, in rows such as `supervisor_loop_stall` and `host_duty_stall`; `supervisor_load` says where the time goes. The watchdog tells my human about one case only, a conversation turn inside the server whose heartbeat fell silent, because only a Restart can end it.
+**Where a stall is recorded:** in `logs/supervisor.jsonl`, in rows such as `supervisor_loop_stall` and `host_duty_stall`. The watchdog tells my human about one case only, a conversation turn inside the server whose heartbeat fell silent, because only a Restart can end it.
+
+**Where the time goes.** Each busy minute the loop records `supervisor_load`. Its `machine` section measures the CPU used by all threads of the server, not its workers or the whole computer. One fully used logical core counts as 100%. The row gives the time between samples because a quiet stretch folds into the next busy minute. The first sample gives no rate.
 
 Code: `supervisor/queue.py`, `supervisor/queue_timeouts.py`, `server_liveness.py` and `supervisor/loop_load.py` (stalls).
 

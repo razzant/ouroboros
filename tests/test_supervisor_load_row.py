@@ -160,6 +160,7 @@ def test_the_row_reads_the_real_q_and_neither_it_nor_the_drain_waits_for_q(monke
         assert not writer.is_alive(), "the drain or the row waited for Q"
         drained, row = written
         assert drained is False and row["handlers"]["llm_usage"]["count"] == 3 and "queue_lock" in row
+        assert row["machine"]["server_cpu_percent"] is None and row["machine"]["server_cpu_interval_sec"] is None
     finally:
         release.set()
         holder.join(5)
@@ -223,9 +224,37 @@ def test_the_row_names_the_machines_load_and_cores_and_a_system_without_load_ave
     answer and nothing raises into the row."""
     import os
 
+    monkeypatch.setattr(loop_load, "CONSUMER", loop_load.ConsumerWindow())
     facts = loop_load.machine_load()
-    assert facts["cpus"] == os.cpu_count() and set(facts) == {"load_avg", "cpus"}
+    assert set(facts) == {"load_avg", "cpus", "server_cpu_percent", "server_cpu_interval_sec"}
+    assert facts["cpus"] == os.cpu_count()
+    assert facts["server_cpu_percent"] is None and facts["server_cpu_interval_sec"] is None
     if hasattr(os, "getloadavg"):
         assert len(facts["load_avg"]) == 3 and all(isinstance(value, float) for value in facts["load_avg"])
-    monkeypatch.delattr(os, "getloadavg", raising=False)
-    assert loop_load.machine_load() == {"load_avg": None, "cpus": os.cpu_count()}
+    else:
+        assert facts["load_avg"] is None
+
+
+def test_server_cpu_uses_observed_intervals_even_without_machine_load_averages(monkeypatch):
+    monkeypatch.setattr(loop_load, "CONSUMER", loop_load.ConsumerWindow())
+    monkeypatch.setattr(loop_load, "os", SimpleNamespace(cpu_count=lambda: 8))  # no getloadavg
+
+    def sample(wall, cpu):
+        def process_time():
+            if cpu is None:
+                raise OSError("clock unavailable")
+            return cpu
+
+        monkeypatch.setattr(loop_load, "time", SimpleNamespace(monotonic=lambda: wall, process_time=process_time))
+        facts = loop_load.machine_load()
+        assert facts["load_avg"] is None and facts["cpus"] == 8
+        return facts["server_cpu_percent"], facts["server_cpu_interval_sec"]
+
+    assert sample(10, 4) == (None, None)
+    assert sample(100, 139) == (150, 90)  # all threads, neither capped nor divided by core count
+    assert sample(175, 139) == (0, 75)  # a measured zero
+    assert sample(175, 140) == (None, None)  # no elapsed time
+    assert sample(240, 1) == (None, None)  # CPU counter reset
+    assert sample(340, 11) == (10, 100)
+    assert sample(400, None) == (None, None)
+    assert sample(470, 21) == (None, None)  # fresh baseline after the gap

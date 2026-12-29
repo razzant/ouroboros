@@ -36,6 +36,8 @@ Code: `openrouter_routing.py` (the sources), `serving_preferences.py`, `openrout
 
 **A failed reply can cost money.** A valid bill is booked even if the call failed or was cancelled, and it gives no permission to send again. If the amounts contradict each other or are incomplete, the attempt stays unresolved. Without an amount, zero is assumed only if the refusal shows that no work was done.
 
+**My vitals** count attempts in the observed runtime's ledger updated in the last ten minutes under the Main setting's key (provider and model, including a named connection), across roles and accounts. This is not a task's budget: its payer may keep a different ledger. The built-in local model has one key whatever is loaded. The times run from dispatch to recorded settlement, not to an answer: even a failure or a late bill can settle (`engine_facts.py`).
+
 **An unknown price stays unknown.** Only a missing amount may be estimated, from the text tokens that the reply reported, and an estimate is never final. A subscription, audio and images get no such estimate. The built-in local model is free.
 
 Code: `usage_ledger.py` (rules of a row), `usage_accounting.py` (reserve and settle), `usage_admission.py` (limits), `pricing.py`, `manual_pricing.py`, `_usage_settlement.py`, `_usage_response.py`, `store.py`.

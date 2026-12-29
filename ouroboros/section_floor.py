@@ -549,6 +549,8 @@ def capture_system_projection(core, governance, story, room, mode, addressed, re
     system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append,
                             pages=getattr(shown, "room_pages", None))
     report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
+    if sizes := getattr(shown, 'conversation_chars', None):
+        facts = {**facts, 'conversation_chars': sizes}
     common, handbook, _, _, head, _, _, _, _ = live[0]
     if handbook and handbook[0].strip():
         # The room producer appended its note; the system producer joined (head, room, dynamic).

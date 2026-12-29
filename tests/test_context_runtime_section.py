@@ -855,7 +855,7 @@ class TestVitalsFact:
     """The body's own dated facts reach the Runtime block beside ``storage``: the last owner turns from
     the serving process's receipt ring, stall onsets without an observed end, the last busy minute as
     sums/counts/maxima, the runtime, the retained update, the boot row, one reader and a note. Every
-    absent source omits its key; nothing here is a verdict or a percentage."""
+    absent source omits its key; nothing here is a verdict."""
 
     def _env(self, tmp_path, monkeypatch):
         from collections import deque
@@ -949,6 +949,22 @@ class TestVitalsFact:
         for word in ("WARNING", "CRITICAL", "% busy", "current\"", "threshold"):
             assert word not in json.dumps(vitals), word
         assert "## Supervisor" not in section
+
+    def test_load_row_distinguishes_machine_load_from_server_cpu_and_preserves_gaps(self, tmp_path, monkeypatch):
+        from ouroboros.context_runtime_facts import vitals_line
+
+        env = self._env(tmp_path, monkeypatch)
+        for machine, cpu, load in [
+            ({'load_avg': [0, 0.2, 1], 'cpus': 8}, 'unknown', '0/0.2/1'),
+            ({'load_avg': None, 'server_cpu_percent': 0, 'server_cpu_interval_sec': 81}, '0% over 81.0 s', 'unknown'),
+            ({'load_avg': ['not numeric'] * 3, 'server_cpu_percent': 145, 'server_cpu_interval_sec': 90},
+             '145% over 90.0 s', 'unknown'),
+        ]:
+            self._journal(tmp_path, [{'type': 'supervisor_load', 'ts': '2026-10-24T11:23:00Z', 'machine': machine}])
+            _, data = self._runtime(env)
+            line = data['vitals']['busy_minute']
+            assert '10-24 11:23 UTC' in line and f'server CPU {cpu}' in line and f'load avg 1/5/15m {load}' in line
+            assert line in vitals_line(data['vitals'])
 
     def test_program_facts_in_real_context_use_only_the_saved_observation_and_date_both_reads(self, tmp_path, monkeypatch):
         from ouroboros.harness_program_facts import record_inventory

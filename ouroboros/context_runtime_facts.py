@@ -318,6 +318,49 @@ def snapshot_labelled(section: str, captured_at: str) -> str:
     return heading + "\n" + label + ((sep + body) if body else "")
 
 
+def _running_pulse(rows: list, snapshot: dict) -> Optional[dict]:
+    """Count only the generation-matched pulse (``task_model_wait.published_waits``), not the task's history
+    of model waits. No certificate or old publisher: unknown, not a measured zero. Never export a task id."""
+    from ouroboros.queue_observation import queue_stamp
+
+    waits = queue_stamp(snapshot).get("row_waits")
+    if waits is None:
+        return None
+    marked = awaiting = 0
+    states: Dict[str, int] = {}
+    for row in rows:
+        report = waits.get(str(row.get("id") or ""))
+        if not report or not (report["model_request"] or report["awaits"]):
+            continue
+        marked += 1
+        awaiting += bool(report["awaits"])
+        if request := report["model_request"]:
+            state = request.get("state")
+            if state not in ("active_call", "new_attempt", "connection_wait", "consent_wait"):
+                state = "unknown"
+            states[state] = states.get(state, 0) + 1
+    pulse = {"rows_with_markers": marked,
+             "source": "state/queue.alive row_waits matching the snapshot generation at ts; replaced on refresh"}
+    if marked:
+        pulse.update(model_request=states, in_slot_task_wait=awaiting,
+                     note="Counts can overlap. Ordinary calls only for helpers; a call need not have been sent.")
+    return pulse
+
+
+def _queued_at(row: dict):
+    """As in queue_snapshot._saved_pending_task: the outer stamp wins, even null. Never echo unparsed text."""
+    from datetime import datetime, timezone
+    from ouroboros.presence_history import instant
+
+    stamp = row.get("queued_at", row["task"].get("queued_at"))
+    if type(stamp) in (float, int) and stamp > 0:
+        try:
+            return datetime.fromtimestamp(stamp, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    return instant(stamp)
+
+
 def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
     """One dated canonical-queue view, frozen with the task's ContextCore."""
     from ouroboros.config import DATA_DIR, MAX_ACTIVE_SUBAGENTS_HARD_CAP, get_max_active_subagents_per_root, get_max_workers
@@ -335,10 +378,17 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.task_carrier import execution_kind
     from ouroboros.work_stop import continuation_refusal, current_stop
 
-    for key in ("running", "pending"):  # a correspondent's Presence turn is its place's, never counted as the owner's
+    def owner_rows(key):  # a correspondent's Presence turn is its place's, never counted as the owner's
         rows = snapshot.get(key)
-        fact[key + "_count"] = sum(isinstance(row, dict) and execution_kind(row.get("task") or {}) != "presence"
-                                   for row in rows) if isinstance(rows, list) else None
+        if isinstance(rows, list):
+            return [row for row in rows if isinstance(row, dict) and execution_kind(row.get("task")) != "presence"]
+        return None
+
+    running, pending_rows = owner_rows("running"), owner_rows("pending")
+    fact["running_count"] = len(running) if running is not None else None
+    fact["pending_count"] = len(pending_rows) if pending_rows is not None else None
+    if running:
+        fact["running_pulse"] = _running_pulse(running, snapshot) if fact["freshness"] != "unknown" else None
     intent = snapshot.get("restart_intent")
     if isinstance(intent, dict) and intent.get("status") in {"awaiting", "accepted", "ready"}:
         # The host's restart request at this snapshot (``awaiting`` until its ACK; ``server_restart.agent_restart_snapshot``);
@@ -346,32 +396,44 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["pending_restart"] = {
             "requested_by_task": intent.get("task_id"), "phase": "draining" if intent["status"] == "ready" else "requested",
             **({"requester_reason": intent["reason"]} if intent.get("reason") else {})}
-    pending_rows = [row for row in snapshot.get("pending") or () if isinstance(row, dict)
-                    and execution_kind(row.get("task") or {}) != "presence"]
     budget_fences = {str(fence.get("root_task_id") or ""): fence
                      for fence in snapshot.get("budget_root_fences") or ()
                      if isinstance(fence, dict)}
     # Compose the existing hold owners: current_stop, project admission, and continuation refusal.
     # A budget-pause marker without a known reason remains uncounted; no marker classifier lives here.
-    pending_stop_status = "observed"
-    pending_stops = 0
-    if isinstance(snapshot.get("pending"), list):
-        for row in pending_rows:
-            try:
-                task_row = row.get("task") or {}
-                if (current_stop(task_row, {"budget": budget_fences})
-                        or project_hold_fact(task_row) or continuation_refusal(task_row)):
-                    pending_stops += 1
-            except Exception:
-                pending_stop_status = "unknown"
-                break
-    else:
-        pending_stop_status = "unknown"
-    fact["pending_paused_or_held_count"] = pending_stops if pending_stop_status == "observed" else None
-    fact["pending_paused_or_held_status"] = pending_stop_status
-    # A cold sleeper is a queued row that keeps no process: its saved pause says it sleeps.
-    fact["pending_sleeping_count"] = (sum(((row.get("task") or {}).get("_budget_pause") or {}).get("reason") == "sleep"
-                                          for row in pending_rows) if pending_stop_status == "observed" else None)
+    observed_pending = pending_rows is not None
+    stops = sleepers = helpers = lanes = other = dated = 0
+    earliest = None
+    for row in pending_rows or ():
+        task_row = row.get("task")
+        if not isinstance(task_row, dict):  # legacy projection without its task
+            observed_pending = False
+            break
+        try:
+            held = bool(current_stop(task_row, {"budget": budget_fences})
+                        or project_hold_fact(task_row) or continuation_refusal(task_row))
+            sleeping = (task_row.get("_budget_pause") or {}).get("reason") == "sleep"
+        except Exception:
+            observed_pending = False
+            break
+        stops += held
+        sleepers += sleeping
+        helpers += task_row.get("delegation_role") == "subagent"
+        lanes += isinstance(wait := row.get("lane_wait"), dict) and wait.get("lane") == "folder"
+        if not (held or sleeping):  # a sleeper can also be held; the remainder is not a forecast of dispatch
+            other += 1
+            if stamp := _queued_at(row):
+                dated += 1
+                if earliest is None or stamp < earliest:
+                    earliest = stamp
+    fact["pending_paused_or_held_count"] = stops if observed_pending else None
+    fact["pending_paused_or_held_status"] = "observed" if observed_pending else "unknown"
+    fact["pending_sleeping_count"] = sleepers if observed_pending else None
+    if pending_rows and observed_pending:
+        fact["pending_subagent_count"] = helpers
+        fact["pending_reported_folder_wait_count"] = lanes
+        fact["pending_without_reported_hold_or_sleep"] = {
+            "rows": other, "known_queued_at": dated, "earliest_queued_at": earliest.isoformat() if earliest else None}
     observed = pool_observation_status(snapshot)
     fact["pool_observation_status"] = observed
     for key in ("max_workers", "worker_total", "busy_worker_count", "acting_worker_count", "parked_worker_count",
@@ -781,9 +843,27 @@ def _event_waits(row: Dict[str, Any], today: Any) -> str:
     return f"{when}: max observed queue waits ({window} window) and backlog at sample: " + "; ".join(parts) + in_flight
 
 
+def _machine_sample(machine: Any) -> str:
+    """Only numbers from the same journal sample. Neither a CPU quota nor a heartbeat."""
+    if not isinstance(machine, dict):
+        return ''
+
+    def measured(value):
+        return type(value) in (float, int) and 0 <= value < float('inf')
+
+    load, cpus = machine.get('load_avg'), machine.get('cpus')
+    averages = ('/'.join(map(str, load)) if isinstance(load, list) and len(load) == 3 and all(map(measured, load))
+                else 'unknown')
+    rate, elapsed = machine.get('server_cpu_percent'), machine.get('server_cpu_interval_sec')
+    cpu = (f'{rate:.3g}% over {_sec(elapsed)} (100% = one core)' if measured(rate) and measured(elapsed) and elapsed > 0
+           else 'unknown')
+    count = cpus if type(cpus) is int and cpus > 0 else 'unknown'
+    return f'; server CPU {cpu}; host logical CPUs {count}, load avg 1/5/15m {averages}'
+
+
 def _busy_minute(row: Dict[str, Any], today: Any) -> str:
     """Event waits and backlog, with hold counts and summed seconds by store/side, the longest hold's site and Q holds."""
-    text = _event_waits(row, today)
+    text = _event_waits(row, today) + _machine_sample(row.get('machine'))
     locks = row.get("store_locks")
     if isinstance(locks, dict) and locks and "error" not in locks:
         longest, parts = (0.0, "", ""), []

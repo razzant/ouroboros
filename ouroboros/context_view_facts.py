@@ -236,16 +236,38 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     # Price the clean-start waiting vocabulary, not a census of the owner's open work.
     waiting = snapshot.waiting if reference is None else measure_waiting((), {}, drafts=())
-    line += (resident_fact(core, snapshot, receipt) + (f"; reduced forms: {shown}" if shown else "")
+    line += (resident_fact(core, snapshot, receipt) + _conversation_sizes(receipt)
+             + (f"; reduced forms: {shown}" if shown else "")
              + held_heads_fact(core, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
              + waiting_text(waiting))
     return _unseen(line, messages)
 
 
+def _conversation_sizes(receipt):
+    """Other conversations only, not the current room, story, shared framing or separate program data."""
+    sizes = receipt.get('conversation_chars')
+    if not sizes:
+        return ''
+    parts = [f'{kind} {floor.tokens_of(sizes[kind]):,}' for kind in ('Main', 'Projects', 'Places', 'other', 'combined')
+             if kind in sizes]
+    if 'largest' in sizes:
+        room = sizes.get('sample_room')
+        reader = f" (one room: memory_read(room_id='{room}', rows=true))" if room else ''
+        parts.append(f"largest separate Place {floor.tokens_of(sizes['largest']):,}{reader}")
+    return '; Other conversations (system groups, estimated tokens at JSON chars/4): ' + ', '.join(parts)
+
+
 def _unseen(line, messages):
-    """``line``, or "" when a facts row in view already carries it."""
-    return "" if any(message.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME
-                     and f" | {line} | " in f" | {message.get('content') or ''} | " for message in messages) else line
+    """Repeat a restored view's sizes after a different view, even if both facts are still present."""
+    for message in reversed(messages):
+        if message.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME:
+            continue
+        text = f" | {message.get('content') or ''} | "
+        if f" | {line} | " in text:
+            return ""
+        if "; marks in view " in text:  # every integrating memory line, even in a saved start
+            break
+    return line
 
 
 def registry_fact(snapshot):

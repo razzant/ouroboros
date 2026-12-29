@@ -85,6 +85,16 @@ The list of tool definitions normally stays the same through a text task, becaus
 
 Code: `context_health.py` (the section), `window_learning.py` (the definitions for a route).
 
+### What I can see of my own load
+
+At a start, `Runtime.vitals` reads the last busy minute it finds in the supervisor log (§5), even if it predates this boot. The server process can use more than one core. Host load averages, where available, are neither a percentage nor the capacity of a container. `Runtime.queue` shows the supervisor's last memory admission reading, which can be older still. Neither observation polls the machine again. `query_data` reads the log and the saved queue (§6.14).
+
+The queue separates pending helpers from markers on running tasks. A folder wait counts only when the supervisor reported it. The earliest known queue stamp among rows without a reported hold or sleep is not the start of a continuous wait. Running markers come from the matching liveness record, not the saved queue alone. They can overlap, and only helpers report ordinary model calls. Absence of a marker proves neither progress nor silence. The snapshot dates these facts; `get_task_result` reads an individual task.
+
+In the round facts I see how much of **Other conversations** each kind takes in the selected system text, with a reader for one room of the largest separately shown Place. This counts the groups as drawn, including their headings but not shared framing or program messages carried apart. A block covering several conversations by count stays separate. These estimates are part of the changing context, not extra tokens or a provider's count. The by-room table in `compact_context` instead measures my shortest tellings (§6.11). Neither measure decides what I fold.
+
+Code: `context_runtime_facts.py` (the snapshots), `context_assembly_trace.py` (the selected groups), `context_view_facts.py` (the sizes).
+
 ### How a request is sized
 
 The host reads its sources once, draws the view of the mode from them and counts it in the form the provider will receive, tools included.

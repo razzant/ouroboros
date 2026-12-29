@@ -1,7 +1,7 @@
 """One engine-and-pool fact: counts and durations, never a verdict.
 
 The row is what the mind reads when it decides whether to schedule, start, or
-wait. It reports the primary binding's recent attempts, the newest stored
+wait. It reports recent attempts under Main's ledger key, the newest stored
 engine observation, the gateway's already-logged control latency, and the
 queue snapshot's project worker pool. It does not call the daemon, poll, or apply a
 threshold. A missing source is named, not replaced with a zero or a judgment.
@@ -10,7 +10,6 @@ threshold. A missing source is named, not replaced with a zero or a judgment.
 from __future__ import annotations
 
 import ast
-import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,47 +65,53 @@ def _stamp(value: Any) -> Optional[float]:
     return parsed.timestamp()
 
 
-def _primary_clause(root: Path) -> str:
-    from ouroboros.model_slots import _main_model
-    from ouroboros.usage_store import STORE_REL
+def _main_ledger_key() -> tuple[str, str]:
+    """The provider and usage_model a send records, not the slot text or an account pin."""
+    from ouroboros.route_choice import following_route, live_route_scope
 
-    model = str(_main_model() or "").strip()
-    path = root / STORE_REL
-    if not model or not path.is_file():
-        return "primary binding: not observed"
-    cutoff = time.time() - _PRIMARY_WINDOW_SEC
+    with live_route_scope():
+        model, local = following_route("main")
+        if local:
+            from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+
+            return "local", LOCAL_WIRE_MODEL
+        from ouroboros.llm_routing import resolve_target
+
+        target = resolve_target(model, include_queue_aliases=False)
+        return target["provider"], target["usage_model"]
+
+
+def _primary_clause(root: Path) -> str:
+    from ouroboros import usage_store
+
+    unknown = "primary (Main): not observed"
+    if not (root / usage_store.STORE_REL).is_file():
+        return unknown
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)
-    except sqlite3.Error:
-        return "primary binding: not observed"
-    try:
-        categories = [row[0] for row in conn.execute(
-            "SELECT key FROM summaries WHERE scope='category'") if isinstance(row[0], str) and row[0]]
-        if not categories:
-            present = conn.execute("SELECT 1 FROM attempts LIMIT 1").fetchone()
-            if present:
-                return "primary binding: not observed"
-            counts, durations = {}, []
-        else:
-            counts, durations = {}, []
-            for category in categories:
-                rows = conn.execute(
-                    "SELECT state, ts_dispatched, ts_final FROM attempts INDEXED BY attempts_category_time "
-                    "WHERE category=? AND ts_last_epoch>=? AND model=?",
-                    (category, cutoff, model),
-                )
-                for state, dispatched, final in rows:
-                    name = str(state or "")
-                    counts[name] = counts.get(name, 0) + 1
-                    if name != "settled":
-                        continue
-                    started, ended = _stamp(dispatched), _stamp(final)
-                    if started is not None and ended is not None and ended >= started:
-                        durations.append(ended - started)
-    except sqlite3.Error:
-        return "primary binding: not observed"
-    finally:
-        conn.close()
+        provider, model = _main_ledger_key()
+        if not model:
+            return unknown
+        with usage_store.hold(root, write=False, migrate=False, inspect_only=True, timeout_sec=0.2) as txn:
+            now = time.time()
+            _, categories = txn.daily_cost_bounds()  # index prefixes, including NULL, in the same snapshot
+            rows = [row for category in categories for row in txn.conn.execute(
+                "SELECT state, ts_dispatched, ts_final FROM attempts INDEXED BY attempts_category_time "
+                "WHERE category IS ? AND ts_last_epoch BETWEEN ? AND ? AND provider=? AND model=? "
+                f"AND {usage_store.ATTEMPT_ROW}",
+                (category, now - _PRIMARY_WINDOW_SEC, now, provider, model))]
+    except (OSError, ValueError, RuntimeError):  # unreadable ledger or a route the sender cannot resolve
+        return unknown
+    key = f"primary (Main) in this runtime ledger: {provider}, {model}"
+    if not rows:
+        return f"{key}: 0 updates/10m"
+    counts, durations = {}, []
+    for state, dispatched, final in rows:
+        name = str(state or "")
+        counts[name] = counts.get(name, 0) + 1
+        if name == "settled":
+            started, ended = _stamp(dispatched), _stamp(final)
+            if started is not None and ended is not None and ended >= started:
+                durations.append(ended - started)
     parts = [f"{counts.get('settled', 0)} settled", f"{counts.get('released', 0)} released"]
     for name in ("reserved", "dispatched", "unresolved"):
         if counts.get(name):
@@ -114,10 +119,10 @@ def _primary_clause(root: Path) -> str:
     for name in sorted(set(counts) - {"settled", "released", "reserved", "dispatched", "unresolved"}):
         if name:
             parts.append(f"{counts[name]} {name}")
-    text = f"primary {model} last 10 min: " + ", ".join(parts)
+    text = f"{key} (all roles/accounts), updated last 10 min: " + ", ".join(parts)
     median, p90 = _percentile(durations, 0.5), _percentile(durations, 0.9)
     if median is not None and p90 is not None:
-        text += f"; dispatch→answer median {_seconds(median)}, p90 {_seconds(p90)}"
+        text += f"; dispatch→settlement (n={len(durations)}) median {_seconds(median)}, p90 {_seconds(p90)}"
     return text
 
 
@@ -151,7 +156,7 @@ def _engine_clause(root: Path) -> str:
     when = observed or (loop.get("windowEndedAt") if isinstance(loop.get("windowEndedAt"), str) else "")
     if when:
         parts.append(f"observed {when}")
-    return "engine: " + ", ".join(parts) if parts else (
+    return "Claudexor engine: " + ", ".join(parts) if parts else (
         f"engine: not observed since {observed}" if observed else "engine: not observed")
 
 
@@ -188,7 +193,7 @@ def _control_clause(root: Path) -> str:
     observed = line[:23] if len(line) >= 23 and line[4] == "-" else ""
     if observed:
         parts.append(f"observed {observed}")
-    return "control latency: " + ", ".join(parts)
+    return "Claudexor control latency: " + ", ".join(parts)
 
 
 def _count(document: dict, key: str) -> Optional[int]:

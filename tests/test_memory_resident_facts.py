@@ -64,6 +64,50 @@ def test_the_facts_row_names_what_my_marks_accounts_and_room_cost_on_a_mature_in
     assert memory_facts(plan, plan.initial_mode) == line
 
 
+def test_other_conversations_weigh_the_selected_system_groups_not_the_archive_or_trace_sample():
+    from ouroboros.context_fit import ContextCore
+    from ouroboros.section_floor import capture_system_projection, projection_fields
+    from tests import _memory_view_synthetic as syn
+
+    # A connector not known to the host, with a misleading label and two rooms, beyond the trace preview.
+    place = syn.place(301, [('human', 'Sam', '"\\\n' * 900, 2)])
+    place.update(key='example:one:two', label='Project private')
+    place['rooms'].extend(syn.place(302, [('agent', 'Program', 'separate data' * 500, 1)])['rooms'])
+    groups = [dict(syn.conversation(0, words=1), key='main', label='Main'),
+              dict(syn.conversation(1, words=2), key='room:2001', label='Unbound')]
+    groups.extend(syn.conversation(i) for i in range(2, 259))
+    notice = dict(syn.conversation(260), key='room:2260', label='Unbound notice')
+    notice['rooms'][0]['facts']['place'] = {'place_id': 'private'}
+    groups.extend([notice, place])
+    snapshot = syn.snapshot(conversations=groups)
+    core = ContextCore(base_prompt='A', bible_md='', body_map='', development_md='', semi_stable_text='',
+                       dynamic_text='', user_content_json='"task"', memory_view=snapshot)
+
+    def measure(level):
+        facts = mf.view_facts(snapshot, level, window_tokens=None, mode='max', allowances={})
+        shown = mf.ViewFit(snapshot, level, '', facts)
+        room, data = shown.model_parts('')
+        blocks, observed = capture_system_projection(core, ('A',), '', room, 'max', {}, (), True, shown=shown,
+            facts=mf.view_receipt(snapshot, '', room, facts, room_data=data))
+        projection = SimpleNamespace(**projection_fields(blocks, observed))
+        plan = SimpleNamespace(core=core, projection=lambda _: projection)
+        return blocks[-1]['text'], data, memory_facts(plan, 'max')
+
+    text, data, line = measure(mv.FULL_VIEW)
+    assert 'separate data' in data and 'separate data' not in text
+    separate = text[text.index('### Main'):text.index('### Unbound notice')].rstrip().split('\n\n### ')
+    main, other, *projects = [separate[0], *('### ' + item for item in separate[1:])]
+    assert f'Main {mf.view_tokens(main):,}' in line and f'other {mf.view_tokens(other):,}' in line
+    assert f'Projects {mf.tokens_of(sum(map(mv.json_chars, projects))):,}' in line
+    group = text[text.index('### Project private'):].split('\n\n261 other conversations')[0]
+    notice_text = text[text.index('### Unbound notice'):].split('\n\n### Project private')[0]
+    total = mf.tokens_of(mv.json_chars(group) + mv.json_chars(notice_text))
+    assert f'Places {total:,}' in line and f"{mf.view_tokens(group):,} (one room: memory_read(room_id='2301'" in line
+    assert 'Project private' not in line and 'example:one:two' not in line
+    counted, _, line = measure(mv.FloorLevel(addressed=(('F6a', (notice['key'], place['key'])),)))
+    assert 'conversations by count' in counted and 'combined ' in line and 'Places ' not in line
+
+
 def test_a_part_the_view_does_not_draw_is_named_and_never_a_number():
     """Both directions: an inactive memory says its parts were not measured and prints no size; a view that draws no
     story names no accounts and one that draws no room names no room block; an active view with marks prints them."""

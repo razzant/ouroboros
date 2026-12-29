@@ -120,8 +120,8 @@ class ViewFit:
             witness, pages = RoomWitness(self.snapshot), {}
             room, data = model_room(self.snapshot, self.level, floor_note=self.note, opening_address=opening_address,
                                     observe=witness.observe, witness=witness.part, pages=pages)
-            drawn[opening_address] = (room, data, witness.pieces, pages)
-        room, data, self.room_pieces, self.room_pages = drawn[opening_address]
+            drawn[opening_address] = (room, data, witness.pieces, pages, witness.conversation_chars)
+        room, data, self.room_pieces, self.room_pages, self.conversation_chars = drawn[opening_address]
         return room, data
 
 
