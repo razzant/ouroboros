@@ -31,6 +31,9 @@ same (``prepare_stop``) and lands even when the look at its folder failed. The p
 write's own transaction, so a Pause, grant, retry or a sleeper's recorded readiness landing first withdraws the closure. The helper's delegated runs are
 stopped only after that write committed (``stop_closed_runs``) and before the intent settles: a restart in between
 replays the open intent through the settled lane, which reconciles them behind the same durable verdict.
+
+A running helper is never closed here. One whose model answer was lost asks ``answer_has_no_taker`` itself, before each
+new paid request.
 """
 
 from __future__ import annotations
@@ -263,6 +266,218 @@ def _work_ended(q: Any, root: pathlib.Path, root_id: str, pending_ids: set, read
     return (_records_say_ended(reads.load(root_id) or {}, leaf, reads.load(leaf) or {}) and not {root_id, leaf} & pending_ids
             and not any(q.task_has_live_ownership(tid, ownership=reads) for tid in {root_id, leaf})
             and not task_has_live_review_operation(root, leaf, result_loader=reads.load))
+
+
+def _waits_for_answer(root: pathlib.Path, row: dict, helper_id: str) -> bool:
+    """A sleep still names the helper while its restart or Resume is queued or being taken up. RUNNING keeps
+    receipts after wake, including the old selection on an explicit Resume. Only a matching consumption clears it."""
+    from ouroboros.budget_pause import STATE_RESUMED, budget_pause_row
+    from ouroboros.model_sleep import named_tasks
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.owner_wait_restart import same_native_wait
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import pause_marker
+
+    task, wait = row["task"], row.get("owner_wait") or {}
+    if wait.get("state") != "resumed" and helper_id in named_tasks(wait.get("sleep")):
+        return True
+    if pause := pause_marker(task):
+        return helper_id in named_tasks(pause.get("sleep"))
+    carrier = governing_continuation(task)
+    if carrier == "owner_wait":
+        saved = task["_owner_wait_resume"]
+        if helper_id not in named_tasks(saved.get("sleep")):
+            return False
+        current = (load_task_result(root, row["id"], strict=True) or {}).get("owner_wait") or {}
+        return not (current.get("state") == "resumed" and same_native_wait(saved, current))
+    if carrier == "exact_pause":
+        handoff = task["_budget_pause_resume"]
+        if helper_id not in named_tasks((handoff.get("pause") or {}).get("sleep")):
+            return False
+        current = budget_pause_row(pathlib.Path(task.get("budget_drive_root") or root), row["id"])
+        grant = current.get("grant") or {}
+        return not (current.get("state") == STATE_RESUMED and grant.get("consumed_at")
+                    and current.get("pause_id") == handoff["pause_id"] and grant.get("grant_id") == handoff["grant_id"])
+    return False
+
+
+def _live_reader(root: pathlib.Path, helper_id: str, own: Dict[str, Any], closed: set, snapshot: Dict[str, Any]) -> bool:
+    """Whether a live work may still read this helper of the ``closed`` one: a member of that tree, a work anywhere that
+    waits for the helper by name, in its slot or asleep, one started from the closed work, a root of its room, or a
+    schedule's run or its Continue (``_admitted_to_read``). A member that only repeats a lost request of its own reads
+    nothing meanwhile, so two such helpers never hold each other, but it holds the helpers below it: it goes on once its
+    answer comes."""
+    from ouroboros.peer_roster import durable_descendant_of
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_store import task_facts
+
+    members = task_facts(root, where=f"root_task_id IN ({','.join('?' * len(closed))})", params=[*closed])
+    live, repeating = {task_id for task_id, fact in members.items() if fact["status"] not in SETTLED_STATUSES}, {helper_id}
+    for row in [*(snapshot.get("running") or ()), *(snapshot.get("pending") or ())]:
+        task_id, task = str(row.get("id") or ""), row.get("task") or {}
+        if not task_id or not task or helper_id in (row.get("awaits") or ()):
+            return True
+        if task_id in closed or task.get("root_task_id") in closed:
+            live.add(task_id)
+            request = row.get("model_request") or {}
+            if (task_id not in closed and request.get("lost_answers") and request.get("state") == "connection_wait"
+                    and not durable_descendant_of(root, helper_id, own, task_id)):
+                repeating.add(task_id)
+            continue
+        origin = task.get("metadata") or {}
+        if (_waits_for_answer(root, row, helper_id)
+                or {helper_id, *closed} & {origin.get("origin_task_id"), origin.get("origin_root_task_id")}
+                or not task.get("parent_task_id") and task.get("chat_id") == own.get("chat_id")
+                or _admitted_to_read(root, task_id, origin, {helper_id, *closed})):
+            return True
+    return bool(live - repeating)
+
+
+def _admitted_to_read(root: pathlib.Path, task_id: str, origin: Dict[str, Any], wanted: set) -> bool:
+    """Whether the assignment frozen when a schedule started this live work names one of ``wanted``. Its row may since have
+    been edited or deleted, and the work reads what it was admitted with: a run has it in its own receipt, a Continue
+    carries it by value (none, when no schedule started its work). One that cannot be read may name any."""
+    from ouroboros.schedule_continuation import admission_basis, valid_basis
+    from ouroboros.task_results import load_task_result
+
+    frozen = []
+    if origin.get("schedule_occurrence"):
+        frozen.append(admission_basis(load_task_result(root, task_id, strict=True) or {}, task_id))
+    if (continued := origin.get("continuation")) and (basis := continued["owner_sources"].get("schedule")) is not None:
+        frozen.append(basis)
+    return any(not valid_basis(basis) or any(name in f"{basis['objective']} {basis.get('context')}" for name in wanted)
+               for basis in frozen)
+
+
+_BOOKINGS: tuple = (None, ())  # the last whole read: (table, helper, closed work, the file's identity) and its answer
+
+
+def _bookings(root: pathlib.Path, helper_id: str, closed: set) -> tuple:
+    """``(still on, the tasks it started)`` for every schedule row the ``closed`` work booked or whose text names it or
+    the helper. A retry reads the table again only once its file has changed. A confirmed absence is an empty table; one
+    unreadable, or replaced under the read, raises: this look decides nothing."""
+    global _BOOKINGS
+    from supervisor.followup_policy import origin_of
+    from supervisor.queue_schedules import _scheduled_tasks_path, load_schedule_store
+    from supervisor.schedule_notes import is_note
+    from supervisor.schedule_time import table_identity
+
+    path = _scheduled_tasks_path(root)
+    asked = (path, helper_id, frozenset(closed), table_identity(path))
+    kept = _BOOKINGS
+    if kept[0] == asked:
+        return kept[1]
+    found = []
+    for record in load_schedule_store(root)["tasks"]:
+        if is_note(record):  # the scheduler shows its fixed text without starting a task
+            continue
+        words = " ".join(str((record.get("task") or {}).get(key) or "") for key in ("text", "context"))
+        if closed & {*origin_of(record).values()} or any(name in words for name in {helper_id, *closed}):
+            started = {record.get("last_task_id"), (record.get("occurrence") or {}).get("task_id")}
+            found.append((bool(record.get("enabled", True)), tuple(str(task_id) for task_id in started if task_id)))
+    if table_identity(path) != asked[3]:
+        raise OSError(f"{path} changed while it was read")
+    if asked[3] is not None:  # an absence is confirmed anew each time
+        _BOOKINGS = (asked, tuple(found))
+    return tuple(found)
+
+
+def _ended_line(root: pathlib.Path, task_id: str) -> Optional[tuple[set, dict]]:
+    """The closed trees and last result of a work, including a schedule's run. Follow only an admitted Continue
+    proved on both ends. A gap, cycle or competing retry leaves the line open."""
+    from ouroboros.cancel_intents import _validated_single_cancel_target
+    from ouroboros.question_answers import admitted_successor
+    from ouroboros.task_results import load_task_result
+
+    seen: set = set()
+    while task_id and task_id not in seen:
+        leaf_id = _validated_single_cancel_target(root, task_id)
+        leaf = load_task_result(root, leaf_id, strict=True) or {}
+        work = leaf if leaf_id == task_id else load_task_result(root, task_id, strict=True) or {}
+        if leaf_id in seen or not work or not _records_say_ended(work, leaf_id, leaf):
+            return None
+        if leaf_id != task_id and "continued_by" in work:
+            return None
+        seen.update((task_id, leaf_id))
+        if "continued_by" not in leaf:
+            return seen, leaf
+        task_id = admitted_successor(root, leaf_id)
+    return None
+
+
+def _deferred_now(root: pathlib.Path, root_id: str, own: Dict[str, Any]) -> bool:
+    """Whether a deferral of the decision on this helper still stands: one was recorded, and its parent's latest decision
+    on the helper's present result is no final one. A result that changed since is undecided again."""
+    from ouroboros.task_status import effective_task_result
+    from ouroboros.task_tree_ledger import CHILD_RESULT_DISPOSITION_TYPE, child_result_disposition_row, tree_ledger_rows
+    from ouroboros.tools.join_ledger import _child_disposition_lineage, _child_result_sha256
+
+    if not any(isinstance(note := row.get("payload"), dict) and note.get("type") == CHILD_RESULT_DISPOSITION_TYPE
+               and note.get("child_task_id") == own["task_id"] and note.get("disposition") == "deferred"
+               for row in tree_ledger_rows(root_id, data_root=root, strict=True)):
+        return False
+    result = effective_task_result(root, own)
+    decided = child_result_disposition_row(*_child_disposition_lineage(result), _child_result_sha256(result),
+                                           data_root=root, strict=True)
+    return decided.get("payload", {}).get("disposition") not in ("integrated", "irrelevant")
+
+
+def answer_has_no_taker(ctx: Any) -> bool:
+    """Whether the work of this configured API helper has ended and nobody is left to read its answer.
+
+    Its model wait asks after a lost answer, before each NEW paid request (``loop_transport``): a request already out is
+    not touched and no cancel is written. Only recorded facts say so; a doubt or a read that was not whole answers False,
+    and the helper goes on. The last author, following admitted Continues, finished the work in the ordinary way
+    and no live work may read the helper (``_live_reader``). No follow-up the work booked, or that names it or the
+    helper, is still on or has a started task still going
+    (``_bookings``), no deferral of the decision on the helper's result stands (``_deferred_now``), and since that end
+    nobody wrote to the helper or resumed it."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.owner_continue import _mail_rows, continuation_offer
+    from ouroboros.peer_roster import durable_descendant_of
+    from ouroboros.review_operation import task_has_live_review_operation
+    from ouroboros.subagent_bootstrap import is_configured_api_child
+    from ouroboros.task_results import load_task_result
+    from ouroboros.task_status import SETTLED_STATUSES, _load_queue_snapshot, queue_snapshot_observation
+    from ouroboros.task_store import task_facts
+    from ouroboros.terminal_time import terminal_time_fact
+    from ouroboros.tools.control_task_results import _status_root
+
+    if not is_configured_api_child(ctx):
+        return False
+    try:
+        helper_id, root = str(ctx.task_id), _status_root(ctx)
+        root_id = str(ctx.task_metadata.get("root_task_id") or "")
+        # The ordinary live root costs one indexed status read.
+        if (not root_id or task_facts(root, where="task_id = ?", params=[root_id])
+                .get(root_id, {}).get("status") not in SETTLED_STATUSES):
+            return False
+        line = _ended_line(root, root_id)
+        if not line:
+            return False
+        closed, leaf = line
+        if continuation_offer(leaf, leaf["task_id"])["refusal"] != "author_finished":
+            return False
+        own = load_task_result(root, helper_id, strict=True) or {}
+        # The table before the queue: a start publishes its run before its row can be edited, so one of the two shows it.
+        booked = _bookings(root, helper_id, closed)
+        ended, snapshot = parse_deadline_ts(terminal_time_fact(leaf)["occurred_at"]), _load_queue_snapshot(root)
+        if (own.get("root_task_id") != root_id or ended is None or not queue_snapshot_observation(snapshot)["fresh"]
+                or any(task_has_live_review_operation(root, end) for end in closed)
+                or not durable_descendant_of(root, helper_id, own, root_id)
+                or _live_reader(root, helper_id, own, closed, snapshot)):
+            return False
+        if (any(on or not all(_ended_line(root, task_id) for task_id in started)
+                for on, started in booked) or _deferred_now(root, root_id, own)):
+            return False
+        letters, whole, _exists = _mail_rows(pathlib.Path(ctx.drive_root), helper_id)
+        grant = (own.get("budget_pause") or {}).get("grant") or {}
+        since = [letter.get("ts") for letter in letters]
+        since += [grant.get("granted_at")] if grant.get("authority") == "explicit_resume" else []
+        return whole and not any((at := parse_deadline_ts(stamp)) is None or at >= ended for stamp in since)
+    except Exception:
+        log.debug("Who still reads the answer of %s was not established; it goes on", ctx.task_id, exc_info=True)
+        return False
 
 
 def _external_work(root: pathlib.Path) -> List[tuple]:

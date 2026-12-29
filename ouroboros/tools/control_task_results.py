@@ -585,46 +585,13 @@ def _get_task_result(
 def _wait_attention_poll(
     ctx: ToolContext, after_ts: str, task_ids: List[str], *, mailbox: bool = True,
 ) -> Callable[..., Any]:
-    """on_poll hook: break a sliced wait for the actor's mailbox (unless ``mailbox`` is False: a woken
-    sleep's observation leaves mail to the round-top drain), a waited task held by a current stop
-    this actor has not seen (``model_sleep.unshown_holds``), or a child attention beacon
-    (blocker/question/interface_contract/review_requested/delegation_constraint).
-
-    The cursor is context-local and per child: a beacon written before this
-    particular tool call is still delivered, while a later wait in the same
-    actor context does not replay it.  Equal-timestamp rows use their stable
-    content identity, so the five-row response bound cannot strand the rest.
-    """
-    # tree_note/tree_read live in ouroboros/tools/task_tree.py (extracted for module size).
+    """Return unread mail or a new hold first. A sleeping wait leaves mail to the round-top drain."""
+    from ouroboros.native_task_wait import child_attention
     from ouroboros.tools.task_tree import tree_root_id
     from ouroboros.owner_mailbox import OwnerMailboxPeek
 
     rid = tree_root_id(ctx)
-    mailbox_peek = OwnerMailboxPeek(waking_only=True)  # a False place arrival waits for the drain
-
-    cursor_store = getattr(ctx, "_wait_attention_cursors", None)
-    if not isinstance(cursor_store, dict):
-        cursor_store = {}
-        try:
-            setattr(ctx, "_wait_attention_cursors", cursor_store)
-        except Exception:
-            # An exotic immutable context still gets correct delivery within
-            # this hook instance; ordinary ToolContext objects retain it across
-            # subsequent wait_task/wait_tasks calls.
-            pass
-
-    child_cursors: Dict[str, Dict[str, Any]] = {}
-    for task_id in task_ids:
-        key = f"{rid}:{task_id}"
-        cursor = cursor_store.get(key)
-        if not isinstance(cursor, dict):
-            cursor = {"after_ts": str(after_ts or ""), "seen_ids": set()}
-            cursor_store[key] = cursor
-        if not isinstance(cursor.get("seen_ids"), set):
-            cursor["seen_ids"] = {
-                str(item) for item in (cursor.get("seen_ids") or []) if str(item)
-            }
-        child_cursors[str(task_id)] = cursor
+    mailbox_peek = OwnerMailboxPeek(waking_only=True)
 
     def _hook(_results: Dict[str, Any], _terminal: Dict[str, bool]) -> Any:
         from ouroboros.loop_transport import _owner_signal_pending
@@ -640,31 +607,7 @@ def _wait_attention_poll(
         # A waited task a stop holds, at an identity this actor has not seen: shown once, then waited on.
         if held := unshown_holds(ctx, {tid: _results.get(tid) for tid in task_ids}):
             return {"reason": "dependency_held", "held": held}
-        if not rid:
-            return None
-        try:  # rows past each child's shown cursor: the one predicate a sleeping wait reads too
-            from ouroboros.native_task_wait import unseen_attention
-
-            pending = unseen_attention(rid, task_ids, cursor_store)
-        except Exception:
-            return None
-        if not pending:
-            return None
-
-        delivered = pending[:5]
-        for row, row_id in delivered:
-            cursor = child_cursors[str(row.get("task_id") or "")]
-            ts = str(row.get("ts") or "")
-            cursor_ts = str(cursor.get("after_ts") or "")
-            if ts > cursor_ts:
-                cursor["after_ts"] = ts
-                cursor["seen_ids"] = set()
-            cursor["seen_ids"].add(row_id)
-        return {
-            "reason": "child_attention_beacon",
-            "beacons": [row for row, _row_id in delivered],
-            "beacons_remaining": len(pending) - len(delivered),
-        }
+        return child_attention(ctx, task_ids, tree=rid, rows=_results, consume=True, after_ts=after_ts)
 
     return _hook
 

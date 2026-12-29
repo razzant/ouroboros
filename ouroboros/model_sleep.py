@@ -660,7 +660,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
             return f"run_question:{run_id}"
     native, effective, lost = isinstance(chosen.get("task_wait"), dict), {}, {}
     if native:  # a sleeping task wait's terminal is the effective one its own answer reads
-        from ouroboros.native_task_wait import observe, unseen_beacon
+        from ouroboros.native_task_wait import observe
 
         tasks = chosen.get("tasks") or ()
         rows, lost, contended = read_source(observe, ctx, tasks) or ({}, dict.fromkeys(tasks, "source_unreadable"), None)
@@ -671,13 +671,17 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         if wake_fact is not None:
             wake_fact.update(actor_id=ready[0].get("actor_id", ready[0]["id"]))
         return ready[0]["reason"]
-    if native:  # a waited child's beacon ends the sleep as it ends an in-slot wait
-        if beacon := read_source(unseen_beacon, ctx, chosen["task_wait"], attention=True):
-            return beacon
+    if named:
+        from ouroboros.native_task_wait import child_attention
+
+        wait = chosen["task_wait"] if native else chosen
+        if page := read_source(child_attention, ctx, named, tree=wait.get("tree_root_id") if native else "",
+                               rows=effective.get("task_results"), saved=wait.get("beacon_cursors"), attention=True):
+            return "beacon:" + page["beacons"][0]["task_id"]
     if isinstance(chosen.get("run_wait"), dict):  # a sleep on runs: a cancel, the deadline, a direct child
         from ouroboros.delegate_supervision import run_wait_reason
 
-        if extra := read_source(run_wait_reason, ctx, chosen.get("runs")):
+        if extra := read_source(run_wait_reason, ctx, chosen.get("runs"), chosen.get("beacon_cursors")):
             return extra
     for pin in chosen.get("services") or ():
         observed = _service_wake(pin)  # already returns an unknown wake on a read failure
@@ -691,6 +695,21 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
     if first_error is not None:
         raise first_error
     return ""
+
+
+def _message_beacon(ctx, chosen, reason):
+    """A task wait delivers its own envelope. A message sleep owes the host fact in its answer or wake notice, also
+    beside a named end: the helper's next request may have ended it before the parent heard of the loss."""
+    if ctx is not None and reason.startswith(("beacon:", "task:")) and not chosen.get("task_wait"):
+        from ouroboros.native_task_wait import child_attention
+
+        try:
+            page = child_attention(ctx, named_tasks(chosen), saved=chosen.get("beacon_cursors"), consume=True)
+            return {"early_return": page} if page else {}
+        except Exception:
+            log.warning("Could not re-read %s for %s", reason, ctx.task_id, exc_info=True)
+            return {"beacon_read_failed": True}  # nothing counts as shown
+    return {}
 
 
 def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_transfer: bool = False,
@@ -958,6 +977,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         ready = f"task:{ended[0]['task_id']}:{ended[0]['status']}"
     if ready and (not detach or ready.startswith("control:")):
         questions = [] if ready.startswith("control:") else question_sources(ctx)
+        told.update(_message_beacon(ctx, chosen, ready))
         return {"reason": "ready", "woke_by": ready, "slept": False, "mode": mode,
                 **({"questions": questions} if questions else {}), **told}
     if not detach:
@@ -969,6 +989,10 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     if beacon_io:
         raise beacon_io[0]  # an unread beacon source alone does not establish that the wait can park
     chosen = armed
+    if (live and not chosen.get("task_wait") or chosen.get("run_wait")) and getattr(ctx, "_wait_attention_cursors", None):
+        from ouroboros.native_task_wait import cursors_json
+
+        chosen = {**chosen, "beacon_cursors": cursors_json(ctx._wait_attention_cursors)}
     from ouroboros.sleep_custody import custody_project, transferable_pairs
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner, inline_execution
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
@@ -1106,21 +1130,23 @@ def announce_resumed(ctx: Any, outcome: Any = "") -> None:
         log.debug("resume announce failed for %s", task_id, exc_info=True)
 
 
-def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=(), kind: str = IN_SLOT_WAIT_KIND) -> None:
-    """A tool holds this task's slot until ``until_ts`` waiting on what ``key`` names:
-    ``mail:``, ``tasks:``, a delegated run (``delegate:<run_id>``) or a review panel
-    (``review:<owner_id>:``). Re-declaring the same key renews it.
-
-    Holding the slot is not preparing a reply; only what the key names may be
-    (``gateway/reply_preparation.py``). The mark lives on the live context (a direct
-    turn's only owner) and rides a typed ``in_slot_wait`` operation lease to the
-    RUNNING row (a pooled task); both expire with the window, so a lost end outlives nothing.
-    ``kind`` names a wait for the work's own model (``connection_wait``, ``consent_wait``;
-    ``loop_transport``): it prepares no reply either, but keeps the work's place among the
-    acting (``pool_admission``), so an outage starts no further queued work.
-    """
+def _slot_event(ctx: Any, key: str, phase: str, kind: str = IN_SLOT_WAIT_KIND, **facts: Any) -> None:
     from ouroboros.utils import emit_cognitive_operation_event
 
+    emit_cognitive_operation_event(
+        getattr(ctx, "event_queue", None), task_id=str(getattr(ctx, "task_id", "") or ""),
+        operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase=phase, kind=kind,
+        task_attempt=getattr(ctx, "task_attempt", None), **facts)
+
+
+def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=(), kind: str = IN_SLOT_WAIT_KIND,
+                         model_request: Dict[str, Any] | None = None) -> None:
+    """Hold the slot for mail, tasks, a delegate or a review. The same key renews it.
+    A direct turn reads the local mark, a pooled task the RUNNING lease. Both expire even if the end event is lost.
+    Only what the key names may be preparing a reply (gateway/reply_preparation.py). A connection_wait or
+    consent_wait for the task's own model also suppresses silence alerts but keeps its place among the acting
+    (pool_admission), so an outage starts no more work. The lease carries model_request to readers of that task.
+    """
     waits = getattr(ctx, "_in_slot_waits", None)
     if not isinstance(waits, dict):
         waits = {}
@@ -1129,24 +1155,16 @@ def declare_in_slot_wait(ctx: Any, key: str, until_ts: float, *, task_ids=(), ki
         except Exception:  # a context that cannot carry the mark still waits; only the cue misses it
             log.debug("in-slot wait mark unavailable for %s", getattr(ctx, "task_id", ""), exc_info=True)
     waits[key] = float(until_ts)
-    emit_cognitive_operation_event(
-        getattr(ctx, "event_queue", None), task_id=str(getattr(ctx, "task_id", "") or ""),
-        operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase="started", kind=kind,
-        task_attempt=getattr(ctx, "task_attempt", None), lease_until=float(until_ts),
-        wait_for_tasks=list(task_ids))
+    _slot_event(ctx, key, "started", kind, lease_until=float(until_ts), wait_for_tasks=list(task_ids),
+                **({"model_request": model_request} if model_request else {}))
 
 
 def end_in_slot_wait(ctx: Any, key: str, *, announce: bool = True) -> None:
     """The slot wait ``key`` returned: retract its mark and lease, and re-announce the task that goes on."""
-    from ouroboros.utils import emit_cognitive_operation_event
-
     waits = getattr(ctx, "_in_slot_waits", None)
     if isinstance(waits, dict):
         waits.pop(key, None)
-    emit_cognitive_operation_event(
-        getattr(ctx, "event_queue", None), task_id=str(getattr(ctx, "task_id", "") or ""),
-        operation_id=f"{IN_SLOT_WAIT_KIND}:{key}", phase="finished", kind=IN_SLOT_WAIT_KIND,
-        task_attempt=getattr(ctx, "task_attempt", None))
+    _slot_event(ctx, key, "finished")
     if announce:
         announce_resumed(ctx)
 
@@ -1193,7 +1211,7 @@ def _wake_times(ready_at: Any, granted_at: Any, started_at: Any) -> str:
     return (f"The wake {wake}. " if wake else "") + (f"Your work started at {started}{turn}. " if started else "")
 
 
-def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None, *,
+def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None, *, ctx: Any = None,
                 ready_at: Any = None, granted_at: Any = None, started_at: Any = None) -> Dict[str, Any]:
     """Host facts for the woken model: what woke it — a fact, never a verdict.
 
@@ -1205,9 +1223,7 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
     from ouroboros.pause_notices import FILES_MAY_DIFFER, TOOLS_ENDED
 
     native = isinstance(chosen.get("task_wait") or chosen.get("run_wait"), dict)  # its result: a host notice
-    what = {
-        "timeout": "the wake time you chose",
-    }.get(outcome, "")
+    what = "the wake time you chose" if outcome == "timeout" else ""
     if not what:
         if outcome.startswith("task:"):
             _prefix, task_id, status = (outcome.split(":", 2) + ["", ""])[:3]
@@ -1239,13 +1255,19 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
             what = outcome or "an unconfirmed input"
     if (resumer := resumer_words(by)) and (not outcome or outcome.startswith("control:")):
         what = resumer
+    extra = ""
+    if beacon := _message_beacon(ctx, chosen, outcome):
+        import json
+
+        page = json.dumps(beacon.get("early_return") or beacon, ensure_ascii=False, indent=2)
+        extra = f"\n[CHILD_BEACONS]\n{page}\n[/CHILD_BEACONS]"
     return {"role": "user", "content": (
         "[SYSTEM NOTICE]\nYou slept" + ("" if slept is None else f" {slept:.0f}s")
         + f" ({chosen.get('mode') or 'warm'}) and were woken by {what}. " + _wake_times(ready_at, granted_at, started_at)
         + "Mail you did not select stayed unread and reaches you now with everything else pending. "
         + ("The wait's current result follows in a separate notice. " if native else "")
         + "The sleep did not count as execution time; an explicit deadline did not move."
-        + (f" {TOOLS_ENDED} {FILES_MAY_DIFFER}" if chosen.get("mode") == "cold" else ""))}
+        + (f" {TOOLS_ENDED} {FILES_MAY_DIFFER}" if chosen.get("mode") == "cold" else "") + extra)}
 
 
 def enter_cold_sleep(limit_ctx: Any) -> None:

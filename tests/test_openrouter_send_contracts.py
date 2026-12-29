@@ -66,6 +66,69 @@ def _work_ctx(root, **extra):
                            active_model=ROUTE, active_use_local=False, work_route_options=None, **extra)
 
 
+def test_a_renewed_view_must_still_shrink_after_its_notices(isolated, monkeypatch):
+    """A cold estimate lets the whole assignment through. Nano sheds tools, then a renewal of host rows
+    saves less than its new notices cost. Count the requests the SDK actually posts, including tools."""
+    import httpx
+    import requests
+
+    from ouroboros import config, context, loop, route_choice, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._doc_context import _make_env_and_memory
+
+    model, window, posts = "vendor/test-stream", 262_144, []
+    env, memory = _make_env_and_memory(isolated)
+    root = memory.drive_root
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "low")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    saved_settings(monkeypatch, root, OPENROUTER_API_KEY="fixture", OUROBOROS_MODEL=model,
+                   OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_CONTEXT_MODE="low", TOTAL_BUDGET=100)
+    resolve = context._context_fit_route
+
+    def metadata(task, **kw):
+        route, proof = resolve(task, allow_fetch=False)
+        return route, dataclasses.replace(proof, window_tokens=window, source="provider_metadata",
+                                          status="confirmed", stale=False)
+
+    def provider(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        text, tools = (len(json.dumps(body[key], ensure_ascii=False)) // 2 for key in ("messages", "tools"))
+        reply = body["max_tokens"]
+        posts.append((ua.current_physical_attempt_context().rendered_mode, text + tools, reply))
+        message = (f"This endpoint's maximum context length is {window} tokens. However, you requested about "
+                   f"{text + tools + reply} tokens ({text} of text input, {tools} of tool input, {reply} in the output).")
+        return httpx.Response(400, json={"error": {"code": 400, "message": message}})
+
+    _socket_wire(monkeypatch, provider)
+    unavailable = requests.Response()
+    unavailable.status_code = 404
+    monkeypatch.setattr(requests.Session, "send", lambda *_a, **_kw: unavailable)
+    monkeypatch.setattr("ouroboros.context_health._stray_server_note", lambda _: "")
+    monkeypatch.setattr(context, "_context_fit_route", metadata)
+    task = dict(id="attr-task", type="task", model=model, text=" a" * 255_000, delegation_role="subagent")
+    registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=root)
+    ctx = registry._ctx
+    ctx.task_metadata, ctx.task_id, ctx.exact_model_route = task, task["id"], True
+    route_choice.bind_task_route(ctx, task, presence=False)
+    messages, _ = context.build_llm_messages(env, memory, task, ctx=ctx, tool_registry=registry,
+                                            tool_schemas=registry.schemas(), reasoning_effort="medium")
+    _, usage, _ = loop.run_llm_loop(
+        messages=messages, tools=registry, llm=LLMClient(), drive_logs=root / "logs", emit_progress=lambda *_a, **_kw: None,
+        event_queue=queue.Queue(), incoming_messages=queue.Queue(), task_id=task["id"], drive_root=root, task_type="task")
+    assert [mode for mode, _, _ in posts] == ["low", "nano"]
+    assert posts[0][1] > posts[1][1] > window and posts[0][2] == posts[1][2]
+    assert usage["_last_llm_error_kind"] == "context_overflow"
+    with (root / "logs/events.jsonl").open(encoding="utf-8") as log:
+        events = [json.loads(row) for row in log]
+    assert any(row.get("checkpoint_kind") == "context_view_renewed" for row in events)
+    assert any(row.get("checkpoint_kind") == "context_fit_refused" and row["round"] == 2 for row in events)
+
+
 # --- A child's options follow its lane -------------------------------------------------------------------------
 
 def test_child_route_options_inherit_by_default_opt_out_on_openrouter_and_refuse_elsewhere(routed):

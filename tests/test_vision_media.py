@@ -13,10 +13,12 @@ from ouroboros.tools import vision_media_recipient
 import hashlib
 import json
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
 
+from tests._native_model_testing import live_wait as live_wait, setup as setup
 from tests._openrouter_wire import _keepalive_wire, _peer
 from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
 from tests._vision_media_fixtures import (
@@ -235,6 +237,59 @@ def test_the_destination_read_before_the_file_is_the_one_pinned_for_the_child(ro
     [part] = call["media"]
     assert chosen and part["_media_send_recipient"] == chosen != vision_media_recipient.media_route_key(GEMINI)
     # The dispatch then reads the moved key and refuses (test_vision_media_recipient, "account").
+
+
+@pytest.mark.parametrize("action,name", [("retry", "voice.wav"), ("switch", "scan.pdf")])
+def test_registered_original_keeps_live_task_controls_across_a_quota_wait(live_wait, monkeypatch, action, name):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+    from ouroboros.tools import vision, vision_process
+    from tests._native_model_testing import ANOTHER_MODEL, MODEL
+    from tests.test_model_wait import _action_for
+    from tests.test_vision import _vision_registry
+
+    root, _, client, waiter, events, decide = live_wait
+    registry, uploads = _vision_registry(root, monkeypatch)
+    ctx = waiter.tool_context = registry._ctx
+    ctx.task_id, ctx.model_wait_context = waiter.task_id, waiter
+    ctx.deadline_ts = time.time() + 1800
+    path, original = uploads / name, PDF if name.endswith(".pdf") else _wav()
+    path.write_bytes(original)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: client)
+    choice = dict(model=ANOTHER_MODEL, credential_profile_id="account-b", use_local=False,
+                  persist_role=False) if action == "switch" else {}
+    calls = []
+
+    def answer(*_args, **_kwargs):
+        path.write_bytes(b"changed while waiting")
+        ctx.deadline_ts -= 300
+        response = decide(_action_for(list(events.queue)[-1], action, **choice))
+        assert response.status_code == 202, response.body
+        raise ClaudexorUnavailable("subscription_window_exhausted", "still waiting")
+
+    def child(**values):
+        calls.append(values)
+        if len(calls) == 1:
+            refused = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted"}, model_role="vision")
+            refused.physical_attempt_capture = ua.PhysicalAttemptCapture("first", MODEL, "claudexor", "released", "opaque")
+            raise refused
+        return "read", {"_vision_query_receipt": {"model": values["model"], "recipient": "fixture"}}
+
+    monkeypatch.setattr(client, "claudexor_model_catalog", answer)
+    monkeypatch.setattr(vision_process, "run_vision_child", child)
+    result = registry.execute_result("vlm_query", {"prompt": "Describe", "file_path": str(path)})
+    model, account = choice.get("model", MODEL), choice.get("credential_profile_id", "")
+    assert result.status == "ok" and result.meta["attachment_delivered"]["by"] == model, result.text
+    first, resumed = calls
+    assert (resumed["model"], resumed.get("model_account_override") or "") == (model, account)
+    assert resumed["media"][0]["_media_send_recipient"] == vision_media_recipient.media_route_key(
+        model, role="vision", account=account)
+    assert _carried(first["media"][0]) == _carried(resumed["media"][0]) == original
+    assert resumed["caller_dispatch_deadline_ts"] == first["caller_dispatch_deadline_ts"] - 300
+    waiter.owner_control = lambda: "cancelled"
+    assert resumed["model_poll_control"]() == "cancelled"
 
 
 def test_a_reply_without_a_dispatch_receipt_names_no_model(route, monkeypatch):

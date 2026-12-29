@@ -1291,9 +1291,9 @@ class RecoveryRoutes:
     and clock are read at each decision, not frozen with the projection.
     """
 
-    def __init__(self, usage: dict, round_idx: int | None, *, passive_move: bool = False):
+    def __init__(self, usage: dict, round_idx: int | None, *, passive_move: bool = False, llm=None):
         from ouroboros.loop_routes import round_scan
-
+        self.llm = llm
         self.usage, self.round_idx, self.passive_move = usage, round_idx, passive_move
         self.scope = f"{usage.get('execution_id')}:round:{round_idx}"
         self.cursor = None

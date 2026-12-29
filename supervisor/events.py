@@ -262,7 +262,11 @@ def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
         _fold_context_attempt(direct, meta, {**fact, **identity}, in_call)
     if phase != "started" and not in_call:
         return  # a frame of a call that is not this task attempt's active one: only its attempt's context counted
-    if phase == "dispatched":  # the ledger's dispatch of the active call: only its context, the call stays open
+    if phase == "dispatched":
+        # An unmeasured helper send has no context_attempt. Its ledger mark belongs only to this matched call,
+        # and the next physical variant of that call (measured or not) replaces it.
+        if direct is None and task.get("parent_task_id"):
+            meta["active_llm_call"] = {**active, "unmeasured_ledger_state": evt.get("unmeasured_ledger_state")}
         return
     if isinstance(meta, dict) and phase in {"finished", "failed"}:
         # The matched close carries the response clock even when the response cannot be used and telemetry is
