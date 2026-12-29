@@ -1,10 +1,10 @@
 import { tr } from './i18n.js';
-import { showToast } from './toast.js';
+import { apiFetch } from './api_client.js';
 
 // WebKitGTK exposes no items for a screenshot in a textarea, but its native
 // paste can still insert a local blob image into a rich editing target.
 // Redirect only that empty gesture. Never ask for system clipboard access.
-export function bindImagePaste(input, stagePendingFiles, onPasting = () => {}) {
+export function bindImagePaste(input, stagePendingFiles, onPasting, onFailure) {
     const lifetime = new AbortController();
     let pending = 0;
     function nativePaste() {
@@ -23,12 +23,12 @@ export function bindImagePaste(input, stagePendingFiles, onPasting = () => {}) {
             const local = src?.startsWith('blob:') && new URL(src).origin === location.origin;
             try {
                 if (!local) return;
-                const response = await fetch(src, { signal: lifetime.signal });
+                const response = await apiFetch(src, { signal: lifetime.signal });
                 const blob = await response.blob();
                 if (!response.ok || !blob.size || blob.type !== 'image/png') throw new Error('Expected clipboard PNG');
                 if (!lifetime.signal.aborted) stagePendingFiles([new File([blob], `clipboard-${Date.now()}.png`, { type: blob.type })]);
             } catch (error) {
-                if (!lifetime.signal.aborted) showToast(tr('chat.paste_failed', 'Could not paste the image. Attach it as a file.'), 'error');
+                if (!lifetime.signal.aborted) onFailure(tr('chat.paste_failed', 'Could not paste the image. Attach it as a file.'));
             } finally {
                 if (local) URL.revokeObjectURL(src);
                 if (!lifetime.signal.aborted) onPasting(--pending > 0);

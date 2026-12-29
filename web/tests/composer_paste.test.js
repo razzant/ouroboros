@@ -16,7 +16,7 @@ test('empty native Linux paste consumes only the local PNG and releases the temp
     const read = t.mock.method(globalThis, 'fetch', async () => new Response(new Blob(['png'], { type: 'image/png' })));
     let paste;
     input.addEventListener = (_, fn) => { paste = fn; };
-    const release = bindImagePaste(input, batch => files.push(...batch), active => busy.push(active));
+    const release = bindImagePaste(input, batch => files.push(...batch), active => busy.push(active), assert.fail);
     const event = { isTrusted: true, clipboardData: { items: [], types: [] } };
     paste({ ...event, isTrusted: false });
     paste({ ...event, clipboardData: { items: [], types: ['text/plain'] } });

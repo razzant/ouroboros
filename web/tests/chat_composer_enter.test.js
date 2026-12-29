@@ -408,7 +408,8 @@ test('a deferred GTK paste holds the draft and Send, but not typed Panic', async
     const origin = 'http://local', src = `blob:${origin}/clipboard`;
     const globals = ['navigator', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
     let read = false;
-    const clipboard = Promise.withResolvers();
+    let finishRead;
+    const clipboard = new Promise(resolve => { finishRead = resolve; });
     try {
         Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'Linux' } });
         Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin } });
@@ -417,7 +418,7 @@ test('a deferred GTK paste holds the draft and Send, but not typed Panic', async
         globalThis.fetch = (url, options) => {
             if (url !== src) return fetch(url, options);
             read = true;
-            return clipboard.promise;
+            return clipboard;
         };
         f.input.focus();
         for (const fn of f.input.listeners.get('paste')) fn({ isTrusted: true, clipboardData: { items: [], types: [] } });
@@ -437,7 +438,7 @@ test('a deferred GTK paste holds the draft and Send, but not typed Panic', async
         f.press();
         assert.deepEqual(f.frames.map(frame => frame.content), ['/panic'], 'Panic reaches only the in-memory transport immediately');
         f.type('See the screenshot');
-        clipboard.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
+        finishRead(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
         await f.settle();
         assert.deepEqual([f.frames.length, uploads.length, f.input.value], [1, 0, 'See the screenshot'], 'completion only stages');
         document.byId.get('chat-send').click();

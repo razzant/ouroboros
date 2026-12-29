@@ -262,14 +262,14 @@ export function resayMediaChrome(feed, retained) {
     for (const node of feed.querySelectorAll('.chat-message-copy')) paintCopyWords(node);
 }
 
-export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles, onPasting }) {
+export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles, onPasting, onFailure }) {
     // The two implicit routes a file takes into the composer beside
     // "+" → Attach file: an image pasted into the textarea, and a file dragged
     // from the desktop and let go anywhere in the window while the room is on
     // screen (window_file_drop.js: who receives, what lights). Both end in the
     // caller's local stager, so nothing uploads before Send; the returned
     // disposer withdraws the room from the window's drags with the composer.
-    const releasePaste = bindImagePaste(input, stagePendingFiles, onPasting);
+    const releasePaste = bindImagePaste(input, stagePendingFiles, onPasting, onFailure);
     const releaseDrop = takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
     return () => { releasePaste(); releaseDrop(); };
 }

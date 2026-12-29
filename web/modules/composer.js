@@ -328,7 +328,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     });
 
     let pasting = false;
-    const releaseFileTargets = bindComposerFileTargets({ onPasting: active => { pasting = active; }, page, inputArea: byId('input-area'), input,
+    const releaseFileTargets = bindComposerFileTargets({
+        onPasting: active => { pasting = active; }, onFailure: sendFailed, page, inputArea: byId('input-area'), input,
         hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
