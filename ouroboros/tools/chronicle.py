@@ -639,9 +639,13 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     source = chat_chain.iter_room_rows(root, room, from_addr=bounds.get("from") or None,
                                        to_addr=bounds.get("to") or None, task_ids=[task_id] if task_id else None,
                                        period=bounds.get("period") or None, gaps=gaps)
+    if bounds.get("untold"):
+        source = memory_inventory.untold_rows(root, room, source)
     filters = [f"{key} {bounds[key]}" for key in ("from", "to", "task_id") if bounds.get(key)]
     if bounds.get("period"):
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")
+    if bounds.get("untold"):
+        filters.append("untold only: what a telling or page holds is left out")
     head = f"room {room}; rows" + ("; " + "; ".join(filters) if filters else "")
     offset = max(int(start or 0), 0)
     alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
@@ -946,7 +950,8 @@ def _asks(value: Any) -> bool:
 def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: int = 0, rows: Optional[bool] = None,
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
                  story: bool = False, fingerprint: str = "", owner_words: bool = False,
-                 source: Any = None, version: Any = None, members: bool = False, words: Any = None, **bounds: Any) -> str:
+                 source: Any = None, version: Any = None, members: bool = False, words: Any = None, untold: bool = False,
+                 **bounds: Any) -> str:
     unknown = sorted(set(bounds) - {"from", "to"})
     if unknown:
         return _arg_error(ctx, f"unknown argument(s): {', '.join(unknown)}")
@@ -954,11 +959,11 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
 
     door, notes = version_door(ctx, source, version, start, fingerprint, {  # each selector by its own omission rule
         "node_id": node_id, "room_id": room_id, "after_seq": after_seq or None, "rows": rows or None, "task_id": task_id,
-        "period": period, "source_ref": source_ref or None, "revision": revision, "story": story or None,
+        "period": period, "untold": untold or None, "source_ref": source_ref or None, "revision": revision, "story": story or None,
         "owner_words": owner_words or None, "members": members or None, "words": words, **bounds})
     if door is not None:
         return door
-    asked = [name for name, value in {"task_id": task_id, **bounds, "period": period}.items() if _asks(value)]
+    asked = [name for name, value in {"task_id": task_id, **bounds, "period": period, "untold": untold}.items() if _asks(value)]
     if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
         if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
                                  or str(room_id) in {"*", "conversations", "late_reviews", "notes", LEGACY_ROOM_ID}):
@@ -1015,7 +1020,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             text, read_at = _read_node(root, str(node_id), start, limit, str(revision or ""))
             note_node(ctx, node_id, text, start, read_at)
         elif rows:
-            text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period},
+            text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period, "untold": untold},
                               start, limit, ctx, fingerprint)
         else:
             text, listed = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
@@ -1096,6 +1101,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
+        "untold": {"type": "boolean", "description": "rows: only those no telling or page of mine holds."},
         "source_ref": source,
         "start": {"type": "integer", "minimum": 0, "description": "Character position in a record, source, long row, story or owner_words (the previous page's next_start or start)."},
         "revision": {"type": "string", "description": "With node_id: the original and the corrections up to this revision (its own or a correction id, as an account's sources name them); later ones are named, not shown."},
