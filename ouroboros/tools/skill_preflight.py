@@ -40,6 +40,7 @@ from ouroboros.contracts.skill_manifest import (
 from ouroboros.contracts.plugin_api import ExtensionRegistrationError
 from ouroboros.extension_ui_validation import (
     SEARCH_ADAPTER,
+    destination_problem,
     validate_contributions,
     validate_settings_schema,
     validate_ui_render,
@@ -574,6 +575,10 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         findings.append({"item": "contributions_schema", "source": source,
                          "ok": not problems, "verified": True,
                          "detail": "; ".join(problems) if problems else "valid contributions"})
+    if manifest is not None and manifest.raw_extra.get("destination") is not None:
+        problem = destination_problem(manifest.raw_extra["destination"])
+        findings.append({"item": "destination_schema", "source": "manifest.destination", "ok": not problem, "verified": True,
+                         "detail": problem or "valid destination"})
     if manifest is not None and manifest.raw_extra.get("sign_in") is not None:
         from ouroboros.service_sign_in_declaration import parse as parse_sign_in
         problems = parse_sign_in(manifest.raw_extra["sign_in"])[1]

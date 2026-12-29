@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.result_material import RESULT_WORDS_SOURCE, answer_text, produced_material
+from ouroboros.review_waiting import begin_review_wait
 from ouroboros.tools.review_subject import FrozenSubject
 
 log = logging.getLogger(__name__)
@@ -1276,6 +1277,7 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
 
         if _reserve_refused(ctx, llm_trace):  # read before any request; its speech leaves
             return False
+        begin_review_wait(ctx)
         try:
             with review_pause.receptive_author(review_pause.departed_binding(ctx)):
                 outcome = run_review_change(ctx, subject="result", answer=str(content or ""), _frozen_result=subject,
@@ -1334,6 +1336,7 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
                                  reason="Required: the host's review of a result with produced work", _chosen_by="host")
 
     target, found = (collect if running else subject), None
+    begin_review_wait(ctx)
     try:
         with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
             try:

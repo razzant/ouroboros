@@ -3,7 +3,7 @@
 One validator serves the tool and the message bus: a batch is cleaned whole or refused whole. A place opens the
 owner's own interface where the owner acts: ``skill-sign-in/<skill>/<service>``, a skill's card where its sign-in to
 that service is chosen and made (DESIGN "Sign-ins on a skill's card"), or ``mcp-server/<server id>``, an MCP server's
-card in Extensions → MCP servers, with its settings and, for a server that signs in there, its Sign in. A place
+card in Settings → Extensions, with its settings and, for a server that signs in there, its Sign in. A place
 carries no address, account or secret, and pressing it changes nothing by itself.
 """
 from __future__ import annotations

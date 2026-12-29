@@ -256,7 +256,6 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
     local.addEventListener('click', keepLocal);
     globalThis.window?.addEventListener?.('ouro:language-changed', repaintLanguage);
     const onShown = (event) => {
-        if (event.detail?.place && event.detail.place !== 'settings') return;
         if (event.detail?.path !== GITHUB_CODE_PATH || !shown()) revokeApproval();
         else if (!busy) void read();
     };

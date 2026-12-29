@@ -1,24 +1,27 @@
-// The Skills page controller: lifecycle merge, the Installed filter strip,
-// «Update all», publish destinations and the repair prompt.
+// The Skills page controller: lifecycle merge, what the page asks of its two columns (skill_columns.test.js) and of a
+// removal that can be undone (skill_removal.test.js), «Update N», publish destinations and the repair prompt.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createMySkillsDestination } from '../modules/skill_dialogs.js';
-import { grantItemLabel, opensDetail, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
+import { grantItemLabel, opensDetail, plural, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
+import { getContributions } from '../modules/contributions.js';
 import { pageModuleCases } from '../modules/host_modules.js';
+import { skillPages } from '../modules/service_facts.js';
+import { readSkills } from '../modules/settings_extension_forms.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
-import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 import { overlayPage } from './helpers/overlay_page.js';
+import { mountSkillPages } from './helpers/skill_pages.js';
 import { fmt, pendingMisses, tx } from '../modules/i18n.js';
 
 import {
-    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
-    listedReadyOn, matchesInstalledFilter, mergeLifecycleEvents, publishDestinations, readAnsweredFailures, tickFailures,
+    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, lifecycleEventsFromQueue,
+    listedReadyOn, mergeLifecycleEvents, publishDestinations, readAnsweredFailures, tickFailures,
     updateAllCandidates, skillsViewsTemplate, visibleJobIds, writeAnsweredFailures,
     SKILLS_ACTIONS,
 } from '../modules/skills.js';
@@ -27,37 +30,44 @@ const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions
 const SOURCES = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/skill_sources.json', import.meta.url), 'utf8')).sources;
 const rows = () => structuredClone(LISTING.skills);
 const byName = (name) => rows().find((skill) => skill.name === name);
+const needsYou = (skills, facts = {}) => skills.filter((skill) => installedSkillModel(skill, facts).needs).map((skill) => skill.name);
+/** Press a skill's row open, as its first press does; an open card keeps what its name does. */
+async function openRow(press, card) {
+    if (card.hasAttribute('data-folded')) await press(card.querySelector('.skills-card-name'));
+    assert.equal(card.hasAttribute('data-folded'), false, 'the row is its open card now');
+    return card;
+}
 
-test('search and chips stay above the one scroller; the views\' actions belong to the band', () => {
-    const page = new Stub('div');
-    page.innerHTML = skillsViewsTemplate();
-    const scroll = page.querySelector('.skills-scroll');
-    for (const selector of ['#skills-pane-installed', '#skills-pane-browse', '#skills-pane-sources']) {
-        assert.ok(scroll.contains(page.querySelector(selector)), selector);
+test('each skill page is a page of Settings with its own address: its search and the choice of a column stay above its own scroller, the actions belong to the band', () => {
+    const drawn = new Stub('div');
+    drawn.innerHTML = skillsViewsTemplate();
+    const pages = drawn.children.map((page) => [page.dataset.settingsPage, page.getAttribute('aria-label'), page.hidden, page.querySelectorAll('.scroll-fade-y').length]);
+    assert.deepEqual(pages, [['extensions/skills', 'Skills', true, 1], ['extensions/browse', 'Browse', true, 1], ['extensions/sources', 'Sources', true, 1]]);
+    for (const [at, pane, ...chromes] of [[0, 'skills-pane-installed', 'skills-installed-search', 'skills-sides'], [1, 'skills-pane-browse', 'skills-browse-chrome'], [2, 'skills-pane-sources']]) {
+        const page = drawn.children[at], scroll = page.querySelector('.skills-scroll');
+        assert.ok(scroll.contains(page.querySelector(`#${pane}`)), pane);
+        for (const id of chromes) {
+            const chrome = page.querySelector(`#${id}`);
+            assert.ok(chrome, id);
+            assert.equal(scroll.contains(chrome), false, `${id} stays above the scroller`);
+        }
     }
-    // Each view's search row stands over the scroller, never inside it (skills.js: "each view's search
-    // row, then their one scroller").
-    for (const selector of ['#skills-installed-search', '#skills-installed-filters', '#skills-browse-chrome']) {
-        const chrome = page.querySelector(selector);
-        assert.ok(chrome, selector);
-        assert.equal(scroll.contains(chrome), false, `${selector} stays above the scroller`);
-    }
-    // Update all and Refresh are the band's end (extensions.js draws them there from SKILLS_ACTIONS);
-    // the views block keeps no action of its own, and no tab strip of the retired page survives.
+    // Update and Refresh are the band's end (settings.js draws them there from SKILLS_ACTIONS);
+    // the pages keep no action of their own, and no tab strip of the retired page survives.
     assert.match(SKILLS_ACTIONS, /id="skills-update-all"/);
     assert.match(SKILLS_ACTIONS, /id="skills-refresh"/);
     for (const selector of ['#skills-update-all', '#skills-refresh', '.skills-tabs']) {
-        assert.equal(page.querySelector(selector), null, `${selector} is not part of the views`);
+        assert.equal(drawn.querySelector(selector), null, `${selector} is not part of the pages`);
     }
 });
 
-test('Skills starts with the page-module card, outside the list its filter and search hide; its row still counts skills', () => {
+test('Skills starts with the page-module card, outside the columns its search hides; its row still counts skills', () => {
     const page = new Stub('div');
     page.innerHTML = skillsViewsTemplate();
     const card = page.querySelector('#skills-page-modules');
     assert.ok(card, 'the card has its place');
     assert.equal(page.querySelector('#skills-pane-installed').children[0], card, 'first on Skills');
-    assert.equal(page.querySelector('#skills-list').contains(card), false, 'not a card the Installed filter or search reaches');
+    assert.equal(page.querySelector('#skills-list').contains(card), false, 'not a card the search reaches');
     assert.match(card.className, /\bui-card\b/);
     assert.equal(card.hasAttribute('hidden'), true, 'no case: no card');
     // Two modules of one skill: two cases on the card, one skill that needs you on the section's Skills row.
@@ -65,40 +75,41 @@ test('Skills starts with the page-module card, outside the list its filter and s
     const facts = { held: [], faults: ['stt', 'tts'].map((id) => ({ key: `${skill.name}:${id}`, revision: 'r1', skill: skill.name,
         reason: 'boom', current: true })) };
     assert.equal(pageModuleCases(facts).length, 2);
-    assert.equal(installedFilterCounts([skill], facts).needs, 1);
+    assert.deepEqual(needsYou([skill], { pageModules: facts }), [skill.name]);
 });
 
-test('the chip rails start at the column edge, and on a phone run to the page\'s edges as Logs\' rail does', () => {
+test('Browse\'s chip rail starts at the column edge, and on a phone runs to the page\'s edges as Logs\' rail does', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    assert.doesNotMatch(css, /\.skills-(filter|category)-strip \{[^}]*margin(-left)?: [^;}]*calc\(-1 \* var\(--space-2\)\)/,
-        'no chip rail starts 8px left of the column');
-    assert.match(css, /\.skills-filter-strip \{ flex-basis: 100%; \}/);
-    assert.match(css, /html\[data-layout="stack"\] \.skills-filter-strip \{ flex-basis: calc\(100% \+ 2 \* var\(--page-header-padding-x\)\); \}/);
-    assert.match(css, /html\[data-layout="stack"\] :is\(\.skills-filter-strip, \.skills-category-strip\) \{[^}]*margin-inline: calc\(-1 \* var\(--page-header-padding-x\)\);\s*padding-inline: var\(--page-header-padding-x\);\s*scroll-padding-inline: var\(--page-header-padding-x\);/);
+    assert.doesNotMatch(css, /\.skills-category-strip \{[^}]*margin(-left)?: [^;}]*calc\(-1 \* var\(--space-2\)\)/,
+        'the chip rail does not start 8px left of the column');
+    assert.match(css, /html\[data-layout="stack"\] \.skills-category-strip \{[^}]*margin-inline: calc\(-1 \* var\(--page-header-padding-x\)\);\s*padding-inline: var\(--page-header-padding-x\);\s*scroll-padding-inline: var\(--page-header-padding-x\);/);
 });
 
-test('Update counts trusted candidates briefly in the band and keeps the full scope in its accessible name', () => {
+test('Update counts trusted candidates briefly in the band, one alone too, and keeps the full scope in its accessible name; Refresh is Browse\'s and Sources\'', () => {
     const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
-    const button = { setAttribute(key, value) { this[key] = value; } };
-    const context = vm.createContext({ snapshot: { rawSkills: true }, projected: () => [], paintFilters() {},
+    const button = { setAttribute(key, value) { this[key] = value; } }, refreshBtn = {};
+    const context = vm.createContext({ snapshot: { rawSkills: true }, projected: () => [], plural,
         updateAllCandidates: () => Array.from({ length: context.count }), cache: {}, activeTab: 'installed',
-        updateAllBtn: button, document: { getElementById: () => null }, lifecycleEventsFromQueue: () => [], inFlightCount: () => 0,
-        section: { paintAnswers() {} } });
+        updateAllBtn: button, refreshBtn, paintExtensions() {} });
     vm.runInContext(source.match(/    function paintChrome\(\) \{[\s\S]+?\n    \}/)[0], context);
-    for (const count of [4, 0]) {
+    for (const [count, name] of [[4, 'Update 4 trusted skills'], [1, 'Update 1 trusted skill'], [0, null]]) {
         context.count = count; context.paintChrome();
         assert.equal(button.textContent, `Update ${count}`);
-        assert.equal(button['aria-label'], `Update ${count} trusted skills`);
-        assert.equal(button.hidden, count < 2);
+        if (name) assert.equal(button['aria-label'], name);
+        assert.deepEqual([button.hidden, refreshBtn.hidden], [count === 0, true], 'Skills itself is read as it is shown and after every change');
+    }
+    for (context.activeTab of ['browse', 'sources']) {
+        context.count = 4; context.paintChrome();
+        assert.deepEqual([button.hidden, refreshBtn.hidden], [true, false], context.activeTab);
     }
 });
 
-test('a skill opens Widgets as a jump; another view is the section\'s page, never a private tab', async () => {
+test('a skill opens Widgets as a jump; what it needs in Settings and Browse open over its card, with Back to the control that was pressed', async () => {
     const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
     const shown = [], gone = [];
     const opener = {};
     const context = vm.createContext({ ctx: { showPage: (...args) => shown.push(args) }, activeTab: 'installed', visible: true,
-        section: { async open(view, options) { gone.push([view, options.opener]); context.activeTab = view; return true; } },
+        go: (path, { row = '', opener, view = '' }) => { gone.push([path, row, view, opener]); },
         browse: { searchFor: (name) => gone.push(['search', name]) } });
     vm.runInContext(source.match(/    async function runInstalledAction\([\s\S]+?\n    \}/)[0], context);
     await context.runInstalledAction('example', 'open_widgets');
@@ -107,7 +118,13 @@ test('a skill opens Widgets as a jump; another view is the section\'s page, neve
     assert.equal(shown[1][0], 'widgets');
     assert.equal(shown[1][1].opener, opener, 'the sheet hands the same jump its underlying Browse control');
     await context.runInstalledAction('example', 'find_in_browse', { node: opener });
-    assert.deepEqual(gone, [['browse', opener], ['search', 'example']], 'Find in Browse jumps from its pressed action');
+    assert.deepEqual(gone.splice(0), [['extensions/browse', '', '', opener], ['search', 'example']]);
+    // A menu's item is gone by then: its menu's button takes the focus back.
+    const trigger = {}, item = { closest: () => ({ querySelector: () => trigger }) }, button = { closest: () => null };
+    await context.runInstalledAction('example', 'open_secrets', { node: button, keys: 'DEMO_KEY, OTHER' });
+    await context.runInstalledAction('example', 'open_reviewers', { node: item });
+    await context.runInstalledAction('example', 'open_engines', { node: item });
+    assert.deepEqual(gone, [['accounts', 'DEMO_KEY', '', button], ['agents', '', 'reviewers', trigger], ['engines', '', '', trigger]]);
 });
 
 test('the page polls while a review of a skill runs, by the review\'s own facts, never by its chip\'s words', () => {
@@ -562,47 +579,32 @@ test('failure marks follow the accepted queue read: carried over, stamped once, 
     assert.equal(tickFailures([failedJob('active')], undefined, next).size, 1);
 });
 
-test('the filter strip counts facts of the loaded list', () => {
-    const counts = installedFilterCounts(rows());
-    assert.deepEqual(counts, { all: 9, needs: 4, updates: 3, off: 5, made: 2 });
-    assert.equal(matchesInstalledFilter(byName('zoom_meeting'), 'needs'), true);
-    assert.equal(matchesInstalledFilter(byName('telegram'), 'needs'), false);
-    assert.equal(matchesInstalledFilter(byName('weather'), 'updates'), true);
-    assert.equal(matchesInstalledFilter(byName('old_tool'), 'updates'), true, 'withdrawn counts as an update to act on');
-    assert.equal(matchesInstalledFilter(byName('minecraft-widget'), 'made'), true);
-    assert.equal(matchesInstalledFilter({ name: 'v', lifecycle_virtual: true, enabled: false }, 'off'), false);
-});
-
-test('Sources Publish one filters the retained Installed cards even while the refresh is pending and if it fails', async (t) => {
+test('Sources Publish one opens Skills on the retained cards, with what was made here found even while the refresh is pending and if it fails; Back is Sources, on the control pressed', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     const initial = reply({ skills: [
         { name: 'local-example', source: 'external' },
-        { name: 'downloaded-example', source: 'external', install: { source: { id: 'catalog-example' } } },
+        { name: 'downloaded-example', source: 'external', install: { source: { id: 'catalog-example', name: 'Example catalog' } } },
     ] });
     let finish;
     env.routes.set('/api/extensions', () => new Promise((resolve) => { finish = resolve; }));
     env.routes.set('/api/state', reply({ github_token_configured: false }));
+    env.routes.set('/api/sign-in/status', () => new Promise(() => {}));  // a card drawn again for them is not this fixture's
     env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        // Supply this one direct-child selector to the Node DOM fixture.
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle(); // Let optional facts arrive before the first list; this fixture does not model template enrichment.
         finish(initial);
         await settle();
-        const answer = document.getElementById('page-skills').querySelector('[data-extensions-open="installed"]')
-            .querySelector('[data-extensions-answer]');
-        const good = answer.textContent;
-        assert.match(good, /^2 installed/);
+        const answer = () => controls.page.querySelectorAll('[data-side]').map((row) => row.querySelector('.connection-name').textContent).join(', ');
+        const good = answer();
+        assert.match(good, /^\d on, \d switched off$/, 'the sheet under the page counts them');
         const local = list.querySelector('[data-skill="local-example"]');
         const downloaded = list.querySelector('[data-skill="downloaded-example"]');
         assert.equal(local.hidden, false);
@@ -613,18 +615,12 @@ test('Sources Publish one filters the retained Installed cards even while the re
         finish = undefined;
         let finishState;
         env.routes.set('/api/state', () => new Promise(resolve => { finishState = resolve; }));
-        const pane = document.getElementById('skills-pane-sources');
-        await pane.fire('click', { target: pane.querySelector('[data-source-action="made_here"]') });
+        const pane = document.getElementById('skills-pane-sources'), publish = pane.querySelector('[data-source-action="made_here"]');
+        await pane.fire('click', { target: publish });
         assert.equal(typeof finish, 'function', 'the fresh listing has started but has not answered');
-        assert.equal(document.getElementById('skills-pane-installed').hidden, false);
-        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
-            .getAttribute('aria-pressed'), 'true');
-        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
-            .querySelector('.filter-chip-label').textContent, 'Made here', 'a filter\'s words are its label, its count beside them');
-        const filters = document.getElementById('skills-installed-filters');
-        assert.deepEqual(countedFilterFaults(filters), [], 'each filter writes its words and its count in the shared parts');
-        assert.match(filters.querySelector('[data-installed-filter="made"]').querySelector('.filter-count')?.textContent || '', /^\d+$/,
-            'and Made here says its count');
+        assert.equal(state.settingsPath, 'extensions/skills');
+        assert.equal(document.getElementById('skills-installed-search').value, 'Made here', 'the field says what is looked for, and clears it');
+        assert.equal(list.querySelector('[data-skills-column="off"]').querySelector('.skills-column-count').textContent, '1', 'and the head its number');
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true, 'the retained cards already match Made here');
 
@@ -633,23 +629,30 @@ test('Sources Publish one filters the retained Installed cards even while the re
         finishState(reply({ github_token_configured: false }));
         await settle();
         assert.match(document.getElementById('skills-status').textContent, /Showing the previous list/);
-        assert.equal(answer.textContent, `Last known: ${good}`);
+        const again = document.getElementById('skills-retry');
+        assert.equal(again.hidden, false, 'a list that could not be read offers to read it again, beside the line that says so');
+        assert.equal(answer(), good);
+        assert.equal(controls.page.querySelector('[data-note-words]').textContent, 'The installed skills could not be read.');
         assert.equal(list.querySelector('[data-skill="local-example"]'), local);
         assert.equal(list.querySelector('[data-skill="downloaded-example"]'), downloaded);
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true);
-        const retry = document.getElementById('skills-refresh').fire('click');
+        again.focus();
+        await again.fire('click');
         finishState(reply({ github_token_configured: false }));
         finish(reply({ skills: [] }));
-        await retry;
         await settle();
-        assert.equal(answer.textContent, 'None yet');
+        assert.equal(answer(), '0 on, 0 switched off');
+        assert.deepEqual([again.hidden, document.activeElement?.dataset?.settingsPage], [true, 'extensions/skills'], 'the way to read again goes with what it was for, and the keyboard stays on the page');
+        layers.back('escape');
+        await settle();
+        assert.deepEqual([state.settingsPath, document.activeElement === publish], ['extensions/sources', true]);
     } finally {
         controls.destroy();
     }
 });
 
-test('Find an installed skill finds a card by every name it is shown by: its own, its connector\'s, its source entry\'s, its widget\'s and its id', async (t) => {
+test('Find a skill finds a card by every name it is shown by: its own, its connector\'s, its source entry\'s, its widget\'s and its id', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
     // The listing names a skill as its manifest does (title or place label); `catalog_title` is its own source's
@@ -666,15 +669,12 @@ test('Find an installed skill finds a card by every name it is shown by: its own
     env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         const search = document.getElementById('skills-installed-search');
         search.value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         const names = ['claudexor_quotas', 'mail_bridge', 'relay_post', 'weather'];
@@ -700,7 +700,286 @@ test('Find an installed skill finds a card by every name it is shown by: its own
     }
 });
 
-test('Sources arrival and Refresh use one authoritative list for both the rail and page', async (t) => {
+test('a press opens a skill\'s row, its switch moves it with the keyboard on it, Uninstall takes it away until Undo or the next act on skills, and one asked for by name stands open', async (t) => {
+    const page = browsePage(t), { env, state, layers, showPage, document, reply, press } = page;
+    enrichmentWorld(t, page);
+    const skill = (name, enabled) => ({ name, source: 'ouroboroshub', type: 'instruction', enabled, review_status: 'clean', executable_review: true, removal: 'uninstall' });
+    let listed = [skill('weather', false), skill('notes', true)];
+    const sent = [];
+    env.routes.set('/api/extensions', () => reply({ skills: listed }));
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    env.routes.set('/api/skills/weather/toggle', (_url, init) => {
+        const { enabled } = JSON.parse(init.body);
+        sent.push(`weather ${enabled ? 'on' : 'off'}`);
+        listed = listed.map((each) => (each.name === 'weather' ? { ...each, enabled } : each));
+        return reply({ ok: true });
+    });
+    env.routes.set('/api/skills/notes/uninstall', () => {
+        sent.push('notes removed');
+        listed = listed.filter((each) => each.name !== 'notes');
+        return reply({ ok: true, name: 'notes' });
+    });
+    const controls = mountSkillPages({ env, state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();
+        const list = document.getElementById('skills-list');
+        const column = (side) => list.querySelector(`[data-skills-column="${side}"]`);
+        const names = () => ['on', 'off'].map((side) => column(side).querySelectorAll('.skills-installed-card').map((card) => card.dataset.skill).join(' '));
+        const heads = () => ['on', 'off'].map((side) => column(side).querySelector('.skills-column-count').textContent);
+        const card = (name) => list.querySelectorAll('.skills-installed-card').find((each) => each.dataset.skill === name);
+        const turn = async (name, on) => {
+            const toggle = card(name).querySelector('.skills-toggle');
+            toggle.focus();
+            toggle.checked = on;
+            for (let at = toggle; at; at = at.parentElement) await at.fire('change', { target: toggle });
+            await settle();
+            return toggle;
+        };
+        assert.deepEqual([names(), heads()], [['notes', 'weather'], ['1', '1']]);
+        const weather = await openRow(press, card('weather'));
+        const toggle = await turn('weather', true);
+        assert.deepEqual([names(), heads(), sent], [['weather notes', ''], ['2', '0'], ['weather on']]);
+        assert.deepEqual([card('weather') === weather, weather.hasAttribute('data-folded'), document.activeElement === toggle], [true, false, true]);
+        await press(weather.querySelector('[data-skill-fold]'));
+        assert.equal(weather.hasAttribute('data-folded'), true);
+
+        const uninstall = async () => press((await openRow(press, card('notes'))).querySelector('.skills-uninstall'));
+        const notice = () => document.body.querySelectorAll('.toast').find((toast) => !toast.classList.contains('is-hiding') && toast.querySelector('.toast-words').textContent === 'notes is removed');
+        await uninstall();
+        assert.deepEqual([names(), heads(), sent.length, Boolean(notice())], [['weather', ''], ['1', '0'], 1, true]);
+        assert.equal(document.body.querySelector('.confirm-dialog'), null, 'nothing is asked');
+        await notice().querySelector('.toast-action').fire('click', { stopPropagation() {} });
+        await settle();
+        assert.deepEqual([names(), sent.length], [['weather notes', ''], 1], 'nothing was sent, and it stands where it was');
+        await uninstall();
+        await turn('weather', false);
+        assert.deepEqual([names(), heads(), sent.slice(1), notice()], [['', 'weather'], ['0', '1'], ['notes removed', 'weather off'], undefined]);
+
+        env.window.dispatchEvent({ type: 'ouro:open-skills', detail: { skill: 'weather' } });
+        await settle();
+        assert.deepEqual([card('weather').hasAttribute('data-folded'), document.activeElement === card('weather').querySelector('.skills-card-name')], [false, true]);
+    } finally {
+        controls.destroy();
+    }
+});
+
+test('a count of the sheet opens the very column it counts; what a page of a service asks of a skill is what its own card does, and a removal that waits is in no count', async (t) => {
+    const page = browsePage(t), { env, state, layers, showPage, document, reply, press } = page;
+    enrichmentWorld(t, page);
+    const skill = (name, enabled, more = {}) => ({ name, source: 'ouroboroshub', type: 'instruction', enabled, review_status: 'clean', executable_review: true, removal: 'uninstall', ...more });
+    let listed = [skill('weather', true), skill('notes', true), skill('mail', true, { install: { source: { id: 'hub', name: 'Hub', kind: 'hub' }, withdrawn: { reason: 'broken' } } }), skill('games', false, { content_hash: 'h', grants: { all_granted: false, missing_keys: ['KEY'], missing_permissions: ['net'] } })];
+    const sent = [];
+    env.routes.set('/api/extensions', () => reply({ skills: listed }));
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    env.routes.set('/api/skills/weather/toggle', (_url, init) => {
+        const { enabled } = JSON.parse(init.body);
+        sent.push(`weather ${enabled ? 'on' : 'off'}`);
+        listed = listed.map((each) => (each.name === 'weather' ? { ...each, enabled } : each));
+        return reply({ ok: true, enabled });
+    });
+    env.routes.set('/api/skills/mail/uninstall', () => { sent.push('mail removed');
+        listed = listed.filter((each) => each.name !== 'mail'); return reply({ ok: true, name: 'mail' }); });
+    const controls = mountSkillPages({ env, state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('extensions');
+        await settle();
+        const list = document.getElementById('skills-list'), counts = () => controls.page.querySelectorAll('[data-side]');
+        const sheet = () => counts().map((row) => [row.querySelector('.connection-name').textContent, row.querySelector('.connection-fact').textContent]);
+        const heads = () => ['on', 'off'].map((side) => list.querySelector(`[data-skills-column="${side}"]`).querySelector('.skills-column-count').textContent);
+        const notices = () => document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding')).map((toast) => toast.querySelector('.toast-words').textContent);
+        assert.deepEqual([sheet(), heads()], [[['3 on', '1 needs you'], ['1 switched off', '1 needs you']], ['3', '1']], 'each count says what of its own column needs the owner');
+        for (const side of ['off', 'on']) {
+            await press(counts().find((row) => row.dataset.side === side));
+            assert.deepEqual([state.settingsPath, list.dataset.side], ['extensions/skills', side], 'one column at a time, that is the one shown');
+            layers.back('escape');
+            await settle();
+        }
+
+        await skillPages().act('mail', 'uninstall', {});
+        await settle();
+        assert.deepEqual([sheet(), heads(), notices(), sent, document.body.querySelector('.confirm-dialog')], [[['2 on', 'weather, notes'], ['1 switched off', '1 needs you']], ['2', '1'], ['mail is removed'], [], null]);
+        await document.body.querySelectorAll('.toast').at(-1).querySelector('.toast-action').fire('click', { stopPropagation() {} });
+        await settle();
+        assert.deepEqual([sheet()[0], sent], [['3 on', '1 needs you'], []], 'Undo brings it back into both');
+
+        await skillPages().act('mail', 'uninstall', {});
+        const said = [], answered = await skillPages().turn('weather', false, { say: (...words) => said.push(words[0]) });
+        await settle();
+        assert.deepEqual([answered.enabled, said, sent], [false, ['weather is off'], ['mail removed', 'weather off']], 'what waited goes before the next act, whichever page asks it');
+        assert.deepEqual([sheet(), heads()], [[['1 on', 'notes'], ['2 switched off', '1 needs you']], ['1', '2']]);
+
+        const opener = counts()[0];
+        await skillPages().showSkill('weather', opener);
+        await settle();
+        const card = list.querySelectorAll('.skills-installed-card').find((each) => each.dataset.skill === 'weather');
+        assert.deepEqual([state.settingsPath, card.hasAttribute('data-folded'), document.activeElement === card.querySelector('.skills-card-name')], ['extensions/skills', false, true], 'the whole card, not its row');
+        layers.back('escape');
+        await settle();
+        assert.deepEqual([state.settingsPath, document.activeElement === opener], ['extensions', true]);
+
+        env.routes.set('/api/skills/notes/toggle', reply({ ok: true, pending: true, job_id: 'j1', message: 'Behind a review.' }));
+        const queued = await skillPages().turn('notes', false, { say() {} });
+        assert.deepEqual([queued.pending, queued.job_id], [true, 'j1'], 'a queued act answers its job, which the caller can follow');
+        await assert.rejects(skillPages().turn('games', true, { say() {}, ask: async () => false }), { cancelled: true });
+    } finally {
+        controls.destroy();
+    }
+});
+
+/** The skill pages with the list of Settings beside them, over a host of these skills: `sent` keeps every write in its order. */
+async function joined(t, listed, more = {}) {
+    let controls = null;
+    t.after(() => controls.destroy());  // before the page's own end takes the window away
+    const page = browsePage(t), { env, state, layers, showPage, document, reply } = page;
+    enrichmentWorld(t, page);
+    const host = { listed: listed.map((each) => ({ source: 'ouroboroshub', type: 'instruction', enabled: true, review_status: 'clean', executable_review: true, removal: 'uninstall', content_hash: `${each.name}@1`, ...each })),
+        services: [], away: new Set(), sent: [], ...more };
+    const answer = (url, read) => env.routes.set(url, () => (host.away.has(url) ? reply({ error: 'away' }, 503) : reply(read())));
+    answer('/api/extensions', () => ({ skills: host.listed }));
+    answer('/api/sign-in/status', () => ({ ok: true, services: host.services }));
+    answer('/api/skill-sources', () => ({ sources: [] }));
+    answer('/api/skill-catalog', () => ({ items: [], sources: [] }));
+    for (const { name } of host.listed) {
+        const act = (what, done) => env.routes.set(`/api/skills/${name}/${what}`, (_url, init) => {
+            const body = JSON.parse(init.body);
+            host.sent.push([what, name, ...(what === 'toggle' ? [body.enabled] : []), body.expected_content_hash || '']);
+            return host.answer?.(what, name, body) ?? reply(done(body));
+        });
+        act('toggle', ({ enabled }) => { host.listed = host.listed.map((each) => (each.name === name ? { ...each, enabled } : each)); return { ok: true, enabled }; });
+        act('uninstall', () => { host.listed = host.listed.filter((each) => each.name !== name); return { ok: true, name }; });
+    }
+    controls = mountSkillPages({ env, list: true, state, layers, showPage });
+    document.getElementById('skills-installed-search').value = '';
+    const text = (node) => (node ? node.textContent.replace(/\s+/g, ' ').trim() : '');
+    return { ...page, host, controls, lent: skillPages, text, list: document.getElementById('skills-list'), search: document.getElementById('skills-installed-search'),
+        left: () => text(controls.page.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]')).split(' · ')[0],
+        counts: () => controls.page.querySelectorAll('[data-side]').map((row) => [text(row.querySelector('.connection-name')), text(row.querySelector('.connection-fact'))]),
+        services: () => controls.page.querySelectorAll('[data-group="work"] .connection-name').map(text),
+        toasts: () => document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding')) };
+}
+const account = (more = {}) => ({ skill: 'notes', service: 'hub', label: 'Hub', issuer: 'https://hub.example.test', optional: true, admission: '', scopes: [], clients: [],
+    accounts: [{ key: 'me', label: 'me@example.test', state: 'signed_in', verified: true, ...more }] });
+
+test('the list of Settings, the sheet and Skills have one list of what is installed: a skill that waits to be removed, or was removed before a read that failed, is on none of them', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', title: 'Notes' }], { services: [account()] });
+    await w.controls.open('extensions');
+    await settle();
+    const said = () => [w.left(), w.counts()[0], w.controls.page.querySelector('[data-connection-groups]').querySelectorAll('[data-extensions-open="extensions/skill/notes"]').length];
+    assert.deepEqual(said(), ['2 skills', ['2 on', 'weather'], 1]);
+    await w.lent().act('notes', 'uninstall', {});
+    await settle();
+    assert.deepEqual(said(), ['1 skill', ['1 on', 'weather'], 0]);
+    await w.toasts()[0].querySelector('.toast-action').fire('click', { stopPropagation() {} });
+    await settle();
+    assert.deepEqual(said(), ['2 skills', ['2 on', 'weather'], 1], 'Undo brings it back everywhere');
+    await w.lent().act('notes', 'uninstall', {});
+    w.host.away.add('/api/extensions');
+    await w.toasts()[0].querySelector('.toast-dismiss').fire('click', { stopPropagation() {} });
+    await settle();
+    assert.deepEqual([w.host.sent, said()], [[['uninstall', 'notes', 'notes@1']], ['1 skill', ['1 on', 'weather'], 0]], 'the request names what was shown, and the list last read does not bring it back');
+    assert.equal(w.text(w.controls.page.querySelector('[data-note-words]')), 'The installed skills could not be read.');
+});
+
+test('the sign-ins have one reader: an account signed in again stops counting wherever it was read, and a read that failed is said with the way to try again', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', title: 'Notes' }], { services: [account({ state: 'sign_in_required', reason: 'refresh_rejected' })] });
+    await w.controls.open('extensions');
+    await settle();
+    assert.deepEqual(w.counts()[0], ['2 on', '1 needs you']);
+    w.host.services = [account()];
+    await w.lent().readSignIn();  // as the block of its accounts on a service's page reads them
+    await settle();
+    assert.deepEqual(w.counts()[0], ['2 on', 'weather']);
+    w.host.away.add('/api/sign-in/status');
+    w.host.services = [account({ state: 'sign_in_required', reason: 'refresh_rejected' })];
+    await w.controls.open('extensions/skills');
+    await settle();
+    const again = w.document.getElementById('skills-retry');
+    assert.deepEqual([w.document.getElementById('skills-status').textContent, again.hidden], ['Sign-ins could not be refreshed; earlier facts are kept.', false]);
+    w.host.away.clear();
+    await again.fire('click');
+    await settle();
+    assert.deepEqual([again.hidden, w.counts()[0]], [true, ['2 on', '1 needs you']]);
+});
+
+test('a switch turned on names the revision it was pressed on: a skill that is another by now is not started, and nothing is asked for it', async (t) => {
+    const w = await joined(t, [{ name: 'weather', enabled: false }, { name: 'mail', enabled: false }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }, { name: 'notes' }]);
+    await w.controls.open('installed');
+    await settle();
+    const turned = async (name, on) => {
+        const toggle = w.list.querySelectorAll('.skills-toggle').find((node) => node.dataset.skill === name);
+        toggle.checked = on;
+        for (let at = toggle; at; at = at.parentElement) await at.fire('change', { target: toggle });
+        await settle();
+    };
+    const moved = 'The skill changed since it was shown here. Here it is as it stands now.';
+    await turned('weather', true);
+    assert.deepEqual(w.host.sent.splice(0), [['toggle', 'weather', true, 'weather@1']]);
+    w.host.listed = w.host.listed.map((each) => ({ ...each, content_hash: `${each.name}@2` }));  // updated in another window, not read here
+    await assert.rejects(w.lent().turn('games', true, { say() {}, ask: async () => assert.fail('asked') }), { moved: true, message: moved });
+    await turned('notes', false);
+    assert.deepEqual(w.host.sent.splice(0), [['toggle', 'notes', false, '']], 'an Off starts nothing: whatever copy runs is stopped');
+    w.host.answer = () => w.reply({ ok: false, code: 'revision_changed', error: 'selected skill revision changed; inspect it before repeating the action' }, 409);
+    await turned('mail', true);
+    assert.equal(w.text(w.toasts().at(-1).querySelector('.toast-words')), `mail: ${moved}`, 'also where the host alone has seen the change');
+    // An answer cut off on the way is no refusal and no success: whoever pressed is told that nothing is known.
+    w.host.answer = () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('cut'); } });
+    await assert.rejects(w.lent().turn('weather', false, { say() {} }), { lost: true, message: 'Not confirmed yet' });
+});
+
+test('every act that writes sends what waits to be removed first, one that asks for access or hides a control too; one that only leads somewhere does not', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes' }, { name: 'mail' }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }]);
+    await w.controls.open('installed');
+    await settle();
+    const contributions = getContributions(), kept = contributions.setHidden;
+    contributions.setHidden = async () => { w.host.sent.push(['hidden']); };
+    t.after(() => { contributions.setHidden = kept; });
+    await w.lent().act('weather', 'uninstall', {});
+    await w.lent().act('games', 'read_findings', {});
+    assert.deepEqual(w.host.sent, []);
+    await assert.rejects(w.lent().turn('games', true, { say() {}, ask: async () => { w.host.sent.push(['asked']); return false; } }), { cancelled: true });
+    await w.lent().act('notes', 'uninstall', {});
+    await w.lent().act('games', 'toggle_contribution', { contributionKey: 'games:tile' });
+    assert.deepEqual(w.host.sent.map(([what, name]) => [what, name || '']), [['uninstall', 'weather'], ['asked', ''], ['uninstall', 'notes'], ['hidden', '']]);
+});
+
+test('a skill opened by its name leaves nothing in the search, and a count of the sheet opens its whole column whatever was looked for before', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', enabled: false }]);
+    await w.controls.open('extensions');
+    await settle();
+    await w.lent().showSkill('notes');
+    await settle();
+    const card = (name) => w.list.querySelectorAll('.skills-installed-card').find((each) => each.dataset.skill === name);
+    assert.deepEqual([w.search.value, card('notes').hasAttribute('data-folded'), card('weather').hidden, w.list.dataset.side], ['', false, false, 'off']);
+    w.search.value = 'weather';
+    await w.search.fire('input');
+    assert.deepEqual([card('notes').hidden, w.list.dataset.side], [true, 'on'], 'a search shows the column that holds a match');
+    w.layers.back('escape');
+    await settle();
+    await w.press(w.controls.page.querySelectorAll('[data-side]').find((row) => row.dataset.side === 'off'));
+    assert.deepEqual([w.state.settingsPath, w.search.value, w.list.dataset.side, card('notes').hidden], ['extensions/skills', '', 'off', false]);
+});
+
+test('an answer another page asked for is the same list: Settings\' list counts it, and Skills shows its cards before its own read answers', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }]);
+    await w.controls.open('appearance');
+    await settle();
+    assert.equal(w.left(), '1 skill');
+    w.host.listed = [...w.host.listed, { ...w.host.listed[0], name: 'notes' }];
+    await readSkills();
+    await settle();
+    assert.equal(w.left(), '2 skills');
+    w.env.routes.set('/api/extensions', () => new Promise(() => {}));
+    await w.controls.open('installed');
+    await settle();
+    assert.deepEqual(w.list.querySelectorAll('.skills-installed-card').map((card) => card.dataset.skill).sort(), ['notes', 'weather']);
+});
+
+test('Sources arrival and Refresh use one authoritative list for both its row and page', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     const reads = [];
@@ -712,11 +991,10 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
     env.routes.set('/api/skill-catalog', catalog);
     let finishCatalog;
     env.routes.set('/api/skill-catalog?refresh=1', () => new Promise(resolve => { finishCatalog = resolve; }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         env.document.getElementById('skills-installed-search').value = '';
-        const page = env.document.getElementById('page-skills');
-        const answer = page.querySelector('[data-extensions-open="sources"]').querySelector('[data-extensions-answer]');
+        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/browse"]').querySelector('.connection-fact').textContent;
         const pane = env.document.getElementById('skills-pane-sources');
         const refresh = env.document.getElementById('skills-refresh');
         const status = () => pane.querySelector('.skills-sources-id')?.textContent || '';
@@ -725,10 +1003,10 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await controls.open('sources');
         await settle();
         assert.equal(reads.length, 1, 'the arriving page and place share one request');
-        assert.equal(answer.textContent, '');
+        assert.equal(answer(), '');
         assert.doesNotMatch(status(), /0 sources/);
         await settleRead(reads[0], fail);
-        assert.equal(answer.textContent, 'Could not read');
+        assert.equal(answer(), '', 'a list that was never read is not counted');
         assert.match(status(), /couldn’t be read:/);
         assert.equal(reads.length, 1, 'a first-start check does not retry a failed arrival');
 
@@ -740,11 +1018,11 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await settle();
         assert.equal(reads.length, 3, 'an explicit Refresh supersedes the arrival read');
         await settleRead(reads[2], reply({ sources: [{ id: 'one', kind: 'git', name: 'Fresh list' }] }));
-        assert.equal(answer.textContent, '1 connected');
+        assert.equal(answer(), '1 source');
         assert.match(status(), /1 source connected/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         await settleRead(reads[1], fail);
-        assert.equal(answer.textContent, '1 connected');
+        assert.equal(answer(), '1 source');
         assert.match(status(), /1 source connected/, 'an obsolete failure cannot repaint the view, even with catalog health pending');
         finishCatalog(catalog);
         await pending;
@@ -753,7 +1031,7 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await settle();
         assert.equal(reads.length, 4);
         await settleRead(reads[3], fail);
-        assert.equal(answer.textContent, 'Last known: 1 connected');
+        assert.equal(answer(), '', 'a number that could not be read again is not said');
         assert.match(status(), /couldn’t be read:/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         finishCatalog(catalog);
@@ -764,61 +1042,64 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
     }
 });
 
-test('the tab shown again and the socket reopened are each read once, for the list of pages and the open view together', async (t) => {
-    const { env, state, layers, showPage } = world(t);
-    const reply = (body) => ({ ok: true, status: 200, json: async () => body });
-    env.routes.set('/api/extensions', reply({ skills: [] }));
-    env.routes.set('/api/state', reply({ github_token_configured: false }));
-    env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
-    env.routes.set('/api/skill-sources', reply({ sources: [] }));
-    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    // As with the real socket, the section and the views hear the same event object, in registration order.
-    const heard = new Map();
-    const ws = { ...env.ws, on(type, fn) {
-        if (!heard.has(type)) heard.set(type, new Set());
-        heard.get(type).add(fn);
-        return () => heard.get(type).delete(fn);
-    } };
-    const emit = (type, event = {}) => [...(heard.get(type) || [])].forEach((fn) => fn(event));
-    const controls = initSkills({ state, layers, showPage, ws });
-    try {
-        const { document } = env;
-        document.getElementById('skills-installed-search').value = '';
-        document.getElementById('page-skills').querySelector('.section-rail').getClientRects = () => [{}];  // beside the view
-        await controls.open('installed');
-        const listings = () => env.calls.filter((url) => url === '/api/extensions').length;
-        // Past the 300 ms a hint waits for its one read, and that read's answer.
-        const quiet = async () => { await settle(); await new Promise((resolve) => setTimeout(resolve, 400)); await settle(); };
-        await quiet();
-        const arrived = listings();
-        assert.ok(arrived >= 1, 'the arriving view read the listing');
+for (const [on, address, list] of [['a skill page', 'installed', false], ['the page with their rows', 'extensions', false], ['a skill page beside Settings\' list', 'installed', true]]) {
+    test(`the tab shown again and the socket reopened are each read once: ${on}`, async (t) => {
+        const { env, state, layers, showPage } = world(t);
+        const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+        env.routes.set('/api/extensions', reply({ skills: [{ name: 'one' }, { name: 'two' }] }));
+        env.routes.set('/api/state', reply({ github_token_configured: false }));
+        env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
+        env.routes.set('/api/skill-sources', reply({ sources: [] }));
+        env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+        // As with the real socket, Settings and the views hear the same event object, in registration order.
+        const heard = new Map();
+        const ws = { ...env.ws, on(type, fn) {
+            if (!heard.has(type)) heard.set(type, new Set());
+            heard.get(type).add(fn);
+            return () => heard.get(type).delete(fn);
+        } };
+        const emit = (type, event = {}) => [...(heard.get(type) || [])].forEach((fn) => fn(event));
+        const controls = mountSkillPages({ env, state, layers, showPage, ws, list });
+        try {
+            const { document } = env;
+            document.getElementById('skills-installed-search').value = '';
+            await controls.open(address);
+            const listings = () => env.calls.filter((url) => url === '/api/extensions').length;
+            // Past the 300 ms a hint waits for its one read, and that read's answer.
+            const quiet = async () => { await settle(); await new Promise((resolve) => setTimeout(resolve, 400)); await settle(); };
+            await quiet();
+            const arrived = listings();
+            assert.equal(arrived, 1, 'one read as it opens');
+            const row = controls.page.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]').textContent;
+            if (list) assert.equal(row, '2 skills · No MCP servers', 'the list hears the page\'s read');
 
-        document.hidden = true;
-        document.dispatchEvent({ type: 'visibilitychange' });
-        await quiet();
-        assert.equal(listings(), arrived, 'a hidden tab reads nothing');
-        document.hidden = false;
-        document.dispatchEvent({ type: 'visibilitychange' });
-        await quiet();
-        assert.equal(listings(), arrived + 1, 'the return starts one read, not one for the rows and another for the hint');
+            document.hidden = true;
+            document.dispatchEvent({ type: 'visibilitychange' });
+            await quiet();
+            assert.equal(listings(), arrived, 'a hidden tab reads nothing');
+            document.hidden = false;
+            document.dispatchEvent({ type: 'visibilitychange' });
+            await quiet();
+            assert.equal(listings(), arrived + 1, 'the return starts one read, not one for the rows and another for the hint');
 
-        emit('open', { previouslyConnected: true });
-        await quiet();
-        assert.equal(listings(), arrived + 2, 'the reopened socket starts one read');
+            emit('open', { previouslyConnected: true });
+            await quiet();
+            assert.equal(listings(), arrived + 2, 'the reopened socket starts one read');
 
-        emit('extension_health_changed');
-        emit('extension_lifecycle', { action: 'enable', skill: 'example' });
-        await quiet();
-        assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
+            emit('extension_health_changed');
+            emit('extension_lifecycle', { action: 'enable', skill: 'example' });
+            await quiet();
+            assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
 
-        emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
-        await quiet();
-        assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
-    } finally {
-        env.document.hidden = false;
-        controls.destroy();
-    }
-});
+            emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+            await quiet();
+            assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
+        } finally {
+            env.document.hidden = false;
+            controls.destroy();
+        }
+    });
+}
 
 // Browse through the real page: the test answers the place's shared reads. Observers don't deliver layout events.
 function browsePage(t) {
@@ -857,6 +1138,31 @@ function browsePage(t) {
             source_id: source.id, source_name: source.name, trust: source.trust, repo_url: source.url, ...extra }) };
 }
 
+test('Browse shown again draws its new catalog at once, whatever its sources take to answer', async (t) => {
+    const { env, state, layers, showPage, document, reply, card, entry } = browsePage(t);
+    const hub = { id: 'hub', name: 'Example hub', kind: 'hub', url: 'https://example.test/hub', trust: 'trusted' };
+    const catalog = (description) => reply({ items: [entry(hub, 'weather', { description })], sources: [hub], categories: [] });
+    env.routes.set('/api/skill-catalog', catalog('The first words.'));
+    env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
+    env.routes.set('/api/extensions', reply({ skills: [] }));
+    const controls = mountSkillPages({ env, state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('browse');
+        await settle();
+        assert.match(card('hub/weather').textContent, /The first words\./);
+        await controls.open('installed');
+        await settle();
+        const asked = () => env.calls.filter((path) => path === '/api/skill-sources').length, before = asked();
+        env.routes.set('/api/skill-sources', () => new Promise(() => {}));
+        env.routes.set('/api/skill-catalog', catalog('The words of today.'));
+        await controls.open('browse');
+        await settle();
+        assert.equal(asked(), before + 1, 'the sources are read again behind it');
+        assert.match(card('hub/weather').textContent, /The words of today\./);
+    } finally { controls.destroy(); }
+});
+
 test('Browse Update uses the card provenance and digest, including a cold listing without a detail link', async (t) => {
     const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
     const hub = { id: 'hub', name: 'Example hub', kind: 'hub', url: 'https://example.test/hub', trust: 'trusted' };
@@ -872,7 +1178,7 @@ test('Browse Update uses the card provenance and digest, including a cold listin
     env.routes.set('/api/extensions', () => reply({ skills: [row] }));
     env.routes.set('/api/skill-catalog/item/hub/weather', () => new Promise(() => {}));
     env.routes.set('/api/skills/weather/update', reply({ ok: true }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const updates = () => env.calls.filter((path) => path === '/api/skills/weather/update').length;
     const action = (verb) => card(candidate.id).querySelector(`[data-browse-action="${verb}"]`);
     try {
@@ -913,7 +1219,7 @@ test('a ClawHub copy of unknown author is updated from the author whose card is 
     env.routes.set('/api/extensions', () => reply({ skills: [copy] }));
     const sent = [];
     env.routes.set('/api/skills/weather/update', (_path, options) => { sent.push(JSON.parse(options.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('browse');
@@ -954,9 +1260,10 @@ test('an installed skill\'s sheet is named as its card, before and after Browse 
         description: 'Balances of provider keys.', version: '1.0.0', source: 'ouroboroshub', enabled: true,
         install: { source: { id: 'hub', name: 'Example hub', kind: 'hub' }, official: true, release: { version: '1.0.0' } } }] }));
     env.routes.set('/api/skill-catalog/item/hub/provider_keys', () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const sheetTitle = async () => {
-        await press(document.getElementById('skills-list').querySelector('[data-skill="provider_keys"]').querySelector('.skills-card-name'));
+        const card = await openRow(press, document.getElementById('skills-list').querySelector('[data-skill="provider_keys"]'));
+        await press(card.querySelector('.skills-card-name'));
         const sheet = document.body.querySelectorAll('.skills-detail-sheet').at(-1);
         const title = sheet.querySelector('.document-reader-title');
         const name = title.querySelector('[data-i18n-authored]');
@@ -968,9 +1275,6 @@ test('an installed skill\'s sheet is named as its card, before and after Browse 
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);  // the one direct-child selector this DOM double lacks
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         assert.deepEqual(await sheetTitle(), ['Provider keys', false], 'named as the card; the Official mark stays chrome');
@@ -999,18 +1303,15 @@ test('Installed keeps its own version, Official state and access when the catalo
     env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [hub], items: [other] }));
     env.routes.set('/api/skill-catalog/item/hub/weather', () => reply(detail));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await controls.open('browse');
         await settle();
         const open = async () => {
-            await press(list.querySelector('[data-skill="weather"]').querySelector('.skills-card-name'));
+            await press((await openRow(press, list.querySelector('[data-skill="weather"]'))).querySelector('.skills-card-name'));
             return document.body.querySelector('.skills-detail-sheet');
         };
         let sheet = await open();
@@ -1048,20 +1349,17 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [], items: catalog }));
     for (const { id } of catalog) env.routes.set(`/api/skill-catalog/item/${id}`, () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         await controls.open('browse');  // the cached catalog every sheet could borrow from, other entries included
         await settle();
         const opened = async (name) => {
             const before = env.calls.length;
-            await press(list.querySelector(`[data-skill="${name}"]`).querySelector('.skills-card-name'));
+            await press((await openRow(press, list.querySelector(`[data-skill="${name}"]`))).querySelector('.skills-card-name'));
             const sheet = document.body.querySelectorAll('.skills-detail-sheet').at(-1);
             const authors = [...sheet.textContent.matchAll(/example\/[a-z]+-[a-z_]+/g)].map(([found]) => found);
             await press(sheet.querySelector('[data-sheet-close]'));
@@ -1078,8 +1376,7 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     }
 });
 
-function enrichmentWorld(t) {
-    const { env } = world(t);
+function enrichmentWorld(t, { env } = world(t)) {
     const create = env.document.createElement;  // this DOM double parses a template's markup into the node itself
     env.document.createElement = (tag) => {
         const node = create(tag);
@@ -1170,7 +1467,7 @@ test('a verdict that changes under an open menu changes Publish, its reason and 
     assert.equal(note.textContent, 'Publishing needs a GitHub token.');
 });
 
-test('Find an installed skill uses its listing aliases and qualified identifiers, never an unbound live tab', async (t) => {
+test('Find a skill uses its listing aliases and qualified identifiers, never an unbound live tab', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
     // Only the listing binds widget names to the exact folder. A raw tab names a skill, not a folder.
@@ -1188,21 +1485,18 @@ test('Find an installed skill uses its listing aliases and qualified identifiers
         { id: 'j', target: 'calendar', kind: 'install', status: 'running', source: 'skills', message: 'Installing calendar' }] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         const search = document.getElementById('skills-installed-search');
         search.value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         const shown = async (words) => {
             search.value = words;
             await search.fire('input');
-            return list.querySelectorAll(':scope > .skills-card').filter((card) => !card.hidden)
+            return list.querySelectorAll('.skills-installed-card').filter((card) => !card.hidden)
                 .map((card) => card.dataset.skillRow || card.dataset.skill).sort();
         };
         const rows = ['acme__notes', 'calendar', 'collision:first', 'collision:second', 'provider_keys', 'weather'];
@@ -1238,7 +1532,7 @@ test('Browse says how an entry installs only while its source’s setting holds:
     env.routes.set('/api/skill-catalog', async () => reply(catalog));
     env.routes.set('/api/skill-catalog/item/shared/labels', () => new Promise(() => {}));
     env.routes.set('/api/skill-sources/hub', async (_url, init) => { posts.push(JSON.parse(init.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const settleSources = async (...rows) => { sourceReads.at(-1)(reply({ sources: rows })); await settle(); };
     const firstStart = () => document.body.querySelector('.skills-dialog');
     const reviewOf = (sheet) => sheet.querySelectorAll('.skills-sheet-section')
@@ -1318,7 +1612,7 @@ test('a waiting Installed Grant cannot replace a newer Browse Compare or keep it
     env.routes.set('/api/skill-sources', reply({ sources: [shared] }));
     env.routes.set('/api/skill-catalog', reply({ sources: [{ ...shared, state: 'ready' }], items: [entry(shared, 'notes')] }));
     env.routes.set('/api/skills/alpha/grants', (_url, init) => { sent.push(JSON.parse(init.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const grantButton = () => document.getElementById('skills-list').querySelector('[data-skill-action="grant"]');
     try {
         document.getElementById('skills-installed-search').value = '';
@@ -1384,7 +1678,7 @@ test('Grant, Delete and a blocked Publish still ask once the browser tab is back
     env.routes.set('/api/skills/alpha/publish-preflight', held);
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const action = (name) => document.getElementById('skills-list').querySelector(`[data-skill-action="${name}"]`);
     const question = () => document.body.querySelector('.confirm-dialog')?.querySelector('h3').textContent;
     const dismiss = () => press(document.body.querySelector('[data-confirm-cancel], [data-dialog-cancel], [data-confirm-ok]'));
@@ -1407,7 +1701,7 @@ test('Grant, Delete and a blocked Publish still ask once the browser tab is back
         await settle();  // the optional facts first: this DOM draws the list once and patches no card
         answer(listing);
         await settle();
-        void document.getElementById('skills-refresh').fire('click');  // the page's own listing stays on its way: only a press's read is answered
+        void document.getElementById('skills-retry').fire('click');  // the page's own listing stays on its way: only a press's read is answered
         await settle();
         for (const [name, title, body] of [['grant', 'Grant access to alpha', listing], ['delete', 'Delete alpha?', listing],
             ['submit_hub', 'Can’t publish: alpha', refusal]]) {
@@ -1436,7 +1730,7 @@ test('the first-start question opens by itself only in a tab on screen, also whe
     env.routes.set('/api/extensions', reply({ skills: [] }));
     env.routes.set('/api/skill-sources', () => new Promise((resolve) => { finishSources = resolve; }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const firstStart = () => document.body.querySelector('.skills-dialog');
     const settleSources = async () => { finishSources(reply({ sources: [hub] })); await settle(); };
     try {
@@ -1470,7 +1764,7 @@ test('Compare… promises no review and no absence of one: the replacement insta
     env.routes.set('/api/extensions', () => new Promise((resolve) => { finishListing = resolve; }));
     env.routes.set('/api/skill-sources', () => new Promise((resolve) => { finishSources = resolve; }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [{ ...shared, state: 'ready' }], items: [entry(shared, 'notes')] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('browse');
@@ -1511,7 +1805,6 @@ test('a queue-only install names no origin, and only a queued or running one ope
     for (const virtual of [pending, failed]) {
         assert.equal(installedSkillModel(virtual).sourceName, '', 'the queue source is the caller, not the package origin');
         assert.doesNotMatch(renderInstalledSkillCard(virtual), /Made here|Built in/);
-        assert.equal(matchesInstalledFilter(virtual, 'made'), false);
     }
     assert.match(renderInstalledSkillCard(failed), /<span class="skills-card-name" tabindex="-1">/);
     assert.match(renderInstalledSkillCard(failed), /Find in Browse/);
@@ -1525,24 +1818,21 @@ test('a queue-only install names no origin, and only a queued or running one ope
 test('Needs you counts an enabled, permitted skill whose declared secret is not set, and nothing else for that secret', () => {
     const secret = (state) => ({ secret_config: { fields: [{ id: 'botToken', key: 'TELEGRAM_BOT_TOKEN', state }] } });
     const withTelegram = (overrides) => rows().map((skill) => (skill.name === 'telegram' ? { ...skill, ...overrides } : skill));
-    const base = installedFilterCounts(rows());
-    const missing = withTelegram(secret('missing'));
-    assert.deepEqual(installedFilterCounts(missing), { ...base, needs: base.needs + 1 });
-    assert.equal(matchesInstalledFilter(missing.find((skill) => skill.name === 'telegram'), 'needs'), true);
-    for (const state of ['unknown', 'configured']) assert.deepEqual(installedFilterCounts(withTelegram(secret(state))), base, state);
-    assert.deepEqual(installedFilterCounts(withTelegram({ ...secret('missing'), enabled: false })), { ...base, off: base.off + 1 },
-        'an off skill is under Off; its secret asks nothing');
+    const base = needsYou(rows());
+    assert.ok(base.length === 4 && !base.includes('telegram'), base.join());
+    const asked = (overrides) => needsYou(withTelegram(overrides)).filter((name) => !base.includes(name));
+    assert.deepEqual(asked(secret('missing')), ['telegram']);
+    for (const state of ['unknown', 'configured']) assert.deepEqual(asked(secret(state)), [], state);
+    assert.deepEqual(asked({ ...secret('missing'), enabled: false }), [], 'an off skill\'s secret asks nothing');
     const ungranted = { ...secret('missing'), grants: { all_granted: false, missing_keys: ['TELEGRAM_BOT_TOKEN'] } };
-    assert.deepEqual(installedFilterCounts(withTelegram(ungranted)), { ...base, needs: base.needs + 1 }, 'Needs access, counted once');
+    assert.deepEqual(asked(ungranted), ['telegram'], 'Needs access, counted once');
 });
 
-test('page-module faults participate in Installed filters and Browse state', () => {
+test('page-module faults put a skill among those that need you, on Skills and in Browse', () => {
     const telegram = byName('telegram');
     const pageModules = { faults: [{ skill: telegram.name, current: true, reason: 'fixture failed' }], held: [] };
     assert.equal(installedSkillModel(telegram, { pageModules }).needs, true);
-    assert.equal(matchesInstalledFilter(telegram, 'needs', installedSkillModel(telegram, { pageModules })), true);
-    const counts = installedFilterCounts(rows(), pageModules);
-    assert.equal(counts.needs, 5, 'a page-local fault must be reflected in Needs you');
+    assert.equal(needsYou(rows(), { pageModules }).length, 5, 'a page-local fault must be reflected in Needs you');
     const browse = browseCardState(
         { id: 'telegram-row', name: telegram.name, source_id: telegram.install?.source?.id, source_name: 'built-in', installed: true },
         { installed: telegram, listed: true, pageModules },
@@ -1561,7 +1851,7 @@ test('a held page module after Panic explains reload instead of offering a dead 
     assert.doesNotMatch(html, /start_host_module/);
 });
 
-test('«Update all» covers only unmodified updates installed through trust from a row still trusted', () => {
+test('«Update N» covers only unmodified updates installed through trust from a row still trusted', () => {
     const list = rows();
     assert.deepEqual(updateAllCandidates(list, SOURCES).map((skill) => skill.name), ['weather']);
     const second = structuredClone(byName('weather'));
@@ -1680,26 +1970,24 @@ test('what a press of a skill’s action answers names the skill, its source and
     let answer = { ok: true };
     const context = vm.createContext({ fmt, tx, versionText, grantItemLabel, window: {}, document: { body: null }, showToast: (text) => said.push(tx(text)),
         openConfirmDialog: async (question) => { said.push(question.title, question.composed ? '' : question.body, ...(question.details?.rows || []).filter((row) => !row.authored).map((row) => row.value)); return true; },
-        currentSkill: async () => skill, installedByName: () => new Map([['quill', skill]]), postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {},
-        skillSourcesApi: { uninstallSkill: async () => answer, updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
+        currentSkill: async () => skill, postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {}, removal: { send() {} },
+        skillSourcesApi: { updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
         requestMissingKeyGrants: null, offeredUpdate: () => null });
-    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'uninstall', 'deleteLocal', 'requestMissingKeyGrants']) {
+    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'deleteLocal', 'requestMissingKeyGrants']) {
         vm.runInContext(source.match(new RegExp(`    (?:async )?function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     }
     await context.toggleSkillEnabled('quill', true);
     await context.updateSkill('quill');
-    await context.uninstall('quill', context.openConfirmDialog);
     await context.requestMissingKeyGrants('quill', ['QUILL_TOKEN', 'inject_chat'], 'h', context.openConfirmDialog);
     answer = { ok: false, error: 'quill is busy' };
     await context.deleteLocal('quill', '', context.openConfirmDialog);
     answer = { pending: true, message: 'Turning quill off' };
     await context.toggleSkillEnabled('quill', false);
-    assert.ok(said.includes('quill uninstalled; it is still in Settings'), 'a source may be called Settings');
     assert.ok(said.includes('quill: delete failed — quill is busy') && said.includes('quill: updating to v2.0.0') && said.includes('Grant access to quill'));
     page.draw(said.map((line) => `<p>${line}</p>`).join(''));
     const asked = pendingMisses();
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
-    for (const key of ['{name} is on', '{name}: updating to {version}', 'Uninstall {name}?', '{name} uninstalled; it is still in {source}', 'Let {name} use these keys and permissions?',
+    for (const key of ['{name} is on', '{name}: updating to {version}', 'Let {name} use these keys and permissions?',
         'write into your chat', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
@@ -1710,13 +1998,13 @@ test('the detail sheet keeps a source, an author, a hash, a folder and key names
     env.routes.set('/api/extensions', reply({ skills: [{ name: 'quill', title: 'Settings', description: 'Quill’s own words', version: '1.0.0', content_hash: 'quillhash', source: 'external',
         payload_root: 'skills/external/quill', grants: { requested_keys: ['QUILL_TOKEN'] }, install: { source: { id: 'q', name: 'Quill source', kind: 'git' }, check: { notes: 'quill notes' } } }] }));
     env.routes.set('/api/skill-catalog/item/q/quill', () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('installed');
         await settle();
         const page = overlayPage(t, { doc: document });
-        await press(document.getElementById('skills-list').querySelector('.skills-card-name'));
+        await press((await openRow(press, document.getElementById('skills-list').querySelector('.skills-installed-card'))).querySelector('.skills-card-name'));
         const sheet = page.read(document.body.querySelectorAll('.skills-detail-sheet').at(-1));
         assert.equal(sheet.querySelector('.document-reader-title').querySelector('[data-i18n-authored]').textContent, 'Settings', 'a skill may be called Settings');
         assert.match(sheet.querySelector('.skills-sheet-status').textContent, /^Reading Settings from Quill source…/);
@@ -1735,7 +2023,7 @@ test('Browse names a registry, a source and what was typed as written in its sta
     env.routes.set('/api/extensions', reply({ skills: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [hub, registry, { id: 'builtin', name: 'Built in', kind: 'builtin' }] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], items: [entry(hub, 'quill')], sources: [{ ...hub, state: 'error', error: 'quill is offline' }] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const page = overlayPage(t, { doc: document });

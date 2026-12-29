@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests._skills_page_harness import URL, _document, fixture, open_place_sheet, open_skills, skills_browser as skills_browser
+from tests._skills_page_harness import URL, _document, fixture, open_place_sheet, open_rows, open_skills, skills_browser as skills_browser
 from tests.place_history_scenario import scenario
 
 pytestmark = [pytest.mark.ui_browser]
@@ -59,6 +59,7 @@ def test_skills_place_reader_drafts_facts_and_teardown(skills_browser, tmp_path,
         page.add_style_tag(url='/static/consciousness.css')
         page.evaluate("({theme,width}) => { document.documentElement.classList.add('ouro-ui'); document.documentElement.dataset.theme=theme; document.documentElement.dataset.layout=width < 720 ? 'stack' : 'docked'; }", {'theme': theme, 'width': width})
         card = page.locator('.skills-card[data-skill="bridge"]')
+        open_rows(page)
         card.locator('.skills-card-name').click()
         details = page.locator('.skills-detail-sheet')
         pointer = details.locator('[data-circles-open]')

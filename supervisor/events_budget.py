@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 
 from supervisor.log_addressing import TASK_LINEAGE_FIELDS, address_ctx_event as _address_ctx
 from supervisor.log_addressing import address_task_event as _address_task_event
+from supervisor.program_turn import carry_note_binding
 
 
 def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
@@ -396,15 +397,15 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
             pause = {**pause, **root_row, "status": "paused_before_dispatch",
                      "replay_safe": True, "physical_calls": 0}
         pause = {"paused_at": evt.get("ts") or utc_now_iso(), **pause}  # when it was refused, not when the word came
-        ctx.RUNNING.pop(task_id, None)
         resumed_task = dict(task)
         if task.get("_presence_turn"):  # a Presence turn parks as its own built record, never the lane seed (#2566)
             from ouroboros.presence_carrier import park_record
             resumed_task = park_record(task, ctx.DRIVE_ROOT, evt.get("task"))
         resumed_task["_budget_pause"] = dict(pause)
         if prestart:
-            resumed_task["_attempt"] = attempt  # the fresh attempt this event was just checked against
-            resumed_task["_execution_handoff_sec"] = pause["execution_consumed_sec"]
+            carry_note_binding(meta, attempt, resumed_task, evt.get("task"))
+            resumed_task.update(_attempt=attempt, _execution_handoff_sec=pause["execution_consumed_sec"])
+        ctx.RUNNING.pop(task_id, None)
         if direct:
             resumed_task.setdefault("priority", 1)
             resumed_task.setdefault("queued_at", utc_now_iso())
@@ -515,15 +516,13 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                                source: str = "worker_event",
                                defer_unknown_owner_fence: bool = False) -> Dict[str, Any]:
     """Park the saved attempt under Q, including direct turns. Publish after releasing Q.
-    The live publisher confirms a worker's park only from a capture carrying this exact
-    transition. A failed publication leaves the exact work pausing for the writer to retry.
+    Only a published capture of this exact transition confirms the park; failures leave it pausing for retry.
     An unreadable owner fence defers reaping. A live park preserves the existing root latch."""
     from ouroboros.budget_pause import (
         BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker,
     )
     from ouroboros.model_detach import detached_fields, is_detach
     from supervisor import queue as queue_mod
-    from supervisor.queue import _queue_lock
 
     evt = evt or {}
     sort_pending = getattr(ctx, "sort_pending", None) or queue_mod.sort_pending
@@ -533,7 +532,7 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
     pause_id = str(checkpoint.get("pause_id") or "")
     if not task_id or not pause_id:
         raise ValueError("exact budget pause requires task_id and pause_id")
-    with _queue_lock:
+    with queue_mod._queue_lock:
         meta = ctx.RUNNING.get(task_id)
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else None
         direct_turn = False
@@ -581,7 +580,6 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                     raise BudgetPauseSuperseded(f"queued pause changed: {task_id}")
                 paused_task = pending
             fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
-            lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
             parked = acceptance_park_owner(fence, ctx.WORKERS.get(meta.get("worker_id")), task_id, attempt,
                                            direct_turn=direct_turn)
             bind_paused_continuation(fence, task_id, parked, row)
@@ -589,12 +587,13 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
             if not direct_turn and isinstance(meta, dict) and isinstance(meta.get("task"), dict):
                 from ouroboros.owner_model import preserve_carrier
                 paused_task.update(preserve_carrier(meta["task"], paused_task))
+                carry_note_binding(meta, attempt, paused_task, meta["task"], evt.get("task"))
             ctx.RUNNING.pop(task_id, None)
             paused_task["_budget_pause"] = marker
             paused_task["_park_confirmation"] = ticket
             # The worker recorded detachment on the durable pause, after it received its task.
             paused_task.update(detached_fields(paused_task, row))
-            if direct_turn or lane_turn:
+            if task.get("_is_direct_chat") or evt.get("_is_direct_chat"):
                 counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
                 if isinstance(counter, dict) and "_queue_seq" not in paused_task:
                     counter["value"] = int(counter.get("value") or 0) + 1

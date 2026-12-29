@@ -1413,6 +1413,8 @@ contributes:
 - `provides: place` requires `type: extension` and the `presence` permission. The Browse "Connectors" filter and
   "Connects <Service>" are derived from it; no tag or suffix is needed.
 - The connector carries the service name in its place `label`; the technical skill id stays in details.
+  A skill without a place names the service it belongs to with a top-level `destination` (`vendor:<Name>`, or `host`):
+  Settings › Extensions shows the skills and MCP servers of one service as one row. Nothing else reads the word.
   Skills cards prefer the optional top-level, one-line `title`, then the place contribution's `label`, then the title
   of the skill's entry in its own source, then `name`. Catalog entries may carry `title`; it is display text, never a
   new skill identity. Search finds the skill by each of these, by its `ui_tab.title` and by the headers its live

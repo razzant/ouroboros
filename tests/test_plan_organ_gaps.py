@@ -200,21 +200,26 @@ def test_a_participant_the_work_wrote_to_meanwhile_is_named_beside_its_answer(ha
 # ---------------------------------------------------------------- (E) the «runs as» row of a settled seat
 
 def test_a_seat_that_settles_after_the_barrier_gets_its_runs_as_row(harness):
+    from ouroboros.review_seat_outcome import publish_seat_execution
     from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
 
+    harness.monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: harness.drive / "last.json")
     harness.state["slots"] = _slots(("runs-as-seat", "m/r"))
     pending = {"status": "pending", "raw_text": "", "operation_state": "pending_dispatch", "late_result_pending": True}
     sub = harness.install({"runs-as-seat": pending})
     ctx = harness.make_ctx()
     _write(ctx, ask="council")
     assert "runs-as-seat" not in reviewer_slot_last_executions(), "released at the barrier: nothing ran yet"
-    pending = plan_record.read_view(_record(harness))["asks"][0]["participants"][0]
+    record = _record(harness)
+    pending = plan_record.read_view(record)["asks"][0]["participants"][0]
     assert pending["status"] == "pending" and pending["request_model"] == "m/r" and not pending["reported_model"]
     request, slots = sub.calls[0]["request"], {s.slot_id: s for s in sub.calls[0]["slots"]}
     actor = ReviewActorRecord(slot_id="runs-as-seat", model="m/r", status="ok", raw_text=_reply("Late answer."),
-                              operation_id="op-r-1", operation_state="late_settled",
+                              operation_id=record["asks"][0]["participants"][0]["operation_id"], operation_state="late_settled",
                               usage={"cost": 0.02, "resolved_model": "m/r", "reported_model": "m/served",
                                      "verdict_method": "plan_reply"})
+    # This fixture replaces the substrate. Publish as its worker does before the Plan hook runs.
+    publish_seat_execution(request, slots["runs-as-seat"], actor, ctx)
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=actor, slot=slots["runs-as-seat"],
                                    settled_wave={"runs-as-seat": "ok"}, roster_size=1)
     row = reviewer_slot_last_executions()["runs-as-seat"]
@@ -224,6 +229,7 @@ def test_a_seat_that_settles_after_the_barrier_gets_its_runs_as_row(harness):
     from ouroboros.review_projection import ledger_record_panel
 
     ask = _record(harness)["asks"][0]
+    assert row["review_record_id"] == ask["record_id"]
     assert ask["participants"][0]["status"] == "answered"
     panel = ledger_record_panel(load_record(harness.drive, ask["record_id"]))
     assert panel["actors"][0]["observed_model"] == "m/served" and panel["actors"][0]["requested_model"] == "m/r"

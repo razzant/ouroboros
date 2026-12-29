@@ -323,7 +323,7 @@ class SkillUpdateResponse(TypedDict, total=False):
 
 class SkillUninstallResponse(TypedDict, total=False):
     """``POST /api/skills/{skill}/uninstall``: one uninstall for every source; grants and the publication
-    receipt survive."""
+    receipt survive. ``local_changed``: the installed files are not the revision the request named."""
 
     ok: Required[bool]
     name: str

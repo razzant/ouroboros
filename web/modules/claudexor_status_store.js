@@ -349,6 +349,18 @@ export function quotaConstraintFact(constraint, nowMs = Date.now()) {
     };
 }
 
+export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
+    // "resets in 2h", not "resets 2026-08-09T21:04:00Z". Absence is absence.
+    const at = Date.parse(String(resetsAt || ''));
+    if (!Number.isFinite(at)) return '';
+    const minutes = Math.round((at - nowMs) / 60000);
+    if (minutes <= 1) return 'in a moment';
+    if (minutes < 60) return `in ${minutes}m`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return `in ${hours}h`;
+    return `in ${Math.round(hours / 24)}d`;
+}
+
 export const INCLUDED_USAGE_DENIED = 'Included text usage denied';
 
 // Same instant grammar as claudexor_observations._INSTANT. Date.parse alone rolls impossible dates forward.

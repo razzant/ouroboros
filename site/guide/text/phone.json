@@ -86,8 +86,8 @@
     {
       "t": ["Включите навык и напишите боту", "Enable the skill and message the bot"],
       "p": [
-        "В `Settings` → `Extensions` откройте `Telegram`, нажмите `Grant access`, включите навык и первым напишите боту: он ответит `Connected`. В мастере достаточно нажать `Start` в чате с ботом.",
-        "In `Settings` → `Extensions`, open `Telegram`, click `Grant access`, turn it on and message the bot first so it replies `Connected`. In the setup wizard, tap `Start` in the bot chat."
+        "В `Settings` → `Extensions` найдите поиском `Telegram`, откройте его, нажмите `Switch on` и подтвердите `Grant access`. Первым напишите боту: он ответит `Connected`. В мастере достаточно нажать `Start` в чате с ботом.",
+        "In `Settings` → `Extensions`, search for `Telegram`, open it, click `Switch on` and confirm `Grant access`. Message the bot first so it replies `Connected`. In the setup wizard, tap `Start` in the bot chat."
       ]
     },
     {
@@ -98,10 +98,10 @@
       ]
     },
     {
-      "t": ["Настройте уведомления навыка Telegram", "Set up notifications in Skills"],
+      "t": ["Настройте уведомления навыка Telegram", "Set up the Telegram skill’s notifications"],
       "p": [
-        "Если вы подключали бота без мастера, откройте `Settings` → `Extensions` → `Skills`. В настройках `Telegram` можно включить уведомления о завершении задач или вписать `Telegram Chat ID`.",
-        "If you paired without the setup wizard, open `Settings` → `Extensions` → `Skills`. In `Telegram` settings, you can turn on task finish alerts or enter `Telegram Chat ID`."
+        "Если вы подключали бота без мастера, откройте `Settings` → `Extensions` → `Telegram` и нажмите `Skill settings`. Там можно включить уведомления о завершении задач или вписать `Telegram Chat ID`.",
+        "If you paired without the setup wizard, open `Settings` → `Extensions` → `Telegram` and click `Skill settings`. There you can turn on task finish alerts or enter `Telegram Chat ID`."
       ],
       "extra": true
     }

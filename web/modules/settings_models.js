@@ -251,7 +251,7 @@ function mountModels(container, { path, ctx }) {
     }
     function revealReturnedStatus({ detail }) {
         const left = shownPath;
-        shownPath = detail?.place === 'settings' ? detail.path || '' : '';
+        shownPath = detail?.path || '';
         // A direct link opens the parent and its child in one turn. Only the destination was on screen.
         if (shownPath === path) queueMicrotask(() => {
             if (mounted && ctx.onScreen?.(path) !== false) notice();
@@ -635,7 +635,7 @@ function mountRole(container, { path, ctx }, slot, index) {
         void editor.refreshCatalogs({ force });
     }).finally(() => { reading = null; }));
     const onShown = (event) => {
-        if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
+        if (event.detail?.path !== path) return;
         if (ctx.onScreen?.(path) !== false) notice();
         draw(settingsSnapshot());  // includes what a Save proved while this role was away
         void catchUp(shownOnce);
@@ -932,7 +932,7 @@ function mountWebSearch(container, { path, ctx }) {
         return saving;
     };
     const onShown = (event) => {
-        if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
+        if (event.detail?.path !== path) return;
         if (ctx.onScreen?.(path) !== false) notice();
         if (settingsSnapshot() !== drawn) follow(settingsSnapshot());
         void read();

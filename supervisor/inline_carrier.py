@@ -193,9 +193,9 @@ def _disclose(task: Dict[str, Any], executor: str, reason: str) -> None:
             log.debug("degraded executor notice failed", exc_info=True)
 
 
-def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent: Any = None,
+def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent: Any = None, gate: tuple | None = None,
                       realtime_turn: Any = None, on_failure: Optional[Callable[[Any, BaseException], bool]] = None) -> Any:
-    """Under Q: bind the admitted RUNNING row to a fresh pseudo-slot and start its body thread.
+    """Prepare outside Q, then bind the admitted RUNNING row and start its body under Q.
 
     ``meta`` is the lane's RUNNING meta (``conversation_lane.admit_turn``), no carrier's
     yet: a row not on disk or one a carrier already holds is refused by type (no second
@@ -203,66 +203,120 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     pooled owner wait over the pseudo-slot's queue), registered in the direct
     activity registry for the in-process seams; a live call gets its turn attached.
     A row reserved for this executor (``_inline_bind``) stays reserved until its thread
-    runs. Returns the installed slot.
+    runs. Returns the installed slot, or None while an admitted row awaits reopening.
     """
+    from supervisor.conversation_lane import (
+        ConversationAdmissionUnconfirmed, _held_by_a_stop, _placement_waiting, _stop_projection_identity,
+        armed, binding_allowed, binding_queue,
+    )
+
+    pool = _pool()
+    task = meta["task"]
+    task_id = str(task["id"])
+    presence = bool(task.get("_presence_run") or task.get("_presence_turn"))
+
+    def may_register() -> bool:
+        if binding_allowed(gate, host=presence):
+            return True
+        if meta.get("_inline_bind"):
+            raise ConversationAdmissionUnconfirmed(
+                template="An update or restart prevented the call from starting. Please try again.")
+        if presence and not armed():
+            raise InlineExecutorUnavailable("The server is stopping. Retry the same event.")
+        return False
+
+    with _queue_lock, pool._repo_writer_gate_lock:
+        if meta.get("_unpublished"):
+            if not meta.get("_inline_bind") and gate is not None:
+                return None  # a placement changed while the dispatcher released Q
+            raise ConversationAdmissionUnconfirmed()
+        if meta.get("worker_id") is not None:
+            if gate is not None:
+                return None  # a competing dispatcher won
+            raise RuntimeError(f"conversation turn {task_id} is already held by carrier {meta['worker_id']}")
+        if pool.RUNNING.get(task_id) is not meta or meta.get("_inline_preparing") or not may_register():
+            return None
+        meta["_inline_preparing"] = True
+        pooled = armed()
+    try:
+        if pooled:
+            out_q = pool.get_event_q()
+        else:
+            # No started pool generation: a producer here never creates a bus of its own (a Host serving alone
+            # would start a manager process nothing drains). An attached server bus is used; without one the
+            # Presence frames settle in-process and the rest has no consumer to reach.
+            try:
+                out_q = _UnarmedFrames(pool.get_event_q(create=False))
+            except TypeError:
+                out_q = _UnarmedFrames(pool.get_event_q())  # a test's event-queue stub takes no create kwarg
+            except RuntimeError:
+                out_q = _UnarmedFrames(None)
+        if agent is None:
+            # A Presence body is its own runner (``presence_carrier.carry_presence_turn`` builds the actor):
+            # the pseudo-slot needs only the owner-wait seam, never a fresh native agent.
+            agent = SimpleNamespace(owner_wait_callback=None, _event_queue=None) if presence else pool._get_chat_agent()
+        # The resolver may have committed or rolled back without changing the local latch.
+        projection = _stop_projection_identity()
+        stopped = task_id in _held_by_a_stop([meta], projection=projection)
+    except Exception as exc:
+        with _queue_lock:
+            meta.pop("_inline_preparing", None)
+        raise InlineExecutorUnavailable(f"{executor} could not prepare: {exc}") from exc
+
+    with binding_queue(gate if gate and gate[0] else None) as gate:
+        meta.pop("_inline_preparing", None)
+        if (pool.RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None
+                or meta.get("_unpublished") or _placement_waiting(meta) or pooled != armed()
+                or stopped or projection != _stop_projection_identity()):
+            if meta.get("_inline_bind"):
+                raise ConversationAdmissionUnconfirmed(template="The call could not start. Please try again.")
+            if presence and not armed() and pool.RUNNING.get(task_id) is meta:
+                raise InlineExecutorUnavailable("Presence admission changed. Retry the same event.")
+            return None
+        return _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register)
+
+
+def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register):
+    """Under Q. Only the exact waiting row may register, and a drain must see its actor or prevent it."""
     import queue as stdqueue
     from functools import partial
 
     from ouroboros.owner_wait import worker_owner_wait
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
-    from supervisor.conversation_lane import ConversationAdmissionUnconfirmed, armed
 
-    pool = _pool()
-    task = meta["task"]
+    pool, task = _pool(), meta["task"]
     task_id = str(task["id"])
-    if meta.get("_unpublished"):  # the row is not on disk yet: no executor may hold the turn (a truthful refusal)
-        raise ConversationAdmissionUnconfirmed()
-    if meta.get("worker_id") is not None:
-        raise RuntimeError(f"conversation turn {task_id} is already held by carrier {meta['worker_id']}")
+    presence = bool(task.get("_presence_run") or task.get("_presence_turn"))
     owner = dict(task.get("_execution_owner") or {})
     owner.update(lane=LANE_CONVERSATION, executor=executor)
-    task["_execution_owner"] = owner
-    presence = bool(task.get("_presence_run") or task.get("_presence_turn"))
     # #3149: a Presence body on a host thread takes a NEGATIVE pseudo-slot id, never an
     # address the pool could own; a degraded direct-chat/call executor keeps the base
     # on-demand nonnegative id (clamped at 0), so the spawn guard and the boot stop can
     # tell the two apart by wid alone.
     wid = next(_HOST_SLOT_IDS) if presence else max(0, max(pool.WORKERS, default=-1) + 1)
     in_q: Any = stdqueue.Queue()
-    if armed():
-        out_q = pool.get_event_q()
-    else:
-        # No started pool generation: a producer here never creates a bus of its own (a Host serving alone
-        # would start a manager process nothing drains). An attached server bus is used; without one the
-        # Presence frames settle in-process and the rest has no consumer to reach.
-        try:
-            out_q = _UnarmedFrames(pool.get_event_q(create=False))
-        except TypeError:
-            out_q = _UnarmedFrames(pool.get_event_q())  # a test's event-queue stub takes no create kwarg
-        except RuntimeError:
-            out_q = _UnarmedFrames(None)
-    if agent is None:
-        # A Presence body is its own runner (``presence_carrier.carry_presence_turn`` builds the actor):
-        # the pseudo-slot needs only the owner-wait seam, never a fresh native agent.
-        agent = SimpleNamespace(owner_wait_callback=None, _event_queue=None) if presence else pool._get_chat_agent()
     agent.owner_wait_callback = partial(worker_owner_wait, wid, in_q, out_q)
     if realtime_turn is not None:
         agent._realtime_turn = realtime_turn
     if task.get("admission_author"):
         # The direct activity registry may outlive this task's RUNNING row.
         agent._direct_turn_stamps = {"_task_id": task_id, "admission_author": task["admission_author"]}
-    dispatched = {**task, "_phase_generation": str(meta.get("phase_generation") or "")}
+    dispatched = {**task, "_execution_owner": owner, "_phase_generation": str(meta.get("phase_generation") or "")}
     if meta.get("fresh_identity"):
         dispatched["_fresh_identity"] = True
     registry = get_direct_activity_registry()
-    entry = registry.register(
-        task_id, int(task.get("chat_id") or 0), client_message_id=str(meta.get("client_message_id") or ""),
-        project_id=str(task.get("project_id") or ""), kind="presence" if presence else "direct_chat",
-        origin_message_ref=task.get("origin_message_ref"), actor=agent,
-        reply_expected=bool(meta.get("reply_expected")),
-    )
-    entry.executor = executor
+    with pool._repo_writer_gate_lock:
+        if not may_register():
+            return None
+        entry = registry.register(
+            task_id, int(task.get("chat_id") or 0), client_message_id=str(meta.get("client_message_id") or ""),
+            project_id=str(task.get("project_id") or ""), kind="presence" if presence else "direct_chat",
+            origin_message_ref=task.get("origin_message_ref"), actor=agent,
+            reply_expected=bool(meta.get("reply_expected")),
+        )
+        entry.executor = executor
+        task["_execution_owner"] = owner
     if entry.execution is not None:
         entry.execution.advance("started")
     slot = pool.Worker(wid=wid, proc=None, in_q=in_q, busy_task_id=task_id, lane=LANE_CONVERSATION, executor=executor)
@@ -335,23 +389,22 @@ def arm_inline_stop(task_id: str) -> None:
         control_text=f"{REASON_OWNER_STOPPED_DIRECT_TURN}\n{HOST_STOP_PREFIX}server_shutdown"))
 
 
-def refused_carrier_reason() -> str:
+def refused_carrier_reason(gate: tuple | None = None) -> str:
     """The physical fact that forbids a fresh carrier right now, or "" (never "busy").
 
     No started pool generation (``conversation_lane.armed``: a Host serving without a pool),
     a marker window (``worker_chat_lane.marker_window_closed``), a lane carrier parked after
     exhausting its readiness attempts, or a spawn the lane could not make.
     """
-    from supervisor.conversation_lane import armed, lane_carriers, spawn_refusal
+    from supervisor.conversation_lane import carrier_start, has_dispatch_tick, spawn_refusal
     from supervisor.worker_chat_lane import marker_window_closed
 
-    if not armed():
+    if not has_dispatch_tick():
         return spawn_refusal() or "pool_not_started"  # a failed boot spawn, or a Host without a pool
-    if marker_window_closed():
+    # The dispatcher's strict marker read predates Q. Binding itself checks the current latch.
+    if gate[0] if gate is not None else marker_window_closed():
         return "repo_writer_gate_closed"
-    if any(getattr(slot, "readiness_exhausted", False) for slot in lane_carriers()):
-        return "carrier_readiness_exhausted"
-    return spawn_refusal()
+    return carrier_start()[0]
 
 
 # ---------------------------------------------------------------------------
@@ -409,14 +462,13 @@ def run_inline_turn(
                 # The row's barrier outside Q (Q spans memory only); the process-local executor binds it under Q
                 # again, and only a row on disk (``start_inline_turn`` refuses an unpublished one).
                 publish_awaiting_rows()
-                with queue._queue_lock, _pool()._repo_writer_gate_lock:
-                    if _pool().RUNNING.get(str(task["id"])) is not meta:
-                        raise RuntimeError(f"conversation turn {task['id']} left the queue before its executor started")
-                    start_inline_turn(
-                        meta, executor=executor, reason="live_call" if realtime_turn is not None else "degraded",
-                        realtime_turn=realtime_turn,
-                        on_failure=lambda runner, error: _inline_failure({**admitted, "agent": runner}, error),
-                    )
+                gate = _pool().repo_writer_admission_fact(quiz=True)
+                if start_inline_turn(
+                    meta, executor=executor, reason="live_call" if realtime_turn is not None else "degraded",
+                    realtime_turn=realtime_turn, gate=gate,
+                    on_failure=lambda runner, error: _inline_failure({**admitted, "agent": runner}, error),
+                ) is None:
+                    raise RuntimeError(f"conversation turn {task['id']} left the queue before its executor started")
             except Exception as exc:
                 # A process-local turn cannot await another carrier. Withdraw only our own
                 # unbound reservation; neither other failures nor a different row prove nonstart.

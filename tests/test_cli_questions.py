@@ -316,6 +316,42 @@ def _ready_session(room=None, *, local=False):
     return session
 
 
+@pytest.mark.parametrize("retry", [False, True], ids=["unsent-draft", "earlier-receipt-lost"])
+def test_profile_change_before_decision_keeps_only_genuine_pending_answers(retry):
+    fixture = Gateway()
+    fixture.quiz("held", "q", "Which layout?")
+    session = _ready_session(local=True)
+    view = session.view
+    session.apply_history(view, {"messages": fixture.history[1]}, newest=True)
+    detail = fixture.tasks["held"]
+    target = session.answer_target()
+
+    async def run():
+        if retry:
+            session.gateway.call = AsyncMock(side_effect=[fixture.state, detail, cli.wire.WireError("Lost reply")])
+            session.submit("/answer 1", target, session.term.restore_slot())
+            await session.modal
+            prior = view.answers["held", "q"]
+            session.term.say.reset_mock()
+            session.term.ask.return_value = "y"
+        reads = [fixture.state, detail, detail] if retry else [fixture.state, detail]
+        session.gateway.call = AsyncMock(side_effect=[*reads, cli.wire.WrongProfile("Address changed")])
+        session.submit("/answer" if retry else "/answer 1", target, session.term.restore_slot())
+        await session.modal
+        method, path, body = session.gateway.call.await_args.args
+        assert (method, path) == ("POST", "/api/decisions")
+        assert not session.ready and not session.online and session.ws is None
+        assert "Answer not confirmed" not in session.term.text()
+        if retry:
+            assert view.answers["held", "q"] is prior and body == prior.body
+            assert not session.term.has_draft()
+        else:
+            assert not view.answers and session.term.draft_target == target
+            assert session.term.session.default_buffer.text == "/answer 1"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("initial", ["pending", "failed"])
 def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initial):
     fixture = Gateway()

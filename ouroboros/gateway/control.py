@@ -687,43 +687,51 @@ def _index_lock_precondition() -> JSONResponse | None:
 
 
 def _quiesce_repo_writers(reason: str) -> list[str]:
-    """Stop the repository writers with admission paused: a launch or Resume already writing its marks
-    hands over to the still-running pool first, and nothing new starts until the pool is stopped
-    (``workspace_preparation.pause_admission``); admission reopens for whatever follows."""
+    """Pause launches while existing launch and Resume writes hand over to the still-running pool."""
+    from supervisor.conversation_lane import retry_after_update_refusal
     from supervisor.workspace_preparation import pause_admission, resume_admission
 
     pause_admission()
     try:
-        return _stop_repo_writers(reason)
+        blockers = _stop_repo_writers(reason)
     finally:
         resume_admission()
+    if blockers:
+        retry_after_update_refusal()
+    return blockers
 
 
 def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor import restart_retention as returns, workers as worker_state
+    from supervisor import conversation_lane, restart_retention as returns, workers as worker_state
     from supervisor.worker_health import observe_stopping_calls
-    from supervisor.workers import drain_repo_writers, open_repo_writer_admission
+    from supervisor.workers import begin_repo_writer_drain, drain_repo_writers
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
-    held = worker_state.repo_writer_gate_held()  # this stop opens nothing it did not close
-    worker_state.close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
+    undo_gate = begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = [f"active:{label}" for label in drain_repo_writers()]
-    if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
+    blocked = drain_repo_writers()
+    if blocked:
+        blocked[:] = [f"active:{label}" for label in blocked]  # keep the drain's matching writer facts
+    else:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
         from ouroboros.config import REPO_WRITER_DRAIN_SEC
 
         lanes = getattr(sys.modules.get("ouroboros.maintenance"), "child", None)  # never loaded: no lane, no child
         blocked = [f"maintenance:{lane}" for lane in (lanes.settle(REPO_WRITER_DRAIN_SEC) if lanes else ())]
     if blocked:
-        open_repo_writer_admission()
+        undo_gate()
         return blocked
     try:
         with worker_state._queue_lock:
+            # An admitted turn can still be publishing. Teardown cannot return it on proof of a worker's exit.
+            if waiting := conversation_lane.awaiting_turns(include_reserved=True):
+                undo_gate()
+                return [f"conversation_handoff:{meta['task']['id']}" for meta in waiting]
             update_returns = returns.capture_update_returns(DRIVE_ROOT, worker_state.RUNNING, worker_state.WORKERS,
                                                             return_ids=())
     except Exception as exc:
+        undo_gate(keep_closed=True)  # an unverified return batch must still hold admission
         return [f"saved_work_handoff:{type(exc).__name__}: {exc}"]
     preserve_running_task_ids: set[str] = set()
     return_ids: set[str] = set()
@@ -752,7 +760,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 transaction_id=restart_transaction_id, direct=worker_state.direct_chat_turns(),
                 owner_wait_ids=owner_wait_ids, delegate_ids=preserve_running_task_ids, quiz_reader=False)
         except Exception as exc:
-            open_repo_writer_admission()
+            undo_gate()
             log.warning("Managed update owner-wait handoff preparation failed", exc_info=True)
             return [f"owner_wait_handoff:{type(exc).__name__}: {exc}"]
     with worker_state._queue_lock:
@@ -764,8 +772,8 @@ def _stop_repo_writers(reason: str) -> list[str]:
             result_reason="Task interrupted by an owner-requested managed update.",
             terminal_status="interrupted", preserve_running_task_ids=preserve_running_task_ids)
     if survivors:
-        if not held and survivors[0].startswith("services: "):
-            open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
+        if survivors[0].startswith("services: "):
+            undo_gate()  # refused before any work was asked to end
         return survivors
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
@@ -798,10 +806,8 @@ def _stop_repo_writers(reason: str) -> list[str]:
 
 
 def _refused_stop(reason: str) -> JSONResponse | None:
-    """Stop the writers for one door (Update, Replace, Restore, ``vcs_rollback``): ``None``, or its refusal with the
-    work already given back. A service that did not end forbids the change of files, not the tasks, so the return asks
-    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture, an earlier
-    attempt's batch and the empty pool an earlier refused stop left prove no such thing: the gate stays closed."""
+    """Update, Replace and both Restore doors can return work despite a surviving service, but only with
+    this attempt's saved batch and proof its pool stopped. An earlier batch or an empty pool cannot prove that."""
     from supervisor import restart_retention as returns
     from supervisor.workers import repo_writer_gate_held
 
@@ -817,28 +823,30 @@ def _refused_stop(reason: str) -> JSONResponse | None:
 
 
 def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
-    """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
-    Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
-    refused stop) and when the return of work after a teardown (RETURNED) left no pool to take it. An open gate
-    with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself, so no
-    sentence beside one calls the repository unchanged."""
-    from supervisor.workers import repo_writer_gate_held
+    """A held gate or a failed return needs Restart. A stash note alone speaks for local files."""
+    from supervisor.workers import RUNNING, repo_writer_gate_held
 
     held = repo_writer_gate_held()
     restart_required = held or returned is False
-    active = [str(item)[len("active:"):] for item in blockers if str(item).startswith("active:")]
+    writers = getattr(blockers, "writers", {})
     files = "" if stash_note else " The repository was not changed."
-    if restart_required:
+    handoff = all(item.startswith("conversation_handoff:") for item in blockers)
+    if returned is None and blockers and (handoff or all(item.startswith("active:") for item in blockers)):
+        # Only the lane row's own folder fact: a placement retry alone can have other causes.
+        folder = handoff and any(RUNNING.get(item.partition(":")[2], {}).get("_placement_folder_wait") for item in blockers)
+        turns = {row["kind"] for row in writers.values() if row.get("executor") != "inline_call"}
+        advice = ("New work is held. Restart Ouroboros to continue." if held
+                  else "A conversation is waiting for its Project folder. Restore the folder or choose a usable one, then try again." if folder
+                  else "A conversation was waiting to start. Please try again shortly." if handoff
+                  else "Answer any open question, then try again when the work finishes." if turns
+                  else "Try again when it finishes.")
+        if not held and "direct_chat" in turns:
+            advice = "If you paused the chat, resume it. " + advice
+        error = f"No work was stopped by this request.{files} {advice}"
+    elif restart_required:
         left = ("Work is held: it could not be proven stopped or brought back." if held
                 else "Work was interrupted and the workers did not start again.")
-        error = (f"Nothing was applied.{files} {left} Restart Ouroboros to continue; the blockers name what did "
-                 "not settle.")
-    elif active and len(active) == len(blockers):
-        error = (
-            f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
-            "was not changed; wait for it to finish, pause it, or restart Ouroboros to clear the blocker. Paused work "
-            "stays paused until you resume it, and a review that is already running can still block the request."
-        )
+        error = f"Nothing was applied.{files} {left} Restart Ouroboros to continue. The blockers name what did not settle."
     elif returned:
         error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
                  "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
@@ -846,16 +854,12 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
     else:
         error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
-    return JSONResponse(
-        {
-            "error": error,
-            "reason": "update_writer_fence_blocked",
-            "blockers": blockers,
-            "restart_required": restart_required,
-            **({"stash_note": stash_note} if stash_note else {}),
-        },
-        status_code=409,
-    )
+    summary = " " + update_progress.writer_summary(writers) if writers else ""
+    return JSONResponse({
+        "error": error + summary, "reason": "update_writer_fence_blocked", "blockers": blockers,
+        **({"active_writers": writers} if writers else {}),
+        "restart_required": restart_required, **({"stash_note": stash_note} if stash_note else {}),
+    }, status_code=409)
 
 
 def _rollback_fenced_update(reason: str, error: str, *, handoff=None, **extra: Any) -> JSONResponse:
@@ -1321,8 +1325,7 @@ def _apply_smart_update_fenced(
 ) -> JSONResponse:
     from supervisor.update_merge import active_update_tx, plan_managed_update_merge
 
-    refusal = _index_lock_precondition()
-    if refusal is not None:
+    if (refusal := _index_lock_precondition()) is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
     if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, strategy=strategy):

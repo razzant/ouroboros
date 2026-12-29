@@ -5,6 +5,7 @@ in which words, by whose call, and through which bot. An outage's own notes are 
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import json
 import queue
@@ -36,7 +37,7 @@ from ouroboros.gateways import claudexor_metadata as metadata
 from ouroboros.reply_wait import CONNECTION, Waits
 from ouroboros.store import StoreBusy
 from ouroboros.task_results import write_task_result
-from tests._execution_clock_seams import agent_start
+from tests._execution_clock_seams import _Started, capture_start
 from tests.test_model_wait_live_wakes import _quota_error, _StubLLM, _waiter
 
 NOW = datetime(2026, 12, 25, 9, 0, tzinfo=timezone.utc).timestamp()
@@ -497,7 +498,9 @@ def engine_lost(clock, monkeypatch):
             else:
                 with pytest.raises(llm_claudexor.ClaudexorModelNotDispatched):
                     call.open(SimpleNamespace(attempt_id="attempt", drive_root=clock.root))
-        return owner.reply_wait, said
+            # The loop reports recovery inside the scope. Preserve that live binding
+            # for the test's next step before the fixture closes the wait.
+            return copy.copy(owner.reply_wait), said
 
     return run
 
@@ -656,8 +659,37 @@ def test_a_line_that_may_have_gone_out_is_not_said_again(clock):
 def test_the_agent_gives_its_works_wait_the_typed_progress_path(clock, monkeypatch):
     """``ToolContext.emit_progress_fn`` promises one argument and no answer; this path says that the line was not enqueued:
     the agent of this start has no queue."""
-    waiter = agent_start({"id": "work", "chat_id": 42}, clock.root, monkeypatch)
-    assert waiter.reply_wait.emit_progress("A line", incident={"transport": PRIVATE}) is False
+    captured = capture_start({"id": "work", "chat_id": 42}, clock.root, monkeypatch)
+    assert captured.progress("A line", incident={"transport": PRIVATE}) is False
+    assert captured.waiter.reply_wait.emit_progress is captured.waiter.tool_context is None
+
+
+def test_a_resolved_executor_reaches_the_tools_and_the_wait_at_one_address(clock, monkeypatch):
+    """A start binds its progress before its executor is known. The tools and the reply's wait both take the refreshed
+    copy, and its address stays the work's own."""
+    prepare, bound = agent.prepare_turn_step, []
+
+    def prepared(owner, task, step, *args):
+        try:
+            return prepare(owner, task, step, *args)
+        except _Started as started:  # the context is ready; the executor's facts come next
+            bound.append(started)
+            owner._current_task_metadata = {"delegation_role": "subagent", "parent_task_id": "parent"}
+            task.update(effective_executor="blocked", executor_route="")
+            return started.ctx, [], {"opening_effort": "low", "executor_blocked_route": "codex",
+                                     "executor_blocked_reason": "quota"}
+
+    def stop(*_args):
+        raise _Started(bound[0].ctx)
+
+    monkeypatch.setattr(agent, "prepare_turn_step", prepared)
+    monkeypatch.setattr(agent, "_blocked_executor_terminal", stop)
+    ready = capture_start({"id": "work", "chat_id": 42, "_attempt": 1}, clock.root, monkeypatch)
+    before, after = bound[0].progress, ready.progress
+    assert after is ready.ctx.emit_progress_fn and after is not before
+    assert (after.task_id, after.chat_id, after.attempt) == (before.task_id, before.chat_id, before.attempt) == ("work", 42, 1)
+    assert "executor_route" not in before.metadata
+    assert (after.metadata["executor_route"], after.metadata["parent_task_id"]) == ("codex", "parent")
 
 
 @pytest.fixture

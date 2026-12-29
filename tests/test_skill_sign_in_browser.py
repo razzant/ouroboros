@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests._skills_page_harness import URL, capture, open_skills, skills_browser as _skills_browser
+from tests._skills_page_harness import URL, capture, needs_you, open_rows, open_skills, skills_browser as _skills_browser
 
 pytestmark = [pytest.mark.ui_browser]
 skills_browser = _skills_browser
@@ -46,6 +46,7 @@ def status(accounts=(), pending=None):
 
 def _open_sheet(page):
     page.goto(URL, wait_until="networkidle")
+    open_rows(page)
     meta = page.locator('.skills-card[data-skill="calendar"] [data-skill-sign-ins]')
     meta.get_by_role("button").click()
     return meta, page.locator('dialog.skills-detail-sheet [data-sign-in-group="google"]')
@@ -75,8 +76,8 @@ def test_add_account_waits_at_the_provider_then_shows_the_row_on_return_and_by_p
         skills.answers[SIGN_IN] = lambda request: (200, replies[request.post_data_json["action"]])
         meta, group = _open_sheet(page)
         expect(meta).to_have_text("Not signed in to Google")
-        expect(page.locator('.skills-card[data-skill="calendar"][data-needs-you]')).to_have_count(1)
-        expect(page.locator('[data-installed-filter="needs"] .filter-count')).to_have_text("1")
+        expect(needs_you(page)).to_have_count(1)
+        expect(needs_you(page)).to_have_attribute("data-skill", "calendar")
         expect(group).to_contain_text("Sign-ins · Google")
         group.get_by_role("button", name="Add account").click()
         editor = group.locator('[data-sign-in-editor="sign_in"]')

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 from tests._skills_page_harness import (
-    URL, capture, no_overflow, open_skills, refresh, skills_browser as _skills_browser,
+    URL, capture, no_overflow, open_rows, open_skills, refresh, skills_browser as _skills_browser,
 )
 
 pytestmark = [pytest.mark.ui_browser]
@@ -44,8 +44,9 @@ def test_pending_enable_and_failed_retry_keep_truth_and_removal(skills_browser, 
         facts.answers[target] = enable
         page.goto(URL, wait_until='networkidle')
         card = page.locator('.skills-card[data-skill="setup_demo"]')
-        card.locator('label.ui-switch').click()
+        card.locator('label.ui-switch').click()  # the switch acts from the row itself
         page.wait_for_function("document.querySelector('.skills-card-status').textContent.includes('Installing packages')")
+        open_rows(page)
         assert card.locator('.skills-toggle').is_disabled()
         assert len(facts.posted(target)) == 1
         assert 'setup_demo is on' not in page.locator('body').inner_text()
@@ -102,7 +103,7 @@ def test_old_native_bridge_keeps_confirmation_and_server_owned_enable(skills_bro
         page.wait_for_function('(text) => document.body.textContent.includes(text)', arg=text)
         assert page.evaluate('window.__legacyGrants') == [['setup_demo', ['inject_chat']]]
         assert facts.posted('/api/skills/setup_demo/grants') == []
-        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True}] if confirmed else [])
+        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True, 'expected_content_hash': 'a' * 64}] if confirmed else [])
     finally:
         browser.close()
 

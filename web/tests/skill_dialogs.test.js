@@ -279,6 +279,6 @@ test('a question about tools names a skill, its servers, a command and a refusal
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
     for (const key of ['Connect the tools of {skill}?', 'Ouroboros adds {servers} to MCP servers.', 'It turns MCP on.', 'Folder', 'one process per call',
         'Turning MCP on also starts {n} server previously enabled in Settings: {names}.', '{skill} can’t connect its tools yet', 'What stops it',
-        '{conflict}. Remove or rename that server in Extensions → MCP servers.', 'Update {name} to {version} without review?', 'Update {name} to {version} by {author}?',
+        '{conflict}. Remove or rename that server in Extensions → All MCP servers.', 'Update {name} to {version} without review?', 'Update {name} to {version} by {author}?',
         'The author of your copy of {name} isn’t recorded, and several authors can publish a skill of that name.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
