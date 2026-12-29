@@ -150,7 +150,7 @@ def _eligible_after(instant: Optional[float], days: int) -> Optional[str]:
 
 def _run_finished(run: pathlib.Path) -> bool:
     """A test-run record whose run ended: its result is written, or its supervisor is provably gone."""
-    from ouroboros.test_evidence import launcher_lives
+    from ouroboros.safe_test_supervisor import launcher_lives
 
     return launcher_lives(run) is False
 

@@ -347,7 +347,7 @@ def test_evidence_files_ask_their_own_task_serial_and_the_other_planes_still_run
 
 
 @pytest.mark.parametrize("place", ["task", "a folder in it", "seat"])
-def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, place):
+def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, monkeypatch, place):
     """Somebody may start a run in the kept copy of an ended task or of a reviewer. It is no process of that task, and
     on macOS what it writes after a replacement would go to a file that has no name any more."""
     import subprocess
@@ -358,21 +358,45 @@ def test_the_folder_of_a_test_run_that_still_goes_is_passed_by(data, recorded, p
     folder = {"task": files["test"].parents[1], "a folder in it": files["test"].parents[1] / "again",
               "seat": home / ".test-evidence"}[place]
     plane, key = ("seats", home.name) if place == "seat" else ("evidence", "done")
-    going, killed, other = ({_write(folder / name / "command-1" / "stdout.bin")} for name in ("going", "killed", "other"))
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait()
-    for name, record in (("going", {"supervisor_pid": os.getpid()}), ("killed", {"supervisor_pid": ended.pid}), ("other", {})):
-        _write(folder / name / "owner.json", json.dumps(record).encode())
-    _run(data)
-    offered = {path for path, _owned in recorded}
-    assert not offered & going and killed | other | {files["evidence"]} <= offered, "its folder alone: the rest is over"
+    alive, dead = (json.dumps({"supervisor_pid": pid}).encode() for pid in (os.getpid(), ended.pid))
+    streams = {}
+    for name, record in (("going", alive), ("going-unreadable", b"{"), ("killed", dead), ("other", b"{}")):
+        _write(folder / name / "owner.json", record)
+        streams[name] = _write(folder / name / "command-1" / "stdout.bin")
+    monkeypatch.setattr(job, "FILES_PER_RUN", 1)  # every pass is resumed often: the wait outlives that
+
+    def offered():
+        recorded.clear()
+        while _run(data)["state"] == "pending":
+            pass
+        return {path for path, _owned in recorded}
+
+    first = offered()
+    assert not first & {streams["going"], streams["going-unreadable"]}, "what they write would be lost"
+    assert {streams["killed"], streams["other"], files["evidence"]} <= first, "the rest is over"
     assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == [key]
-    recorded.clear()
-    _write(folder / "going" / "result.json", b"{}")  # written once its streams are closed
+    for name in ("going", "going-unreadable"):
+        _write(folder / name / "result.json", b"{}")  # written once its streams are closed
     write_task_result(data, "another", "completed")  # the next pass
-    _run(data)
-    assert going <= {path for path, _owned in recorded}
+    assert {streams["going"], streams["going-unreadable"]} <= offered()
     assert maintenance_jobs.job(data, job.JOB)["waiting"][plane] == []
+
+
+def test_a_file_that_waits_for_room_is_asked_for_again(data, recorded, monkeypatch):
+    """A nearly full disk has no room to rewrite the largest files, the ones worth most once it has."""
+    from ouroboros.task_results import write_task_result
+
+    files, answers = _evidence(data, "done", live_files=False), artifact_storage.compression_outcome
+    monkeypatch.setattr(artifact_storage, "compression_outcome", lambda *_args, **_kw: "low_space")
+    _run(data)
+    assert maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == ["done"]
+    monkeypatch.setattr(artifact_storage, "compression_outcome", answers)
+    write_task_result(data, "other", "completed")  # the next pass
+    _run(data)
+    assert {path for path, _owned in recorded} == set(files.values())
+    assert maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == []
 
 
 def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(data, recorded):
@@ -390,9 +414,10 @@ def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(da
     assert not job.due(data, maintenance_jobs.job(data, job.JOB), {}, False)
 
 
-def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(data, recorded, monkeypatch):
+@pytest.mark.parametrize("budget, two_files", [("FILES_PER_RUN", 2), ("BYTES_PER_RUN", len(TEXT) * 4096 + 1)])
+def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(data, recorded, monkeypatch, budget, two_files):
     files = [*_evidence(data, "a", live_files=False).values(), *_evidence(data, "b", live_files=False).values()]
-    monkeypatch.setattr(job, "FILES_PER_RUN", 2)
+    monkeypatch.setattr(job, budget, two_files)
     outcomes = []
     while (outcome := _run(data)) is not None:
         outcomes.append(outcome["state"])
@@ -408,7 +433,7 @@ def test_the_budget_and_a_stop_leave_a_cursor_and_every_file_is_offered_once(dat
     calls = iter([False, True])
     assert maintenance.run_job(data, job.JOB, should_stop=lambda: next(calls, True))["state"] == "pending"
     assert maintenance_jobs.job(data, job.JOB)["owed"]["evidence"] == ["c"]
-    monkeypatch.setattr(job, "FILES_PER_RUN", 100)
+    monkeypatch.setattr(job, budget, 1 << 30)
     assert _run(data)["state"] == "done"
     assert sorted(path for path, _owned in recorded) == sorted(extra.values())
 
@@ -898,7 +923,7 @@ def test_what_a_finished_works_end_saved_is_offered_at_the_top_and_in_a_later_sa
     assert offered == set(saved) and not offered & set(others)
     small = _write(base.parent / "small" / "workspace.patch", b"small").parent
     assert job._has_evidence(saved[0].parent) and not job._has_evidence(small), "a small one asks for no proof of its task"
-    assert all(job.in_scope(data, path) for path in saved) and not any(job.in_scope(data, path) for path in others[1:])
+    assert not any(job.in_scope(data, path) for path in (*saved, *others[1:])), "a helper's inputs get clones of these"
 
 
 def test_a_pass_finished_under_the_old_scope_walks_the_old_terminal_backlog_once(data, recorded):

@@ -23,7 +23,7 @@ from ouroboros.test_environment import (
 )
 from ouroboros import test_scratch_custody
 from ouroboros.test_evidence import (
-    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
+    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, _record_or_none, describe_gaps, evidence_directory,
     retain_uncaptured_source, source_evidence, write_record, remove_scratch_tree, report_diagnostic,
 )
 
@@ -31,6 +31,22 @@ _GRACE_SEC = 10  # an INT root's export window; SIGTERM to forced reap (GNU time
 _TIMEOUT_STATUS = 124  # GNU timeout's status for an expired deadline
 _LISTED_MARKERS = 5  # release diagnostics name a few markers, never grant deletion
 _ROOT_UNCONFIRMED = "scratch root is a link or unreadable: nothing released, marked or unlinked through it"
+
+
+def launcher_lives(run) -> bool | None:
+    """Whether the test run whose folder is ``run`` still goes, by its own records: ``False`` once its ``result.json``
+    is written (after its streams are closed) or its launcher is provably gone, ``True`` while that launcher may
+    live (its record cannot be read included), ``None`` where no launcher's record says (a run of another owner,
+    any other folder)."""
+    from ouroboros.platform_layer import pid_provably_gone
+
+    if (Path(run) / "result.json").is_file():
+        return False
+    try:
+        pid = (_record_or_none(Path(run) / "owner.json") or {}).get("supervisor_pid")
+    except ValueError:
+        return True
+    return not pid_provably_gone(pid) if type(pid) is int else None
 
 
 def release_scratch(root: Path) -> dict:

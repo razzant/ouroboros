@@ -377,7 +377,7 @@ def _write_compressed(path: pathlib.Path, temporary: pathlib.Path, before: os.st
         # COPYFILE_ACL | COPYFILE_XATTR, first: it clears the attributes that stand on the target.
         if system.copyfile(source, target, None, 0x1 | 0x4) != 0:
             raise OSError(ctypes.get_errno(), "the file's attributes could not be copied", str(path))
-        with open(os.path.join(temporary, "..namedfork", "rsrc"), "wb") as fork:
+        with open(os.path.join(temporary, "..namedfork", "rsrc"), "wb", buffering=1 << 20) as fork:  # not a write a block
             fork.seek(ends[0])
             measured = stream_artifact_file(path, Blocks)
             if ends[-1] + _BLOCK > min(before.st_size, before.st_blocks * 512) or ends[-1] > 0xFFFFFFFF:
