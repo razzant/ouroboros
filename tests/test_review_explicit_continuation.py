@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+from contextlib import contextmanager
 from functools import partial
 
 import pytest
@@ -613,34 +614,45 @@ def test_a_choice_recorded_before_a_crash_is_sent_only_by_an_explicit_collection
     assert len(a.engine.posts) == 2 and a.engine.posts[1][1] == token
 
 
+@contextmanager
 def _waiting_choice(a, monkeypatch, reference, choice):
     """The choice runs as its author's call and is seen to wait on a chosen operation this process still publishes."""
     import threading
 
     from ouroboros import review_custody
     from ouroboros.tools.review_change import _handle_review_change
-    from tests.test_receptive_commit_review import _parent
 
     entry = review_custody.ActiveReviewAttempt(key="still-publishing", operation_id=choice[0]["operation_id"])
-    with review_custody._ACTIVE_LOCK:
-        review_custody._ACTIVE[entry.key] = entry
     waiting, wait, outcome = threading.Event(), review_continuation._await_publication, {}
     monkeypatch.setattr(review_continuation, "_await_publication", lambda *args: (waiting.set(), wait(*args))[1])
 
     def run():
-        with _parent(a):
-            outcome["text"] = _handle_review_change(a.ctx, review_reference=reference, continue_seats=choice)
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    assert waiting.wait(HANG_GUARD_SEC), "the choice never reached the publication wait"
+        try:
+            with _parent(a):
+                outcome["text"] = _handle_review_change(a.ctx, review_reference=reference, continue_seats=choice)
+        except BaseException as exc:
+            outcome["error"] = exc
 
-    def finish():
-        thread.join(HANG_GUARD_SEC)
-        assert not thread.is_alive(), "the waiting choice did not end"
+    thread = None
+    with review_custody._ACTIVE_LOCK:
+        assert entry.key not in review_custody._ACTIVE
+        review_custody._ACTIVE[entry.key] = entry
+    try:
+        thread = _produce(a, run)
+        until(lambda: waiting.is_set() or not thread.is_alive())
+        if "error" in outcome:
+            raise outcome["error"]
+        assert waiting.is_set(), outcome
+        yield outcome
+        _join(thread)  # Pause or the window must end the wait while the publisher is still present.
+        if "error" in outcome:
+            raise outcome["error"]
+    finally:
         with review_custody._ACTIVE_LOCK:
-            review_custody._ACTIVE.pop(entry.key, None)
-        return json.loads(outcome["text"])
-    return finish
+            if review_custody._ACTIVE.get(entry.key) is entry:
+                del review_custody._ACTIVE[entry.key]
+        if thread is not None and thread.is_alive():
+            _join(thread)
 
 
 @pytest.mark.parametrize("ending", ["pause", "window"])
@@ -658,18 +670,18 @@ def test_a_choice_waiting_on_a_publishing_operation_ends_at_pause_or_its_window_
     reference, record_id = first["review_reference"], first["record_id"]
     choice = [{"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}]
     before = load_record(ledger_root(a.ctx), record_id)
-    finish = _waiting_choice(a, monkeypatch, reference, choice)
-    if ending == "pause":
-        budget_pause.begin_dispatch_fence(TASK)
-    else:  # the stopped run's own window, which the choice would continue, ends while it waits
-        from ouroboros import delegate_invocation
-
-        end = parse_deadline_ts(review_continuation._window_end(
-            delegate_custody.custody_root(a.ctx), delegate_invocation.operation_record(
-                delegate_custody.custody_root(a.ctx), choice[0]["operation_id"], "second")))
-        monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
     try:
-        refused = finish()
+        with _waiting_choice(a, monkeypatch, reference, choice) as outcome:
+            if ending == "pause":
+                budget_pause.begin_dispatch_fence(TASK)
+            else:  # the stopped run's own window ends while the choice waits
+                from ouroboros import delegate_invocation
+
+                end = parse_deadline_ts(review_continuation._window_end(
+                    delegate_custody.custody_root(a.ctx), delegate_invocation.operation_record(
+                        delegate_custody.custody_root(a.ctx), choice[0]["operation_id"], "second")))
+                monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
+        refused = json.loads(outcome["text"])
     finally:
         budget_pause.end_dispatch_fence(TASK)
     assert refused["status"] == "refused", refused

@@ -703,7 +703,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
     assert _until(lambda: "typing_start" in supervisor.kinds()), "a first read that works is announced too"
     armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, runs=["run-ws"]), "warm")
     assert armed["reason"] == "sleep_armed"
-    parked, release = threading.Event(), threading.Event()
+    parked, release, released = threading.Event(), threading.Event(), []
 
     def park(_ctx, checkpoint):
         worker_owner_wait.handle_owner_wait({
@@ -713,7 +713,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         assert _until(lambda: (worker_owner_wait.retry_pending_owner_waits(world.workers)
                                or "owner_wait" in meta)), "the assignment tick completes a deferred park"
         parked.set()
-        assert release.wait(10)
+        released.append(release.wait(90))  # outlast the observations on the test thread
         return "run:run-ws"
 
     ctx.owner_wait_callback = park
@@ -745,6 +745,7 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         release.set()
         sleeper.join(10)
     assert not sleeper.is_alive()
+    assert released == [True], "the warm park ended before the test released it"
 
 
 def test_a_direct_turns_warm_sleep_counts_only_the_runs_it_selected(world, body):

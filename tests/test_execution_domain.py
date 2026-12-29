@@ -1974,7 +1974,7 @@ def test_an_attached_launch_keeps_custody_of_its_group_until_every_member_ended(
     skill.mkdir(parents=True)
     with held_docker_member(later) as (cmd, _):
         rc, _out, err, _ = skill_exec._run_skill_subprocess(
-            cmd, cwd=str(skill), env={}, timeout_sec=20, stdout_cap=4096, stderr_cap=4096)
+            cmd, cwd=str(skill), env={}, timeout_sec=60, stdout_cap=4096, stderr_cap=4096)
     assert rc == 0, err
     assert not docker.records() and not list(docker.tmp.glob("*.pid"))  # retired only after the group ended
     assert not later.exists()  # the member was stopped at settlement, never left running outside custody

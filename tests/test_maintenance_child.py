@@ -919,19 +919,21 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
     monkeypatch.setitem(maintenance.JOBS, "child_ref_promotion", (lambda *_: True, promote))
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
+    expected = ["body_git", "checkpoint", "ordinary", "promotion", "trash"]
     try:
         assert unit.tick(data, REPO) and entered.wait(10)
         for lane in unit._lanes:  # The drives thread checks this empty layout without spawning a child.
             if lane is not unit.ordinary:
                 lane._thread.join(10)
                 assert not lane._thread.is_alive(), f"the busy ordinary lane held the {lane._lane} lane"
+        assert sorted(spawns) == expected, "all due peers must launch while ordinary is blocked"
         assert unit.ordinary._thread.is_alive() and not unit.ordinary.tick(data, REPO), "one child per lane"
     finally:
         release.set()
         for lane in unit._lanes:
             if lane._thread is not None:
                 lane._thread.join(10)
-    assert sorted(spawns) == ["body_git", "checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == expected and unit.live_children() == []
     unit.request()
     assert [lane._lane for lane in unit._lanes if lane.owed()] == ["ordinary", "trash", "promotion", "body_git"]
 

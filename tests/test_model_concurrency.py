@@ -348,6 +348,8 @@ def test_cap_changes_drain_existing_holders_and_wake_old_waiters(isolated_queue,
         assert children[i].exitcode == 0
     with pytest.raises(queue.Empty):
         entered.get(timeout=0.15)
+    ticket, = _records(isolated_queue, "ticket")
+    assert f"-{children[3].pid}-" in ticket.name and len(_records(isolated_queue, "slot")) == 1
     atomic_write_json(settings, {"OUROBOROS_MODEL_MAX_CONCURRENCY": 2})
     assert entered.get(timeout=30) == (3, "entered")
     releases[2].set()

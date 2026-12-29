@@ -510,7 +510,8 @@ def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ende
     observer = workspace_executor._docker_proc_observer_function
     monkeypatch.setattr(workspace_executor, "_docker_proc_observer_function",
                         lambda: observer() + "; _ouroboros_proc_observe() { printf running; }")
-    registry.execute("run_command", {"cmd": ["sh", "-c", "(sleep 2) </dev/null >/dev/null 2>&1 & exit 0"]})
+    result = registry.execute_result("run_command", {"cmd": ["sh", "-c", "(sleep 2) </dev/null >/dev/null 2>&1 & exit 0"]})
+    assert result.meta.get("operation_outcome") == "unknown", result
     assert _records(env)  # an unconfirmed group keeps its record for settlement
 
 
