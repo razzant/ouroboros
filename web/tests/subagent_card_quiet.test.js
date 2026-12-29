@@ -172,12 +172,12 @@ test('the engine\'s own reason waits in Details, as written', () => {
             accountPools: [{ harness_id: 'codex', next_up: { kind: 'none', reason } }] } } });
     const html = availableSubagentRowMarkup(session(), held(said), 0);
     const [card, details] = [html.slice(0, html.indexOf('data-subagent-details')), html.slice(html.indexOf('data-subagent-details'))];
-    assert.match(card, /accounts are signed in, but none can be used now · see Details &amp; history/);
+    assert.match(card, /accounts are signed in, but none is offered now · see Details &amp; history/);
     assert.doesNotMatch(card, /quota reserve/, 'the card says the state; its cause is a detail');
     assert.match(details, /<div data-subagent-engine-reason><dt>Engine’s reason<\/dt><dd data-i18n-authored>every enabled account has reached its saved quota reserve \(&lt;88%&gt;\)<\/dd>/);
     assert.match(availableSubagentRowMarkup(session(), QUIET, 0), /<div hidden data-subagent-engine-reason>/, 'nothing to quote, nothing shown');
     const { asked } = overlaid(() => availableSubagentRowMarkup(session(), held('a quill is busy'), 0));
-    assert.ok(asked.includes('{agent} · accounts are signed in, but none can be used now · see Details & history'));
+    assert.ok(asked.includes('{agent} · accounts are signed in, but none is offered now · see Details & history'));
     assert.deepEqual(asked.filter((key) => /quill/.test(key)), [], 'its words stay its own in every language');
 });
 

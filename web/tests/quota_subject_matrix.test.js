@@ -92,21 +92,23 @@ test('a pool that offers no account is told apart: none signed in, a limit, or t
                 quota, availability_scope: { model: null, requestKind: 'text', basis: 'quota_block' }, ...snapshot } }, now);
     const said = (label, text, more = {}) => ({ label, tone: 'warn', text, reason: text, ...more });
 
-    const limit = (more, harness = 'claude') => said('Limit reached', `${harness} · all accounts reached a limit${more}`, { quoted: reason });
-    assert.deepEqual(judged([spent('a', later), spent('b', soon)]), limit(' · next one free in 23m'));
-    const { quoted, ...unquoted } = limit(' · next one free in 23m');
+    const limit = (more, harness = 'claude') => said('Limit reached', `${harness} · all accounts in rotation reached a limit${more}`, { quoted: reason });
+    assert.deepEqual(judged([spent('a', later), spent('b', soon)]), limit(' · first one resets in 23m'));
+    const { quoted, ...unquoted } = limit(' · first one resets in 23m');
     assert.deepEqual(judged([spent('a', later), spent('b', soon)], { next_up: { kind: 'api_key_route' } }), unquoted);
     for (const windows of [[full('five_hour', soon), full('week', later)], [full('five_hour', later), full('week', soon)],
-        [full('week', soon), full('other-week', later, some)]]) {
-        assert.deepEqual(judged([row('a', windows), row('b', windows)]), limit(' · next one free in 3h'), 'free when its last window clears');
+        [full('week', soon), full('other-week', later, some)], [full('other-week', soon, some), full('week', later)]]) {
+        assert.deepEqual(judged([row('a', windows), row('b', windows)]), limit(' · first one resets in 3h'), 'an account resets with its last window');
     }
-    const mixed = [spent('a', soon), row('b', [full('other-week', later, some)])];
-    assert.deepEqual(judged(mixed), limit(' for some models · next one free in 23m'), 'the page cannot say whether this model is one of them');
-    assert.deepEqual(judged(mixed, { model: '' }), limit(' · next one free in 23m'));
+    const other = (id, resets_at) => row(id, [full('other-week', resets_at, some)]);
+    for (const quota of [[spent('a', soon), other('b', later)], [other('a', soon), other('b', later)]]) {
+        assert.deepEqual(judged(quota), limit(' for some models · first one resets in 23m'), 'the page cannot say whether this model is one of them');
+        assert.deepEqual(judged(quota, { model: '' }), limit(' · first one resets in 23m'));
+    }
     const undated = ['a', 'b'].map((id) => row(id, [full('codex:primary', null)], { harness: 'codex' }));
     assert.deepEqual(judged(undated, { harness: 'codex' }), limit('', 'codex'), 'a full window without a date promises no time');
 
-    const held = (quoted) => said('Unavailable', `claude · accounts are signed in, but none can be used now${quoted ? ' · see Details & history' : ''}`, quoted ? { quoted } : {});
+    const held = (quoted, harness = 'claude') => said('Unavailable', `${harness} · accounts are signed in, but none is offered now${quoted ? ' · see Details & history' : ''}`, quoted ? { quoted } : {});
     for (const [why, quota, more] of [
         ['the owner keeps a reserve', [kept('a'), kept('b')]],
         ['one account is spent, the other kept', [spent('a', soon), kept('b')]],
@@ -119,6 +121,9 @@ test('a pool that offers no account is told apart: none signed in, a limit, or t
     assert.deepEqual(judged([kept('a'), kept('b')], { next_up: { kind: 'none', reason: 'every enabled account is over its quota window' } }),
         held('every enabled account is over its quota window'), 'the engine\'s prose decides nothing');
     assert.deepEqual(judged([kept('a'), kept('b')], { next_up: { kind: 'api_key_route' } }), held(''));
+    const denied = (id) => ({ ...row(id, [{ ...full('codex:primary', soon), used_ratio: 0.9 }], { harness: 'codex' }),
+        availability: { state: 'exhausted', blocking_constraints: ['codex:ordinary_usage_denied'], resets_at: null } });
+    assert.deepEqual(judged([denied('a'), denied('b')], { harness: 'codex' }), held(reason, 'codex'), 'usage the plan does not include is no limit that resets');
 
     assert.equal(judged([], { verification: 'failed' }).label, 'No account');
     assert.equal(judged([], { kinds: ['api_key', 'api_key'] }).label, 'No account', 'a session asks for a subscription');

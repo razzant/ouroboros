@@ -162,17 +162,17 @@ function routePin(route) {
 }
 
 /** The limit that every one of these accounts stands at, or null while the engine names no live block on one of them: when
- * the first account is free again (its last window to clear counts; unknown where one has no date), and whether it holds
- * for every model. The page's quota read names no model, so of a window that some models have to themselves
- * (Antigravity's) it cannot say whether a card's model is one of them. */
+ * the first account resets (its last window counts; unknown where one has no date), which is not yet a promise that it
+ * serves (a reserve may still hold it), and whether the limit is for every model. The page's quota read names no model, so
+ * of a window that some models have to themselves (Antigravity's) it cannot say whether a card's model is one of them. */
 function limitOnAll(snapshot, harness, accounts, nowMs) {
     const blocks = accounts.map((account) => (snapshot.quota || []).filter((row) => row?.subject?.harness === harness
         && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id
         && (datedQuotaBlock([row], nowMs) || undatedTextQuotaBlock(row, snapshot.availability_scope, nowMs)))
         .flatMap((row) => (row.constraints || []).filter((window) => row.availability.blocking_constraints?.includes(window.id))));
     if (!blocks.every((windows) => windows.length)) return null;
-    const free = blocks.map((windows) => Math.max(...windows.map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
-    return { free_at: new Date(Math.min(...free)), every_model: blocks.every((windows) => windows.some(quotaWindowIsGeneral)) };
+    const resets = blocks.map((windows) => Math.max(...windows.map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
+    return { resets_at: new Date(Math.min(...resets)), every_model: blocks.every((windows) => windows.some(quotaWindowIsGeneral)) };
 }
 
 // Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
@@ -265,10 +265,10 @@ function sessionRouteAvailability(row, state, nowMs) {
         if (!seats.length) return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
         const said = { specific: true, quoted: String(pool.reason || '') };
         const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
-        if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none can be used now${said.quoted && ' · see Details & history'}`), said);
-        const when = humanizeResetAt(limit.free_at, nowMs);
-        return verdict(LIMIT, fmt(`{agent} · all accounts reached a limit${model && !limit.every_model ? ' for some models' : ''}${
-            when && ' · next one free {when}'}`, { agent: harness, when: { own: when } }), said);
+        if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none is offered now${said.quoted && ' · see Details & history'}`), said);
+        const when = humanizeResetAt(limit.resets_at, nowMs);
+        return verdict(LIMIT, fmt(`{agent} · all accounts in rotation reached a limit${model && !limit.every_model ? ' for some models' : ''}${
+            when && ' · first one resets {when}'}`, { agent: harness, when: { own: when } }), said);
     }
     const carriers = new Set(applicable.map((match) => match.profile));
     const attributed = carriers.size && !carriers.has('');

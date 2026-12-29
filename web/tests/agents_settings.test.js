@@ -412,7 +412,7 @@ test('an open agent\'s page hears another reason of the engine in place: the fie
     const [field, reason, said] = ['[data-subagent-field="recommended_use"]', '[data-subagent-engine-reason]', '[data-subagent-status]']
         .map((selector) => page.container.querySelector(selector));
     assert.deepEqual([reason.hidden, reason.querySelector('dd').textContent], [false, 'a reserve saved by the owner']);
-    assert.match(said.textContent, /accounts are signed in, but none can be used now/);
+    assert.match(said.textContent, /accounts are signed in, but none is offered now/);
     next_up.reason = 'every enabled account is over its quota window';
     await claudexorStatus.refresh();
     await settle();
