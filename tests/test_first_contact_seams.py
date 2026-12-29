@@ -402,6 +402,219 @@ def test_openrouter_advice_and_accepts_use_the_final_provider_filters(seam, monk
     assert seam.cw.first_contact_limits(a, CAP) == (0, 0, 0)
 
 
+@pytest.fixture
+def chat_retry(seam):
+    from ouroboros import llm_routing, usage_accounting as ua
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.window_learning import learn_window_from_refusal
+
+    model = "openrouter::vendor/model"
+    target = llm_routing.resolve_target(model, {"OPENROUTER_API_KEY": "synthetic"})
+    plan = SimpleNamespace(route_fp="r", model=model, provider="openrouter",
+                           window_record=SimpleNamespace(route_fp="r", boundary=500_000))
+
+    def request(*, endpoint="one", key="synthetic", cap=CAP, image=False, sealed=False, **fields):
+        body = {"model": target["resolved_model"], "max_tokens": cap, "tools": [FINISH_TASK],
+                "messages": [{"role": "user", "content": "full input"}]}
+        if endpoint:
+            body["extra_body"] = {"provider": {"only": [endpoint]}}
+        if sealed:
+            body["messages"].append({"role": "assistant", "content": "thinking",
+                                     "reasoning_details": [{"type": "reasoning.encrypted", "data": "blob"}]})
+            body.setdefault("extra_body", {}).setdefault("provider", {})["allow_fallbacks"] = False
+        if image:
+            body["messages"][0]["content"] = [{"type": "image_url", "image_url": {"url": "https://fixture.invalid/a"}}]
+        context = replace(seam.physical, first_contact_plan=None, first_contact_scope="",
+                          **{"window_boundary_tokens": 500_000, "measurement_density": 1.1, **fields})
+        with ua.bind_physical_attempt_context(context):
+            return _attempt_request(dict(target, api_key=key), body)
+
+    ctx = SimpleNamespace(context_fit_plan=plan, active_use_local=False, tools=SimpleNamespace(_ctx=SimpleNamespace()))
+
+    def refuse(sent, message=NUMBERED["error"]["message"]):
+        failed = replace(seam.capture(1, sent.prompt_tokens_bounded_estimate, 400), model=model, provider="openrouter",
+                         physical_context=sent.physical_context, candidate_context_size_bytes=sent.candidate_context_size_bytes,
+                         submitted_processing_mode=sent.submitted_processing_mode, max_completion_tokens=sent.max_completion_tokens)
+        ctx.accumulated_usage = seam.failed(failed, **stamped({"error": {**NUMBERED["error"], "message": message}}))
+        learn_window_from_refusal(ctx, None, failed, ROUND)
+        return failed
+
+    return ctx, request, refuse
+
+
+def test_a_refused_input_only_bounds_a_comparable_retry_before_an_answer(chat_retry):
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    refuse(request())
+    retry = request(round_id="turn:round:2", rendered_mode="nano")
+    assert over_refused_limit(ctx, retry)
+    assert over_refused_limit(ctx, replace(retry, candidate_context_size_bytes=retry.candidate_context_size_bytes + 100))
+    assert over_refused_limit(ctx, request(cap=CAP // 2))  # even a one-token reply would not fit
+    for other in (request(endpoint="two"), request(key="rotated"),
+                  request(window_boundary_tokens=613_536), request(measurement_basis="fresh_route_usage"),
+                  request(measurement_density=1.0), request(round_id="another:round:1"),
+                  replace(retry, prompt_tokens_exact=1), replace(retry, prompt_tokens_bounded_estimate=1),
+                  replace(retry, candidate_context_size_bytes=1)):
+        assert over_refused_limit(ctx, other) is None
+    refuse(request(), NUMBERED["error"]["message"].replace("548000", "450000").replace("613536", "515536"))
+    assert over_refused_limit(ctx, retry)
+    assert over_refused_limit(ctx, request(cap=CAP // 2)) is None
+    ctx.accumulated_usage["rounds"] = 1
+    assert over_refused_limit(ctx, retry) is None
+
+
+def test_wider_window_must_hold_the_measured_input_and_the_actual_reply(chat_retry):
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_substitution import UnrelievedOverflow
+    from ouroboros.window_learning import forced_refresh_predicate, over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    sent = request()
+    failed = refuse(sent)
+    admit = forced_refresh_predicate(dict(ctx.accumulated_usage, _last_llm_error_kind="context_overflow"), failed)
+    prompt = WindowLimit(548_000, "input", "metadata")
+    total = WindowLimit(600_000, "total", "metadata")
+    for blocked in (request(window_boundary_tokens=600_000),
+                    request(window_boundary_tokens=613_535),
+                    request(window_boundary_tokens=prompt.tokens, window_record=WindowRecord("r", input=prompt, total=total))):
+        assert over_refused_limit(ctx, blocked)
+        with pytest.raises(UnrelievedOverflow):
+            admit(blocked)
+    for allowed in (replace(sent, candidate_context_size_bytes=1), request(window_boundary_tokens=700_000),
+                    request(window_boundary_tokens=prompt.tokens, window_record=WindowRecord("r", input=prompt)),
+                    request(window_boundary_tokens=total.tokens, cap=52_000,
+                            window_record=WindowRecord("r", total=total, reserve=CAP))):
+        assert over_refused_limit(ctx, allowed) is None
+        assert admit(allowed)
+
+
+def test_fallback_refusal_keeps_the_primary_measurement_until_an_answer(chat_retry):
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    main, fallback = request(), request(endpoint="two", route_fp="fallback")
+    refuse(main)
+    ctx.context_fit_plan.route_fp = "fallback"
+    refuse(fallback)
+    assert over_refused_limit(ctx, fallback)
+    ctx.context_fit_plan.route_fp = "r"
+    assert over_refused_limit(ctx, main)
+    ctx.accumulated_usage["rounds"] = 1
+    assert over_refused_limit(ctx, main) is None
+    ctx.context_fit_plan.route_fp = "fallback"
+    assert over_refused_limit(ctx, fallback) is None
+
+
+def test_bare_total_uses_the_sent_cap_and_survives_a_tighter_owner_window(chat_retry):
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    ctx.context_fit_plan.window_record.boundary = 395_000
+    sent = request(cap=20_000, window_boundary_tokens=395_000)
+    refuse(sent, "This model's maximum context length is 400000 tokens. However, you requested 410000 tokens.")
+    assert over_refused_limit(ctx, sent)["estimated_input_tokens"] == 390_000
+    assert over_refused_limit(ctx, request(cap=11_000, window_boundary_tokens=390_000))
+    assert over_refused_limit(ctx, request(cap=5_000, window_boundary_tokens=395_000)) is None
+
+
+def test_ambiguous_input_sizes_the_retry_without_teaching_a_window(chat_retry, seam):
+    from ouroboros.size_refusal import for_usage
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    sent = request()
+    ctx.context_fit_plan.window_record.boundary = 600_000
+    refuse(sent, OVER_ALONE.format("275000 tokens"))
+    assert for_usage(ctx.accumulated_usage).store_kind == "unknown" and not seam.windows()
+    assert over_refused_limit(ctx, sent)
+
+
+def test_shorter_reply_must_fit_after_adding_notices(chat_retry):
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    refuse(request(cap=131_072), "input length and max_tokens exceed context limit: 434450 + 131072 > 500000")
+    retry = request(cap=65_536)
+    assert over_refused_limit(ctx, retry) is None  # fourteen tokens left
+    grown = replace(retry, prompt_tokens_bounded_estimate=retry.prompt_tokens_bounded_estimate + 1,
+                    candidate_context_size_bytes=retry.candidate_context_size_bytes + 4)
+    assert over_refused_limit(ctx, grown)["estimated_input_tokens"] > 500_000 - 65_536
+
+
+@pytest.mark.parametrize("image,sealed", [(True, False), (False, False), (False, True)])
+def test_filtered_refusal_cannot_teach_an_account_window(chat_retry, seam, image, sealed):
+    from ouroboros.context_anchor import record_refused_input
+
+    ctx, request, refuse = chat_retry
+    plan = ctx.context_fit_plan
+    plan.window_record.total, plan.window_record.reserve = SimpleNamespace(tokens=500_000), CAP
+    for endpoint in ("small", None):
+        sent = request(endpoint=endpoint, image=image, sealed=sealed)
+        assert bool(sent.physical_context.fit_scope) == (not image)
+        failed = refuse(sent, (NUMBERED if image else TYPED)["error"]["message"])
+        record_refused_input(ctx.accumulated_usage, plan, 548_000 if image else 480_000, measured=True,
+                             candidate=failed, round_id=ROUND)
+        if endpoint:
+            assert not seam.windows()
+    assert seam.windows()["r"]["observations"][-1]["refused"] == 500_000
+
+
+def test_filtered_refusal_sizes_only_its_retry_even_without_endpoint_metadata(chat_retry, seam):
+    from ouroboros.context_anchor import record_refused_input
+    from ouroboros.window_learning import over_refused_limit
+
+    ctx, request, refuse = chat_retry
+    ctx.context_fit_plan.window_record.boundary = 1_000_000
+    sent = request(endpoint="small")
+    failed = refuse(sent)
+    record_refused_input(ctx.accumulated_usage, ctx.context_fit_plan, 548_000, candidate=failed, round_id=ROUND)
+    assert not seam.windows() and over_refused_limit(ctx, sent)
+    assert over_refused_limit(ctx, request(endpoint="other")) is None
+
+    ctx.context_fit_plan.window_record.boundary = 500_000
+    failed = refuse(request(endpoint=None))
+    record_refused_input(ctx.accumulated_usage, ctx.context_fit_plan, 548_000, candidate=failed, round_id=ROUND)
+    assert seam.windows()["r"]["observations"][-1]["refused"] == 500_000
+
+
+def test_filtered_acceptance_cannot_hide_an_unfiltered_refusal(chat_retry, seam):
+    from ouroboros.context_anchor import record_input_anchor, record_refused_input
+
+    ctx, request, refuse = chat_retry
+    plan = ctx.context_fit_plan
+    plan.output_reserve_tokens = CAP
+    accepted = request(endpoint="large")
+    usage = {"prompt_tokens": 600_000, "provider": "openrouter"}
+    seam.ce.observe_token_density(accepted, usage, drive_root_resolver=lambda _: seam.root)
+    record_input_anchor({"_last_round_cache_usage": usage}, plan, round_idx=1, estimate_tokens=600_000, candidate=accepted)
+    assert not seam.windows()
+    failed = refuse(request(endpoint=None))
+    record_refused_input(ctx.accumulated_usage, plan, 548_000, candidate=failed, round_id=ROUND)
+    assert seam.windows()["r"]["observations"][-1]["refused"] == 500_000
+
+
+def test_renewal_cuts_until_the_input_with_notices_is_smaller_than_the_refused_send(chat_retry, tmp_path, monkeypatch):
+    from ouroboros.context_anchor import _refused_candidate
+    from ouroboros.context_view_facts import remember_size_refusal
+    from ouroboros.window_learning import over_refused_limit
+    from tests.test_context_refused_density import _next_request, _owner_said, _real_plan, _renewed, _reply, _size_refused
+
+    ctx, request, refuse = chat_retry
+    plan = replace(_real_plan(window=500_000), provider="openrouter", model=ctx.context_fit_plan.model, route_fp="r")
+    rows = [_reply("first", 500), _reply("second", 3000), _reply("third", 2000), _owner_said(), _reply("new", 200)]
+    trial, tools, events = _size_refused(tmp_path, monkeypatch, rows, capacity=500_000, reserve=CAP, plan=plan)
+    trial.accumulated_usage["execution_id"] = "turn"
+    grown = _next_request(trial, tools)[0]
+    sent = replace(request(), prompt_tokens_bounded_estimate=grown - 2000)
+    refuse(sent)
+    blocked = over_refused_limit(ctx, replace(sent, prompt_tokens_bounded_estimate=grown))
+    remember_size_refusal(trial, _refused_candidate(blocked), measured=True)
+    cut = _renewed(trial, tools, events)["physical_cut"]
+    assert len(cut["positions"]) == 2 and all(row in trial.messages for row in rows[2:])
+    assert _next_request(trial, tools)[0] < sent.prompt_tokens_bounded_estimate
+
+
 def test_plain_start_key_rotation_keeps_soft_evidence_but_not_old_window(seam):
     from ouroboros.capability_evidence import observe_token_density
     from ouroboros.context_anchor import record_input_anchor, record_refused_input

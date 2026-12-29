@@ -60,6 +60,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     let appliedGeneration = 0;
     // Newest applied body until a failed read or retire() clears it (late-mount seed).
     let latest = null;
+    let failed = false;  // it was a failed read that cleared it: a retired body is followed by a read, this one may not be
     let held = null;  // {revision, bindings}: the last full task_bindings map this page applied
     // The rooms (and the feed rows) of the last body that carried them: an open question its successor does not
     // vouch against stays in its room, with its row, for every reader (question_presentation.carryOpenQuestions),
@@ -116,7 +117,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     const snapshots = {
         begin,
         retire() {
-            appliedGeneration = begin().generation; latest = null;
+            appliedGeneration = begin().generation; latest = null; failed = false;
             const previous = inflight;
             settle(previous?.request);
             previous?.controller.abort();
@@ -150,6 +151,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 const own = withBindings(data);  // the body as it came: the Project rows it carries itself
                 data = carryOpenQuestions(asked, heldFeed(asked, own));
                 latest = { data, dispatchOrder };
+                failed = false;
                 changed = true;
                 if (data?.rooms && Array.isArray(data.works)) {
                     const fed = Array.isArray(data.projects);
@@ -173,7 +175,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 if (!generation || generation <= appliedGeneration) return false;
                 appliedGeneration = generation;
                 latest = null;
-                changed = true;
+                changed = failed = true;
                 onUnavailable(request.requestedAt, generation, dispatchOrder);
                 return true;
             } finally {
@@ -182,6 +184,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             }
         },
         latest: () => latest?.data ?? null,
+        failed: () => failed,
         latestSnapshot: () => latest,
         watch(watcher) {
             watchers.add(watcher);

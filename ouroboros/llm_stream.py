@@ -20,10 +20,11 @@ from contextlib import suppress
 from typing import Any, Callable
 
 from ouroboros._usage_response import (
-    OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_answer, provider_cost_value,
+    OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, _METADATA_CARRIER_KEYS, _PRICE_AMOUNTS, _STANDARD_AMOUNTS,
+    merge_usage_reports, provider_answer, provider_cost_value, provider_token_counts,
     refusal_body_conflicts, reported_price, update_snapshot as _snapshot,
 )
-from ouroboros._usage_settlement import completed_stream_price, held_usage, response_price_snapshot, stated_meta
+from ouroboros._usage_settlement import completed_stream_price, held_usage, stated_meta
 from ouroboros.llm_observability import chat_output_received, retain_stream
 from ouroboros.manual_pricing import stream_tier
 from ouroboros.zai_chat import ZaiStreamBatches, choice_index, message_has_work
@@ -382,6 +383,8 @@ class ChatAccumulator(_Accumulator):
                 continue
             if key in {"choices", "object", "obfuscation"} or value is None or (key == "error" and isinstance(value, dict)):
                 continue
+            if key == "provider" and value != self.body.get(key):
+                report[key] = value  # Even a role-only frame can name the route before a refusal reports zero.
             if key in {"id", "model"} and self.body.get(key) not in (None, value):
                 self._note(f"{key}: {self.body[key]!r} then {value!r}; kept first")
                 continue
@@ -536,6 +539,7 @@ class AnthropicAccumulator(_Accumulator):
             # Observe counters before the frame can raise. An envelope price is separate from a usage object.
             report = chunk.get("message") if kind == "message_start" else chunk
             self.token_receipt.observe_frame(report, len(self.usage_reports))
+            self.token_receipt.outer_byok |= chunk.get("is_byok") is True
             if kind == "message_delta" and (not self.body or self.open_blocks):
                 raise IncompleteProviderStream("Native message delta before blocks finished")
             if kind != "error" and isinstance(report, dict):
@@ -644,6 +648,37 @@ class AnthropicAccumulator(_Accumulator):
 
     def partial(self) -> dict:
         return {**copy.deepcopy(self.body), "content": [copy.deepcopy(self.blocks[key]) for key in sorted(self.blocks)]}
+
+
+def response_price_snapshot(body: dict, *, usage_keys=_PRICE_AMOUNTS) -> dict:
+    """Keep numeric billing facts, not the Response snapshot: the stream's CAS owns the original bytes."""
+    def money(value):
+        return amount if (amount := provider_cost_value(value)) is not None else "invalid"
+
+    def fields(node, keys=_STANDARD_AMOUNTS):
+        if not isinstance(node, dict):
+            return {}
+        found = {key: money(node[key]) for key in (*keys, "upstream_inference_cost") if node.get(key) is not None}
+        if node.get("is_byok") is True:
+            found["is_byok"] = True
+        if isinstance(details := node.get("cost_details"), dict) and (share := details.get("upstream_inference_cost")) is not None:
+            found["cost_details"] = {"upstream_inference_cost": money(share)}
+        return found
+
+    def amounts(node):
+        found = fields(node)
+        if isinstance(node, dict) and (raw := fields(node.get("usage"), usage_keys)):
+            found["usage"] = {**provider_token_counts(node["usage"]), **raw}
+        return found
+
+    def envelope(node):
+        return {**amounts(node), **{key: report for key in _METADATA_CARRIER_KEYS
+                                   if (report := amounts(node.get(key)))}}
+
+    found = envelope(body)
+    if isinstance(error := body.get("error"), dict) and (error_report := envelope(error)):
+        found["error"] = error_report
+    return {"object": "response", **found} if found else {}
 
 
 class ResponsesAccumulator(_Accumulator):
@@ -834,7 +869,7 @@ class _StreamAssembly:
                 error.stream_usage = usage
             return
         total = acc.body.get("total_cost_usd")
-        if not complete_usage and reported_price(usage, total)[0] is None:
+        if not complete_usage and reported_price(usage, total, envelope=acc.body)[0] is None:
             # message_start and unfinished Chat streams can carry partial counters. Only the whole sourced amount
             # (a BYOK gateway fee needs its provider-billed share) settles a partial message; else it stays unresolved.
             usage = {}
@@ -884,7 +919,10 @@ class _StreamAssembly:
         if error is not None or isinstance(acc, ResponsesAccumulator):
             facts["model_output_received"] = self._ttft_ms is not None if zai else acc.output_received()
             if isinstance(acc, ResponsesAccumulator):
-                facts["refusal_prior_work"] = acc.prior_work
+                # A failed close can follow a terminal Response. Its nested error may show work
+                # without a price, so read the full body before relying on the price snapshot.
+                facts["refusal_prior_work"] = acc.prior_work or (
+                    error is not None and acc.done and refusal_body_conflicts(acc.body, for_zero=True))
             else:
                 prior = {"choices": list(acc.choices.values())} if isinstance(acc, ChatAccumulator) else acc.body
                 facts["refusal_prior_work"] = refusal_body_conflicts(prior) or (

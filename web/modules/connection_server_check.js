@@ -13,10 +13,6 @@ const NEEDS = 'A request goes to one only with your consent.';
 const PRIOR = 'This key may send to one: its server is on record answering a request before this check existed.';
 const DRAFT = "Server details for the saved address don't apply here.";
 const UNREADABLE = 'What earlier checks stored about this address could not be read; its stored facts are unknown until it can be.';
-/** The stored word for a consent explicitly withdrawn where a launch environment holds one; every reader
- *  takes it for no consent (pairs `ouroboros/llm_ollama_guard.py` `CONSENT_REVOKED`). */
-export const CONSENT_REVOKED = 'revoked';
-
 /** The Test answers (`ProviderTestResponse.code`) that name why the check sent nothing, with the chip the key's head wears. */
 const WITHHELD = {
     ollama_guard_consent: 'Needs your consent',
@@ -104,13 +100,10 @@ export function paintServerCheck(scope, { entry = null, moved = false, outcome =
     }
 }
 
-/** A key's consent box as read: ticked while the stored consent covers the address it was read with. It keeps that reading
- *  twice: `applied`, what is stored (a host that shows a draft re-bases it onto what it saved), and `mounted`, the draft as it
- *  was read, which the draft's own edits are read against. */
+/** A key's consent box as read: ticked while the stored consent covers the address it was read with (`applied`). */
 export function restoreConsent(box, { stands, url }) {
     box.checked = Boolean(stands);
-    const word = stands ? '1' : '0';
-    Object.assign(box.dataset, { applied: word, appliedUrl: url, mounted: word, mountedUrl: url });
+    Object.assign(box.dataset, { applied: stands ? '1' : '0', appliedUrl: url });
 }
 
 /** A new address was typed: the box stands for the address shown, so it is ticked only while that is the stored one. */
@@ -119,12 +112,11 @@ export function retargetConsent(box, url) {
 }
 
 /** The box as an edit, `null` while it stands as read. Ticked, it names the address shown (`url`, as it is saved); cleared,
- *  a consent that stood is withdrawn (`''`). `against` is the reading it is an edit of: what is stored (`applied`, the
- *  default: what a Test adds to it) or the draft as it was read (`mounted`: what the draft says next). */
-export function consentEdit(box, url, against = 'applied') {
+ *  a consent that stood is withdrawn (`''`). */
+export function consentEdit(box, url) {
     if (!box) return null;
-    const stood = box.dataset[against] === '1';
-    if (box.checked) return stood && url === box.dataset[`${against}Url`] ? null : url;
+    const stood = box.dataset.applied === '1';
+    if (box.checked) return stood && url === box.dataset.appliedUrl ? null : url;
     return stood ? '' : null;
 }
 

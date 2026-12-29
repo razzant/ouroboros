@@ -1,4 +1,4 @@
-import { CHOSEN_MODEL_TEST_PRIORITY, CHOSEN_MODEL_TEST_SETUP_HINT } from './kimi_code_preset.js';
+import { CHOSEN_MODEL_TEST_PRIORITY } from './kimi_code_preset.js';
 
 // Hopscotch (#5878): one key for models of several providers, saved as an OpenAI Compatible key of this profile at its
 // fixed address. What its requests need beyond that is the server's (ouroboros/hopscotch.py); this is its form.
@@ -24,7 +24,7 @@ const MORE = `<details class="ui-disclosure" data-hopscotch-more><summary>More: 
 export const hopscotchFormCard = (card) => ({
     ...card, title: HOPSCOTCH.title, profile: HOPSCOTCH.profile, lead: HOPSCOTCH.hint,
     note: 'Create a key at <a href="https://platform.hopscotchlabs.ai/keys" target="_blank" rel="noopener noreferrer">platform.hopscotchlabs.ai</a>.',
-    testNote: TEST_RULE, unsavedTestHint: CHOSEN_MODEL_TEST_SETUP_HINT,
+    testNote: TEST_RULE,
     unsavedTestNote: `After Save, choose a model in Settings › Models. ${TEST_RULE}`,
     more: MORE,
     fields: card.fields.map((field) => ({ ...field, ...FIELDS[field.rowField] })),

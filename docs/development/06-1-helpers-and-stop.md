@@ -1,14 +1,14 @@
 # Helpers, delegated runs, Stop, Settings
 
-Read this before you change how a helper or a delegated run is started, watched, recorded and taken over, how a task is stopped and its status read, or what setup and Settings save.
+Read before changing how helpers and delegated runs start, are watched, recorded or taken over, how tasks stop or report status, or what setup and Settings save.
 
 ### Live subagents
 
-A helper is a task started by another task, its parent. Its work is done by its own model or by a delegated run, a session of an outside agent such as Codex in the engine, Claudexor. The helper's own model is then called the nanny: it watches the run and judges what comes back. See ARCHITECTURE §6.3 and CHECKLISTS items 16 (`subagent_isolation`) and 19 (`delegated_transport`).
+A parent starts a helper. Its model acts directly or watches and judges a delegated run by an outside agent such as Codex in Claudexor. In the latter case the model is the nanny. See ARCHITECTURE §6.3 and CHECKLISTS items 16 (`subagent_isolation`) and 19 (`delegated_transport`).
 
 #### Starting a helper and its run
 
-**Only the tool `schedule_subagent` creates a helper.** The task API and the CLI refuse it, because the helper would have no parent to take its limits from. A new parameter goes into `ouroboros/tools/control_subagent_spec.py`. A new ability goes into `required_capabilities`, because the host, the program around the mind, reads no prose.
+**Only `schedule_subagent` creates helpers.** The task API and CLI refuse them for lack of parent limits. Add parameters to `ouroboros/tools/control_subagent_spec.py` and abilities to `required_capabilities`. The host reads no prose.
 
 **The parent chooses who does the work.** `subagent_id` names one enabled row of the owner's list `OUROBOROS_SUBAGENTS`: a route, which is a model or an outside agent, with its account and effort. An empty list offers Main as `main`. The helper runs on the copy of the row taken at scheduling, not on later Settings. Add no second way to select, no ranking and no substitute. If the row cannot run, the host says why and the parent chooses again, because a substitute could spend API money where the parent chose a subscription.
 
@@ -44,7 +44,7 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 **Continuing a run.** `continue_from` refuses only for a condition in `ouroboros/delegate_continuation.py` or `ouroboros/delegate_plan.py`. The new run goes to the earlier one's computer; every other fact about that run is advice in the new prompt, because a resumed session may keep its first `instructions`.
 
-A pushed event only wakes whoever waits for a helper; its effective status decides whether it has ended.
+A pushed event only wakes a waiter. Effective status decides completion. Cover new readers in `answer_has_no_taker` (`supervisor/ended_work_helpers.py`) and test the retry after it waits for a slot (`tests/test_helper_lost_reply.py`).
 
 The other tests are `tests/test_acting_subagents.py`, `tests/test_nested_rights_depth.py`, `tests/test_delegated_directory.py`, `tests/test_delegate_*.py` and `tests/test_review_session_ephemeral_scope.py`.
 

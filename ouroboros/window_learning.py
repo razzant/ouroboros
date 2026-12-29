@@ -519,10 +519,82 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     return ASKED
 
 
+def _chat_refusal(ctx, candidate, refusal=None):
+    """Remember each route until a usable answer. A renewal can enter a new round before it gets one."""
+    from ouroboros.context_anchor import sent_reply_tokens
+
+    physical = getattr(candidate, "physical_context", None)
+    if (not getattr(physical, "fit_scope", "") or candidate.candidate_measurement_kind != "canonical_json_v1"
+            or not candidate.candidate_context_size_bytes or not candidate.prompt_tokens_bounded_estimate
+            or candidate.prompt_tokens_exact is not None):
+        return None
+    generation = physical.round_id.partition(":round:")[0], ctx.accumulated_usage.get("rounds", 0)
+    terms = (physical.route_fp, physical.fit_scope, candidate.submitted_processing_mode,
+             physical.measurement_basis, physical.measurement_density)
+    previous, routes = getattr(ctx.tools._ctx, "_refused_chat_inputs", (None, {}))
+    if previous != generation:
+        routes = {}
+    if refusal and (size := refusal.overflow_input(sent_reply_tokens(candidate))):
+        routes[terms] = (refusal.token_window, refusal.store_kind != "input", size, physical.window_boundary_tokens,
+                         candidate.prompt_tokens_bounded_estimate, candidate.candidate_context_size_bytes)
+        ctx.tools._ctx._refused_chat_inputs = generation, routes
+    return routes.get(terms)
+
+
+def forced_refresh_predicate(usage, candidate):
+    """Carry only this final call's measured refusal to its refresh, even without a Main fit plan."""
+    from ouroboros.llm_substitution import UnrelievedOverflow
+    from ouroboros.size_refusal import for_usage
+
+    call = usage.get("_last_llm_failure") or {}
+    if (usage.get("_last_llm_error_kind") != "context_overflow" or getattr(candidate, "provider", "") != "openrouter"
+            or not candidate.attempt_id or call.get("physical_attempt_id") != candidate.attempt_id):
+        return None
+    refusal = for_usage(usage)
+    measured = refusal.overflow_input(candidate.max_completion_tokens)
+    if not measured or not refusal.token_window:
+        return None
+    prior = (refusal.token_window, refusal.store_kind != "input", measured,
+             getattr(candidate.physical_context, "window_boundary_tokens", None),
+             candidate.prompt_tokens_bounded_estimate, candidate.candidate_context_size_bytes)
+
+    def admit(request):
+        if _still_too_large(request, prior):
+            raise UnrelievedOverflow("The refreshed request still exceeds the provider's context window.")
+        return True
+
+    return admit
+
+
+def _still_too_large(request, prior):
+    """Compare the sealed input including notices, and the room beside the actual reply cap."""
+    limit, total, measured, boundary, raw, size_bytes = prior
+    if (request.candidate_context_size_bytes and size_bytes and request.candidate_context_size_bytes < size_bytes
+            or request.prompt_tokens_bounded_estimate and request.prompt_tokens_bounded_estimate < raw):
+        return None
+    size = -(-measured * (request.prompt_tokens_bounded_estimate or raw) // raw) if raw else measured
+    reply = request.max_completion_tokens
+    available = limit - (reply if total else 0)
+    if size <= available:
+        return None
+    physical = request.physical_context
+    window = getattr(physical, "window_boundary_tokens", None) or 0
+    if window > max(boundary or 0, limit):
+        # A new total must hold this send's reply too. An input limit applies to the prompt alone.
+        record = getattr(physical, "window_record", None)
+        room = replace(record, reserve=reply).usable if record else window - reply
+        if room is not None and size <= room:
+            return None
+    return size, max(raw - 1, available * raw // measured)
+
+
 def over_refused_limit(ctx, request):
-    """The forecast of a request to Claude Code more than one ordinary round's room above the number its refusal in this
-    round left out (``refused_limit``), whether or not a window is stated; None where it goes out. The few requests it
-    answered above that number were estimated within that room of it."""
+    """A forecast based on a provider's refusal, or None where the request goes out.
+
+    A fresh view can shed rows yet grow on the wire once it carries the notices about them. Compare the final
+    input including tools on both measures. Only where neither fell on the same terms does the refused count
+    still apply. Claude Code's numberless refusal allows one round's room above its limit (``refused_limit``):
+    the few requests it answered above that number were estimated within that room of it."""
     from ouroboros.context_anchor import refused_limit
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.context_measurement import reclaim_low_water_margin
@@ -530,15 +602,26 @@ def over_refused_limit(ctx, request):
 
     physical = getattr(request, "physical_context", None)
     planned = physical is not None and physical.route_fp == getattr(getattr(ctx, "context_fit_plan", None), "route_fp", None)
-    limit = refused_limit(ctx, physical.window_record) if planned else 0
-    size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
-    if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
+    if not planned:
         return None
+    retry = {}
+    if prior := _chat_refusal(ctx, request):
+        limit, total = prior[:2]
+        if not (excess := _still_too_large(request, prior)):
+            return None
+        # A renewal previews raw tokens. It can shrink the original input or fit beside this shorter reply.
+        size, retry["retry_input_limit"] = excess
+    else:
+        limit, total = refused_limit(ctx, physical.window_record), False
+        size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
+        if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
+            return None
     reserve = main_context_response_reserve(request)
+    room = limit - reserve if total else limit
     return refused_candidate_facts(
-        request, capacity_total_tokens=limit + reserve, response_reserve_tokens=reserve, free_tokens=limit - size,
-        cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=limit - size,
-        predicted_slack_tokens=reclaim_low_water_margin(None, limit))
+        request, capacity_total_tokens=room + reserve, response_reserve_tokens=reserve, free_tokens=room - size,
+        cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=room - size,
+        predicted_slack_tokens=reclaim_low_water_margin(None, limit), **retry)
 
 
 def uncounted_after_refusal(ctx, request) -> bool:
@@ -733,15 +816,19 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
     """Record the refusal's window and rebind; a mode change may change schemas without changing the system row.
 
     ``ctx`` is the round's model-call context, ``loop`` the loop facade (``_rebind_context_fit_plan``)."""
-    from ouroboros.context_window import observation_scope, observed_plan, planned_chat, record_refusal
+    from ouroboros.context_window import _current_chat_refusal, observation_scope, observed_plan, planned_chat, record_refusal
     from ouroboros.size_refusal import for_usage, stamped
 
     usage, plan = ctx.accumulated_usage, ctx.context_fit_plan
     if stamped(usage) is None and not (usage.get("_last_llm_provider_answer") or {}).get("size"):
         return False  # legacy words size the ordinary passes, not this attempt's early rebind
     refusal = for_usage(usage)
-    if (refusal is None or not refusal.token_window or refusal.store_kind == "unknown" or plan is None or ctx.active_use_local
+    if (refusal is None or not refusal.token_window or plan is None or ctx.active_use_local
             or getattr(plan, "provider", "") == "claudexor" or not getattr(plan, "window_witness_bound", True)):
+        return False
+    if _current_chat_refusal(usage, candidate, round_id) == refusal:
+        _chat_refusal(ctx, candidate, refusal)
+    if refusal.store_kind == "unknown" or getattr(getattr(candidate, "physical_context", None), "filtered_pool", False):
         return False
     record = getattr(plan, "window_record", None)
     boundary = getattr(record, "boundary", None) if record is not None else None
@@ -754,7 +841,7 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
         return False  # the current round still reads the refusal, but the planned window cannot learn from this send
     recorded = (record_refusal(usage, plan, candidate=candidate, round_id=round_id) if candidate is not None
                 else record_refusal(usage, plan))
-    if planned_chat(candidate) and not recorded:
+    if not recorded and (planned_chat(candidate) or getattr(getattr(candidate, "physical_context", None), "fit_scope", "")):
         return False
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode
     ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(

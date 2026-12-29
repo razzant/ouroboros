@@ -73,15 +73,17 @@ Code: `subagent_route_health.py`, `claudexor_observations.py`, `claudexor_credit
 
 **What a run costs.** The host books what the engine reports. A stated charge, zero included, is final; an estimate or a partly known cost is not. If the engine reports no cash, the cost is unknown, which is not zero; it adds nothing to the known total, so `TOTAL_BUDGET` cannot stop it. A run can be booked after its task has ended, and then the amount on the card still moves.
 
-**Before a start is sent,** the host refuses it if the limit of its own work is spent, and the task pauses. The installation's total limit counts only for a start with credits: it pays for no subscription. Before such a start the host looks once more at the spend, Stop, Pause and the time left. The start is sent once. If a crash or a lost answer leaves open whether it arrived, it is looked up and as a rule not sent again: that could buy the same work twice (§6.9 "The records of starts and runs").
+**Before dispatch** a spent work limit pauses the task. Only starts with credits count against the installation limit. For these the host rechecks spend, Stop, Pause and time left. It sends once. After a crash or lost reply it looks up the start and usually avoids resending to prevent double payment (§6.9 "The records of starts and runs").
 
 Code: `delegate_custody_usage.py`, `delegate_collection.py`, [USAGE_STORE](../USAGE_STORE.md).
 
 ### Child handoffs and task waits
 
-**Waiting** for helpers (`wait_task`, `wait_tasks`) puts me to sleep and as a rule frees my worker. I wake when they have ended, or earlier when one asks for attention, a message comes or my time is up. A helper put on hold does not wake me. Its parent or the root can ask to lift the hold with `resume_child_task`.
+**Waiting** for helpers (`wait_task`, `wait_tasks`) puts me to sleep and usually frees my worker. I wake on completion, a call for attention, mail or expiry. A hold does not wake me. The parent or root can request `resume_child_task`.
 
-**Reading is not deciding.** By default `get_task_result` returns a helper's whole handoff: its answer, how the work ended and, if it completed, the cost. I decide on each result, `integrated`, `irrelevant` or `deferred`, with `tree_note` or by applying or discarding it, and the decision is bound to exactly this result. Before I finish, the host reminds me, once for each result, which of the helpers I started still run or need my decision. One that has not ended marks my answer as degraded, unless the answer has already failed.
+**A configured API helper's first call** already shows in `model_request` in `peek_task`, `get_task_result` and waits: start time and any dispatch evidence. Dispatch does not prove receipt. The first lost reply alerts the waiting parent. The tools show the loss count, latest outcome and cause, and when the next try is due or began. The parent decides whether to ask another model.
+
+**Reading is not deciding.** By default `get_task_result` gives the full answer, ending and cost on completion. I decide on that exact result by applying or discarding it or with `tree_note` (`integrated`, `irrelevant`, `deferred`). Before I finish, the host reminds me once per result of helpers still running or awaiting my decision. Unfinished helpers degrade my answer unless it already failed.
 
 Code: `tools/control_task_results.py`, `tools/task_result_views.py`, `child_result_handoff.py`, `main_context_authority.py`.
 

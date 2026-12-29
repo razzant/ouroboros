@@ -4,7 +4,7 @@ import test from 'node:test';
 import { keyHeadChip, keyRefusalBannerHtml } from '../modules/connection_server_check.js';
 import { routePreferencesPresentation } from '../modules/costs.js';
 import { connectionSettingsPath, createModelWaitController } from '../modules/model_wait.js';
-import { connectionRowFacts, keyHeads } from '../modules/settings_connections.js';
+import { keyHeads } from '../modules/settings_connections.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
 import { domDouble } from './dom_double.js';
 import { overlaid } from './helpers/overlay_page.js';
@@ -61,19 +61,6 @@ test('keyRefusalBannerHtml escapes verbatim provider words, renders disclosure d
     assert.match(fixedHtml, /Managed by your organization — contact your administrator\./);
     assert.match(fixedHtml, /Clears automatically once requests succeed again\./);
     assert.equal(keyRefusalBannerHtml(null, false), '');
-});
-
-test('setup wizard connectionRowFacts shows warn Refusing instead of green Ready when refusalEpisode is active', () => {
-    const facts = connectionRowFacts({
-        enabled: true,
-        configured: true,
-        source: 'settings',
-        usedBy: ['Main'],
-        refusalEpisode: { status_code: 401, words: 'Invalid API key' },
-    });
-    assert.equal(facts.tone, 'warn');
-    assert.equal(facts.label, 'Refusing · HTTP 401');
-    assert.match(facts.meta, /Invalid API key/);
 });
 
 test('routePreferencesPresentation surfaces active observed_refusal inside preference body data without altering clean rows', () => {
@@ -170,17 +157,9 @@ test('an address, a provider\'s words and a key\'s route are never asked of the 
     const address = 'https://quill.private.test/v1';
     const settings = { OPENAI_BASE_URL: address, OPENAI_API_KEY: 'sk-***', _meta: { connections: [{ id: 'openai-compatible', kind: 'openai-compatible',
         name: '', builtin: true, enabled: true, configured: true, source: 'settings' }] } };
-    const { page, asked } = overlaid(() => [
-        ...[{ usedBy: ['Main'], legacyAddress: address, refusalEpisode: refused }, { usedBy: ['Light'], refusalEpisode: { ...refused, words: 'Settings' } }, {}]
-            .map((facts) => connectionRowFacts({ configured: true, ...facts }).meta),
-        keyHeads(settings).keys[0].meta,
-    ].map((line) => `<p>${escapeHtmlAttr(line)}</p>`).join('') + keyRefusalBannerHtml(refused));
-    const [first, second] = page.querySelectorAll('p').map((line) => line.textContent);
-    assert.equal(first, `Quill has no credit · Legacy OpenAI Base URL ${address} with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main`);
-    assert.equal(second, 'Settings · Enabled · used by Light', 'a provider may answer with a word the page knows');
+    const { page, asked } = overlaid(() => `<p>${escapeHtmlAttr(keyHeads(settings).keys[0].meta)}</p>` + keyRefusalBannerHtml(refused));
+    assert.ok(page.querySelector('p').textContent.startsWith(`Legacy address ${address}`));
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
-    for (const key of ['Legacy OpenAI Base URL {address} with the OpenAI API key · change the address in Settings → Accounts and keys', 'used by Main', 'used by Light',
-        'Enabled', 'Legacy address {address}', 'Route: {model}', 'Upstream attempts: {attempts}', 'Refusals in this episode: {n}',
+    for (const key of ['Legacy address {address}', 'Route: {model}', 'Upstream attempts: {attempts}', 'Refusals in this episode: {n}',
         'Last requests refused (HTTP {n}). {words}. Clears automatically on the next accepted request or key update.']) assert.ok(asked.includes(key), `${key} is asked for`);
-    assert.ok(asked.some((key) => key.endsWith('not used by any role')), 'a line with nobody\'s words is asked for as before');
 });

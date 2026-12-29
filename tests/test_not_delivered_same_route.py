@@ -866,8 +866,8 @@ def test_a_released_optional_letter_stays_staged_without_retrying_past_control(s
         return True
 
     def fence():
-        if admitted and reason == "owner_launch_authority_unavailable":
-            raise StoreBusy("unable to check the letter send", reason="contention")
+        if admitted and reason == "owner_launch_authority_unavailable":  # another writer's hold would be waited out
+            raise StoreBusy("unable to check the letter send", reason="uninspectable")
         return {"state": "requested"} if admitted and reason == "owner_pause" else {}
 
     monkeypatch.setattr("ouroboros.owner_pause.scope_fence", fence)

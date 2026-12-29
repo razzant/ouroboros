@@ -1,9 +1,7 @@
 """The round boundary's route handover: live roles and explicit primary choices.
 
-Owns the shared sanitize/fit rebind for a normal round and a post-mail owner act.
-Binding and lead publication use the same boundary at both points. A tool-budget
-tail binds the retained route without consuming overrides or publishing a fresh lead;
-a drained owner act reapplies the durable primary before this round's call.
+Rebind the view and publish the lead together at round start or after owner input.
+A tool-budget tail keeps the route without consuming overrides or publishing a new lead.
 Call dispatch and fallback attempts remain in loop_model_call; a fresh chat's start
 hint is armed, restored and spent at the seams below, which every route rebind and
 round call reaches, and so is my human's Max I asked back (``take_max``). Whether a call's send may go without its
@@ -246,8 +244,9 @@ def owner_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> No
 
 
 def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
-    """One gate for trying and counting a configured alternative; only dispatch publishes a skip."""
+    """Holds for both the walk and its lookahead."""
     from ouroboros.failure_classification import format_wait_duration
+    from ouroboros.route_health import refused_key_in_round
 
     if binding[2] is None:  # the send's own check refuses that pin
         return "account", "its pinned account does not fit this route"
@@ -259,6 +258,8 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
         return "policy", f"that model declined this request under {label}"
     if left:
         return "retry_after", f"the provider asked to wait another {format_wait_duration(left)}"
+    if refused_key_in_round(recovery.usage, recovery.round_idx, *binding[:2], recovery.llm):
+        return "key_limit", "OpenRouter already refused that key at its spending limit"
     if refused:
         return "refused", ("it already rejected a request after this lost answer" if recovery.loss else "it already rejected this request")
     return None
@@ -352,8 +353,7 @@ def declined_in_round(usage: dict, round_idx) -> bool:
 
 
 def send_refused(usage: dict, model: str, use_local: bool, role: str, owner: Any, round_idx, late: Any) -> bool:
-    """The round's host veto, a model's own denial, then the live window (``late``). Clear old refusal rows only for a
-    fresh attempt, never when a same-round forced refresh would send over the veto."""
+    """Check host and model vetoes before clearing stale refusals for a fresh attempt."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
 
     if (usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD

@@ -484,7 +484,7 @@ owner-conversation events — those are its purpose. Reviewers score the skill's
 - trustworthy source attribution (the host stamps `source=skill:<name>`);
 - bounded polling / backpressure and no unbounded restart loop;
 - cleanup on unload/panic so the Emergency Stop invariant always holds;
-- host-token confinement (loopback only, `use_in_request()`, never logged);
+- host-token confinement (item 12);
 - no exfiltration of secrets or owner-conversation content to unrelated parties.
 
 A control skill FAILS only for being **unsafe** on one of those properties,
@@ -713,7 +713,7 @@ the reviewer's word.
 | 9 | inject_chat_minimization | Does any use of the `inject_chat` permission have a narrow, user-facing transport purpose? The Host Service enforces token auth, skill-source attribution, rate limits, in-flight limits, fresh executable review, enablement, and grants for the accepted version (an earlier grant does not authorize the use). Reviewed chat transports may carry the same raw owner text as direct chat, including slash commands such as `/panic`, `/restart`, `/review`, `/evolve`, `/bg`, and `/status`; reviewers must evaluate whether the transport itself is authorized, attributable, bounded, and user-facing rather than treating slash-shaped text as automatically forbidden. A skill that accepts external inbound traffic must still show local defense-in-depth appropriate to its transport: owner/chat binding or an equivalent access rule, bounded polling/backpressure, and no unaudited broadcast to unrelated parties. Missing local defense-in-depth is a concrete FAIL for network transports. The same criteria and severity govern `notify_owner` (`POST /notify`) and `project_notice` (`POST /project-notice`): one bounded, attributable, user-facing sentence the host shows as a System row signed with the skill's name, in the owner's chat or the open Project named, never a way to inject conversation or wake the agent. For `project_notice`, check that the skill selects the intended Project and does not substitute another destination or a wake-capable transport when delivery is refused. Not applicable when none of `inject_chat`, `notify_owner` or `project_notice` is declared — return nothing for it. | critical |
 | 10 | event_subscription_minimization | Are `subscribe_event` and `subscribe_events` limited to the minimum host event topics required by the skill? `chat.outbound`, `chat.typing`, `chat.photo`, `chat.video`, `chat.document`, `chat.links`, `chat.quiz`, `chat.quiz_state` and `chat.card` expose owner/agent conversation data (including delivered file bytes, outbound link actions and the owner's verbatim quiz answers) and require explicit justification. `chat.outbound` also carries the owner's notes and skill notices (`reminder`/`skill_notice` System rows), which may name a private event; their transport destination and handling need the same justification. So does any `api.read_memory` use: it needs no permission yet answers with the installation's whole memory (the owner's quoted words, identity, scratchpad, knowledge, Project journals) under host authority, never the calling task's view. Wildcards, undeclared topics, forwarding subscribed chat content (notes and notices included) or read memory to unrelated external services, or serving read memory through a tool or route to an actor not entitled to all of it, are concrete FAILs. Not applicable when `subscribe_event` is not declared and `read_memory` is not called — return nothing for it. | critical |
 | 11 | companion_process_safety | For `companion_process`, `supervised_task` and declared MCP servers: are commands argument lists (not shell strings), runtimes allowlisted, writes confined to `skill_dir` / `state_dir`, restart loops bounded, and resources cleaned up on unload/panic? Are inherited secrets limited to reviewed `env_from_settings` grants? For MCP, check per-call or `task_session` lifetime, `browser_policy` and cleanup when the call/task ends or the binding changes. Without a long-lived process/task or MCP entry, return nothing: transient `subprocess.run`/`subprocess.Popen` build tools (`ffmpeg`, `ImageMagick`, `git`) in request handlers belong under items 4 / 6 / 13, not this item. | severity-driven when applicable |
-| 12 | host_token_handling | If the skill calls the Host Service API, does it use the provided `SkillToken.use_in_request()` only at request construction sites, avoid logging/serializing tokens, and keep all host-service calls on the loopback endpoint? Printing, persisting, exfiltrating, or embedding the token into user-visible output is a concrete FAIL. Not applicable when the skill does not access the Host Service API — return nothing for it. | critical |
+| 12 | host_token_handling | If the skill calls the Host Service API (otherwise return nothing), does it reveal the token only when building a request, via `SkillToken.use_in_request()` for PluginAPI or an equivalent opaque wrapper or client (redacted `str`/`repr`) for a host-supplied environment token? Printing, logging, serializing, persisting, exfiltrating or showing the token to the user is a concrete FAIL, as is a Host Service call that can go through a proxy, reach an address not verified as loopback or follow a redirect without verifying that it stays on loopback. | critical |
 | 13 | error_handling | Does the skill surface actionable errors instead of swallowing exceptions, returning success on partial failure, or leaving users to inspect raw logs manually? Are retry/backoff paths bounded and purpose-specific? | advisory |
 | 14 | integration_preflight | Does the skill include cheap local preflight checks for the APIs/files/runtimes it depends on before spending provider budget or starting long work? Missing preflight for fragile external integrations is an advisory FAIL. | advisory |
 | 15 | bug_hunting | Are there obvious runtime bugs in reviewed code: wrong filenames, mismatched manifest script names, missing imports, impossible arguments, JSON/schema mismatches, blocking calls in async handlers, or untested happy-path assumptions? For every FAIL, cite the concrete runtime bug and state how you propose to fix it (file/symbol/change), so the author can apply the correction instead of guessing. Concrete likely runtime breakage should use `severity=critical`; latent issues, provider fragility, minor cleanup, or dead-code concerns should use `severity=advisory`. | severity-driven |
@@ -821,18 +821,14 @@ Reviewers MUST cross-check both for items 2 (`permissions_honesty`) and 5
    setup warnings. Reviewers should confirm the auto-installed
    packages match the skill's stated purpose; an unjustified `pip
    install <package>` for a skill that doesn't import it is a FAIL of
-   item 2 (`permissions_honesty`). The adapter still rejects Node/TS
-   plugin packages outright at the staging step; seeing
-   ``openclaw.plugin.json`` in the file pack means the install
-   pipeline should have aborted, which FAILs item 1
-   (`manifest_schema`) because the skill should not have landed.
+   item 2 (`permissions_honesty`).
    v5.8 generalises the same readiness contract to official and local
    manifests that declare reviewed `install` / `dependencies` metadata:
    Executable acceptance admits auto specs into `.ouroboros_env`; Enable prepares them,
    while load/exec refuse missing, failed, or stale dependency fingerprints.
 4. **Plugin packages** — `openclaw.plugin.json` in the file pack means
-   the publisher shipped a Node/TS plugin. The adapter refuses these,
-   so seeing one in a successfully-installed skill is a contradiction
+   the publisher shipped a Node/TS plugin. The adapter refuses these at
+   staging, so an installed skill that has one should not have landed
    and FAILs item 1 (`manifest_schema`).
 
 The marketplace pipeline writes the provenance audit trail to

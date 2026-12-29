@@ -401,6 +401,12 @@ def _setup_dynamic_tools(tools_registry, tool_schemas, messages, context_mode="m
     return tool_schemas, enabled_extra
 
 
+def _recap_uses_refused_key(ctx: _RoundLimitContext) -> bool:
+    from ouroboros.route_health import refused_key_in_round
+
+    return bool(refused_key_in_round(ctx.accumulated_usage, ctx.round_idx, ctx.active_model, ctx.active_use_local, getattr(ctx, "llm", None)))
+
+
 def _provider_unavailable_result(
     ctx: _RoundLimitContext, *, error_kind: str = "provider_unavailable",
     wait_cause: str = "", waited_sec: float = 0.0,
@@ -506,12 +512,16 @@ def _provider_unavailable_result(
 
     from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
 
+    key_limit = _recap_uses_refused_key(ctx)
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
-                                           compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx)
-    if not no_call and (lost or kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False)):
-        no_call = "same_route_refusal_no_resend"  # neither a lost answer, whatever ended the round, nor a kept primary grants a paid recap
-    quota_terminal = (no_call == "resource_refusal_no_resend"
-                      and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
+                                           compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx,
+                                           refused_key_cleared=not key_limit)
+    kept_primary = kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False)
+    if not no_call and (lost or key_limit or kept_primary):
+        no_call = "same_route_refusal_no_resend"
+    quota = (no_call == "resource_refusal_no_resend"
+             and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota")
+    quota_terminal = ((quota or key_limit and not unknown_outcome)
                       and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
     candidate = _live_delivery_candidate(ctx)
     if candidate is not None:
@@ -1003,6 +1013,10 @@ def _forced_end(ctx: _RoundLimitContext, terminal: tuple) -> tuple:
 
 
 def _end_round_with_provider_failure(ctx: _RoundLimitContext, episode: Any) -> tuple:
+    # Admission can close a retry after the wait itself let it through. A wait that ended already said why.
+    if (reason := ctx.accumulated_usage.get("_transport_wait_closed")) and not getattr(episode, "ended_detail", ""):
+        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="work_finished")
+        ctx.emit_progress(reason.strip(), incident=None)
     return _forced_end(ctx, _handle_provider_unavailable(
         ctx, error_kind=str(ctx.accumulated_usage.get("_last_llm_error_kind") or "provider_unavailable"),
         wait_cause=episode.wait_cause if episode else "", waited_sec=episode.waited_sec if episode else 0.0))
@@ -1026,15 +1040,32 @@ def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, 
     """Skip the acting call on a held refusal or uncontinued unknown transport, clearing stale deferral residue."""
     ctx, usage = tools._ctx, limit_ctx.accumulated_usage
     held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
+    if not held and (passive_move or transport_wait is not None):
+        from ouroboros.loop_routes import _overruled, model_identity
+        from ouroboros.route_health import refused_key_in_round
+        held = refused_key_in_round(usage, limit_ctx.round_idx, active_model, active_use_local, limit_ctx.llm)
+        if held and _overruled(usage, model_identity(active_model, active_use_local), held):
+            held = {}  # an explicit choice applies to this solve only, never an automatic recap
     if not held and not (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                          and not _continue_unknown_transport(transport_wait, llm=limit_ctx.llm, tools=tools, messages=limit_ctx.messages,
                              accumulated_usage=usage, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
                              model=active_model, use_local=active_use_local, emit_progress=limit_ctx.emit_progress)):
         return False
-    ctx._deferred_resource_refusal = None
+    pending = getattr(ctx, "_deferred_resource_refusal", None)
+    if held.get("refused_key") and pending and pending.fact.get("physical_attempt_id") == held.get("physical_attempt_id"):
+        # The refusal and its capture belong to the original send. Watch and retry the current alias of that key.
+        from ouroboros.model_slots import apply_wait_rebind, task_model_role
+
+        receiver, error, values, wakes = pending._retained
+        role = task_model_role({"task_metadata": ctx.task_metadata}, context_fit_plan=ctx.context_fit_plan)
+        if (values["model"], pending.role) != (active_model, role):
+            rebound = apply_wait_rebind({**values, "model_role": role}, (active_model, active_use_local, ""))
+            pending.role, pending._retained = role, (receiver, error, rebound, wakes)
+    else:
+        ctx._deferred_resource_refusal = None
     usage.pop(RESOURCE_REFUSAL_KEY, None)
     if held:
-        usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
+        usage.update(_last_llm_failure=held, _last_llm_error_kind=held.get("failure_code") or "quota_exhausted")
     return True
 
 
@@ -1233,9 +1264,10 @@ def run_llm_loop(
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan = model_call.context_fit_plan
-                last_error_kind = str(accumulated_usage.get("_last_llm_error_kind") or "")
+                if msg is None and accumulated_usage.get("_transport_wait_closed"):
+                    return _end_round_with_provider_failure(limit_ctx, transport_wait)
                 if msg is None and _delegate_hold_latch(
-                        tools, error_kind=last_error_kind, drive_logs=drive_logs,
+                        tools, error_kind=str(accumulated_usage.get("_last_llm_error_kind") or ""), drive_logs=drive_logs,
                         task_id=task_id, emit_progress=emit_progress, transport_episode=transport_wait):
                     transport_wait = None  # The leaf wake owns resumption, without a provider probe.
                     continue

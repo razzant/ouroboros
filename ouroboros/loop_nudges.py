@@ -459,7 +459,9 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         if running:
             listed = ", ".join(running[:10]) + (f" (+{len(running) - 10} more)" if len(running) > 10 else "")
             lines.append(f"Still running: direct children {listed}; after this task ends they keep running and "
-                         "spending, and it reads nothing more from them (wait for them, cancel them, or leave them).")
+                         "spending, and it reads nothing more from them (wait for them, cancel them, or leave them). An API "
+                         "helper whose model answer is lost starts no new request once nothing waits for it; a result recorded "
+                         "as deferred keeps it trying.")
         try:
             open_runs = _open_delegated_runs(tools._ctx, task_id)
         except Exception:

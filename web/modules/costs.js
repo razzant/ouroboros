@@ -5,12 +5,12 @@ import { sendingTimeZone } from './client_surface.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
 import { fmt, translateString } from './i18n.js';
-import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken } from './settings_controls.js';
+import { CODECS, HIDDEN_WHEN, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { statusMarkHtml } from './status_mark.js';
 import { API_PROVIDER_LABELS, harnessPresentation } from './harness_presentation.js';
-import { readConsciousness, readConsciousnessFromState } from './consciousness_api.js';
+import { normalizeConsciousness, readConsciousness, readConsciousnessFromState } from './consciousness_api.js';
 import { allowanceCoverage, allowanceHold, allowanceText, heldWake, modelRouteWords, monthRules, mountedAdvice,
     wakeResumeRoomWords } from './consciousness_words.js';
 import { openTaskReference, sayTaskReferenceAgain, taskReferenceHtml } from './task_reference.js';
@@ -45,10 +45,6 @@ CODECS.monthlySum = { body(value, { keys: [key] }) {
     const zone = Number(value) > 0 ? sendingTimeZone() : '';
     return { [key]: value, ...(zone ? { OUROBOROS_BUDGET_TIMEZONE: zone } : {}) };
 } };
-// A sum goes over the one its field showed, never over another window's newer one.
-WRITERS.monthlySum = (row, value, options) => WRITERS.generic(row, value,
-    { ...options, ifUnchanged: options.ifUnchanged || (Number(value) > 0 ? shownToken(row) : '') });
-GUARDED_WRITERS.add('monthlySum');
 /** The monthly sum of the settings document the rows hold: null for none, undefined before one is read or from a server without it. */
 function savedSum() {
     const settings = settingsSnapshot();
@@ -58,7 +54,7 @@ function savedSum() {
 HIDDEN_WHEN.noMonthlySum = (settings) => Boolean(settings) && !Object.hasOwn(settings, MONTH_KEY);
 const limitRows = (fold) => rowsOf(LIMITS_PAGE, { fold }).map((row) => settingsRow(row, { describedBy: ({ id }) => LIMIT_NOTES[id] || '' })).join('');
 // What Full breakdown alone shows is read only while it is on screen.
-const FULL_READS = new Set(['totals', 'subscriptions']);
+const FULL_READS = new Set(['totals', 'subscriptions', 'allowance']);
 // A breakdown table shows its largest rows; the rest wait behind its "Show all (N)" (the list's one length control).
 const TABLE_ROWS = 8;
 // Each table says what it groups by (owner, Track09 A, 9 Nov 2026). The ledger's `by_api_key` groups by provider; a
@@ -424,7 +420,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     `;
     mount.appendChild(page);
     const [fullView, monthView] = page.querySelectorAll('[data-costs-view]');
-    const calendar = mountCostMonth(monthView, { onFull: (opener) => { if (openBreakdown) openBreakdown(opener); else showLevel('breakdown'); } });
+    const calendar = mountCostMonth(monthView, { onFull: (opener) => { if (openBreakdown) openBreakdown(opener); else showLevel('breakdown'); },
+        onAgain() { if (limitsOwed) loadLimits(); if (unread) void readMonth(); } });
     const periodCard = mountCostPeriod(page.querySelector('#costs-period'));  // its own read: the period governs that card alone
     const roomsCard = mountCostProjectDays(page.querySelector('#costs-rooms'));  // its own read: one room, day by day
     // The widgets their authors place on Costs (the Quotas widget's bars, history and pace), each the board's own frame.
@@ -441,9 +438,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // the settings say the same sum (`askAnew`).
     let month = stateSnapshots ? undefined : null;
     let unresolved = 0;  // the bound of that limit's charges that have not settled, from the same body
+    let pending = null;  // what the month's calls without a final outcome may still add in all, by that body; null where it does not say
     let monthSaid = null;  // that word as the page says it (`monthPresentation`)
     let monthlySum;  // the sum the page's amounts were read for, null for none: another one is read about anew
-    let heard = null, doubted;  // the newest settings document compared with it, and the sum one was asked about
+    let heard = null, doubted, doubtedDay;  // the newest settings document compared with it, and the two sums one was asked about
     let unread = false;  // the read that should have brought the word brought none
     let monthWords = '';  // what the two rows last said of it
     let allTime = { state: 'loading' };  // the totals as last read: the first card itself, or what it keeps for `All time`
@@ -455,17 +453,23 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // row, until a press opens the page. Every read of the page starts here, at its ingress, and only while it is drawn.
     const pageDrawn = () => page.getClientRects().length > 0;
     // The level asked for, and whether a monthly limit rules, so that there are two: the state's word, or while none stands
-    // the sum the amounts are being read for. Without one the page is Full breakdown alone, whatever was asked for.
+    // the sum the amounts are being read for. Without one the page is Full breakdown alone, whatever was asked for. Which it
+    // is nobody knows before the state's first word or the failure of its read: the page of one level stands, and nothing is read
+    // that only one of the two shows.
     let level = 'month';
+    let decided = !stateSnapshots;
+    let visit = '';  // '' away; 'here' as the page is shown; then the level whose own facts were asked for since it came on screen
+    let told = false;  // a transition that shows the page or turns its level is being told (`readLevel`)
     let levelSaid = null;  // the last `${hasLevels}:${level}` told
     let lastMonth = null;  // the last month a state brought: what was spent stands while a new sum waits for its own word
-    const hasLevels = () => (month !== undefined ? Boolean(monthPresentation(month)?.lead) : optionalFiniteNumber(monthlySum !== undefined ? monthlySum : savedSum()) !== null);
+    let mind = null;  // Consciousness by the same body, so its row of the calendar never speaks of another month or limit
+    const hasLevels = () => decided && optionalFiniteNumber(month !== undefined ? month?.limit_usd : monthlySum !== undefined ? monthlySum : savedSum()) !== null;
     const fullShown = () => level === 'breakdown' || !hasLevels();
     // What the page has out, one read of each kind. A newer read of its kind and the page's leaving end it: its transport is
     // aborted and its answer dropped.
     const reads = new Map();
     function startRead(kind) {
-        if (!pageDrawn() || (FULL_READS.has(kind) && !fullShown())) return null;
+        if (!pageDrawn() || (FULL_READS.has(kind) && !(decided && fullShown()))) return null;
         reads.get(kind)?.abort();
         const control = new AbortController();
         reads.set(kind, control);
@@ -567,7 +571,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         for (const host of [allowanceState, totalState]) sayTaskReferenceAgain(host.querySelector('[data-open-task]'));
     }
 
-    // The allowance's facts under its field: the consciousness snapshot read when the tab is shown, refreshed and
+    // The allowance's facts under its field: the consciousness snapshot read when Full breakdown is shown, refreshed and
     // saved, from `/api/consciousness` (its window read within the last minute), else `/api/state` (as last read); no
     // polling of its own. A room time it gave is read once more when it passes, so an old time never stands as current.
     function renderAllowance(snapshot) {
@@ -578,7 +582,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             allowanceExpiry?.unref?.();  // a test runner's clock is never kept alive by it
         }
         const monthly = monthRules({ month });
-        calendar.paint({ snapshot, room: roomTimeText(snapshot?.allowanceRoomAfter, { named: false }) });
         const view = allowancePresentation(snapshot, { renderAdvice: mountedAdvice, monthly });
         const meter = view.meter;
         // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
@@ -715,7 +718,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         monthSaid = month ? monthPresentation(month, unresolved) : null;
         renderLead();
         // A sum just saved is said over what the month has spent already; how long it lasts waits for the state.
-        calendar.paint({ facts: month || (monthlySum && lastMonth ? { ...lastMonth, limit_usd: monthlySum, left_usd: null, lasts_until: null, waiting: 0 } : null) });
+        calendar.paint({ facts: month || (monthlySum && lastMonth ? { ...lastMonth, limit_usd: monthlySum, left_usd: null, lasts_until: null, waiting: 0 } : null),
+            pending, snapshot: mind, room: roomTimeText(mind?.allowanceRoomAfter, { named: false }) });
         paintLevel();
         if (month === undefined) return;  // the rows keep what they last said
         const { lead = null, line = '', counting = false } = monthSaid || {};
@@ -748,10 +752,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             const lost = (full ? monthView : fullView).contains(document.activeElement) || (full && calendar.lifted() && nowhere());
             fullView.hidden = !full;
             monthView.hidden = full;
-            if (full) calendar.leave(); else leaveFull();
+            if (full) calendar.close(); else leaveFull();
             if (lost && level === 'month') { if (full) toMonthRow(); else calendar.focusLimit(); }
-            if (pageDrawn()) { if (full) showFull(); else void calendar.show({ again: true }); }
         }
+        readLevel();
         if (said === levelSaid) return;
         levelSaid = said;
         window.dispatchEvent(new CustomEvent('ouro:costs-level', { detail: { level } }));
@@ -761,13 +765,33 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         level = name;
         paintLevel();
     }
+    /** What the level on screen alone shows is read once, when it is known which it is and where the person goes. One transition can
+     *  tell that more than once, in either order (its list announces the page kept, a door names its level, a return brings its
+     *  month), so it is read when that has ended. */
+    function readLevel() {
+        if (told) return;
+        told = true;
+        queueMicrotask(() => {
+            told = false;
+            const on = fullShown() ? 'breakdown' : 'month';
+            if (['', on].includes(visit) || !decided || !pageDrawn()) return;
+            visit = on;
+            if (on === 'month') { calendar.show(); return; }
+            for (const [kind, load] of [['totals', loadCosts], ['allowance', loadAllowance], ['subscriptions', loadSubscriptions]]) if (!reads.has(kind)) load();
+            loadPeriod({ ifIdle: true });
+            placed.show();
+        });
+    }
     function takeMonth() {
         const body = stateSnapshots?.latest?.();
         if (body) {
             month = body.accounting?.month || null;
             if (month) lastMonth = month;
-            unresolved = optionalFiniteNumber(body.accounting?.unresolved_upper_bound_usd) || 0;
-            const sum = month?.limit_usd ?? null;
+            const [held, ended] = [body.accounting?.reserved_usd, body.accounting?.unresolved_upper_bound_usd].map(optionalFiniteNumber);
+            unresolved = ended || 0;
+            pending = held === null || ended === null || !monthRules({ month }) ? null : held + ended;  // as its days add it up (gateway/cost_month.py)
+            const day = mind?.dailyUsd, sum = month?.limit_usd ?? null;
+            mind = normalizeConsciousness(body.bg_consciousness_state || {}, { enabled: body.bg_consciousness_enabled });
             // A sum set, raised or removed, in this window or another: its row and the server's note of how the limits count,
             // the totals and the held wake's sentence are read again. The total budget never leads with money read before it ruled.
             const readFor = monthlySum === undefined ? savedSum() : monthlySum;
@@ -775,7 +799,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (readFor !== undefined && sum !== readFor) {
                 if (sum === null) allTime = { state: 'loading' };
                 loadLimits(); loadCosts(); loadAllowance();
-            }
+            } else if (mind.dailyUsd !== day && ![null, doubtedDay, mind.dailyUsd].includes(savedDaily())) { loadLimits(); loadAllowance(); }  // the day's sum moved elsewhere
+        }
+        if (!decided && (body || unread)) {
+            decided = true;
+            if (!hasLevels()) level = 'month';  // one level: a row asked for meanwhile is on it, and a limit set later opens the month
         }
         if (livePageShown('costs')) paintMonth();
     }
@@ -793,8 +821,24 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const settings = settingsSnapshot(), saved = savedSum();
         if (!stateSnapshots || !month || settings === heard || saved === undefined || !pageDrawn()) return;
         heard = settings;
-        if (saved === (month.limit_usd ?? null)) doubted = undefined;
-        else if (saved !== doubted) { doubted = saved; askAnew(saved); }
+        if (saved === (month.limit_usd ?? null)) {
+            doubted = undefined;
+            if (savedDaily() === mind.dailyUsd) doubtedDay = undefined;
+            else if (savedDaily() !== doubtedDay) { doubtedDay = savedDaily(); takeDaily(); }
+        } else if (saved !== doubted) { doubted = saved; askAnew(saved); }
+    }
+    const savedDaily = () => optionalFiniteNumber(settingsSnapshot()?.[ALLOWANCE_KEY]);
+    /** The day's sum of Consciousness in the settings, just saved or read, stands at once over what its last 24 hours have spent, by
+     *  the host's own rule; the state is asked for its word, and the card of the allowance for its own. */
+    function takeDaily() {
+        loadAllowance();
+        const sum = savedDaily(), { spentUsd } = mind || {};
+        if (!stateSnapshots || !mind || sum === null) return;
+        mind = { ...mind, dailyUsd: sum, allowanceRoomAfter: '',
+            allowanceStatus: spentUsd === null ? 'allowance_unknown' : spentUsd >= sum ? 'exhausted' : 'available' };
+        paintMonth();
+        stateSnapshots.retire();  // a state read before speaks of the sum that is gone
+        void readMonth();
     }
     /** A sum just saved and Refresh do not wait for the app's next state read. */
     async function readMonth() {
@@ -811,18 +855,12 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             await readSettings({ signal: read.signal });  // an accepted read paints the rows and the notes; an ended or overtaken read rejects
             limitsOwed = false;
         } catch { limitsOwed = true; }  // the rows keep the last values they read
-        if (read.current()) limits.paint();
+        if (read.current()) { limits.paint(); calendar.paint(); }
         read.end();
     }
 
     // The period card reads through the same gate; `ifIdle` leaves a read it has out alone.
-    const loadPeriod = (options) => { if (pageDrawn() && fullShown()) { periodCard.reload(options); roomsCard.reload(options); } };
-    // Full breakdown comes on screen, with the page or over the month: what it alone reads, unless that is out already.
-    function showFull() {
-        for (const [kind, load] of [['totals', loadCosts], ['subscriptions', loadSubscriptions]]) if (!reads.has(kind)) load();
-        loadPeriod({ ifIdle: true });
-        if (pageDrawn() && fullShown()) placed.show();
-    }
+    const loadPeriod = (options) => { if (pageDrawn() && decided && fullShown()) { periodCard.reload(options); roomsCard.reload(options); } };
     function leaveFull() {
         for (const kind of FULL_READS) { reads.get(kind)?.abort(); reads.delete(kind); }
         periodCard.leave();
@@ -832,7 +870,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const refresh = page.querySelector('#btn-refresh-costs');
     refresh.addEventListener('click', () => {
         loadCosts(); if (limitsOwed) loadLimits(); loadAllowance(); loadSubscriptions(); loadPeriod();
-        if (pageDrawn()) { if (fullShown()) placed.refresh(); else void calendar.show({ again: true }); void readMonth(); }
+        if (pageDrawn()) { if (fullShown()) placed.refresh(); else calendar.show(); void readMonth(); }
     });
     setControls?.('costs', refresh);
     // Each door opens its Settings page, which leads back here.
@@ -886,10 +924,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         loadAllowance();
     }
 
-    // A return to its list is told twice in one transition (commitPage: the place, then the page its `enter` restores, as
-    // a deep link or "Back to Dashboard › Costs" does): the second tells the visit that began with the first nothing new,
-    // and only until that transition ends.
-    let returned = false;
     // A result the owner saw ends when the page leaves the screen: its tab or its list is left, the other list takes it,
     // or it is hidden under a list (one column's Back). What the page has out ends, quietly, and what it painted stays.
     const leaveCosts = () => {
@@ -899,19 +933,15 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         reads.clear();
         out.forEach((control) => control.abort());
         leaveFull();
-        returned = false;
+        visit = '';
     };
-    // A showing: the page is drawn anew (opened under either list, the window widened, its list returned to: `byPage`), so
-    // it reads each of its facts, none of which is out already. What the last showing painted stays until the new answers
-    // come. The period is read when the page is looked at.
-    function showing(byPage = false) {
-        if (!byPage && returned) { returned = false; return; }
-        returned = byPage && pageDrawn();
-        if (returned) queueMicrotask(() => { returned = false; });
-        const stood = !monthView.hidden;
+    // A showing: the page is drawn anew (opened under either list, the window widened, its list returned to), so it reads each
+    // of its facts, none of which is out already. What the last showing painted stays until the new answers come.
+    function showing() {
+        visit = 'here';
         takeMonth();
-        for (const [kind, load] of [['limits', loadLimits], ['allowance', loadAllowance]]) if (!reads.has(kind)) load();
-        if (fullShown()) showFull(); else if (stood && pageDrawn()) void calendar.show({ again: true });  // else `takeMonth` has just turned to it
+        readLevel();
+        if (!reads.has('limits')) loadLimits();
     }
     // The one body both lists show (live_pages.js), the control a band took from it (`setControls`), which goes with it,
     // and what must end before the body may move: a frame told to stop stays in its card until it has answered
@@ -919,9 +949,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // the same (the list's own page event, which ran first, has chosen list or page); one column's list holds Costs
     // undrawn, and nothing is read then (`startRead`).
     const unmount = mountLivePage('costs', { state, body: page, control: setControls ? refresh : null, settle: placed.settled });
-    const offShown = watchLivePage('costs', state, { hidden: leaveCosts, shown(how) {
+    const offShown = watchLivePage('costs', state, { hidden: leaveCosts, shown() {
         sayHeldWakeAgain();  // use the new scope before the visit's reads return
-        showing(how === 'returned');
+        showing();
     } });
     const listeners = [];
     const listen = (type, handler) => { window.addEventListener(type, handler); listeners.push([type, handler]); };
@@ -931,13 +961,18 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const offReconnect = ws?.on?.('open', (event) => {
         if (event?.previouslyConnected && livePageShown('costs') && !document.hidden) {
             loadLimits(); loadCosts();
-            if (!fullShown()) void calendar.show({ again: true });
+            if (decided && !fullShown()) calendar.show();
         }
     });
     const offFinished = ws?.on?.('conversation_finished', () => {
         if (!reads.has('totals')) loadCosts();
     });
-    const offMonth = stateSnapshots?.watch?.(() => { unread = !stateSnapshots.latest(); takeMonth(); });
+    const offMonth = stateSnapshots?.watch?.(() => {
+        unread = Boolean(stateSnapshots.failed?.());
+        takeMonth();
+        // Another day has begun, or another month: asked about on the state's word, and only for a calendar somebody can see.
+        if (visit === 'month' && pageDrawn() && !monthView.hidden && !document.hidden) calendar.heed();
+    });
     const offPrefsChanged = ws?.on?.('ui_preferences_changed', (msg) => {
         if (!Array.isArray(msg?.keys) || msg.keys.includes('route_preferences')) {
             if (pageDrawn()) loadCosts();
@@ -952,9 +987,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (source !== 'settings-row' || home !== LIMITS_PAGE) { refreshCostsPanel(); return; }
         // One of this card's own rows was saved: read again only what that limit moves. The total budget moves the held
         // wake's line too (a raise resumes nothing, so the line stays while the wake waits, read afresh).
-        if (row === TOTAL_KEY) loadCosts();
-        if (row === TOTAL_KEY || row === ALLOWANCE_KEY) loadAllowance();
+        if (row === TOTAL_KEY) { loadCosts(); loadAllowance(); }
+        if (row === ALLOWANCE_KEY) takeDaily();
         if (row === MONTH_KEY && stateSnapshots) { askAnew(savedSum() ?? null); loadLimits(); }
     });
-    return { level: () => level, hasLevels, showLevel, destroy() { offShown(); unmount(); offMonth?.(); offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); calendar.destroy(); placed.destroy(); } };
+    return { level: () => level, hasLevels, decided: () => decided, showLevel, capture: calendar.capture, destroy() { offShown(); unmount(); offMonth?.(); offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); calendar.destroy(); placed.destroy(); } };
 }

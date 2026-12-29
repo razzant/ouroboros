@@ -181,6 +181,8 @@ test('the page leaving ends the period read out and drops its answer, and a read
     const said = (part) => host.querySelector(`.costs-period-${part}`).textContent;
     const card = mountCostPeriod(host, { load: (period, signal) => new Promise((resolve) => reads.push({ period, signal, resolve })) });
     assert.equal(card.leave(), false, 'nothing is out before the first read');
+    assert.equal(host.querySelector('.costs-period-status').parentElement.className, 'costs-card-head',
+        'the word of reading stands beside the title: a line of its own would move the figures drawn under it');
     const first = card.reload();
     card.reload({ ifIdle: true });
     assert.equal(reads.length, 1, 'a read out is kept when the caller asks for one only if none is');

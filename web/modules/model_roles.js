@@ -81,12 +81,10 @@ function claudeMainNoteHtml() {
  *  source may always return to the role it follows, and a fallback past the saved ones is a new, unsaved one.
  *  A row's Processing offers what its own route says where it is bound (its source, model and account; DESIGN
  *  "Composer owner controls"); `tierStore` holds a key model's own endpoints, asked for a role's page alone, and
- *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. A host that
- *  supplies the sources and the general catalog (setup's draft discovery) reads them again with
- *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. */
+ *  `askUltrafast` is the question before Main's draft takes Ultrafast, which only Main's page offers. */
 export function createModelRolesEditor({ hostId, store = claudexorStatus,
     doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, mainNote = false, only = null,
-    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null, responseHold = null, onOptionsMoved = () => {}, onDrawn = () => {} } = {}) {
+    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, onDrawn = () => {} } = {}) {
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     let slots = [];
     let offeredSlots = [];  // every slot in contract order; a `managed` one (a deployment's checker) is shown, never a row
@@ -144,8 +142,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const model = responseModel(row), local = heldLocal(row);
         return { model, local, account: hasAccount(row) ? heldOption(row, 'account') : '', ...(!model && { source: effectiveSource(row) }) };
     };
-    const holdOf = binding => responseHold?.(binding, settings) || '';
-    const routeOf = (row, binding = responseBinding(row), hold = holdOf(binding)) => JSON.stringify([binding, sourceRevision(row, binding), hold]);
+    const routeOf = (row, binding = responseBinding(row)) => JSON.stringify([binding, sourceRevision(row, binding)]);
     const host = () => getDoc()?.getElementById(hostId);
 
     const withId = (row) => ({ ...row, id: row.slot.slot === 'fallback' ? mintStableId('fallback', rows.map((entry) => entry.id)) : row.slot.slot });
@@ -503,8 +500,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         for (const row of rows) {
             const node = element.querySelector(`[data-model-role="${row.id}"]`);
             if (!node) continue;
-            const binding = responseBinding(row), hold = holdOf(binding);
-            const responseIdentity = routeOf(row, binding, hold);
+            const binding = responseBinding(row);
+            const responseIdentity = routeOf(row, binding);
             const engineSource = sourceId(row), credentialHarness = descriptors().find(entry => entry.id === engineSource)?.credentialHarness || '';
             const accountRead = showContext && engineSource && !binding.local
                 ? accountCatalogRefreshKey(store, { harness: credentialHarness || engineSource, profile: binding.account }) : undefined;
@@ -518,7 +515,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 row.responseApplying = 0;  // the previous route's Apply cannot hold this route's read
                 const field = node.querySelector('[data-response-limit]');
                 if (only && row.responseIdentity !== responseIdentity) delete row.responseEdit;
-                else if (hold && row.responseEdit) row.responseEdit = { ...row.responseEdit }; // a prior Apply cannot retire the held entry
                 if (field && !row.responseEdit) field.value = '';
                 if (field) responseSaved.delete(field);
                 const note = node.querySelector('[data-response-note]');
@@ -545,8 +541,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
             const ownSources = sourcesFailed && !legacy;
             row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
-                readHostCatalog ? (ownSources || general) && (() => readHostCatalog({ sources: ownSources, catalog: general }))
-                    : ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
+                ownSources ? () => catalogs.read('view=sources', { force: true }) : legacy && general && (() => refreshModelCatalog().then(() => refreshCatalogs({ force: 'unanswered' })))].filter(Boolean);
             node.querySelector('[data-model-role-retry]').hidden = local || !row.reads.length;
             const stepNode = node.querySelector('[data-model-claude-step]');
             // `catalogs.get` first drops a former engine's list, so the step never speaks from it.
@@ -647,12 +642,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
                 ? listed?.max_context_window || listed?.context_window : 0;
             const sizable = local || (routed && !(subscription && unlisted));
-            const size = !hold && sizable ? windowWords(row.windowPreview?.window?.tokens
+            const size = sizable ? windowWords(row.windowPreview?.window?.tokens
                 || catalogWindow) : '';
             // Before Start, not after: a window stated for Main under what it needs. An unsaved server or file holds the
             // host's own reading; what its list or its Context Length says of this very model still stands.
             // An accepted size (`accepted`) proves the listing too low and names no limit: nothing to warn of.
-            const measured = hold ? null : row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
+            const measured = row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
             const short = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted';
             const small = short ? smallMainWindow(known) : '';
             const sized = size && !small && fmt('{window} window', { window: size });
@@ -740,22 +735,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!apply && row.responseApplying) return;
         const field = node.querySelector('[data-response-limit]'), note = node.querySelector('[data-response-note]');
         note.removeAttribute('data-i18n-authored');  // it may hold an earlier refusal, in the server's own words
-        const binding = responseBinding(row), { model } = binding, hold = holdOf(binding);
-        field.disabled = node.querySelector('[data-response-apply]').disabled = Boolean(hold);
-        if (hold) {
-            field.value = row.responseEdit?.value ?? '';
-            field.removeAttribute('aria-invalid');
-            node.querySelector('[data-window-clear]').hidden = true;
-            note.textContent = (row.responseEdit ? 'Your entry is kept here. ' : '') + hold + ' After Start, set max output tokens in Settings › Models.';
-            return;
-        }
+        const binding = responseBinding(row), { model } = binding;
         const value = Number(field.value || 0);
         if (apply && (field.validity.badInput || !Number.isSafeInteger(value) || value < 0)) {
             note.textContent = 'Max output tokens must be a positive whole number, or Auto.';
             field.setAttribute('aria-invalid', 'true'); return;
         }
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
-        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, windowIdentity = row.windowIdentity;
+        const identity = routeOf(row, binding), visit = row.bindingRevision, windowIdentity = row.windowIdentity;
         const draft = field.value;
         const edit = row.responseEdit;
         const shownBefore = responseSaved.get(field);
@@ -844,10 +831,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         for (const row of rows) {
             const node = element.querySelector(`[data-model-role="${row.id}"]`);
             if (!node) continue;  // a role's page draws one row
-            if (responseHold || row.responseEdit) {
+            if (row.responseEdit) {
                 row.windowIdentity = null;
                 const field = node.querySelector('[data-response-limit]');
-                if (field && row.responseEdit) field.value = row.responseEdit.value;
+                if (field) field.value = row.responseEdit.value;
             }
             node.querySelector('[data-model-local]')?.addEventListener('change', (event) => {
                 const before = draftOptionSource(row);
@@ -878,7 +865,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             });
             node.querySelector('[data-window-clear]')?.addEventListener('click', async () => {
                 const preview = row.windowPreview;
-                if (!preview?.window_route || holdOf(responseBinding(row))) return;
+                if (!preview?.window_route) return;
                 try {
                     const result = await apiClient.ownerCapabilityAck({ ...preview.window_route, window_tokens: 0 });
                     if (!result.ok) throw new Error(result.error || tx('Confirmation could not be cleared'));
@@ -890,9 +877,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-response-apply]')?.addEventListener('click', () => { void responseLimit(row, node, true); });
             const retry = node.querySelector('[data-model-role-retry]');
             retry?.addEventListener('click', () => { void readAgain(row, retry, node); });
-            // The maximum is separate from Save. A blank Main in Setup must still take its first proposal.
+            // The maximum is separate from Save.
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => {
-                if (event.target.disabled) return;
                 const route = routeOf(row);
                 const fp = row.responseIdentity === route ? responseSaved.get(event.target)?.fp : '';
                 row.responseEdit = { route, fp, visit: row.bindingRevision, value: event.target.value };
@@ -908,11 +894,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 row.model = input.value;
                 row.routeValue = '';
                 const cap = node.querySelector('[data-response-limit]');
-                if (!responseHold) delete row.responseEdit;
-                if (cap && !row.responseEdit) cap.value = '';
+                delete row.responseEdit;
+                if (cap) cap.value = '';
                 if (cap) responseSaved.delete(cap);
                 const capNote = node.querySelector('[data-response-note]');
-                if (capNote && !responseHold) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
+                if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = before;
                 if (!row.model && !['main', 'fallback'].includes(row.slot.slot)) row.source = 'inherit';
                 // A head its anchor's id carries stays part of its subscription's or engine's id: typing never moves its source (#3404).
@@ -1023,18 +1009,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             connections = apiConnections(settings, providerProfiles);
             mainChoice = Array.isArray(settings._meta?.main_connection_choice) ? settings._meta.main_connection_choice : [];
             apiProviders = configuredApiProviders(settings, providerProfiles);
-            const previous = responseHold ? rows.filter(row => row.slot.slot !== 'fallback' || modelRoleValue(row)) : [];
             rows = []; detachedFallback = null;
-            for (const fresh of modelRoleRows(settings, slots)) {
-                const row = withId(fresh), index = previous.findIndex(old => old.slot.slot === row.slot.slot);
-                if (index >= 0) {
-                    const old = previous.splice(index, 1)[0];
-                    row.responseEdit = old.responseEdit;
-                    row.responseIdentity = old.responseIdentity;
-                    row.bindingRevision = (old.bindingRevision || 0) + 1;
-                }
-                rows.push(row);
-            }
+            for (const fresh of modelRoleRows(settings, slots)) rows.push(withId(fresh));
             markChosenTiers(rows, retained);
             const fallback = only?.slot === 'fallback' && slots.find((slot) => slot.slot === 'fallback');
             if (fallback && !soleRow()) {
@@ -1065,7 +1041,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 listener: updateCatalogViews });
             // A role's page hears its model's own endpoints arrive.
             if (only && showContext && !disposeTiers) disposeTiers = tierStore.subscribe(updateCatalogViews);
-            if (!responseHold || !host()?.querySelector('[data-model-role]')) render();
+            render();
         },
         refreshCatalogs,
         resetCatalogs() { catalogs.reset(); sources = null; connectionLists = {}; },
@@ -1102,40 +1078,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         /** What the saved remote engines serve (``settings_engine_connections.readRemoteEngines``): their models and
          *  accounts join the choices; the rows and what is typed in them stay as they are. */
         adoptRemoteEngines(list = []) { remoteEngines = Array.isArray(list) ? list : []; remoteTierIndex = null; remoteEnginesKnown = true; updateCatalogViews(); },
-        /** The wizard names only slots still owned by the proposal; every other row stays as drafted. A named one-row role takes its values in its
-         *  own bound controls (focus, an open Source list and Details stay); a Fallback list is redrawn; an empty role moved to another source leaves its options on the old one (`onOptionsMoved(draft)`). */
-        adoptProposal(patch = {}, { mainConnectionChoice = null } = {}) {
-            if (destroyed || !loaded || only) return false;
-            const named = slots.filter(slot => slot.settingKey in patch);
-            if (!named.length) return false;
-            mainChoice = Array.isArray(mainConnectionChoice) ? mainConnectionChoice : [];
-            const element = host(), followers = following(rows.filter((entry) => named.includes(entry.slot)));
-            for (const slot of named) {
-                settings[slot.settingKey] = patch[slot.settingKey];
-                const group = element?.querySelector(`[data-model-role-group="${slot.slot}"]`);
-                const row = slot.slot !== 'fallback' && rows.find(entry => entry.slot === slot);
-                if (row) {  // the object its controls are bound to; its kept route identity tells the next paint of the move
-                    delete row.anchor; delete row.valid;
-                    Object.assign(row, modelRoleRow(settings, slot, settings[slot.settingKey]));
-                    const input = group?.querySelector(`[data-model-role="${row.id}"]`)?.querySelector('[data-model-role-model]');
-                    if (input) input.value = row.model;
-                    continue;
-                }
-                rows = rows.filter(entry => entry.slot !== slot);
-                for (const fresh of modelRoleRows(settings, [slot])) rows.push(withId(fresh));
-                if (!group) continue;
-                // A field merely entered there keeps the caret: its replacement has the same id.
-                const focused = group.contains(getDoc().activeElement) ? getDoc().activeElement.id : '';
-                chooserDisposers.get(group)?.();
-                group.innerHTML = groupBodyHtml(slot);
-                bindGroup(group, slot);
-                if (focused) getDoc().getElementById(focused)?.focus({ preventScroll: true });
-            }
-            if (followers().length) onOptionsMoved(collect());  // the draft holds the options the moved empty roles have now
-            updateCatalogViews(); if (element) for (const row of visibleRows()) void refreshRow(row);
-            return true;
-        },
-        refreshResponseBindings: updateCatalogViews,
         hasResponseDraft: () => Boolean(only && soleRow()?.responseEdit),
         savedWindow({ accountSource, context }) {
             if (only && soleRow()) Object.assign(soleRow(), { savedAccountSource: accountSource, savedContext: context });

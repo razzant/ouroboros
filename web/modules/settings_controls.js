@@ -9,6 +9,7 @@ import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitiv
 import { installedPackage, removalWords } from './settings_policy.js';
 import { fmt, tx } from './i18n.js';
 import { failureSentence } from './harness_presentation.js';
+import { formatLimitUsd } from './storage_format.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -122,9 +123,6 @@ function rowState(row) {
     }
     return ROW_STATES.get(row.id);
 }
-/** The token of the value a typed row's field shows, or was typed over: painting a value brings its token with it, so a sum
- *  typed over one that has changed since is never sent as if it went over the newer one. */
-export const shownToken = (row) => rowState(row).over;
 const repaintRow = (id) => BOUND.get(id)?.forEach((paint) => paint());
 const isSecret = (row) => row?.control?.kind === 'secret';
 /** What a write settled: its row's typed text is no draft any more. A secret's stays one until that very text is saved. */
@@ -247,8 +245,12 @@ export function keyInDoubt(id) {
 }
 /** Whether a stored key's last save was held back because no read said what stands there. */
 export const keyUnread = (id) => ROW_STATES.get(id)?.outcome?.code === 'settings_unread';
+/** Whether what was typed into a row was refused: its text stands in the field, with why beside it. */
+export const rowRefused = (id) => { const state = ROW_STATES.get(id); return state?.outcome?.state === 'refused' && state.typed !== null; };
 /** Whether `text` is what the row's write that is landing now sent: its event (`ouro:settings-updated`) carries no value. */
 export const landedText = (id, text) => ROW_STATES.get(id)?.job?.value === text;
+/** No settings were ever read and the last read of them failed: the rows cannot be used until one lands. */
+export const settingsFailed = () => readFailed && !lastSettings;
 /** Keep a failed confirmation read actionable even when a previous document still supplies the visible settings. */
 export const settingsReadMessage = (needsRead = false, pendingWrite = false) => {
     if (readFailed && (!lastSettings || needsRead || pendingWrite)) return 'Could not be read';
@@ -466,6 +468,8 @@ export const WRITERS = {
         if (proofs.length) body.undo = Object.fromEntries(proofs);
         return attempt(row, value, () => answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask));
     },
+    // Raised, lowered or lifted, a sum goes over the one its field showed at the press, never over another window's newer one.
+    shownSum: (row, value, options) => WRITERS.generic(row, value, { ...options, ifUnchanged: options.ifUnchanged || options.shown }),
     // Checker keys and their companions use the owner transaction. A change that leaves no reviewer asks first,
     // then the same settings go again with the owner's confirmation.
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
@@ -492,7 +496,7 @@ export const WRITERS = {
     },
 };
 // Only these writers' endpoints take `if_unchanged`, so only their rows offer Undo.
-export const GUARDED_WRITERS = new Set(['generic', 'checker']);
+export const GUARDED_WRITERS = new Set(['generic', 'shownSum', 'checker']);
 
 /** Rows a page leaves out: each reads the last settings document. */
 export const HIDDEN_WHEN = {
@@ -743,10 +747,16 @@ async function writeOnce(state, job) {
         try {
             if (!await readSettings({ acceptedOnly: agreed })) throw new Error('A newer read or write came first');
         } catch (error) {
+            // It never left, so the write before it is the one in doubt: what was typed waits in its field.
+            if (isTyped(row) && !agreed) return refusal(row, failureSentence(error), 'settings_unread');
             return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
-        if (showsWrite(lastSettingsRead, state.sent)) { settlePair(state, state.sent.pair); state.sent = null; }
+        if (showsWrite(lastSettingsRead, state.sent)) {  // what stands is this window's own
+            settlePair(state, state.sent.pair);
+            state.sent = null;
+            options.shown = lastSettingsRead._meta?.tokens?.[row.keys[0]];
+        }
         if (!pair && showsWrite(lastSettingsRead, job)) return seenAlready(row, true);
     }
     if (agreed) {
@@ -809,6 +819,7 @@ async function drain(state, first) {
         let outcome;
         try { outcome = job.local || await writeOnce(state, job); }
         catch (error) { outcome = refusal(row, failureSentence(error)); }  // e.g. a codec refused before the request
+        if (outcome.state === 'unknown' && row.writer === 'shownSum' && Number.isFinite(job.value)) outcome.sent = job.value;
         const saved = landed(outcome);
         if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {
@@ -824,7 +835,10 @@ async function drain(state, first) {
         }
         if (outcome.state === 'saved' && isSecret(row) && job.value === '' && outcome.message) outcome.removed = true;
         if (saved || outcome.state === 'unchanged') settlePair(state, job.pair);
-        if (saved && typeof outcome.token === 'string') state.over = outcome.token;  // what is typed on goes over this
+        if (saved && typeof outcome.token === 'string') {  // what is typed on goes over this, and what waits
+            state.over = outcome.token;
+            if (state.waiting) state.waiting.options.shown = outcome.token;
+        }
         if (saved && state.typed === job.value) state.typed = null;  // a saved text is no draft, whatever waits behind it
         // The answer stands as the row's result unless a newer value is already on its way.
         if (!state.waiting) {
@@ -868,7 +882,8 @@ export const inTurn = async (id, send) => { while (ROW_STATES.get(id)?.busy) awa
  * stands in for the confirm dialog. `carriedBy` is the Outcome to come of another row's request that carries this value.
  * `over` is what a stored key's press goes over, as `keyStands` answered it then (falsy: nothing, it adds one), or a
  * function that answers it as the write goes out (writeOnce); `{ own }` from it is the page's reason to send nothing.
- * Left unset, the write goes over whatever stands.
+ * Left unset, the write goes over whatever stands. `shown`, taken here at the press, is the token of the value the row's field
+ * showed or was typed over: painting a value brings its token with it (`rowState().over`).
  * Explicit forms use `coalesce: false`: each press waits its turn and receives only its own result.
  */
 export async function commitSetting(row, value, { confirmed = false, ifUnchanged = '', unset = [], only = null, undo = null,
@@ -882,7 +897,7 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
         answer = await answer;
         if (!answer) { repaintRow(row.id); return unchanged(row); }
     }
-    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer } });
+    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer, shown: rowState(row).over } });
     return coalesce ? submit() : fifo(row.id, submit);
 }
 
@@ -1038,9 +1053,11 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
+    // A sum said in the text (`inText`, cost_month.js) is written there as an amount, and no field on screen shows what was sent.
+    const sum = (value) => (row.inText && Number.isFinite(value) ? formatLimitUsd(value, value, 'limit') : '');
     if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
-    if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
+    if (outcome.state === 'unknown') return say(sum(outcome.sent) ? fmt('{amount} is not confirmed yet', { amount: sum(outcome.sent) }) : 'Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');
@@ -1058,7 +1075,7 @@ export function outcomeLine(row, outcome) {
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
     const named = known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart';
     const raw = named ? rawValueWords(row, outcome.old) : null;
-    if (named && raw === null) parts.push(`was ${valueWords(row, outcome.old)}`);
+    if (named && raw === null) parts.push(`was ${sum(outcome.old) || valueWords(row, outcome.old)}`);
     // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
     return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: raw === null ? '' : [outcome.details, raw].filter(Boolean).join('\n') });
 }
@@ -1109,7 +1126,6 @@ export function exactInteger(text) {
 /** Typed text as the value to send, or the sentence that refuses it here. A bound that may be `unlimited` goes to
  *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here.
  *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one.
- *  With `blankKeeps` an emptied field stands for the value it showed (a sum changed where it is said, cost_month.js).
  *  `integer: 'exact'` reads the text by `exactInteger`, so no other text becomes a number it does not name. */
 function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
@@ -1125,7 +1141,6 @@ function parseTyped(row, text, unit = null) {
     // One decimal comma reads as the point in a larger unit and before a sum's cents (a phone's decimal key types it in
     // many languages); `1,000` dollars stays unread, as does `+500`, which asks to add; any other field in its stored unit reads as before.
     const comma = factor !== 1 ? /^[^.,]*,[^.,]*$/ : control.unit === '$' ? /^\d*,\d{1,2}$/ : null;
-    if (trimmed === '' && control.blankKeeps) return { value: currentValue(row) };  // erasing changes nothing
     const number = trimmed === '' || (control.unit === '$' && trimmed[0] === '+') ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
         : Number(comma?.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
@@ -1267,7 +1282,7 @@ function paintRow(node, row, ctx) {
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
-            if (input.value === text(stored) && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
+            if (input.value === text(stored) && input.dataset.settingDirty !== '1' && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
         });
         // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
         // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
@@ -1394,8 +1409,9 @@ function commitPair(row, inputs, target, { ask }) {
  * key's field goes over (`commitSetting`) and `ctx.onTyped(row, outcome)` hears what became of a typed value;
  * `ctx.openDoor(row, opener)` takes a door's press; `ctx.onPaint(settings, row, node)` paints the row's own control and
  * words from the document whenever it holds no pending custom choice or draft. Answers
- * `{ paint, leave, dispose }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()` when the
- * page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down.
+ * `{ paint, leave, dispose, save, takeBack }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()`
+ * when the page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down. With
+ * `ctx.saves` the page knows itself when a field is left: it says so (`save(input)`), or that what was typed goes (`takeBack(input)`).
  */
 export function bindSettingRows(container, ctx = {}) {
     const find = (id) => ctx.rows?.find((row) => row.id === id) || rowById(id);
@@ -1435,6 +1451,7 @@ export function bindSettingRows(container, ctx = {}) {
         if (rowState(row).back === event.target) return;  // what Escape put back is no change, whatever the engine takes it for
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
+        if (row.control.blankKeeps && !event.target.value.trim()) { giveBack(event.target); return; }  // erased is Escape: nothing is sent, what stands comes back
         const inputs = [...node.querySelectorAll('[data-setting-control]')];
         if (row.control.kind === 'pair') void commitPair(row, inputs, event.target, ctx);
         inputs.forEach((input) => { delete input.dataset.settingDirty; });
@@ -1487,6 +1504,7 @@ export function bindSettingRows(container, ctx = {}) {
         repaintRow(row.id);  // here, the same row elsewhere, and what a page says beside it
         if (refused || input.value !== text) event.preventDefault();
     };
+    const giveBack = (input) => takeBack({ target: input, preventDefault() {} });
     // A `choices` group as a radio group: the arrows, Home and End move between its options. A press chooses, never
     // the arrow itself: a choice is written at once and may ask first.
     const onKeydown = (event) => {
@@ -1501,7 +1519,7 @@ export function bindSettingRows(container, ctx = {}) {
         next?.focus?.();
     };
     container.addEventListener('input', onInput);
-    container.addEventListener('change', onChange);
+    if (!ctx.saves) container.addEventListener('change', onChange);
     container.addEventListener('focusout', onFocusout);
     container.addEventListener('click', onClick);
     container.addEventListener('keydown', onKeydown);
@@ -1514,6 +1532,8 @@ export function bindSettingRows(container, ctx = {}) {
     return {
         paint: () => bindings.forEach(({ paint }) => paint()),
         leave,
+        save: (input) => onChange({ target: input }),
+        takeBack: giveBack,
         dispose() {
             leave();
             bindings.forEach(({ row, paint }) => BOUND.get(row.id)?.delete(paint));

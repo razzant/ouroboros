@@ -15,6 +15,10 @@ export const leftLine = (remaining, limit) => {
     return `${money.charAt(0).toUpperCase()}${money.slice(1)} left`;
 };
 
+/** By how much a limit is passed, 0 while it is not: the one comparison of every place that says so. To the millionth of a dollar
+ *  the ledger keeps, so a call that goes a hair over is said and an error of the arithmetic is not. */
+export const overLimit = (spent, limit) => Math.max(0, Math.round((spent - limit) * 1e6) / 1e6);
+
 /** A limit card's figures: the known spend beside its limit (0: none), what is left of it and the share its bar fills. */
 export function limitFigures(known, limit, remaining) {
     const reached = limit > 0 && known >= limit;
@@ -96,8 +100,8 @@ export function returnClause(on, now = Date.now()) {
 export function monthAnswer(facts) {
     const [limit, spent] = [facts?.limit_usd, facts?.spent_usd].map(optionalFiniteNumber);
     if (limit === null || spent === null) return '';
-    const over = Math.round((spent - limit) * 100) / 100;
-    if (over > 0) return fmt('Over the limit by {amount}', { amount: formatLimitUsd(over, limit) });
+    const over = overLimit(spent, limit);
+    if (over) return fmt('Over the limit by {amount}', { amount: formatLimitUsd(over, limit) });
     const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts, date = datesIn(zone);
     const enough = Boolean(lasts) && Date.parse(lasts) >= Date.parse(resets);
     const day = lasts && spent < limit && date(enough ? starts : lasts, enough ? { month: 'long' } : { month: 'short', day: 'numeric' });

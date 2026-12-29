@@ -110,6 +110,8 @@ def _handle_cognitive_operation(evt: Dict[str, Any], ctx: Any) -> None:
         active.pop(operation_id, None)
         if not active:
             meta.pop("active_operation_leases", None)
+        if (meta.get("model_request") or {}).get("operation_id") == operation_id:
+            meta.pop("model_request")
         return
     now = time.time()
     try:
@@ -144,6 +146,9 @@ def _handle_cognitive_operation(evt: Dict[str, Any], ctx: Any) -> None:
             "owner_id": str(evt.get("model_wait_owner_id") or ""),
             "wait_for_tasks": list(evt.get("wait_for_tasks") or ()) if evt.get("kind") == "in_slot_wait" else [],
         }
+        if isinstance(evt.get("model_request"), dict):
+            # Beside the lease, which may end while the next request is out: ``task_model_wait.model_request`` says when it holds.
+            meta["model_request"] = {**evt["model_request"], "operation_id": operation_id, "task_attempt": expected_attempt}
 
 
 def _handle_review_late_result(evt: Dict[str, Any], ctx: Any) -> None:

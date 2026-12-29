@@ -29,6 +29,7 @@ pytestmark = [pytest.mark.ui_browser]
 HOUR = 3600.0
 KEY = "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
 FIELD = f"#setting-{KEY}"  # the allowance's setting row (settings_controls.js settingsRow)
+ROWS = f'[data-setting-row="{KEY}"]:not([data-costs-view="month"] *)'  # the month draws the same row, on screen only under a monthly limit
 UNRELATED = "OUROBOROS_GC_RETENTION_DAYS"  # another tab's row: how long finished work is kept (Storage › Cleanup)
 ZONE = "Europe/Moscow"  # the viewer's zone: the room time must name it
 COMBOS = [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark")]
@@ -95,6 +96,13 @@ def _saving(page):
     """The settings write a row sends when its field is left, awaited to its answer."""
     return page.expect_response(lambda response: response.request.method == "POST"
                                 and response.url.endswith("/api/settings"), timeout=30_000)
+
+
+def _asked(post: dict) -> dict:
+    """What a save of the allowance asks for. Beside it goes the token of the value its field showed, and no other key's: a
+    sum another window set meanwhile is never written over."""
+    assert list(post["if_unchanged"]) == [KEY] and post["if_unchanged"][KEY], post
+    return {key: value for key, value in post.items() if key != "if_unchanged"}
 
 
 def _write_unrelated(page, data_dir: Path, posts: list, days: int) -> dict:
@@ -181,7 +189,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # LANE A: with the server's receipt the line also says when it applies and "was 15", with Undo.
             said = status.inner_text()
             assert said == "Saved" or (said.startswith("Saved · ") and "was 15" in said), said
-            assert posts[-1] == {KEY: 0}, posts
+            assert _asked(posts[-1]) == {KEY: 0}, posts
             assert float(_settings(data_dir)[KEY]) == 0
             expect(page.locator("#costs-allowance-state")).to_contain_text(
                 "At $0 consciousness may not spend: new wake-ups, replies in places and its own tasks do not start.")
@@ -199,7 +207,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
                 page.locator("[data-costs-consciousness]").click()
             _costs(page, url, load=False)
             expect(allowance).to_have_value("12.75")
-            assert posts[-1] == {KEY: 12.75}, posts
+            assert _asked(posts[-1]) == {KEY: 12.75}, posts
             assert float(_settings(data_dir)[KEY]) == 12.75
             _costs(page, url)
             expect(allowance).to_have_value("12.75")
@@ -212,11 +220,10 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
-            # It is edited in Costs alone: the page shows one control for it (the month's page, which draws the same row, stands
-            # only while a monthly limit rules), and Settings none of its own. The home's
+            # It is edited in Costs alone: the page holds one control for it, and Settings none of its own. The home's
             # Costs row opens that same page under Settings' list (owner 07.12.2026): the one field, the saved value, no
             # door to the Dashboard and no return to another place.
-            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1
+            assert page.locator(ROWS).count() == 1
             _nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]")
             expect(home).to_be_visible(timeout=30_000)
@@ -229,7 +236,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             row.click()
             expect(page.locator(f"#page-settings {FIELD}")).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1, "the same one control, under Settings now"
+            assert page.locator(ROWS).count() == 1, "the same one control, under Settings now"
             _shoot(page, f"{engine}-settings-costs")
             expect(page.locator("#page-settings.active")).to_be_visible()
             expect(home).to_be_visible()

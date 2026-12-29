@@ -653,22 +653,30 @@ Existing valid prices/receipts require no key or confirmation. Missing, incompat
 bindings are not guessed. The built-in base is source-editable; named connections stay public.
 `openai-compatible` connections bind no OpenRouter receipt.
 
-Received prices, zero included, outrank missing counts and error shape. The ledger, loop and receipt share
-`_usage_response.consumed_cost_value`: a reply with `is_byok: true` adds its provider-billed `upstream_inference_cost`
-to the gateway charge (`cost_basis: byok_gateway_plus_upstream`), or stays unknown without a valid upstream figure.
-Other replies keep their own charge (that field repeats it), without rewriting settled history. Invalid cash
-(`_usage_response.provider_cost_value`) stays unknown despite tariffs; `cost_invalid` survives settlement, loop and
-Safety. AI/ML API uses reported prices only: a usable standard bill (zero included) takes precedence, else its
-`meta.usage.usd_spent`. A provisional zero does not price work; an unreadable amount with no valid bill sets
-`cost_invalid`. The bounded `meta.provider` can survive independently as `response_provider`, even on failure.
-Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
-together for billing and pre-work refusal. Routing metadata constrains a bill; it does not supply one.
-Video applies the strict wallet rule to both raised creates and returned jobs: the bill needs a proved retail mode
-or a complete BYOK split, and missing or conflicting amounts stay unknown. A BYOK label alone does not show work. Partial charges constrain a whole
-bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
-routing evidence still vetoes a bare `usage.cost: 0`. A consistent
-explicit total (`total_cost_usd` on the envelope, `total_cost` or `total_cost_usd` in usage) or a complete wallet pair
-can still settle, including at zero. A received empty 401 establishes access refusal, not a bill.
+A bill counts even on failure or without token counts. For `is_byok: true` the ledger, loop and receipt add
+`upstream_inference_cost` to the gateway charge (`_usage_response.consumed_cost_value`,
+`cost_basis: byok_gateway_plus_upstream`). A missing share leaves the sum unknown. Retail keeps its own charge
+since the upstream field repeats it. Settled history stands. Invalid cash (`_usage_response.provider_cost_value`)
+blocks estimates. The loop, Safety and settlement use `cost_invalid`. Unresolved rows may lack that flag.
+
+Chat Completions, Responses and Messages use `usage.cost_usd` as a retail fallback (JSON, SDK and SSE).
+On success a usable `usage.cost`, total or route price anywhere in the reply wins. The fallback supplies
+neither BYOK share. New output or higher counts invalidate earlier zeros. Without a revision, `cost_final`
+can reflect a preliminary charge the server left unmarked.
+
+AI/ML API uses only reported prices. Standard amounts outrank `meta.usage.usd_spent`. Its bounded
+`meta.provider` can reach `response_provider` even on failure.
+
+Only a valid `usage.cost` prices the exact OpenCode Go Chat route. `usage.opencode.estimated`
+marks an estimate. List price, plan allowance and billed-token split use different units.
+
+On raised HTTP, returned body or SSE errors, conflicting final prices (including `cost` vs `cost_usd`) stay
+unresolved. Read envelope and nested error together. Routing metadata only bounds the bill. Partial charges
+keep the right to a late receipt. Video creates and jobs need retail proof or both BYOK shares. A BYOK label
+alone shows no work. On refusal, routing or work evidence rules out a bare zero in either cost field. An
+explicit total (envelope `total_cost_usd`, usage `total_cost` or `total_cost_usd`) or a complete wallet pair
+can still establish zero. An attributed, fully read typed refusal can support a wire repair. An empty 401
+proves only access refusal.
 The failure reader exposes structural facts and an evidence address. It keeps failure bodies privately, without
 turning a usable response into a failure; `_response_failed` and `body_usability` classify the body. A raised response
 marks `stream_rejected` when its stream ended whole and was judged unusable, whatever it cost. If private retention
@@ -697,10 +705,6 @@ row; Test can fetch for an unchanged saved binding, never a changed draft or pri
 Reserve pins rates, not keys, for settlement and Costs. Provider bills win; paid rates exclude Vision.
 An absent or unknown provider cannot select a catalog for Costs, nor can an unpinned Cloud.ru attempt or a
 non-public OpenRouter endpoint. A requested model's spelling is not evidence of who answered; history is not relabelled.
-
-On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
-`usage.opencode.estimated` marks an estimate; list price, plan allowance and
-billed-token split are different units, not stand-ins.
 
 When a multimodal bill has no applicable class weights, the period
 keeps the recorded amount whole. A reported count is a nonnegative integer, absent, or malformed (negative,
@@ -757,8 +761,8 @@ restart in another process; that cross-process race remains.
 An exact price received before a later read, close, rejection or cancellation
 error settles without proving completion. Billing keeps ordered reports across Responses, Chat and Messages.
 On direct Z.ai Chat the bill on a frame and the bill in its error share the same wire position.
-A Messages start count or a zero before later work does not establish a bill. A malformed price cannot confirm
-a zero without another valid final total. A later actual bill can settle; conflicts retain the hold.
+A Messages start count alone establishes no bill. A malformed amount needs a valid final total to confirm zero.
+A later bill can settle. Conflicts retain the hold.
 `stream_incomplete` keeps turns' shared unknown-response recovery (Presence included), revoked-control
 no-resend and diagnostic response outcomes independent of monetary capture state.
 The low-level paid transport-death repeat is retired. Saved `_transport_deaths`
@@ -866,7 +870,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   wrote for longer than that, it begins with the month of the newest stored day. One
   short write adds to each day what the calls say minus what was stored, and gives the
   empty key the rest of `global`. So a writer in between loses nothing and is counted
-  once, and of two counts at a time only one lands. Older days stay as they are, and
+  once, and of two counts at a time only one lands. Older days stay as they are unless the
+  zone changes: then every kept month is read, for each of its midnights has moved.
   `since` never moves forward. A count that fails or is cut short changes nothing that
   was counted and is owed to the save of a first monthly sum or to the next start. The
   page says "Counting" only while one runs in the server's process (`count_runs`).

@@ -1,4 +1,4 @@
-"""Manual/release CI admission and the retained job/secret boundaries."""
+"""PR, push, manual and release CI admission and the retained job/secret boundaries."""
 
 from __future__ import annotations
 
@@ -374,6 +374,12 @@ def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_pu
     assert not _value(paid, event="pull_request", ref="refs/pull/42/merge", base="ouroboros")
 
 
+def _gate_concurrency(workflow, **facts):
+    policy = workflow["concurrency"]
+    group = re.sub(r"\$\{\{.*?\}\}", lambda m: str(_value(m.group(), **facts)), policy["group"])
+    return group, _value(str(policy["cancel-in-progress"]), **facts)
+
+
 @pytest.mark.parametrize("event,ref,called,group,replaced", [
     ("workflow_dispatch", "refs/heads/ouroboros", False, "77", False),
     ("workflow_dispatch", "refs/tags/v7.7.0", False, "77", False),
@@ -387,9 +393,63 @@ def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(e
     """A manual run and ci.yml's call after a release have a group of their own, so no push and no other manual run
     meets them. Older copies of the workflow cancel in the group they knew, so the name differs from theirs."""
     facts = {"event": event, "ref": ref, "macos_after_release": called}
-    prefix, own = ENGINE_GATE["concurrency"]["group"].split("$", 1)
-    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, **facts)) == group
-    assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], **facts) is replaced
+    assert _gate_concurrency(ENGINE_GATE, **facts) == ("claudexor-platform-gate-" + group, replaced)
+
+
+def test_close_targets_only_the_same_pr_even_after_merge_retarget_or_full_revert():
+    checks, cancellations = set(), set()
+    for gate, cancel, branches in (
+        ("context-gate", "cancel-closed-context-gate", {}),
+        ("claudexor-platform-gate", "cancel-closed-platform-gate", {"branches": ["ouroboros"]}),
+    ):
+        opened, closed = (yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8"))
+                          for name in (gate, cancel))
+        # The original gate keeps its filters. By closure both the paths and the base may have changed.
+        pr = opened[True]["pull_request"]
+        assert pr["paths"] and pr == {**branches, "paths": pr["paths"]}
+        assert closed[True] == {"pull_request": {"types": ["closed"]}}
+        assert closed["permissions"] == {} and set(closed["jobs"]) == {"cancel"}
+        job = closed["jobs"]["cancel"]
+        assert job["if"] is False and "permissions" not in job and not any("uses" in step for step in job["steps"])
+        # A skipped check must not reuse a real check's name in the PR rollup.
+        checks.update(j.get("name", key) for key, j in opened["jobs"].items())
+        assert "${{" not in job["name"]
+        cancellations.add(job["name"])
+        for number in (42, 77):
+            ref = f"refs/pull/{number}/merge"
+            facts = {"event": "pull_request", "pr_number": number}
+            expected = (f"{gate}-{ref if gate == 'claudexor-platform-gate' else number}", True)
+            assert _gate_concurrency(opened, ref=ref, base="ouroboros", **facts) == expected
+            for base in ("ouroboros", "main"):
+                for closing_ref in (ref, f"refs/heads/{base}"):
+                    closing = dict(facts, ref=closing_ref, base=base)
+                    assert _gate_concurrency(closed, **closing) == expected
+                    assert job_results(closed, **closing) == {"cancel": "skipped"}
+    assert len(cancellations) == 2 and cancellations.isdisjoint(checks)
+
+
+def test_both_context_jobs_run_on_official_development_pushes_and_only_first_attempts_share_the_queue():
+    gate = yaml.safe_load((ROOT / ".github/workflows/context-gate.yml").read_text(encoding="utf-8"))
+    triggers = gate[True]
+    assert triggers["push"] == {"branches": ["ouroboros"], "paths": triggers["pull_request"]["paths"]}
+    assert triggers["push"]["paths"] is triggers["pull_request"]["paths"]
+    assert gate["concurrency"].get("queue", "single") == "single"
+    ref = "refs/heads/ouroboros"
+    # Retrying an old push must leave the pending push alone, even when neither can cancel an active run.
+    for run_id in (77, 78):
+        push = dict(event="push", ref=ref, run_id=run_id)
+        assert _gate_concurrency(gate, **push) == ("context-gate-push", False)
+        assert _gate_concurrency(gate, attempt=2, **push) == (f"context-gate-rerun-{run_id}", False)
+    for attempt in (1, 2):
+        assert _gate_concurrency(gate, event="workflow_dispatch", ref=ref, attempt=attempt) == (
+            "context-gate-manual-77", False)
+    both = {"capacity": "success", "context": "success"}
+    assert job_results(gate, event="pull_request", ref="refs/pull/42/merge") == both
+    assert job_results(gate, event="workflow_dispatch", ref=ref) == both
+    assert job_results(gate, event="workflow_dispatch", ref=ref, repository="a/fork") == both
+    assert job_results(gate, event="push", ref=ref) == both
+    assert job_results(gate, event="push", ref=ref, attempt=2) == both
+    assert job_results(gate, event="push", ref=ref, repository="a/fork") == dict.fromkeys(both, "skipped")
 
 
 def test_manual_and_tag_desktop_matrix_remains_available_to_forks():

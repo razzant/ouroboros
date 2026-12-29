@@ -72,7 +72,7 @@ def test_first_party_styles_do_not_uppercase_labels():
 MAX_WIDTH_DEBT = {
     'web/model_roles.css': {'720px': 1},  # existing model editor stack
     'web/room_work.css': {'900px': 1},  # existing Shade height recipe (L1)
-    'web/settings.css': {'980px': 2, '760px': 1, '640px': 1, '600px': 1},  # existing form/MCP layout debt
+    'web/settings.css': {'980px': 2, '760px': 1, '600px': 1},  # existing form/MCP layout debt
     'web/style.css': {'980px': 1, '640px': 2, '620px': 2},
 }
 

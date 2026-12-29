@@ -569,3 +569,16 @@ for (const [source, sent] of [['', ['codex', 'claude']], ['configured', undefine
         assert.deepEqual([body.OUROBOROS_SUBAGENTS?.items.map((item) => item.subagent_id), body.skipSubscriptionPresetsFor], [sent, sent && ['cursor']]);
     });
 }
+
+test('Review names no helpers while their list is asked for: the list of before is not the one Start saves', async (t) => {
+    const at = engine(), page = await atReview(t, at);
+    await page.click('[data-review-without]');
+    assert.equal(page.row(), 'ChatGPThelpers: Claude Code');
+    const answer = at.preview, held = [];
+    at.preview = (body) => new Promise((done) => held.push(() => done(answer(body))));
+    await key(page);
+    assert.equal(page.step(), 'summary');
+    assert.ok(held.length);
+    assert.equal(page.row(), 'OpenRouter');
+    assert.ok(page.one('.review-row small'), 'the line stays, so the row keeps its height');
+});
