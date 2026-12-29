@@ -264,6 +264,19 @@ def _letter(service, skill, program="codex", session_id=SID, **fields) -> str:
     return service.outbox.begin(**record)["corr_id"]
 
 
+def _legacy_letter(service, skill, program, mark, **fields):
+    """The original Main signature and reservation, with no workspace or installation path supplied."""
+    c, ref = skill.common, skill.store.new_corr_id()
+    signed = (f"{c.header('Main', ref, 1)}\n"
+              "(Sent by Ouroboros, not typed directly by the user. Reply normally in this chat; to start a new "
+              f"message to Ouroboros later, run: ouroboros chat send --from-agent '{c.DISPLAY[program]} ({SID[:8]})' "
+              f"--origin-program {program} --origin-session '{SID}' --correlation-id {ref} --origin-hop 1 "
+              f'-- "<message>")\n\n{ASK}')
+    _letter(service, skill, program, corr_id=ref, idempotency_key=f"peer-reply:{ref}",
+            pre_send_watermark={**mark, "letter_sha256": c.letter_digest(signed)}, **fields)
+    return ref, signed
+
+
 def _hook_letter(service, skill, session_id=SID, **fields) -> str:
     return _letter(service, skill, "cursor", session_id, via_hook=True, authority_epoch=EPOCH, **fields)
 
@@ -353,7 +366,9 @@ def _ask(service, kind, corr_id, session_id, *, epoch=EPOCH, secret=SECRET, prot
 
 def _refused(out: dict) -> dict:
     """A refused send's own words, beside what every such result adds: nothing left, and the sender's next step."""
-    assert out["letter_fate"] == "not_sent" and "Nothing was sent" in out["guidance"], out
+    from desktop_agents.lib import reports
+
+    assert out["letter_fate"] == "not_sent" and reports._NEXT["not_sent"] in out["guidance"], out
     return {key: value for key, value in out.items() if key not in ("letter_fate", "guidance")}
 
 
@@ -644,7 +659,7 @@ def test_a_cursor_chat_without_its_socket_gets_a_letter_only_when_the_sender_cho
     assert out == {"status": c.QUEUED_NEXT_TURN, "correlation_id": corr_id,
                    "detail": "queued for the chat's next turn through the Cursor hook (explicit next-turn delivery)",
                    "letter_fate": "queued", "turn_effect": "queued", "reply_status": "unknown",  # no take, no reply owed
-                   "guidance": "The letter waits for the chat's next turn. Read this reference later; do not resend.",
+                   "guidance": f"{skill.reports._NEXT['queued']} {skill.reports._ESCALATE}",
                    "note": f"If an answer comes, it is kept for this room; {READ}(correlation_id='{corr_id}') shows it.",
                    "watched_until": record["expires_at"]}
     assert datetime.fromisoformat(out["watched_until"]) > datetime.now(timezone.utc)
@@ -1503,7 +1518,14 @@ def test_a_legacy_socket_timeout_is_not_proof_of_failure(skill, monkeypatch):
     cu, c, store = skill.cursor, skill.common, skill.store
     service = _service(skill)
     monkeypatch.setattr(cu, "read", lambda sid, last_n: {"turns": []})
-    monkeypatch.setattr(cu, "progress", _raises(AssertionError("no observation restarts for an ended letter")))
+    looks = []
+
+    def progress(sid, mark, ref):
+        looks.append((sid, ref))
+        return "replied", ANSWER, {**mark, "took": True}
+
+    monkeypatch.setattr(cu, "progress", progress)
+    monkeypatch.setattr(cu, "letter_answer", lambda *_: ("ambiguous", None))
     monkeypatch.setattr(skill.codex, "read", lambda sid, last_n: {"turns": []})
 
     def ended(**fields) -> dict:
@@ -1516,16 +1538,19 @@ def test_a_legacy_socket_timeout_is_not_proof_of_failure(skill, monkeypatch):
 
     old = ended()["corr_id"]
     before = service.outbox.get(old)
-    seen = service.read(correlation_id=old, ctx=_ctx())["correlation"]
+    seen = service.read(correlation_id=old, ctx=_ctx(), check_reply=False)["correlation"]
     assert (seen["status"], seen["at_expiry"], seen["watched_until"]) == (c.SENT_UNCONFIRMED, "unclaimed", PAST)
     assert seen["receipt"] == {"status": c.SENT_UNCONFIRMED,
                                "detail": "SendMessage outcome unknown (timeout); not resent"}
     assert seen["historical_status"] == c.FAILED and "observed" not in seen
-    assert service.outbox.get(old) == before  # the history is kept: nothing is written or replayed
-    assert service.read(correlation_id=old, ctx=_ctx())["correlation"] == seen
     elsewhere = service.read(correlation_id=old, ctx=_ctx("other0000", chat_id=5550001))["correlation"]
     assert elsewhere == {"corr_id": old, "state": store.EXPIRED, "status": c.SENT_UNCONFIRMED,
                          "created_at": before["created_at"], "answer_kept_for": "the room that sent it (Main)"}
+    assert not looks and seen["letter_fate"] == "watch_ended"
+    here = service.read(correlation_id=old, ctx=_ctx())["correlation"]
+    assert looks == [(SID, old)]
+    assert here == {**seen, "letter_fate": "taken", "letter_taken": True, "take_seen_after_watch": True}
+    assert service.outbox.get(old) == before  # the history is kept: nothing is written or replayed
     took = ended(pre_send_watermark={"took": True, "seen": "t-own"})  # a take the old end ignored
     assert service.read(correlation_id=took["corr_id"], ctx=_ctx())["correlation"]["status"] == c.DELIVERED_WAITING
     for unknown in (ended(transport_status=c.QUEUED_NEXT_TURN), ended(at_expiry="started"), ended(at_expiry="unread")):
@@ -2467,7 +2492,7 @@ def test_withholding_a_peer_answer_rolls_back_position_but_keeps_its_timing(skil
     _waiting(service, skill, letter)
     facts = {"took": True, "turn_effect": "separate"}
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         assert mark["offset"] == 10
         if failure_at == "reader" and masker.fails:
             return "unmasked", None, {**mark, **facts}
@@ -3846,8 +3871,8 @@ def test_peer_now_only_claims_a_take_with_native_evidence(delivery_skill, monkey
             False, c.MISSED_NOW, c.SENT_UNCONFIRMED, "unknown")
         assert (initial["letter_fate"], initial["reply_status"]) == ("unconfirmed", "unknown")
         assert "letter_taken" not in initial
-        assert "may still take it later" in initial["guidance"] and "do not resend" in initial["guidance"]
-        assert "deferred" not in initial["guidance"] and looks == [1.0, 2.0]
+        assert delivery_skill.reports._NEXT["unconfirmed"] in initial["guidance"]
+        assert delivery_skill.reports._READ_ON in initial["guidance"] and looks == [1.0, 2.0]
         assert (saved["state"], saved["carrier"], saved["missed_now"]) == (delivery_skill.store.WAITING, "watcher", True)
         pending = svc.read(correlation_id=corr, ctx=delivery_skill.sender)["correlation"]
         assert pending["observed"] == "unconfirmed" and pending["placement_status"] == c.SENT_UNCONFIRMED
@@ -4086,6 +4111,79 @@ def test_claude_follow_up_uses_exact_take_after_lost_transport_receipt(delivery_
     svc.outbox.transition(first, profile="")  # the take cannot authorize a throwaway unbound lookup
     assert follow()["reply_to"]["basis"] == "declared"
     assert targets == [(SID, ""), (SID, profile), (SID, profile)]  # no lookup of an identically named other profile
+
+
+@pytest.mark.parametrize("case", ["waiting", "absorbed", "legacy_waiting", "legacy_expired", "legacy_foreign"])
+def test_claude_follow_up_can_prove_a_distinct_question_before_poll_or_after_upgrade(skill, masker, monkeypatch, case):
+    from ouroboros import packaged_cli
+
+    cc, svc = skill.claude_code, skill.service.Service(skill.state, late_result=_unexpected)
+    root, sends, looks = skill.home.resolve(), [], []
+    path = root / "projects" / "-work" / f"{SID}.jsonl"
+    path.parent.mkdir(parents=True)
+    _append(path, {"type": "user", "sessionId": SID, "message": {"role": "user", "content": "Earlier"}})
+    monkeypatch.setattr(packaged_cli, "installed_command", lambda: ["ouroboros"])
+    monkeypatch.setattr(cc, "config_roots", lambda: [root])
+    monkeypatch.setattr(cc, "live_sessions", lambda *_: ([{"sessionId": SID, "cwd": "/work", "status": "busy"}], ""))
+    monkeypatch.setattr(cc, "carrier_unavailable", lambda *_: "")
+    monkeypatch.setattr(cc, "read", lambda *a, **kw: {"turns": []})
+    monkeypatch.setattr(cc, "send", lambda row, text, **kw:
+                        sends.append((row["profile"], text)) or ("sent_unconfirmed", "lost receipt"))
+    expired = case == "legacy_expired"
+    if case.startswith("legacy"):
+        mark = {"path": str(path), "offset": path.stat().st_size, **({"seen": False} if expired else {})}
+        ref, signed = _legacy_letter(svc, skill, "claude_code", mark, profile=str(root))
+        svc.outbox.transition(ref, carrier="watcher", lease=0, sent_at=PAST, transport_status="sent_unconfirmed",
+                              state="expired" if expired else "waiting_reply", via_hook=False,
+                              status="failed" if expired else "sent_unconfirmed", transport_detail="lost receipt",
+                              **({"at_expiry": "unclaimed", "expires_at": PAST} if expired else {}))
+    else:
+        ref = svc.send(_ctx(), "claude_code", SID, ASK, wait_sec=0)["correlation_id"]
+        _, signed = sends.pop()
+    saved, window = svc.outbox.get(ref), cc._window
+    monkeypatch.setattr(cc, "_window", lambda handle, start, end: looks.append(start) or window(handle, start, end))
+
+    def follow(text=CORRECTION, chat=1):
+        return svc.send(_ctx("later", chat), "claude_code", SID, text, wait_sec=0, reply_to_correlation_id=ref)
+
+    origin = {"kind": "peer", "plugin": cc.COMMAND, "verifiedPeerPid": 1234, "body": signed}
+    prompt = f"<cross-session-message>\n{signed}\n</cross-session-message>"
+    peer = {"type": "user", "sessionId": SID, "isMeta": True, "origin": origin,
+            "message": {"role": "user", "content": prompt}}
+    if case in ("waiting", "legacy_foreign"):
+        _append(path, {**peer, "sessionId": OTHER}, {**peer, "origin": {"kind": "human"}})
+    assert "letter_taken" not in svc.read(correlation_id=ref, ctx=_ctx())["correlation"] and len(looks) == 1
+    assert follow()["reply_to"]["basis"] == "declared"
+    if case == "legacy_foreign":
+        assert not sends and svc.outbox.get(ref) == saved
+        return
+    if case == "absorbed":
+        _append(path, {"type": "attachment", "sessionId": SID, "isSidechain": False, "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "source_uuid": SID, "delivery_id": OTHER,
+            "origin": origin, "prompt": prompt}})
+        assert follow()["reply_to"]["basis"] == "declared"  # only one half of the take
+        _append(path, {"type": "queue-operation", "sessionId": SID, "operation": "remove", "reason": "absorbed_mid_turn",
+                       "commandUuid": SID, "deliveryId": OTHER, "content": prompt})
+    else:
+        _append(path, peer)
+    if case.startswith("legacy"):
+        _append(path, {"type": "assistant", "sessionId": SID, "uuid": "leaf", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": ANSWER}], "stop_reason": "end_turn"}},
+            {"type": "last-prompt", "sessionId": SID, "leafUuid": "leaf"})
+    looks.clear()
+    assert follow(chat=2)["reply_to"]["basis"] == "declared" and not looks
+    with monkeypatch.context() as changed:
+        foreign = {**saved["pre_send_watermark"], "session_id": OTHER}
+        changed.setattr(svc.outbox, "get", lambda _: {**saved, "pre_send_watermark": foreign})
+        assert follow()["reply_to"]["basis"] == "declared" and not looks
+    facts = svc.read(correlation_id=ref, ctx=_ctx())["correlation"]
+    assert facts["letter_taken"] and ("take_seen_after_watch" in facts) is expired and len(looks) == 1
+    assert not {"reply_text", "observed_reply"} & facts.keys() and facts.get("missed_now") == saved.get("missed_now")
+    assert not sends  # the look itself never sent a letter
+    looks.clear()
+    assert follow()["reply_to"]["basis"] == "our_letter" and looks == [saved["pre_send_watermark"]["offset"]]
+    [(profile, second)] = sends
+    assert profile == str(root) and second.endswith(CORRECTION) and svc.outbox.get(ref) == saved
 
 
 @pytest.mark.parametrize("pre_state, inline_answer, missed", [
@@ -4723,6 +4821,37 @@ def _queued(box, ref):
                           transport_status="queued_next_turn", native_message_id="native-id")
 
 
+def test_codex_106_lost_queue_receipt_needs_a_witnessed_native_take(codex_now, monkeypatch):
+    skill, cx = codex_now, codex_now.codex
+    svc = _service(skill, notify=_unexpected)
+    _append(skill.log, _row("task_complete", turn_id="old"))
+    snapshot = cx.target(SID)[0]["watermark"]
+    ref, signed = _legacy_letter(svc, skill, "codex", {k: snapshot[k] for k in ("path", "thread", "offset", "file")})
+    svc.outbox.transition(ref, created=time.time() - skill.store.RECOVER_SEC - 1)
+    assert svc.outbox.recover() == 1
+    ended = svc.outbox.get(ref)
+    assert ended["state"] == "unknown" and "delivery" not in ended and "body_sha256" not in ended
+    _append(skill.log, _row("task_started", thread_id=SID, turn_id=TURN),
+            _row("user_message", thread_id=OTHER, turn_id=TURN, message=signed))
+    assert svc.read(correlation_id=ref, ctx=_ctx())["correlation"]["letter_fate"] == "watch_ended"
+    _append(skill.log, _row("user_message", thread_id=SID, turn_id=TURN, message=signed),
+            _row("task_complete", turn_id=TURN, last_agent_message=ANSWER))
+    source = ended["pre_send_watermark"]
+    for key in ("thread", "offset", "file", "letter_sha256"):
+        assert not cx.observe_take({**ended, "pre_send_watermark": {k: v for k, v in source.items() if k != key}})
+    for change in ({"delivery": "now"}, {"delivery": None}, {"codex_offer": True},
+                   {"pre_send_watermark": {**source, "steer_turn_id": TURN}}):
+        assert not cx.observe_take({**ended, **change})
+    look, calls = cx._read_on, []
+    monkeypatch.setattr(cx, "_read_on", lambda *a, **kw: calls.append(a) or look(*a, **kw))
+    facts = svc.read(correlation_id=ref, ctx=_ctx())["correlation"]
+    assert calls == [(skill.log, source["offset"], source["file"])]
+    assert facts["take_seen_after_watch"] and facts["letter_fate"] == "taken" and facts["status"] == "unknown"
+    assert not {"observed_reply", "reply_text"} & facts.keys() and svc.outbox.due_notices()
+    svc.watch_once()  # one new look silences the untaken notice, without moving either cursor or releasing the hold
+    assert len(calls) == 2 and not svc.outbox.due_notices() and svc.outbox.get(ref) == ended
+
+
 @pytest.mark.parametrize("first", ["offer", "queue"])
 def test_codex_offer_and_explicit_deferral_coexist_in_either_order(codex_now, first):
     from desktop_agents.lib.store import Outbox
@@ -5141,6 +5270,50 @@ def test_a_legacy_peer_watch_without_delivery_has_no_queue_receipt(delivery_skil
     assert svc.read(correlation_id=ref, ctx=_ctx())["correlation"]["letter_fate"] == "taken"
 
 
+def test_legacy_stop_before_transport_is_distinct_from_a_lost_sender(delivery_skill):
+    skill = delivery_skill
+    svc = skill.service.Service(skill.state, notify=_unexpected)
+    mark = {"path": str(skill.home / "projects" / "-work" / f"{SID}.jsonl"), "offset": 0,
+            "session_id": SID, "prior_prompt": None, "pre_send_state": "idle"}
+    ref, _ = _legacy_letter(svc, skill, "claude_code", mark, profile=str(skill.home), delivery="now")
+    stopped = svc.outbox.transition(ref, state="failed", status="failed", last_error="stopped before sending")
+    assert svc.read(correlation_id=ref, ctx=_ctx(), check_reply=False)["correlation"]["letter_fate"] == "not_sent"
+    assert svc.outbox.get(ref) == stopped and not svc.outbox.due_notices(now=time.time() + 3600)
+    # A pending send abandoned by its worker has neither field either, but ends unknown.
+    lost, _ = _legacy_letter(svc, skill, "claude_code", mark, profile=str(skill.home), delivery="now")
+    assert svc.outbox.recover(now=time.time() + 3600) == 1
+    assert svc.read(correlation_id=lost, ctx=_ctx(), check_reply=False)["correlation"]["letter_fate"] == "watch_ended"
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "1.0.1", "1.0.6", "1.1.7"])
+def test_antigravity_failed_after_grant_needs_evidence_of_a_prelaunch_refusal(skill, monkeypatch, version):
+    ag, svc = skill.antigravity, skill.service.Service(skill.state)
+    monkeypatch.setattr(ag, "read", lambda *_: {"turns": []})
+    path = ag.transcript(SID)
+    path.parent.mkdir(parents=True)
+    _append(path, {"type": "USER_INPUT", "source": "USER", "content": "Earlier"})
+    stat = path.stat()
+    mark = {"path": str(path), "offset": stat.st_size, "file": [stat.st_dev, stat.st_ino]}
+    if version == "1.0.6":  # pre_send_state first appeared in 1.0.5, even when the state was unknown
+        mark["pre_send_state"] = "unknown"
+    # Even if the watermark failed, delivery distinguishes a sender that records the requested timing.
+    mode = {"delivery": "now"} if version == "1.1.7" else {}
+    ref, signed = _legacy_letter(svc, skill, "antigravity", {} if mode else mark, **mode)
+    detail = "exit 1" if version == "1.0.0" else "agentapi could not be started (launch_failed, exe); nothing sent"
+    ended = svc.outbox.transition(ref, authority_epoch=EPOCH, granted_at=PAST, sent_at=PAST, via_hook=False,
+                                  state="failed", status="failed", transport_status="failed",
+                                  transport_detail=detail, last_error=detail)
+    uncertain = version in ("1.0.0", "1.0.1")  # identical durable facts, however the detail was worded
+    seen = svc.read(correlation_id=ref, ctx=_ctx())["correlation"]
+    assert seen["letter_fate"] == ("watch_ended" if uncertain else "not_sent") and "letter_taken" not in seen
+    if version == "1.0.0":
+        _append(path, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": signed})
+        taken = svc.read(correlation_id=ref, ctx=_ctx())["correlation"]
+        assert taken["take_seen_after_watch"] and taken["letter_fate"] == "taken"
+        assert taken["status"] == "failed" and taken["reply_status"] == "unavailable"
+    assert svc.outbox.get(ref) == ended and not svc.outbox.active()
+
+
 @pytest.mark.parametrize("grant_won", [True, False])
 def test_a_sidecar_wait_left_by_an_older_sender_rechecks_the_grant(delivery_skill, grant_won):
     svc = delivery_skill.service.Service(delivery_skill.state)
@@ -5174,9 +5347,10 @@ def test_a_send_and_a_read_say_one_fate_and_promise_no_answer_before_a_take(deli
     said, corr = out["guidance"], out["correlation_id"]
     assert list(out)[:2] == ["status", "letter_fate"] and out["letter_fate"] == fate and "letter_taken" not in out
     assert out["reply_status"] == ("unavailable" if fate == "not_sent" else "unknown")
-    # Whether anything hangs on the letter is the sender's judgment; one that waits as it was asked to raises nothing.
-    assert ("tell your human in Main now" in said) is (fate != "queued" or program == "cursor")
-    assert ("bypasses permission prompts" in said) is ((program, fate) == ("claude_code", "unconfirmed"))
+    # Even for an authorized deferral the sender judges whether work depends on receipt.
+    advice = delivery_skill.reports
+    assert advice._NEXT[fate] in said and advice._ESCALATE in said
+    assert (advice._CLAUDE_HOLD in said) is ((program, fate) == ("claude_code", "unconfirmed"))
     record = svc.outbox.get(corr)
     assert record["transport_status"] == sent and not svc.outbox.due_notices(now=time.time() + 3600)
 
@@ -5185,7 +5359,7 @@ def test_a_send_and_a_read_say_one_fate_and_promise_no_answer_before_a_take(deli
 
     facts = read(_ctx("later001"))  # a later task of the same room
     if program == "claude_code" and fate == "unconfirmed":
-        assert facts["guidance"] == said and "can expire unread" in said
+        assert facts["guidance"] == said
     assert (facts["letter_fate"], facts["reply_status"]) == (fate, out["reply_status"])
     assert (facts["origin_task_id"], facts["origin_root_task_id"]) == ("abcd1234", "root5678")
     foreign = read(_ctx("other999", chat_id=2))
@@ -5345,7 +5519,7 @@ def test_a_send_is_guided_by_the_snapshot_it_shows(delivery_skill, monkeypatch):
     monkeypatch.setattr(delivery_skill.reports, "send_status", taken_meanwhile)
     out = svc.send(_ctx(), "claude_code", SID, CORRECTION, wait_sec=0)
     assert out["letter_fate"] == "unconfirmed" and "letter_taken" not in out
-    assert "may still take it later" in out["guidance"] and "separate input" not in out["guidance"]
+    assert delivery_skill.reports._NEXT["unconfirmed"] in out["guidance"]
     assert svc.read(correlation_id=out["correlation_id"], ctx=_ctx())["correlation"]["letter_fate"] == "taken"
 
 

@@ -924,7 +924,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     from ouroboros.terminal_time import captured_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
 
-    # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
+    # The answer and bound room belong to the physical attempt. Retry and checkpoint numbering stays ordinal.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
     registry = outbox_read(job, registry_root)
@@ -996,6 +996,10 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
         prepared_retry = job.get("_prepared_scheduled_crash_retry")
         if prepared_retry is None:
             prior_task, task = task, dict(task)
+            if (not pooled and task.get("admission_author") and current
+                    and current.get("task_attempt") == physical_attempt):
+                from ouroboros.project_admission import returned_basis
+                task.update(returned_basis(prior_task, current, attempt))
             task["_attempt"], task["_worker_crashes"] = attempt + 1, crashes
             # The existing same-ID retry continues the saved work, not the original prompt.
             from ouroboros.working_checkpoint import attach_recovery

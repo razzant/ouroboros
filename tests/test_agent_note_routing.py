@@ -10,18 +10,20 @@ import asyncio
 import json
 import sqlite3
 import time
+from copy import deepcopy
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import conversation_lease, event_bus, projects_registry, store
+from ouroboros import conversation_lease, event_bus, projects_registry, server_restart, store
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.dialogue_provenance import recorded_author
 from ouroboros.gateway import agent_note
 from ouroboros.owner_mailbox import PROVENANCE_AGENT_NOTE, drain_owner_entries
 from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
-from ouroboros.task_results import write_task_result
+from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import message_bus
 from supervisor.message_ingress import accepted_chat_message
 
@@ -251,6 +253,60 @@ def test_a_project_closed_before_a_turns_first_step_takes_my_humans_turn_and_not
     mine = {"project_id": "harbor", "client_message_id": "owner-1", "origin_suppressed": True}
     task = _first_step(host, (host.room, "Carry on.", {"task_metadata": mine}))
     assert _project_of(host, task) == "harbor" and not _is_closed(host)
+
+
+@pytest.fixture
+def note_carriers(host, monkeypatch):
+    """The real conversation lane with two in-process slots and no pool growth."""
+    from supervisor import queue, workers, workspace_preparation
+    from tests.conversation_carrier_support import isolate_lane_pool
+
+    slots = isolate_lane_pool(monkeypatch, host.root, spares=2, event_q=Queue())
+    queue.init(host.root)
+    host.ctx.RUNNING, host.ctx.PENDING = workers.RUNNING, workers.PENDING
+    monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
+    monkeypatch.setattr(queue, "prepare_root_billing", lambda task: None)
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [None])
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART", {})
+    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    monkeypatch.setattr(workers, "send_with_budget", Mock())
+    monkeypatch.setattr(message_bus, "_BRIDGE", host.bridge)
+    return slots
+
+
+@pytest.mark.parametrize("door", ["restart", "apply"])
+def test_deferred_note_respects_project_closure_at_admission(host, note_carriers, monkeypatch, door):
+    from ouroboros import project_placement
+    from supervisor import queue, worker_chat_lane, workers
+
+    row = _accept(host)
+    _hand_over(host)
+    _says(host, "Carry on here.", "owner-1")
+    [(chat, text, note), (_, words, owner)] = host.opened
+    _close(host)  # Both routed while open, closed before admission.
+    writes = []
+    monkeypatch.setattr(project_placement, "submit_project_write", lambda fn: writes.append(fn) or True)
+    if door == "apply":
+        monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "managed_update:smart")
+        monkeypatch.setattr(workers, "_repo_writer_return_id", "")
+    else:
+        server_restart._AGENT_RESTART["status"] = "ready"
+    worker_chat_lane.handle_chat_direct(chat, text, None, **note)
+    [sent] = workers.send_with_budget.call_args_list
+    assert not queue.RUNNING and not queue.PENDING and not writes and _is_closed(host)
+    assert (sent.args[0], sent.kwargs["system_type"], sent.kwargs["local_only"]) == (host.room, "task_not_started", True)
+    assert sent.kwargs["progress_meta"]["client_message_id"] == row["client_message_id"]
+    assert sent.kwargs["progress_meta"]["notice"]["details"] == "project_routing_fence"
+    assert accepted_chat_message(host.root, host.room, row["client_message_id"])
+    assert not accepted_chat_message(host.root, 1, row["client_message_id"])
+
+    worker_chat_lane.handle_chat_direct(chat, words, None, **owner)
+    [saved] = queue.PENDING
+    assert workers.send_with_budget.call_args.kwargs["system_type"] == "restart_notice"
+    assert load_task_result(host.root, saved["id"], strict=True)["host_admission"]["status"] == "accepted"
+    [reopen] = writes
+    reopen()
+    assert not _is_closed(host)
 
 
 def _admission_issues(host):
@@ -485,6 +541,80 @@ def test_lost_binding_frame_does_not_refuse_or_repeat_a_committed_turn(host, mon
     [issue] = _admission_issues(host)
     assert (issue["stage"], issue["outcome"], issue["error_type"]) == ("broadcast", "bound", "OSError")
     assert str(host.root) not in str(issue) and WORDS.strip() not in str(issue)
+
+
+@pytest.mark.parametrize("deferred, mismatch", [(False, {}), (True, {}), (False, {"task_attempt": 1}),
+                                               (True, {"chat_id": 1}), (False, {"task_id": "other"})],
+                         ids=["lost-folderless", "delayed-restart", "other-attempt", "other-chat", "other-task"])
+def test_note_crash_retry_uses_the_folder_its_carrier_bound(
+        host, note_carriers, monkeypatch, tmp_path_factory, deferred, mismatch):
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.workspace_admission import room_chat_lens_dir, room_lens_applies
+    from supervisor import conversation_lane, queue, worker_assignment, worker_chat_lane, worker_health, workers
+    from tests.conversation_carrier_support import dispatched_tasks
+
+    first, spare = note_carriers
+    host.ctx.handle_chat_direct = worker_chat_lane.handle_chat_direct
+    if deferred:
+        server_restart._AGENT_RESTART["status"] = "ready"
+    _accept(host)
+    _hand_over(host)
+    original = ""
+    if deferred:
+        server_restart._AGENT_RESTART.clear()
+        _close(host)  # A closure after acceptance cannot discard the saved work.
+        saved = queue.PENDING.pop()
+        queue.enqueue_task(saved, restoring_snapshot=True)
+        [restored] = queue.PENDING
+        assert restored["id"] == saved["id"] and restored["_project_admission"]["legacy_basis"] and _is_closed(host)
+        original = str(tmp_path_factory.mktemp("first").resolve())
+        projects_registry.update_project(host.root, "harbor", closed=None, working_dir=original)
+        assert worker_assignment._assign_returned_turns(queue, 10.0, set())
+    [packet] = dispatched_tasks(first)
+    task = deepcopy(packet)  # The carrier prepares its own copy.
+    publish = Mock(side_effect=None if deferred else OSError("lost binding frame"))
+    bind = Mock(wraps=projects_registry.bind_task_to_project)
+    monkeypatch.setattr(projects_registry, "bind_task_to_project", bind)
+    worker_chat_lane.prepare_conversation_task(None, task, host.root, broadcast=publish)
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=host.root))
+    assert OuroborosAgent._persist_running_record(actor, task)
+    tid = task["id"]
+    stored = load_task_result(host.root, tid, strict=True)
+    assert stored["task_attempt"] == (1 if deferred else 0)
+    later = str(tmp_path_factory.mktemp("later").resolve())
+    projects_registry.update_project(host.root, "harbor", working_dir=later)
+    assert room_chat_lens_dir(host.root, "harbor") == (later, "")
+
+    monkeypatch.setattr(workers, "reconstruct_task_cost", lambda *a, **kw: {})
+    first.proc.is_alive = lambda: False
+    meta = queue.RUNNING[tid]
+    if deferred and not mismatch:
+        # A second restart can return the same seed before its binding frame arrives, too.
+        from supervisor import restart_retention
+        from tests.test_conversation_lane_saved_turn_restore import _save_work
+
+        _save_work(host.root, SimpleNamespace(id=tid))
+        [returned] = restart_retention.recover_saved_running(
+            [deepcopy(meta)], host.root, transaction={"return_ids": [tid]}, cause="update_aborted")
+        assert returned["_project_admission"] == stored["_project_admission"]
+    worker_health._recover_crashed_task_without_terminal({
+        "worker": first, "worker_id": first.wid, "task_id": tid, "task": dict(meta["task"]), "meta": meta,
+        "attempt": meta["attempt"], "exitcode": 1, "drive_root": str(host.root),
+    }, queue, current={**stored, **mismatch})
+    [retry] = dispatched_tasks(spare)
+    assert (retry["id"], retry["_attempt"], retry["chat_id"]) == (tid, 2, host.room)
+    assert retry["admission_author"] == task["admission_author"] and retry["project_id"] == "harbor"
+    if mismatch:
+        assert retry.get("_project_admission") == packet.get("_project_admission")
+        return
+    if deferred:
+        [frame] = [call.args[0] for call in publish.call_args_list if "_project_admission" in call.args[0].get("facts", {})]
+        conversation_lane.handle_direct_turn_bound(frame, workers)
+    assert retry["_project_admission"] == stored["_project_admission"]
+    worker_chat_lane.prepare_conversation_task(None, retry, host.root)
+    bind.assert_called_once()
+    assert room_lens_applies(retry)
+    assert room_chat_lens_dir(host.root, retry["project_id"], basis=retry["_project_admission"]) == (original, "")
 
 
 @pytest.mark.parametrize("during", ["binding", "broadcast"])

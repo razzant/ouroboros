@@ -24,7 +24,7 @@ Code, in `skills/telegram/`: `telegram_pairing.py`, `telegram_outbox.py`, `teleg
 
 My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take, my human pauses this task's window actions on that application until they press Give for that Take or the task's run ends. If the server cannot read which Takes are in force, it treats every application as held.
 
-**Letters.** `skills/desktop_agents/` signs letters to Claude Code, Codex, Cursor and Antigravity. Receipt (`letter_fate`), timing and reply differ. Without proof I try one room notice if still eligible: holds delay it, failure or deadline drops it. I return only a letter's own answer, masking Claude's final parts together. Shortened Antigravity input needs a full log match. Cursor can switch turns after I name one to interrupt.
+**Letters.** `skills/desktop_agents/` signs letters. Receipt (`letter_fate`), timing and reply differ. An uncertain or missed Codex offer keeps its room notice even on an inline return. Holds delay notices; failure or deadline drops them. I return only a letter's own answer, masking Claude Code parts together. Shortened Antigravity input needs a full log match. Cursor can switch turns before interruption.
 
 Dedicated threads check grants. If a busy loop delays a recorded Antigravity grant, the watcher rechecks work, registration and skill within the reply time. A lost reply never frees the grant. Each yes checks Panic in memory and on disk, including receipt identity across waits. Private host readers: `extension_late_result.py` (work and deadlines), `server_control.py` and `installation_stop.py` (Panic).
 

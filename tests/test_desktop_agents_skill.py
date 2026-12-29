@@ -1340,19 +1340,36 @@ def test_codex_rejects_nul_before_recording_or_invoking_queue(skill, home, tmp_p
     assert len(queued) == 1
 
 
+def _codex_window_filler(cx, monkeypatch, tmp_path, *rows, single_row=False):
+    """Size one read from the signed rows on disk, including native line endings. Return one window of padding."""
+    sample = tmp_path / "window.jsonl"
+    _rollout(sample, _msg("assistant", ""), *rows)
+    overhead, *sizes = map(len, sample.read_bytes().splitlines(keepends=True))
+    window = max(sizes) if single_row else sum(sizes)
+    monkeypatch.setattr(cx, "_WINDOW", window)
+    return _msg("assistant", "x" * (window - overhead))
+
+
 def test_codex_starts_watching_near_the_end_of_a_long_unterminated_record(skill, home, tmp_path, monkeypatch):
     cx, c = skill.codex, skill.common
-    monkeypatch.setattr(cx, "_WINDOW", 2048)
     monkeypatch.setattr(c, "TAIL_BYTES", 128)
     log = tmp_path / "rollout.jsonl"
-    _rollout(log, *[_msg("assistant", "x" * 256) for _ in range(40)], _done("old"))
-    with log.open("ab") as handle:
-        handle.write(b"x" * 256)  # no newline in the snapshot window, well past the first read of history
-    near_end = log.stat().st_size - c.TAIL_BYTES
     queued = _codex_queue(cx, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
-    corr = sent["correlation_id"]
+    # The long history must already be there when send takes its snapshot.
+    message, corr = "hello", skill.store.new_corr_id()
+    monkeypatch.setattr(skill.service, "new_corr_id", lambda: corr)
+    origin = service._origin(_Ctx())
+    letter = c.signed_text(message, room=origin["room"], corr_id=corr, hop=1, program="codex",
+                           session_id=SID, return_to=origin["return_to"])
+    turn = [_started("real"), *_given("real", letter, "u"), _done("real", "Ready.")]
+    filler = _codex_window_filler(cx, monkeypatch, tmp_path, *turn)
+    _rollout(log, *([filler] * cx._LOOKS), _done("old"))
+    with log.open("ab") as handle:
+        handle.write(b"x" * (2 * c.TAIL_BYTES))  # no newline in the snapshot window
+    near_end = log.stat().st_size - c.TAIL_BYTES
+    sent = service.send(_Ctx(), "codex", SID, message, wait_sec=0, delivery="next_turn")
+    assert sent["correlation_id"] == corr and queued == [letter]
     mark = service.outbox.get(corr)["pre_send_watermark"]
     assert near_end > cx._WINDOW and near_end <= mark["offset"] <= log.stat().st_size
 
@@ -1360,7 +1377,8 @@ def test_codex_starts_watching_near_the_end_of_a_long_unterminated_record(skill,
     _rollout(log, _item("fake", queued[0], "fake-id"))
     partial = service._check(service.outbox.get(corr), carrier="watcher")
     assert not partial["pre_send_watermark"]["took"]
-    _rollout(log, _started("real"), *_given("real", queued[0], "u"), _done("real", "Ready."))
+    assert partial["pre_send_watermark"]["offset"] == log.stat().st_size
+    _rollout(log, *turn)
     assert service._check(partial, carrier="watcher")["reply_text"] == "Ready."
 
 
@@ -1830,7 +1848,6 @@ def test_codex_ended_read_respects_the_take_cursors_and_their_file_identity(skil
 def test_codex_letter_status_combines_take_evidence_without_advancing_the_reply_cursor(
         skill, home, tmp_path, monkeypatch, source, receipt):
     cx, c = skill.codex, skill.common
-    monkeypatch.setattr(cx, "_WINDOW", 2048)
     log = tmp_path / "rollout.jsonl"
     _rollout(log, _done("old"))
     queued = _codex_queue(cx, home, log, monkeypatch)
@@ -1847,9 +1864,11 @@ def test_codex_letter_status_combines_take_evidence_without_advancing_the_reply_
     before = service.read(correlation_id=corr, ctx=_Ctx())["correlation"]
     original = c.QUEUED_NEXT_TURN if receipt else c.SENT_UNCONFIRMED
     assert before["status"] == original and "letter_taken" not in before
+    start = [_started("new"), *_given("new", queued[0], "u")]
+    filler = _codex_window_filler(cx, monkeypatch, tmp_path, *start)
     if source == "queue":  # the sender can look farther than a single read of the watcher's cursor
-        _rollout(log, *[_msg("assistant", "x" * 256) for _ in range(12)])
-    _rollout(log, _started("new"), *_given("new", queued[0], "u"))
+        _rollout(log, filler, filler)
+    _rollout(log, *start)
 
     if source == "watcher":
         assert service.watch_once() == 1
@@ -1889,16 +1908,17 @@ def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(ski
     import builtins
 
     cx, c, st = skill.codex, skill.common, skill.store
-    monkeypatch.setattr(cx, "_WINDOW", 1024)
     log = tmp_path / "thread.jsonl"
     _rollout(log, _done("p"))
     queued = _codex_queue(cx, home, log, monkeypatch)
     state = tmp_path / "state"
     service = skill.service.Service(state)
     first = service.send(_Ctx(), "codex", SID, "first", wait_sec=0, delivery="next_turn")["correlation_id"]
-    filler = [_msg("assistant", "x" * 256) for _ in range(40)]
+    given = _given("run", queued[0], "u")
+    # Each copy of the input fits alone. The mirror and the native take span separate reads.
+    filler = [_codex_window_filler(cx, monkeypatch, tmp_path, *given, single_row=True)] * (cx._LOOKS + 1)
     _rollout(log, _started("run"), *(filler if not legacy else []),
-             *_given("run", queued[0], "u"), *(filler if legacy else []), _done("run", "Old answer."))
+             *given, *(filler if legacy else []), _done("run", "Old answer."))
     box = service.outbox
     if legacy:  # an old watch marked the letter seen then advanced far past its own input
         box.transition(first, pre_send_watermark={"path": str(log), "offset": log.stat().st_size, "seen": True,
@@ -1920,8 +1940,14 @@ def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(ski
     before = box.get(first)
     with sqlite3.connect(box.db) as conn:
         (updated,) = conn.execute("SELECT updated FROM corr WHERE corr_id = ?", (first,)).fetchone()
-    # An eight-window send cannot get to the input yet. A new Service must continue from its saved search.
+    # One send cannot get to the input yet. A new Service must continue from its saved search.
     assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
+    cursor = box.get(first)["queue_observation"]
+    start = before["pre_send_watermark"]["offset"]
+    if legacy:
+        assert 0 < cursor["before"] < start
+    else:
+        assert start < cursor["offset"] < log.stat().st_size
     for _ in range(5):
         service = skill.service.Service(state)
         if service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN:
@@ -1938,7 +1964,6 @@ def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(ski
 def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witness(
         skill, home, tmp_path, monkeypatch, rewrite_prior):
     cx, c = skill.codex, skill.common
-    monkeypatch.setattr(cx, "_WINDOW", 2048)
     log = tmp_path / "rollout.jsonl"
     _rollout(log, _done("old"))
     queued = _codex_queue(cx, home, log, monkeypatch)
@@ -1946,17 +1971,19 @@ def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witne
     service = skill.service.Service(state)
     box = service.outbox
     corr = service.send(_Ctx(), "codex", SID, "first", wait_sec=0, delivery="next_turn")["correlation_id"]
+    answer = [*_given("q", queued[0], "u"), _done("q", "Answer to first.")]
+    filler = _codex_window_filler(cx, monkeypatch, tmp_path, *answer)
     _rollout(log, _started("p", "composer"), _msg("assistant", "a" * 256))
     assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
     saved = box.get(corr)["queue_observation"]
-    _rollout(log, *[_msg("assistant", "b" * 256) for _ in range(60)], _done("p"), _started("q"))
+    _rollout(log, *([filler] * (cx._LOOKS + 1)), _done("p"), _started("q"))
     end = log.stat().st_size
-    for _ in range(20):
+    for _ in range(cx._LOOKS + 3):  # the opening, each filler row and the turn boundary
         watched = service._check(box.get(corr), carrier="watcher")["pre_send_watermark"]
         if watched["offset"] == end:
             break
     assert watched["offset"] == end > saved["offset"] + cx._LOOKS * cx._WINDOW
-    _rollout(log, *_given("q", queued[0], "u"), _done("q", "Answer to first."))
+    _rollout(log, *answer)
     if rewrite_prior:  # same device and inode, but the old queue cursor's witness no longer matches
         with log.open("r+b") as handle:
             handle.seek(saved["offset"] - 4)

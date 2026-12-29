@@ -70,9 +70,13 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
     (``conversation_lane.handle_direct_turn_bound``) lands; a stop between them leaves the row without it.
     Only that gap is filled: the result is this task's, of the row's attempt (a direct first launch records
     0 for the row's 1, as ``task_admission._working_attempt_unstarted`` reads it), for the room the row names.
-    A basis the row carries, attested absence, another room or attempt, or a result without one adds
-    nothing: restore still holds that row, and the room's current row is never read in its place."""
-    if "_project_admission" in task or task.get("_project_scope_none") is True or not isinstance(
+    A deferred program note's legacy stamp is provisional: only its carrier binds the actual folder.
+    Never replace a real binding or attested absence, or look up today's folder to fill the gap."""
+    prior = task.get("_project_admission")
+    note = task.get("admission_author")
+    provisional = (note and isinstance(prior, dict) and prior.get("legacy_basis") is True
+                   and prior.get("project_id") == task.get("project_id"))
+    if ("_project_admission" in task and not provisional) or task.get("_project_scope_none") is True or not isinstance(
             stored.get("_project_admission"), dict):
         return {}
     pid, recorded, owner = str(task.get("project_id") or "").strip(), stored.get("task_attempt"), stored.get("execution_owner")
@@ -82,6 +86,15 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
             or stored["_project_admission"].get("project_id") != pid
             or type(recorded) is not int or recorded != attempt and not first_direct):
         return {}
+    if note:
+        try:
+            basis = validate_project_admission(stored["_project_admission"])
+        except ProjectAdmissionError:
+            return {}
+        room = basis["project"]
+        if (not basis["frozen"] or basis.get("legacy_basis") or room is None
+                or not room["chat_id"] == task.get("chat_id") == stored.get("chat_id")):
+            return {}
     return carried_basis(stored)
 
 
