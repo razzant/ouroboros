@@ -42,9 +42,10 @@ _LAID_OUT_KEY = "_laid_out"  # and the rows through the changing context, with t
 SPLIT, UNSPLIT = "split", "unsplit"  # the two forms of a start (``ModelTurnState.layouts``)
 _ASK_AGAIN_SEC, _ASK_TIMEOUT_SEC = 300.0, 30.0
 _REACH_BLOCKS = 19  # how many content blocks back from a boundary the provider still finds an earlier entry
-# connection -> (engine build, when it was last asked, {model id: its cache options} of that build's last whole list, less
-# what any row read since no longer offers)
+# connection -> (engine build, {model id: its cache options}): that build's last whole list, less what any row read since
+# no longer offers. Only an answer writes here.
 _OFFERED: Dict[str, tuple] = {}
+_ASKED: Dict[str, float] = {}  # connection -> when it was last asked or last answered
 
 
 def carry(env: MutableMapping[str, str]) -> Optional[str]:
@@ -161,7 +162,7 @@ def with_cache_options(target: Dict[str, Any]) -> Dict[str, Any]:
     listed model has: Claude Code offers them by its installed version, not by model. Without evidence it has none."""
     if target.get("source") != SOURCE_ID or CACHE_OPTIONS_KEY in target:
         return target
-    build, _asked, rows = _offered_options(str(target.get("connection") or "")) or (None, 0.0, {})
+    build, rows = _offered_options(str(target.get("connection") or "")) or (None, {})
     own = rows.get(target.get("resolved_model"))
     listed = list(rows.values()) if own is None else [own]
     return {**target, CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)],
@@ -204,11 +205,12 @@ def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, An
         offered = set(_CACHE_OPTIONS).intersection(options)
         rows[model] = rows.get(model, offered) & offered
     if not (whole and rows):
-        earlier = _OFFERED.get(connection) or (None, 0.0, {})
-        kept = earlier[2] if earlier[0] == build else {}
+        listed_by, listed = _OFFERED.get(connection) or (None, {})
+        kept = listed if listed_by == build else {}
         common = set.intersection(*kept.values()) if kept else set()
         rows = {**kept, **{model: kept.get(model, common) & offered for model, offered in rows.items()}} if kept else {}
-    _OFFERED[connection] = (build, time.monotonic(), rows)
+    _ASKED[connection] = time.monotonic()
+    _OFFERED[connection] = (build, rows)
 
 
 def _remembered(connection: str) -> Optional[tuple]:
@@ -225,8 +227,9 @@ def _offered_options(connection: str) -> Optional[tuple]:
     Without a selector, Auto need not try every account to find an alias. The regular fit refreshes the options
     on every fresh read; otherwise they are asked for again in time, since the CLI can change without an engine upgrade.
     Only an answer changes them. An engine busy for longer than the question waits has withdrawn nothing, and a request
-    without them writes its whole conversation anew. A list that has grown old meanwhile harms no request of the same
-    build: the engine itself compares the installed CLI at each launch and passes over an option it cannot use there.
+    without them writes its whole conversation anew. No request is refused for an old list of the same build: at each
+    launch of the CLI the engine itself looks at the installed version and leaves out a cache boundary which that version
+    cannot take, and the lifetime is only a variable in the program's environment.
     """
     from ouroboros import llm_claudexor as transport
     from ouroboros.context_timing import timed
@@ -234,9 +237,8 @@ def _offered_options(connection: str) -> Optional[tuple]:
     from ouroboros.gateways.claudexor_metadata import reached_build
     from ouroboros.llm_capability_policy import read_optional_operations
 
-    if (kept := _remembered(connection)) is None or time.monotonic() - kept[1] >= _ASK_AGAIN_SEC:
-        if kept:  # one question a period, answered or not: a silent engine costs no later call the wait again
-            _OFFERED[connection] = (kept[0], time.monotonic(), kept[2])
+    if (kept := _remembered(connection)) is None or time.monotonic() - _ASKED[connection] >= _ASK_AGAIN_SEC:
+        _ASKED[connection] = time.monotonic()  # before any answer: beside a kept list no other call waits for a silent engine
         try:
             gateway = transport.metadata_gateway(connection, timeout_sec=_ASK_TIMEOUT_SEC)
             try:  # an operation catalog nobody could read (``[]``) is no older engine's: it is asked again
