@@ -203,6 +203,11 @@ def is_compression_sibling(name: str) -> bool:
     return is_atomic_temp(name) and name.rsplit(".tmp.", 1)[0].endswith("." + _SIBLING_TAG)
 
 
+def compression_sibling_of(name: str) -> str:
+    """The name of the file whose compression sibling NAME is, or ``""``."""
+    return name.rsplit(".tmp.", 1)[0][1:-len(_SIBLING_TAG) - 1] if is_compression_sibling(name) else ""
+
+
 def compression_supported() -> bool:
     """Transparent compression exists here: decmpfs on macOS, NTFS on Windows. Linux, Docker and Colab
     keep ordinary files: Btrfs needs its compression attribute BEFORE the data write."""
@@ -228,7 +233,7 @@ def compression_outcome(path: pathlib.Path, *, owned: Optional[Callable[[], bool
     ``low_space``. macOS writes a compressed sibling while it hashes (``compression_sibling``,
     ``_write_compressed``), reads it back against that hash, fsyncs it, takes SERIAL (a context yielding whether it
     holds the record's owner lock, the task's custody lock the owner's Storage release shares; else ``busy``)
-    around asking OWNED (else ``not_owned``), the re-stat of the original (device, inode, size, mtime: else
+    around asking OWNED (else ``not_owned``), the re-stat of the original (``file_identity``: else
     ``changed``) and the replace, then syncs the folder (``store.fsync_directory``); NTFS asks OWNED, compresses
     in place through its file control and verifies the bytes after. Anything else is ``failed``, the original
     untouched."""
@@ -347,8 +352,11 @@ def _write_compressed(path: pathlib.Path, temporary: pathlib.Path, before: os.st
 
     system, codec = ctypes.CDLL(None, use_errno=True), ctypes.CDLL("/usr/lib/libcompression.dylib")
     source, target, lzfse = os.fsencode(path), os.fsencode(temporary), 0x801  # COMPRESSION_LZFSE, <compression.h>
-    if system.getxattr(source, b"com.apple.ResourceFork", None, ctypes.c_size_t(0), 0, 0x1) > 0:  # XATTR_NOFOLLOW
+    system.getxattr.restype = ctypes.c_ssize_t
+    if (own := system.getxattr(source, b"com.apple.ResourceFork", None, ctypes.c_size_t(0), 0, 0x1)) > 0:  # NOFOLLOW
         return None
+    if own < 0 and ctypes.get_errno() != errno.ENOATTR:  # not "it has none": what it has would be lost
+        raise OSError(ctypes.get_errno(), "the file's resource fork could not be asked for", str(path))
     encode = codec.compression_encode_buffer
     encode.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int)
     encode.restype = codec.compression_encode_scratch_buffer_size.restype = ctypes.c_size_t
@@ -365,15 +373,15 @@ def _write_compressed(path: pathlib.Path, temporary: pathlib.Path, before: os.st
                 fork.write(memoryview(packed)[:size] if size else b"\xff" + block)  # 0xff: a block kept as it is
                 ends.append(ends[-1] + (size or len(block) + 1))
 
-    with open(temporary, "xb") as made:
+    with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as made:
         # COPYFILE_ACL | COPYFILE_XATTR, first: it clears the attributes that stand on the target.
         if system.copyfile(source, target, None, 0x1 | 0x4) != 0:
             raise OSError(ctypes.get_errno(), "the file's attributes could not be copied", str(path))
         with open(os.path.join(temporary, "..namedfork", "rsrc"), "wb") as fork:
             fork.seek(ends[0])
             measured = stream_artifact_file(path, Blocks)
-            if ends[-1] + _BLOCK > before.st_size or ends[-1] > 0xFFFFFFFF:  # the table's numbers have 32 bits
-                return None
+            if ends[-1] + _BLOCK > min(before.st_size, before.st_blocks * 512) or ends[-1] > 0xFFFFFFFF:
+                return None  # a file with holes takes less than its size, and the table's numbers have 32 bits
             fork.seek(0)
             fork.write(struct.pack(f"<{len(ends)}I", *ends))
             fork.flush()
@@ -381,7 +389,7 @@ def _write_compressed(path: pathlib.Path, temporary: pathlib.Path, before: os.st
         header = struct.pack("<4sIQ", b"fpmc", 12, before.st_size)
         if system.fsetxattr(made.fileno(), b"com.apple.decmpfs", header, ctypes.c_size_t(len(header)), 0, 0x20) != 0:
             raise OSError(ctypes.get_errno(), "the volume takes no compressed file", str(path))  # XATTR_SHOWCOMPRESSION
-    os.chflags(temporary, stat.UF_COMPRESSED)
+    os.chflags(temporary, stat.UF_COMPRESSED | before.st_flags & (stat.UF_HIDDEN | stat.UF_NODUMP))
     os.chmod(temporary, stat.S_IMODE(before.st_mode))
     os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))  # last: the flag itself moves the time
     return measured
@@ -410,9 +418,7 @@ def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[
                 return "busy"
             if owned is not None and not owned():  # it may wait on the store: before the last look, never after
                 return "not_owned"
-            now = os.lstat(path)
-            if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
-                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+            if file_identity(os.lstat(path)) != file_identity(before):
                 return "changed"  # a writer touched it since (or the owner released it): its state wins
             os.replace(temporary, path)
         fsync_directory(path.parent)  # and its new entry, where the platform syncs a directory

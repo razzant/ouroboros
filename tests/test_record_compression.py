@@ -388,14 +388,15 @@ def test_a_killed_runs_own_sibling_is_reaped_and_another_temporary_is_left(data,
     files = _evidence(data, "done", live_files=False)
     home, _ = _seat(data, "done", "op-1")
     own = [_write(artifact_storage.compression_sibling(files["evidence"])),
-           _write(artifact_storage.compression_sibling(home / "evidence" / "files" / "venv.bin"))]
+           _write(artifact_storage.compression_sibling(home / "evidence" / "files" / "venv.bin")),
+           _write(artifact_storage.compression_sibling(files["evidence"].parents[4] / "workspace.patch"))]
     foreign = _write(files["evidence"].with_name(".result.json.tmp.4242.17.0a1b2c3d"))  # another writer's
     keep = _write(files["evidence"].with_name(".notes.tmp.backup"))  # not the signature: an ordinary record
     outcome = _run(data)
     assert outcome["state"] == "done" and not any(path.exists() for path in own)
     offered = {path for path, _owned in recorded}
     assert not offered & {*own, foreign} and foreign.exists(), "another writer's temporary: neither a record nor ours"
-    assert keep in offered and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 2
+    assert keep in offered and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 3
 
 
 def test_published_evidence_named_like_a_temporary_is_neither_offered_nor_reaped(data, recorded):
@@ -850,6 +851,8 @@ def test_what_a_finished_works_end_saved_is_offered_at_the_top_and_in_a_later_sa
     assert _run(data)["state"] == "done"
     offered = {path for path, _owned in recorded}
     assert offered == set(saved) and not offered & set(others)
+    small = _write(base.parent / "small" / "workspace.patch", b"small").parent
+    assert job._has_evidence(saved[0].parent) and not job._has_evidence(small), "a small one asks for no proof of its task"
     assert all(job.in_scope(data, path) for path in saved) and not any(job.in_scope(data, path) for path in others[1:])
 
 

@@ -150,10 +150,11 @@ def test_a_replacement_that_cannot_be_synced_never_replaces_the_record(tmp_path,
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
 def test_a_result_over_half_a_gibibyte_is_compressed_like_any_other(tmp_path):
     """``ditto --hfsCompression``, the writer before this one, left every file over 512 MiB plain with exit 0, so the largest
-    patches never became smaller. The file is sparse: its size is past that limit, and little is written for the proof."""
+    patches never became smaller. Past its first 12 MB the file is a hole: its size is beyond that limit, and little is
+    written for the proof."""
     path = tmp_path / "workspace.patch"
     with open(path, "wb") as patch:
-        patch.write(b"+a line of a very large patch\n" * 40000)
+        patch.write(b"+a line of a very large patch\n" * 400_000)
         patch.truncate((512 << 20) + storage.FLOOR_BYTES + 1)
     before = storage.stream_artifact_file(path)
     assert storage.compression_outcome(path) == "compressed"
@@ -181,9 +182,13 @@ def test_a_file_that_only_begins_with_what_shrinks_stays_as_it_is(tmp_path):
     """The floor asks its first block alone; here all the others make up for what that one saves."""
     path = tmp_path / "record.bin"
     path.write_bytes(bytes(4600) + os.urandom(101 * storage.FLOOR_BYTES - 4600))
-    before = path.stat()
-    assert storage.compression_outcome(path) == "incompressible"
-    assert path.stat().st_ino == before.st_ino and list(tmp_path.iterdir()) == [path]
+    holes = tmp_path / "holes.bin"
+    with open(holes, "wb") as sparse:
+        sparse.write(b"a line\n" * 20)
+        sparse.truncate(64 << 20)  # it takes one block; its compressed form would take more
+    before = path.stat(), holes.stat()
+    assert storage.compression_outcome(path) == storage.compression_outcome(holes) == "incompressible"
+    assert (path.stat(), holes.stat()) == before and sorted(tmp_path.iterdir()) == [holes, path]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
@@ -193,15 +198,43 @@ def test_what_a_file_carries_beside_its_bytes_survives_and_its_own_resource_fork
     for file in (path, forked):
         file.write_bytes(raw)
     subprocess.run(["/usr/bin/xattr", "-w", "user.note", "kept", str(path)], check=True)
+    os.chflags(path, stat.UF_HIDDEN)
     fork = os.path.join(forked, "..namedfork", "rsrc")
     with open(fork, "wb") as stream:
         stream.write(b"the file's own")
     assert storage.compression_outcome(path) == "compressed"
     assert subprocess.run(["/usr/bin/xattr", "-p", "user.note", str(path)], check=True, capture_output=True,
                           text=True).stdout.strip() == "kept"
+    assert path.stat().st_flags == stat.UF_COMPRESSED | stat.UF_HIDDEN
     assert storage.compression_outcome(forked) == "incompressible"
     with open(fork, "rb") as stream:
         assert stream.read() == b"the file's own" and forked.read_bytes() == raw
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+def test_a_file_whose_resource_fork_cannot_be_asked_for_stays(tmp_path, monkeypatch):
+    """No answer is not "it has none": the fork would be replaced, and only the file's own bytes are compared."""
+    import errno
+
+    path = tmp_path / "record.log"
+    path.write_bytes(b"+a compressible line\n" * 8192)
+    before, library = path.stat(), ctypes.CDLL
+
+    class Refusing:
+        def __init__(self, real):
+            self.real, self.getxattr = real, self
+
+        def __call__(self, *_args):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name, **kw: Refusing(library(name, **kw)) if name is None else library(name, **kw))
+    monkeypatch.setattr(storage, "_clone_lives", lambda _path: False)
+    assert storage.compression_outcome(path) == "failed"
+    assert path.stat() == before and list(tmp_path.iterdir()) == [path]
 
 
 def _write_patch(tmp_path, monkeypatch, writer):

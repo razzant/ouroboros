@@ -172,13 +172,21 @@ def _evidence_part(parts: Tuple[str, ...], directory: bool) -> bool:
 
 
 def _has_evidence(base: pathlib.Path) -> bool:
-    """A task folder holding evidence (one stat a place): only such a task is worth its proof. One
+    """A task folder holding evidence (one stat a place): only such a task is worth its proof, and a saved
+    file that this stat already shows small or compressed is no reason for one. A folder
     that cannot be looked into stays a candidate: the walk then counts it ``unreadable`` and goes on."""
-    for path, kind in (*((base / name, stat.S_ISREG) for name in (*_SAVED, WIRE_JOURNAL)),
-                       *((base / name, stat.S_ISDIR) for name in ("captures", "delegated_runs")),
-                       *((base / "source_handles" / name, stat.S_ISDIR) for name in _SOURCE_RECORDS)):
+    def plain(info: os.stat_result) -> bool:
+        return info.st_size >= artifact_storage.FLOOR_BYTES and not artifact_storage.is_compressed(info)
+
+    def folder(info: os.stat_result) -> bool:
+        return stat.S_ISDIR(info.st_mode)
+
+    for path, worth in (*((base / name, plain) for name in _SAVED),
+                        (base / WIRE_JOURNAL, lambda info: stat.S_ISREG(info.st_mode)),
+                        *((base / name, folder) for name in ("captures", "delegated_runs")),
+                        *((base / "source_handles" / name, folder) for name in _SOURCE_RECORDS)):
         try:
-            if kind(os.stat(path).st_mode):
+            if worth(os.stat(path)):
                 return True
         except (FileNotFoundError, NotADirectoryError):
             continue
@@ -242,7 +250,8 @@ def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], 
                 if entry.is_dir(follow_symlinks=False):
                     if wanted(here, True) and (here >= after or after[:len(here)] == here):
                         yield from walk(entry.path, here)
-                elif entry.is_file(follow_symlinks=False) and wanted(here, False):
+                elif entry.is_file(follow_symlinks=False) and (wanted(here, False) or (
+                        original := artifact_storage.compression_sibling_of(entry.name)) and wanted((*parts, original), False)):
                     if artifact_storage.is_compression_sibling(entry.name):  # this job's interrupted sibling
                         os.unlink(entry.path)
                         counts["reaped"] += 1
