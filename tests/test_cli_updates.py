@@ -507,7 +507,8 @@ async def test_an_answered_room_opens_while_it_keeps_its_binding(attached, monke
 
 
 @run_async
-@pytest.mark.parametrize("where", ["older-history", "heartbeat", "control", "room-list", "reused-room-number"])
+@pytest.mark.parametrize("where", ["older-history", "heartbeat", "control", "room-list", "room-profile",
+                                   "reused-room-number"])
 async def test_a_profile_lost_while_the_old_socket_is_open_leaves_nothing_ready_to_send(attached, where):
     session, view, gateway, ws = attached(PROJECT)
     session.net_task = asyncio.create_task(asyncio.Event().wait())
@@ -521,11 +522,15 @@ async def test_a_profile_lost_while_the_old_socket_is_open_leaves_nothing_ready_
     elif where == "control":  # the offer is read again first, so no action is posted
         await session.work_actions.run(session, view, ws, Control("work", "desk", "resume", ("desk",), "", ""), "Work")
     else:
-        reused = {"projects": [{**gateway.project, "id": "another"}], "complete": True, "profile_scope": PROFILE}
-        gateway.request = Mock(side_effect=[moved if where == "room-list" else reused])
+        offered = {"projects": [{**gateway.project, "id": "another"}], "complete": True, "basis": "message",
+                   "next_key": None, "total": 1, "remaining": 0, "catalog_revision": None,
+                   "profile_scope": "another-profile" if where == "room-profile" else PROFILE}
+        gateway.request = Mock(side_effect=[moved if where == "room-list" else offered])
         session.term.ask = AsyncMock(side_effect=["2", "1"])
         session.submit("/room", None)
         await asyncio.wait_for(session.modal, 1)
+        gateway.request.assert_called_once_with("POST", "/api/projects/page", {"mode": "cli", "limit": 30})
+        assert session.term.ask.await_count == (2 if where == "reused-room-number" else 1)
     await assert_reopen_only(session, ws)
     assert session.view is view and view.room == PROJECT
 
@@ -553,10 +558,17 @@ async def test_profile_error_cannot_interrupt_an_outstanding_panic_receipt(attac
 
 @run_async
 @pytest.mark.parametrize("entry", ["room", "url", "unknown-folder"])
-async def test_picker_checks_the_socket_before_showing_any_project(attached, entry, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_picker_checks_the_socket_before_showing_any_project(attached, entry, monkeypatch, legacy):
     session, _, gateway, ws = attached()
-    gateway.request = Mock(return_value={"projects": [{**gateway.project, "name": "Private name"}],
-                                         "profile_scope": "another-profile", "complete": True})
+    other = {"projects": [{**gateway.project, "name": "Private name"}],
+             "profile_scope": "another-profile", "complete": True}
+    if legacy:
+        contract = {"abi_version": "7.0", "http": [{"method": "GET", "path": "/api/projects"}]}
+        gateway.request = Mock(side_effect=[wire.WireError("Missing", 404), contract, other])
+    else:
+        gateway.request = Mock(return_value={**other, "basis": "message", "next_key": None, "total": 1,
+                                             "remaining": 0, "catalog_revision": None})
     session.term.ask = AsyncMock(side_effect=["2", None])
     if entry == "room":
         session.net_task = asyncio.create_task(asyncio.Event().wait())

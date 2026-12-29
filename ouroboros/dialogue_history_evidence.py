@@ -75,15 +75,23 @@ def _pending_dialogue_files(root: pathlib.Path, *, streams=ds.STREAMS,
     return False
 
 
+def saved_history_identity(root: Any) -> Optional[tuple]:
+    """The existing store's identity, or None only for a confirmed empty source."""
+    target = ds.path(root)
+    identity = store.file_identity(target)
+    if identity is None:
+        confirm_absent(target)
+        if _pending_dialogue_files(pathlib.Path(root)):
+            raise StoreMigrating("the dialogue store is not prepared yet")
+        confirm_absent(target)  # cutover could have moved the files during their inspection
+    return identity
+
+
 @contextmanager
 def saved_history_snapshot(root: pathlib.Path) -> Iterator[sqlite3.Connection]:
     """Read the existing cutover, or one confirmed empty source, for the whole request."""
-    identity = store.file_identity(ds.path(root))
+    identity = saved_history_identity(root)
     if identity is None:
-        confirm_absent(ds.path(root))
-        if _pending_dialogue_files(pathlib.Path(root)):
-            raise StoreMigrating("the dialogue store is not prepared yet")
-        confirm_absent(ds.path(root))  # cutover could have moved the files during their inspection
         with store_empty.empty_store(ds._SCHEMA) as conn, store.transaction(conn, write=False):
             yield conn
         return

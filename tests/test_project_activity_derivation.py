@@ -101,7 +101,8 @@ def test_only_a_needed_binding_read_warms_the_display_for_another_room(tmp_path,
             else:
                 assert not _summary(tmp_path, bound)["has_thread_activity"]
         # The fallback did not settle this read. A binding names the Project even with an old chat spelling.
-        with patch.object(ds, "probe_rows", side_effect=AssertionError("binding already proves activity")):
+        with patch.object(ds, "has_probe_rows", side_effect=AssertionError("binding already proves activity")), \
+                patch.object(ds, "probe_rows", side_effect=AssertionError("activity needs no stored body")):
             assert _summary(tmp_path, bound)["has_thread_activity"]
         with patch.object(store, "open_store", side_effect=AssertionError("one current read")):
             assert pr.projects_summary(tmp_path, project_id="bound")[0]["has_thread_activity"]

@@ -969,6 +969,62 @@ class ProjectListResponse(TypedDict):
     profile_scope: NotRequired[str]  # the serving generation's frozen data-profile scope, as history's; absent: none
 
 
+class ProjectPageRequest(TypedDict):
+    """``POST /api/projects/page``: send ``next_key`` as ``after`` with unchanged ``mode`` and ``query``.
+    ``limit`` is 1..200 ordinary rooms (default 50; ``cli`` default 30). ``keep`` lists chat ids to
+    refresh even outside the search."""
+
+    mode: Literal["browse", "find", "cli"]
+    query: NotRequired[str]
+    after: NotRequired[Optional[str]]
+    limit: NotRequired[int]
+    keep: NotRequired[List[int]]
+
+
+class ProjectSummary(TypedDict):
+    """One compact Project row returned by ``POST /api/projects/page``.
+    Only a complete history can establish ``has_thread_activity=false``; absent means unknown."""
+
+    id: str
+    name: str
+    name_is_fallback: bool
+    pinned: bool
+    chat_id: int
+    working_dir: str
+    cognition: _contracts.ProjectCognition
+    model_choice: ChatModelChoice
+    processing_choice: ProcessingTier
+    processing_choice_copied: NotRequired[Literal[True]]
+    provenance: str
+    last_active_at: str
+    last_message_at: NotRequired[str]
+    last_message_source: NotRequired[Literal["message", "created"]]
+    closed: NotRequired[_contracts.ProjectClosure]
+    lifecycle: Literal["active", "deleting"]
+    routing_generation: int
+    visible_revision: int
+    delete_error: str
+    has_thread_activity: NotRequired[bool]
+
+
+class ProjectPageResponse(TypedDict):
+    """``complete`` describes registry coverage only: whether the registry read covered every row
+    (only ``true`` proves registry absence). History gaps do not affect ``complete``, ``total`` or
+    ``remaining``; missing ``has_thread_activity`` remains unknown while ``catalog_revision`` still
+    tracks registry, order and history coverage. Only ``null`` ``next_key`` ends the readable slice.
+    ``total`` counts all matches and ``remaining`` counts ordinary matches past this page even if
+    present in ``keep`` (both ``null`` when ``complete`` is ``false``)."""
+
+    projects: List[ProjectSummary]
+    basis: Literal["message", "activity"]
+    next_key: Optional[str]
+    complete: bool
+    remaining: Optional[int]
+    total: Optional[int]
+    catalog_revision: Optional[str]
+    profile_scope: NotRequired[str]
+
+
 class ProjectCreateResponse(TypedDict):
     """``POST /api/projects`` returns the full registry row. Existing id and no source: ``created=false``,
     no change or announcement. ``init_git_warnings``/``init_git_skipped`` name attach-snapshot omissions."""
@@ -1294,6 +1350,7 @@ __all__ = [
     "CircleSummary", "CircleCreateRequest", "CircleUpdateRequest", "CircleDeleteRequest",
     "SettingsSecretRequest", "SettingsSecretResponse", "ChatUploadDeleteRequest", "ChatUploadDeleteResponse",
     "ProjectListResponse", "ProjectCreateResponse", "ProjectUpdateRequest", "ProjectUpdateResponse",
+    "ProjectPageRequest", "ProjectSummary", "ProjectPageResponse",
     "ProjectFromTaskRequest", "ProjectTaskBinding", "ProjectFromTaskResponse",
     "FileBrowserEntry", "FileBrowserListResponse", "FileBrowserReadResponse", "FileMkdirRequest", "FileWriteRequest", "FilePathRequest",
     "FileTransferRequest", "FileChangeResponse", "FilePathExistsResponse",

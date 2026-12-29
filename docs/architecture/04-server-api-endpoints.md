@@ -293,6 +293,7 @@ Code: `tasks.py`, `task_events.py`, `task_reviews.py`, `task_archive.py`, `task_
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/projects` | Only `complete: true` proves absence |
+| POST | `/api/projects/page` | Browse or search rooms by page (§6.15, CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | Creates or finds one by name |
 | POST | `/api/projects/resolve-folder` | Local room lookup by folder (§6.15) |
 | POST | `/api/projects/from-task` | Converts a work, possibly paid |

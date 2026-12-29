@@ -1655,8 +1655,9 @@ saves it) giving way first. The first canonical page replaces it, a selected pas
 staying until released; after a failed read it says `not current` beside Retry, painted
 before or after; a refused session or sign-out erases only these copies, and a deleted
 Project's copy in its data profile goes once this browser learns of the deletion (a `deleting`
-row a state read brings once the socket proved that profile, a lookup of that Project, or the
-complete list Find a project and Show more read), staying within the total until then. Task activity remains separate.
+row a state read brings once the socket proved that profile, a lookup of that Project, a complete
+page check of its saved address with Find or Show more, or a complete full list), staying within
+the total until then. Task activity remains separate.
 A failed read and an inexact restoration are news: each is told once per episode by an ordinary toast, only while
 its room is the one shown, and withdrawn when the room is left or covered (§4); the edge keeps the fact, its words and
 its Retry while it is true.

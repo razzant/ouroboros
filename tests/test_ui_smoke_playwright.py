@@ -21,6 +21,7 @@ from tests.candidate_checkout import (
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests._project_list_requests import is_full, is_page
 from tests._shell_navigation import rest
 from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
@@ -183,11 +184,17 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
     data_dir = direct_server_with_data["data_dir"]
     create_project(data_dir, "alpha", name="Alpha project")
     advance_room_revision(data_dir, project_id="alpha")
+    reads = []
+
+    def record_list(request):
+        if is_page(request) or is_full(request):
+            reads.append((request.method, request.url))
 
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.on("request", record_list)
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 row = page.locator('.nav-project-row[data-project-id="alpha"]')
@@ -226,7 +233,11 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 assert page.locator(':focus').get_attribute("aria-label") == "Actions for Alpha project"
 
                 find = page.locator('.nav-find-input')
-                find.fill('no such project')
+                with page.expect_response("**/api/projects/page") as found:
+                    find.fill('no such project')
+                assert found.value.status == 200
+                body = found.value.request.post_data_json
+                assert (body["mode"], body["query"], body["after"]) == ("find", "no such project", None)
                 page.wait_for_function("() => !document.querySelector('.nav-project-row[data-project-id=\"alpha\"]')")
                 page.locator('#nav-projects-list').get_by_role('button', name='Clear search', exact=True).wait_for(state='visible')
                 find.press('Escape')
@@ -236,6 +247,7 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 find.press('ArrowDown')
                 assert row.evaluate('el => el === document.activeElement')
                 assert add.is_visible()
+                assert reads == [("POST", found.value.url)]
             finally:
                 browser.close()
     except PlaywrightError as exc:

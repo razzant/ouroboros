@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._subscription_browser_shared import PREVIEW_SCOPE
 from tests._work_projection_shared import work_fields
 from tests.test_design_system_gate_browser import rest
 
@@ -231,9 +232,19 @@ def test_sidebar_activity_census_and_navigation(subscription_ui, width, theme, r
 
     # Find replaces the removed collapse: a filter can hide all rooms, then Clear brings the same order back.
     order = page.locator('.nav-project-row').evaluate_all('els => els.map(el=>el.dataset.projectId)')
-    page.route('**/api/projects?all=1', lambda route: route.fulfill(json={'projects': projects}))
-    page.locator('.nav-find-input').fill('no matching room')
-    page.wait_for_function("() => document.querySelectorAll('.nav-project-row').length === 0")
+    # With no hits the page still answers every address in keep. An empty provisional view proves nothing.
+    page.route('**/api/projects/page', lambda route: route.fulfill(json={
+        'projects': sorted(projects, key=lambda p: p['id'], reverse=True), 'basis': 'activity',
+        'profile_scope': PREVIEW_SCOPE, 'catalog_revision': 'sidebar', 'complete': True,
+        'total': 0, 'remaining': 0, 'next_key': None}))
+    with page.expect_response('**/api/projects/page') as found:
+        page.locator('.nav-find-input').fill('no matching room')
+    request = found.value.request
+    query = request.post_data_json
+    assert request.method == 'POST' and (query['mode'], query['query']) == ('find', 'no matching room')
+    assert set(query['keep']) == set(body['project_chat_ids'])
+    page.locator('.nav-projects-note', has_text='No project names contain “no matching room”.').wait_for()
+    assert page.locator('.nav-project-row').count() == 0
     assert page.locator('#nav-projects-count, #nav-projects-toggle').count() == 0
     capture('filtered')
     page.locator('.nav-find-clear').click()
