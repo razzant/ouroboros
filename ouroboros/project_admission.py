@@ -365,6 +365,24 @@ def validate_project_admission(view: Any) -> dict:
     return view
 
 
+def child_project_lineage(task_id: str, task: dict) -> list[str]:
+    """Binding order for preparing a helper and checking its room again at admission.
+
+    A client can put both retry names in metadata. Only a root retry can inherit another attempt's binding.
+    """
+    from ouroboros.task_results import resolve_task_lineage
+
+    # Match the nonempty task fields the worker overlays on metadata in _prepare_task_context.
+    keys = ("root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")
+    fields = {key: task[key] for key in keys if task.get(key) not in (None, "")}
+    lineage = resolve_task_lineage(task_id, metadata=task.get("metadata"), **fields)
+    identities = [lineage["task_id"]]
+    if lineage["is_retry_root_attempt"]:
+        identities.append(lineage["original_task_id"])
+    identities.extend((lineage["parent_task_id"], lineage["root_task_id"]))
+    return list(dict.fromkeys(identity for identity in identities if identity))
+
+
 def lineage_project(drive_root: Any, identities: Any, *, bindings_snapshot: Optional[dict] = None) -> str:
     """The room the nearest bound identity of a lineage names now, else ``""``.
 

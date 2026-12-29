@@ -40,7 +40,7 @@ def _tree(tmp_path, *, bound_to="room-b"):
     return repo, drive
 
 
-def _schedule(monkeypatch, repo, drive, *, scope="", by="parent"):
+def _schedule(monkeypatch, repo, drive, *, scope="", by="parent", lineage=None):
     """``schedule_subagent`` from ``by``'s running worker, whose scope is still ``scope``; returns
     (its answer, the event it emitted or None, the rooms its child drive was prepared for)."""
     from ouroboros.tools import control_scheduling
@@ -53,7 +53,7 @@ def _schedule(monkeypatch, repo, drive, *, scope="", by="parent"):
         return real(root, tid, mode, project_id=project_id)
 
     monkeypatch.setattr(control_scheduling, "prepare_task_drive", spy)
-    metadata = {"root_task_id": "parent"}
+    metadata = {"root_task_id": "parent", **(lineage or {})}
     if by == "kid":
         metadata.update(parent_task_id="parent", delegation_role="subagent")
     ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id=by, current_chat_id=7,
@@ -133,6 +133,43 @@ def test_an_unmoved_lineage_keeps_its_workers_scope(tmp_path, monkeypatch, scope
     assert task.get("_project_admission") == (admitted or None)  # the parent's own admission, unchanged
 
 
+@pytest.mark.parametrize("labels", [
+    {"original_task_id": "parent"},
+    {"timeout_retry_from": "parent"},
+    {"original_task_id": "parent", "timeout_retry_from": "parent"},
+], ids=["original-only", "timeout-only", "matching-labels"])
+def test_client_retry_labels_do_not_move_a_helper_to_another_project(tmp_path, monkeypatch, labels):
+    """The API admits an unbound root in room-a. Its metadata names an unrelated task bound to room-b."""
+    repo, drive = _tree(tmp_path)
+    metadata = {"root_task_id": "caller", "delegation_role": "root", **labels}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="caller", scope="room-a", lineage=metadata)
+    assert event is not None and event["project_id"] == "room-a" and prepared == ["room-a"], answer
+
+    supervisor = _admit(drive, event, by="caller", running={
+        "project_id": "room-a", "root_task_id": "caller", "delegation_role": "root", "metadata": metadata})
+    [task] = supervisor.PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-a"
+    assert task["_prepared_lineage"] == ["caller"]
+
+
+@pytest.mark.parametrize(("retry_from", "room", "expected"), [
+    ("previous", "room-b", ["retry", "previous", "parent"]),
+    ("other", "room-a", ["retry", "parent"]),
+], ids=["root-retry", "conflicting-names"])
+def test_only_a_confirmed_root_retry_follows_the_previous_attempt(tmp_path, monkeypatch, retry_from, room, expected):
+    repo, drive = _tree(tmp_path, bound_to="room-a")
+    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
+    lineage = {"root_task_id": "parent", "delegation_role": "root",
+               "original_task_id": "previous", "timeout_retry_from": retry_from}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", lineage=lineage)
+    assert event is not None and event["project_id"] == room and prepared == [room], answer
+
+    supervisor = _admit(drive, event, by="retry", running=lineage)
+    [task] = supervisor.PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == room
+    assert task["_prepared_lineage"] == expected
+
+
 def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypatch):
     """A parent readmitted after the move (a crash retry) runs in the moved room on the basis the queue recaptured."""
     repo, drive = _tree(tmp_path)
@@ -173,13 +210,13 @@ def test_a_parents_recorded_absence_is_no_basis_to_lend(tmp_path, monkeypatch, c
 
 
 def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_path):
-    """Its child was still being prepared when the parent's attempt left RUNNING: the retry ids and parent its
-    admission reads (and reads again under Q) come from the parent's own stored record, never from the request."""
+    """The stored parent is a subagent. Neither its retry labels nor the request's root can choose the room."""
     from types import SimpleNamespace
 
     from supervisor.events_schedule_task import _admitted_child_project
 
     _repo, drive = _tree(tmp_path)
+    registry.bind_task_to_project(drive, "kid-1", "room-a", origin=MOVED)
     seed_result(drive, "kid-2", {"status": "running", "type": "task", "delegation_role": "subagent",
                                  "parent_task_id": "parent", "root_task_id": "parent",
                                  "original_task_id": "kid-1", "timeout_retry_from": "kid-1"})
@@ -187,8 +224,8 @@ def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_pa
     project_id, basis, refusal, lineage, ancestors = _admitted_child_project(
         event, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "kid-2")
     assert refusal is None and project_id == basis["project_id"] == "room-b"
-    assert lineage == ["kid-2", "kid-1", "kid-1", "parent", "parent"]
-    assert ancestors == ("kid-2", "parent")  # the old physical attempt is a room alias, not a parent
+    assert lineage == ["kid-2", "parent"]
+    assert ancestors == ("kid-2", "parent")
 
 
 @pytest.mark.parametrize(("record", "named", "refused"), [

@@ -617,12 +617,11 @@ def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: 
     A move binds the moved root alone, and a running worker keeps the room it started in
     (``ctx.project_id``): the room the lineage's nearest binding names now wins, else that
     scope. An unreadable or damaged binding refuses this call before anything is prepared."""
-    from ouroboros.project_admission import lineage_project
+    from ouroboros.project_admission import child_project_lineage, lineage_project
     from ouroboros.supervisor_route import cognitive_parent_context
 
-    lineage = [current_task_id, *(metadata.get(key) for key in (
-        "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id"))]
     try:
+        lineage = child_project_lineage(current_task_id, {"metadata": metadata})
         bound = lineage_project(status_drive_root, lineage)
     except Exception as exc:  # the store's typed errors and a damaged row alike: not an unbound lineage
         return "", _publish_scheduling_refusal(
