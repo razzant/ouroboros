@@ -1486,6 +1486,7 @@ def _pre_dispatch_failure(
     candidate_manifest_ref: Optional[Dict[str, Any]] = None,
 ) -> BaseException:
     from ouroboros._usage_wait import bounded_cleanup
+    from ouroboros.model_wait import ModelWaitInterrupted
 
     manifest_ref = getattr(exc, "candidate_manifest_ref", None) or candidate_manifest_ref
     capture_state = "reserved"
@@ -1499,10 +1500,8 @@ def _pre_dispatch_failure(
     except Exception:
         log.exception("Failed to release pre-dispatch attempt: %s", reservation.attempt_id)
     failure = exc if isinstance(exc, (PhysicalAttemptPreparationFailed, PhysicalAttemptLimitExceeded, BudgetExceeded,
-                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable)) else PhysicalAttemptPreparationFailed(
-        f"physical candidate preparation failed: {type(exc).__name__}: {exc}",
-        attempt_id=reservation.attempt_id,
-    )
+                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable, ModelWaitInterrupted)) else PhysicalAttemptPreparationFailed(
+        f"physical candidate preparation failed: {type(exc).__name__}: {exc}", attempt_id=reservation.attempt_id)
     _record_attempt_capture(reservation, request, capture_state, candidate_manifest_ref=manifest_ref, exc=failure)
     return failure
 

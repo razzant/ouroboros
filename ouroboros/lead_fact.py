@@ -65,8 +65,10 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
     Account ``None`` is a pin of another source: no account of this route, and not its Auto (``""``) either."""
     from ouroboros.compatible_profiles import (
         _same_route_dest, carried_excluded_pin, carried_fallback_route, carried_ignored_slot,
-        exclusion_slots, settings_pin, slot_is_excluded, standing_carried_pin,
+        exclusion_slots, followed_billing_role, route_choice_excluded, settings_pin, slot_is_excluded,
+        standing_carried_pin,
     )
+    from ouroboros.llm_route_options import slot_foreign_account
 
     chosen = (overrides or {}).get(role) or {}
     with route_choice.live_route_scope():
@@ -74,7 +76,7 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
             if (carried := standing_carried_pin(tool_ctx, role, (model, use_local))) is not None:
                 bound = kept_route_binding(model, use_local, role, overrides={role: {"model_account_override": carried}})
                 return (bound[0], bound[1], carried) if bound else (str(model or ""), bool(use_local), carried)
-            if role.startswith("fallback:") and (kept_fb := carried_fallback_route(tool_ctx, role)) is not None:
+            if role.startswith("fallback:") and (kept_fb := carried_fallback_route(tool_ctx, role, reconcile=False)) is not None:
                 if any(item[0] == role and _same_route_dest((model, use_local), item[1:3])
                        for item in exclusion_slots(getattr(kept_fb[2], "ignored_slot", ()))):
                     return kept_fb
@@ -94,17 +96,190 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
                     return name, local, None
                 if bound is not None:
                     account = bound.strip()
+                if account is not None and role not in (overrides or {}) and not role.startswith("fallback:"):
+                    followed = route_choice.follows(getattr(tool_ctx, "route_choice", None))
+                    if not followed:
+                        open_role = route_choice.follows(route_choice.opening_choice(tool_ctx))
+                        prim_role = str((getattr(tool_ctx, "primary_route", None) or {}).get("role") or "")
+                        if open_role and role in {open_role, prim_role, followed_billing_role(tool_ctx, open_role)}:
+                            followed = open_role
+                    if (followed and _configured_following_primary(followed) is not None
+                            and not route_choice_excluded(tool_ctx, followed, reconcile=False)
+                            and slot_foreign_account(followed, name, local)):
+                        return name, local, None
         if (account is not None and tool_ctx is not None and role not in (overrides or {})
                 and not getattr(account, "ignored_slot", ())
-                and (role_ignored := carried_ignored_slot(tool_ctx, role))):
+                and (role_ignored := carried_ignored_slot(tool_ctx, role, reconcile=False))):
             if slot_is_excluded(role, (name, local, str(account)), role_ignored):
-                kept = carried_fallback_route(tool_ctx, role)
+                kept = carried_fallback_route(tool_ctx, role, reconcile=False)
                 return kept if kept is not None else (name, local, None)
-            prior = carried_excluded_pin(tool_ctx, role, (name, local))
+            prior = carried_excluded_pin(tool_ctx, role, (name, local), reconcile=False)
             account = settings_pin(account, (name, local, account),
                                    restore_none=True if prior is None else bool(getattr(prior, "restore_none", False)),
                                    ignored_slot=role_ignored)
     return name, local, account
+
+
+def _configured_following_primary(open_role: str) -> tuple[str, bool] | None:
+    """Live route for a Settings-following primary role when Settings explicitly configures it."""
+    from ouroboros.config import runtime_setting
+
+    if open_role != "main" or str(runtime_setting("OUROBOROS_MODEL", "") or "").strip() or route_choice.box_checked(runtime_setting("USE_LOCAL_MAIN", ""), typed=True):
+        return route_choice.following_route(open_role)
+    return None
+
+
+def live_primary_candidate(tool_ctx: Any, primary: dict, overrides: dict | None = None) -> tuple[str, str, bool, bool]:
+    """Resolve the primary recovery candidate, refreshing a Settings-following primary when departed (e.g. fallback)."""
+    from ouroboros.compatible_profiles import carried_fallback_route, route_choice_excluded
+
+    prim_role = str(primary.get("role") or "")
+    if prim_role not in (overrides or {}):
+        if (kept_p := carried_fallback_route(tool_ctx, prim_role)) is not None:
+            return kept_p[0], prim_role, kept_p[1], True
+        if (not route_choice.follows(getattr(tool_ctx, "route_choice", None))
+                and (open_role := route_choice.follows(route_choice.opening_choice(tool_ctx)))
+                and not route_choice_excluded(tool_ctx, open_role)):
+            with route_choice.live_route_scope():
+                if (live_p := _configured_following_primary(open_role)) is not None:
+                    primary["model"], primary["use_local"] = live_p
+                    return live_p[0], prim_role, live_p[1], True
+    return primary["model"], prim_role, bool(primary["use_local"]), True
+
+
+def prepare_primary_trial(slot: Any, role: str, model: str, use_local: bool, is_primary: Any,
+                          checked: Any, waiter: Any) -> tuple[Any, tuple[str, tuple[str, bool]] | None]:
+    """Attach followed-route provenance to a primary trial returning from an adopted fallback and reject stale targets."""
+    if is_primary is not True or role in (getattr(waiter, "overrides", None) or {}):
+        return checked, None
+    open_role = route_choice.follows(route_choice.opening_choice(slot))
+    if not open_role:
+        return checked, None
+    from ouroboros.compatible_profiles import (
+        _SettingsBindingPin, _same_route_dest, carried_ignored_slot, exclusion_stands, merge_exclusions,
+        route_choice_excluded, same_route_binding as same_binding, settings_pin, slot_is_excluded,
+    )
+    from ouroboros.llm_route_options import verified_retry_pin_stands
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.provider_models import provider_for_model
+
+    route = (str(model or ""), bool(use_local))
+    is_sub = provider_for_model(route[0], use_local=route[1]) == "claudexor"
+    with route_choice.live_route_scope():
+        live_p = _configured_following_primary(open_role)
+        if live_p is None:
+            default_p = route_choice.following_route(open_role)
+            if _same_route_dest(default_p, route):
+                live_p = default_p
+            elif not is_sub:
+                return checked, None
+        if not route_choice_excluded(slot, open_role):
+            if live_p is not None and not _same_route_dest(live_p, route):
+                raise ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role=role)
+            if is_sub and checked is not None and not verified_retry_pin_stands(checked, role):
+                live_b = kept_route_binding(*route, open_role)
+                all_ig = merge_exclusions(getattr(checked, "ignored_slot", ()),
+                                          carried_ignored_slot(slot, role, reconcile=False),
+                                          carried_ignored_slot(slot, open_role, reconcile=False))
+                if (live_b and not same_binding(live_b, (*route, str(checked)))
+                        and not exclusion_stands(checked, open_role)
+                        and not exclusion_stands(checked, role)
+                        and not slot_is_excluded(open_role, live_b, all_ig)
+                        and not slot_is_excluded(role, live_b, all_ig)):
+                    raise ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role=role)
+    if is_sub and checked is not None and not isinstance(checked, _SettingsBindingPin):
+        checked = settings_pin(str(checked), (*route, str(checked)), restore_none=True, acting_pin=True)
+    return checked, (open_role, route)
+
+
+def refused_call_binding(refusal: Any, candidate_call: Any, role: str, waiter: Any) -> tuple:
+    """Capture the refused attempt's actual binding from retained call facts instead of rereading live Settings."""
+    retained = getattr(refusal, "_retained", None)
+    err = retained[1] if isinstance(retained, tuple) and len(retained) > 1 else None
+    vals = retained[2] if isinstance(retained, tuple) and len(retained) > 2 and isinstance(retained[2], Mapping) else {}
+    model = str(vals.get("model") or getattr(candidate_call, "active_model", "") or "")
+    local = bool(vals.get("use_local", getattr(candidate_call, "active_use_local", False)))
+    mrr = getattr(err, "model_role_route", None)
+    if isinstance(mrr, Mapping) and "credential_profile_id" in mrr:
+        return (str(mrr.get("model") or model), bool(mrr.get("use_local", local)), str(mrr.get("credential_profile_id") or ""))
+    if isinstance(sb := getattr(err, "_settings_binding", None), tuple) and len(sb) == 3:
+        return (str(sb[0] or model), bool(sb[1]), str(sb[2] or ""))
+    if (ov := vals.get("model_account_override")) is not None:
+        return (model, local, str(ov))
+    if (chk := getattr(candidate_call, "checked_account", None)) is not None:
+        return (model, local, str(chk))
+    if (plan_pin := getattr(getattr(candidate_call, "context_fit_plan", None), "account_pin", None)) is not None:
+        return (model, local, str(plan_pin))
+    return kept_route_binding(model, local, role, overrides=waiter.overrides if waiter else None)
+
+
+def _primary_trial_replaced(pair: tuple, waiter: Any) -> bool:
+    """Whether a kept returning-primary refusal's followed Settings slot moved since the refusal."""
+    if len(pair) < 3 or pair[1] is None or getattr(pair[1], "fallback_is_primary", False) is not True:
+        return False
+    role = str(pair[0].fact.get("role") or getattr(pair[1], "model_role", "") or "")
+    if role in (getattr(waiter, "overrides", None) or {}):
+        return False
+    slot = getattr(waiter, "tool_context", None) or getattr(getattr(pair[1], "tools", None), "_ctx", None)
+    open_role = route_choice.follows(route_choice.opening_choice(slot)) if slot is not None else ""
+    if not open_role:
+        return False
+    from ouroboros.compatible_profiles import (
+        _same_route_dest, carried_ignored_slot, merge_exclusions, route_choice_excluded,
+        same_route_binding as same_binding, slot_is_excluded,
+    )
+    from ouroboros.provider_models import provider_for_model
+
+    refused_b = pair[2]
+    if not refused_b or route_choice_excluded(slot, open_role):
+        return False
+    live_p = _configured_following_primary(open_role)
+    if live_p is None:
+        return False
+    live_b = kept_route_binding(*live_p, open_role)
+    all_ig = merge_exclusions(carried_ignored_slot(slot, role, reconcile=False),
+                              carried_ignored_slot(slot, open_role, reconcile=False))
+    if live_b and (slot_is_excluded(open_role, live_b, all_ig) or slot_is_excluded(role, live_b, all_ig)):
+        return False
+    if not _same_route_dest(live_p, refused_b[:2]):
+        return True
+    return provider_for_model(str(refused_b[0] or ""), use_local=bool(refused_b[1])) == "claudexor" and bool(live_b) and not same_binding(live_b, refused_b)
+
+
+def ask_kept_wait(deferred: Any, held: list, waiter: Any, slot_replaced_fn: Any) -> dict:
+    """Run ``deferred.ask_owner`` with slot-replacement guards and followed-primary watch propagation."""
+    from ouroboros.llm_route_options import verified_retry_pin_stands, verified_retry_stands
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    role = getattr(deferred, "role", "") or str((getattr(deferred, "fact", None) or {}).get("role") or "")
+    retained = getattr(deferred, "_retained", None)
+    prior = retained[2].get("model_account_override") if isinstance(retained, tuple) and len(retained) > 2 and isinstance(retained[2], dict) else None
+    cause = retained[1] if isinstance(retained, tuple) and len(retained) > 1 else None
+    pair = next((p for p in held if p[0] is deferred), None)
+    cand = pair[1] if pair is not None and len(pair) > 1 else None
+
+    def check(standing: bool) -> None:
+        with route_choice.live_route_scope():
+            if not standing and pair is not None and (slot_replaced_fn(pair, waiter) or _primary_trial_replaced(pair, waiter)):
+                raise ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role=role, cause=cause)
+
+    check(verified_retry_pin_stands(prior, role))
+    slot = getattr(waiter, "tool_context", None) or getattr(getattr(cand, "tools", None), "_ctx", None)
+    arm_ptf = None
+    if (cand is not None and getattr(cand, "fallback_is_primary", False) is True
+            and role not in (getattr(waiter, "overrides", None) or {})
+            and slot is not None and (open_role := route_choice.follows(route_choice.opening_choice(slot)))):
+        arm_ptf = (open_role, (str(getattr(cand, "active_model", "") or ""), bool(getattr(cand, "active_use_local", False))))
+    prev_ptf = getattr(slot, "_primary_trial_follows", None) if arm_ptf is not None else None
+    if arm_ptf is not None:
+        slot._primary_trial_follows = arm_ptf
+    try:
+        resumed = deferred.ask_owner(waiter)
+    finally:
+        if arm_ptf is not None and getattr(slot, "_primary_trial_follows", None) == arm_ptf:
+            slot._primary_trial_follows = prev_ptf
+    check(verified_retry_stands(resumed, role))
+    return resumed
 
 
 def same_route_binding(ours: tuple, our_role: str, theirs: tuple, their_role: str) -> bool:
@@ -266,6 +441,7 @@ def apply_wait_card_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: 
             if key:
                 choose_again(usage, key, str(entry.get("model_account_override") or ""))
         ctx.route_choice = route_choice.explicit("wait_card")
+        ctx._primary_trial_follows = None
         if route_choice.primary_wait_holds(ctx, role):
             ctx.route_wait_on_primary = False
         if getattr(ctx, "_lead_return_from", None):
@@ -363,9 +539,18 @@ def fallback_cause(failure: Mapping) -> str:
 def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
     """Publish after adoption, never while the chain is merely trying a row; an owner's ``choice`` stays the owner's."""
     ctx.route_choice = dict(choice) if choice else walk_choice(ctx, _waiter(ctx), role, is_primary, _NO_HELD_OVERRIDE)
+    if route_choice.follows(ctx.route_choice) and (act_m := str(getattr(ctx, "active_model", "") or "")):
+        ctx._route_binding = (act_m, bool(getattr(ctx, "active_use_local", False)))
     ctx._lead_return_from = None
     ctx._lead_role = role
     ctx._lead_cause = fallback_cause(failure)
+    if role.startswith("fallback:"):
+        from ouroboros.compatible_profiles import remember_adopted_fallback_pin
+        plan = getattr(ctx, "context_fit_plan", None)
+        if (plan is not None and getattr(plan, "model_role", "") == role and hasattr(plan, "account_pin")
+                and plan.account_pin is not None and not getattr(plan, "account_pin_unverified", False)
+                and not getattr(plan, "account_pin_provisional", False)):
+            remember_adopted_fallback_pin(ctx, role, (getattr(ctx, "active_model", ""), bool(getattr(ctx, "active_use_local", False))), str(plan.account_pin))
     publish_lead(ctx, role=role)
 
 

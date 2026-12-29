@@ -900,13 +900,17 @@ def _caption_for_block(
     moment, as words, never as another delivery. Only the call's own proof of who accepted the
     pixels credits their file with a read. A cut with an unresolved send is not asked about again
     on the same route for the same local read. A returned error or empty caption can be retried."""
+    from ouroboros.llm_helper_window import capture_vision_slot_options
+    from ouroboros.route_choice import live_route_scope
     from ouroboros.tools.view_media import picture_source
     from ouroboros.tools.vision_media import _REP
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
     memo = accumulated_usage.setdefault("_vision_caption_memo", {})
 
-    model, url, url_digest, preparation_note, failure = prepare_caption_image(block, ctx, llm, accumulated_usage)
+    with live_route_scope():
+        model, url, url_digest, preparation_note, failure = prepare_caption_image(block, ctx, llm, accumulated_usage)
+        caption_opts = capture_vision_slot_options(model) if model and url else {}
     key = f"{url_digest}|{model}|v1"  # Completed captions remain reusable after their generating account is unavailable.
     if memo.get(key):
         return str(memo[key]), ""
@@ -964,6 +968,10 @@ def _caption_for_block(
             timeout=transport_timeout_with_deadline(
                 get_vision_caption_timeout_sec(), deadline_ts=deadline_ts, reserve_sec=reserve),
             purpose="caption",
+            **({"model_account_override": caption_pin}
+               if (caption_pin := caption_opts.get("model_account_override")) is not None else {}),
+            **({"follow_settings_slot": False}
+               if caption_opts.get("follow_settings_slot") is False else {}),
             # The same window bounds the send after image preparation and the slot wait (#572).
             **({"caller_dispatch_deadline_ts": deadline_ts - reserve}
                if isinstance(deadline_ts, (int, float)) and not isinstance(deadline_ts, bool) else {}),

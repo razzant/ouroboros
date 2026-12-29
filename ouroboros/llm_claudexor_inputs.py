@@ -19,6 +19,8 @@ one in a repair's rebuilt copy goes only to whom that call was first proven for.
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import hashlib
 import re
 import time
@@ -127,14 +129,63 @@ def request_account(target: dict, messages: list, parameters: dict, *, work=None
     keep the role's live account selection.
 
     Auto retains its soft preference, read from the ``work`` that asks; only a dispatch, not an estimate, consumes an
-    avoided account.
+    avoided account. Settings-derived pin provenance stays intact so dispatch reconciliation enforces newly resolved
+    exclusions and forces re-preparation when the effective account differs from the witnessed input route.
     """
     from ouroboros.llm_substitution import send_account
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
 
-    binding = target.get(INPUT_BINDING_KEY)
+    binding, orig = target.get(INPUT_BINDING_KEY), parameters.get("model_account_override")
     if isinstance(binding, ModelInputBinding):
-        parameters["model_account_override"] = binding.route.account
+        if orig is None and current_model_wait() is None:
+            parameters["model_account_override"] = binding.route.account
+            return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
+        account = send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
+        resolved = str(account.get("profileId") or "") if account.get("mode") == "pin" else ""
+        if resolved != binding.route.account:
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=str(parameters.get("model_role") or ""))
+        return account
     return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
+
+
+_CHILD_ACCOUNT_ADMIT: contextvars.ContextVar = contextvars.ContextVar("child_account_admit", default=None)
+
+
+@contextlib.contextmanager
+def child_account_admit_scope(admit: Callable[[dict, dict, str], None] | None):
+    tok = _CHILD_ACCOUNT_ADMIT.set(admit)
+    try: yield
+    finally: _CHILD_ACCOUNT_ADMIT.reset(tok)
+
+
+def revalidate_input_account(target: dict, payload: dict, role: str, override: Any) -> None:
+    """Revalidate Settings-derived dispatch authority immediately before upload so late exclusions/edits force re-preparation."""
+    if (child_admit := _CHILD_ACCOUNT_ADMIT.get()) is not None:
+        child_admit(target, payload, role); return
+    from ouroboros.compatible_profiles import _HELPER_CALL_KEYS, _SettingsBindingPin
+    from ouroboros.llm_route_options import send_account_pin
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
+    if current_model_wait() is None or (override is not None and not isinstance(override, _SettingsBindingPin)): return
+    binding, tok = target.get(INPUT_BINDING_KEY), _HELPER_CALL_KEYS.set(None)
+    try: pin = send_account_pin(role, target.get("usage_model"), override)
+    except Exception as error:
+        if getattr(error, "_following_moved", False): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role) from None
+        raise
+    finally: _HELPER_CALL_KEYS.reset(tok)
+    asked = payload.get("account") or {}
+    asked_pin = str(asked.get("profileId") or "") if asked.get("mode") == "pin" else ""
+    if (isinstance(binding, ModelInputBinding) and pin != binding.route.account) or pin != asked_pin:
+        err = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        from ouroboros.compatible_profiles import same_route_binding
+        from ouroboros.llm_route_options import _helper_call_follows_settings
+        from ouroboros.route_choice import _slot_role_binding
+        if getattr(override, "follow_settings", True) and _helper_call_follows_settings(current_model_wait(), role):
+            cur = _slot_role_binding(role)
+            if cur and same_route_binding(cur, (str(target.get("usage_model") or ""), False, str(pin or ""))):
+                err.helper_rebind = cur
+        raise err
 
 
 def bind_rebuilt(invocation, prepared: dict) -> tuple:
@@ -556,3 +607,265 @@ def accepted_recipient(invocation, result: dict) -> dict:
             and (binding is None or (binding.route == asked and binding.engine == engine and invocation.input_evidence))):
         return {}
     return {RECIPIENT_TARGET_KEY: {"model": str(held.get("model") or ""), "key": str(held["key"])}}
+
+
+def forced_plan_account_matches(plan: Any, owner: Any, ctx: Any) -> bool:
+    """Whether ``plan``'s bound subscription account matches the forced call's effective account."""
+    if bool(getattr(ctx, "active_use_local", False)) or not hasattr(plan, "account_pin"): return True
+    from ouroboros.provider_models import provider_for_model
+    model = str(getattr(ctx, "active_model", "") or "")
+    if str(getattr(plan, "provider", "") or "") != "claudexor" and provider_for_model(model, use_local=False) != "claudexor": return True
+    if getattr(plan, "account_pin_unverified", False) or getattr(plan, "account_pin_provisional", False): return False
+    from ouroboros.model_slots import kept_route_binding; from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope; from ouroboros.task_pacing import forced_fit_binding
+    overrides = (waiter.overrides if (waiter := getattr(owner, "model_wait_context", None) or current_model_wait()) is not None else None)
+    with live_route_scope():
+        try: role, account = forced_fit_binding(owner, ctx, plan)
+        except ModelWaitInterrupted as err:
+            if err.control_reason == ROUTE_MOVED_WAKE: return False
+            raise
+        binding = kept_route_binding(model, False, role, overrides={**(overrides or {}), role: {"model_account_override": str(account)}} if account is not None else overrides)
+    return str(getattr(plan, "account_pin", "") or "") == (binding[2] if binding else "")
+
+
+def _try_rebind_forced(rebind_route_fn: Any, ctx: Any, wake: str) -> bool:
+    from ouroboros.model_wait import ModelWaitInterrupted
+    try: rebind_route_fn(ctx); return True
+    except ModelWaitInterrupted as err:
+        if err.control_reason == wake: return False
+        raise
+
+
+def rebind_forced_on_wake(ctx: Any, tools_ctx: Any, error: Any, *, rebind_route_fn: Any) -> bool:
+    import contextlib
+    from ouroboros import owner_model, route_choice
+    from ouroboros.compatible_profiles import (
+        _reconcile_lock, carried_ignored_slot, carry_followed_move_exclusion, followed_billing_role,
+        merge_exclusions, route_choice_excluded, slot_is_excluded,
+    )
+    from ouroboros.loop_routes import working_messages_on_model_switch
+    from ouroboros.model_slots import acting_model_role, kept_route_binding
+    prev_model, prev_local = str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False))
+    plan_before = getattr(tools_ctx, "context_fit_plan", None) if tools_ctx is not None else None
+    prev_pin = str(getattr(plan_before, "account_pin", "") or "") if plan_before is not None else ""
+    prev_unverified = bool(getattr(plan_before, "account_pin_unverified", False) or getattr(plan_before, "account_pin_provisional", False)) if plan_before is not None else False
+    prev_role = acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", ""))
+    followed = route_choice.follows(getattr(tools_ctx, "route_choice", None)) if tools_ctx is not None else ""
+    target, new_role, saved_ignored = None, None, ()
+    with (_reconcile_lock(tools_ctx) if tools_ctx is not None else contextlib.nullcontext()), route_choice.live_route_scope():
+        if tools_ctx is not None and error.control_reason != "owner_model":
+            saved_ignored = merge_exclusions(carried_ignored_slot(tools_ctx, prev_role), carried_ignored_slot(tools_ctx, followed, reconcile=False))
+        if (helper := getattr(error, "helper_rebind", None)) and (str(helper[0] or ""), bool(helper[1])) != (prev_model, prev_local):
+            cand = (str(helper[0] or ""), bool(helper[1]))
+            if tools_ctx is None or carry_followed_move_exclusion(tools_ctx, prev_role or followed, cand, extra_ignored=saved_ignored, reconcile=False): target = cand
+        elif error.control_reason == "owner_model" and tools_ctx is not None:
+            owner_model.restore_current(tools_ctx)
+            if getattr(tools_ctx, "active_model_override", None):
+                target = (str(tools_ctx.active_model_override), bool(getattr(tools_ctx, "active_use_local_override", False)))
+                tools_ctx.active_model_override = tools_ctx.active_use_local_override = None
+                if getattr(tools_ctx, "active_role_override", None): new_role, tools_ctx.active_role_override = tools_ctx.active_role_override, None
+        elif tools_ctx is not None:
+            current = route_choice.round_route(tools_ctx, getattr(ctx, "llm", None), (prev_model, prev_local), reconcile=False)
+            if current is None and followed and not route_choice_excluded(tools_ctx, followed, reconcile=False):
+                live_target = route_choice.following_route(followed, getattr(ctx, "llm", None))
+                if (str(live_target[0] or ""), bool(live_target[1])) != (prev_model, prev_local) and carry_followed_move_exclusion(tools_ctx, followed, (str(live_target[0] or ""), bool(live_target[1])), extra_ignored=saved_ignored, reconcile=False):
+                    tools_ctx._route_binding = current = live_target
+            if current is not None and (str(current[0] or ""), bool(current[1])) != (prev_model, prev_local):
+                target, new_role = (str(current[0] or ""), bool(current[1])), followed_billing_role(tools_ctx, followed)
+    if target is not None:
+        ctx.active_model, ctx.active_use_local = target
+        if tools_ctx is not None: tools_ctx.active_model, tools_ctx.active_use_local, tools_ctx._forced_physical_context = *target, None
+        if new_role and new_role != prev_role:
+            ctx.model_role = new_role
+            if tools_ctx is not None and getattr(tools_ctx, "_restored_context_model_role", ""): tools_ctx._restored_context_model_role = new_role
+        if target[0] != prev_model:
+            ctx.messages[:] = working_messages_on_model_switch(ctx.messages, prev_model, target[0], source_target=(getattr(ctx, "drive_root", None), getattr(ctx, "task_id", "")))
+        return _try_rebind_forced(rebind_route_fn, ctx, route_choice.ROUTE_MOVED_WAKE)
+    if tools_ctx is not None and plan_before is not None:
+        tools_ctx._forced_physical_context = None
+        if not _try_rebind_forced(rebind_route_fn, ctx, route_choice.ROUTE_MOVED_WAKE): return False
+        plan_after = getattr(tools_ctx, "context_fit_plan", None)
+        after_pin = str(getattr(plan_after, "account_pin", "") or "") if plan_after is not None else ""
+        after_unverified = bool(getattr(plan_after, "account_pin_unverified", False) or getattr(plan_after, "account_pin_provisional", False)) if plan_after is not None else False
+        if after_unverified: return False
+        if after_pin != prev_pin or prev_unverified:
+            if isinstance(ap := getattr(tools_ctx, "_adopted_fallback_pin", None), tuple) and len(ap) == 3 and str(ap[2]) != after_pin: tools_ctx._adopted_fallback_pin = None
+            return True
+    cause = getattr(error, "previous_error", None) or getattr(error, "cause", None)
+    refused_route = getattr(error, "model_role_route", None) or getattr(cause, "model_role_route", None) or {}
+    if (cause is not None or refused_route) and tools_ctx is not None:
+        role_now = prev_role or followed or "main"; lookup_now = followed or role_now
+        refused_pin = str(refused_route.get("credential_profile_id") or "")
+        with route_choice.live_route_scope():
+            live_now = kept_route_binding(prev_model, prev_local, lookup_now)
+            excluded_now = bool(saved_ignored and live_now and (slot_is_excluded(lookup_now, live_now, saved_ignored) or slot_is_excluded(role_now, live_now, saved_ignored)))
+        if live_now and live_now[2] != refused_pin and not excluded_now:
+            tools_ctx._forced_physical_context = None; return True
+    return False
+
+
+def check_active_forced_retry_after(role: str, model: str, use_local: bool, pin: Any, *, account: Any = None) -> None:
+    from ouroboros.compatible_profiles import _forced_acting_role, active_forced_context, settings_pin
+    if (forced_ctx := active_forced_context()) is None or (role and (forced_role := _forced_acting_role(forced_ctx)) and role != forced_role): return
+    pin_str, carry_src = str(pin or ""), (account if getattr(account, "ignored_slot", ()) else pin)
+    check_pin = (settings_pin(pin_str, (str(model or ""), bool(use_local), pin_str), restore_none=bool(getattr(carry_src, "restore_none", False)), ignored_slot=getattr(carry_src, "ignored_slot", ())) if getattr(carry_src, "ignored_slot", ()) else pin_str)
+    forced_acting_account(forced_ctx, model, bool(use_local), role, check_pin)
+
+
+def reconcile_ultrafast_processing(target: dict, parameters: dict, account: dict, work: Any) -> Any:
+    processing = parameters.get("_processing_submission", target.get("processing_preference"))
+    if processing == "ultrafast" and work is not None:
+        from ouroboros.model_slots import task_processing_preference; from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
+        carrier = processing_snapshot((getattr(work, "task_metadata", None) or {}).get(PROCESSING_KEY))
+        actual_pin = str(account.get("profileId") or "") if account.get("mode") == "pin" else ""
+        if carrier and "route" in carrier and list(carrier["route"]) != [target["usage_model"], False, actual_pin]:
+            processing = target["processing_preference"] = task_processing_preference({"task_metadata": work.task_metadata}, model_role=parameters.get("model_role", ""))
+    return processing
+
+
+def forced_acting_account(ctx: Any, model: str, use_local: bool, role: str, account: str | None) -> str | None:
+    from ouroboros.compatible_profiles import _fitted_plan_pin, carry_held_exclusion, live_slot_unusable, settings_pin, standing_carried_pin
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait; from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
+    owner_ctx, usage, round_idx = getattr(getattr(ctx, "tools", None), "_ctx", None), getattr(ctx, "accumulated_usage", None), getattr(ctx, "round_idx", None)
+    if getattr(owner_ctx, "_late_report_ref", ""): return account
+    waiter, route = (getattr(owner_ctx, "model_wait_context", None) or current_model_wait()), (str(model or ""), bool(use_local))
+    overrides = waiter.overrides if waiter is not None else None
+    if owner_ctx is not None and role not in (overrides or {}) and account is not None and getattr(account, "settings_binding", None) is not None:
+        if (fit0 := _fitted_plan_pin(owner_ctx, role, route)) is not None and str(account) != fit0:
+            owner_ctx._account_fit_drifted = True; raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+    if not isinstance(usage, dict) or round_idx is None: return account
+    from ouroboros.failure_classification import RecoveryRoutes, _continuation_binding, retry_after_remaining; from ouroboros.transport_custody import round_call_tail
+    if not any(map(retry_after_remaining, round_call_tail(usage, round_idx))): return account
+    from ouroboros.model_slots import kept_route_binding
+    recovery = RecoveryRoutes(usage, round_idx)
+    with live_route_scope():
+        if account is None and role not in (overrides or {}) and (carried := standing_carried_pin(owner_ctx, role, route)) is not None: account = carried
+        binding = kept_route_binding(*route, role, overrides={**(overrides or {}), role: {"model_account_override": account}} if account is not None else overrides)
+        if account is None and role not in (overrides or {}) and binding and live_slot_unusable(owner_ctx, role, binding, reconcile=False): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        if binding and recovery.holds(binding)[0]: carry_held_exclusion(owner_ctx, role, binding, account); raise ModelWaitInterrupted("forced_retry_after_held", role=role)
+        if not binding and account is None and _continuation_binding(*route, "") is not None and recovery.has_route_hold(route): raise ModelWaitInterrupted("forced_retry_after_held", role=role)
+        if role not in (overrides or {}) and binding and (account is None or getattr(account, "settings_binding", None) is not None):
+            if (fit_f := _fitted_plan_pin(owner_ctx, role, route)) is not None and str(binding[2]) != fit_f:
+                if owner_ctx is not None: owner_ctx._account_fit_drifted = True
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        if account is None and binding and _continuation_binding(*route, binding[2]) is not None: return settings_pin(binding[2], (*route, binding[2]))
+    return account
+
+
+def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool, previous: tuple,
+                                role: Any, switched: Any, pin: Any, waiter: Any) -> dict | None:
+    if ctx is not None: ctx._account_fit_drifted = False
+    route = (str(model or ""), bool(use_local))
+    if role or switched:
+        if pin is None and ctx is not None and isinstance(hd := (getattr(ctx, "_handover_dest", None) or {}).get(r_hd := (role or switched)), tuple) and len(hd) == 3 and hd[2] is not None:
+            from ouroboros.compatible_profiles import _pin_retry_after_held, _same_route_dest, carried_ignored_slot, pin_is_excluded
+            if _same_route_dest(hd[1], route) and not pin_is_excluded(r_hd, route, hd[2], carried_ignored_slot(ctx, r_hd, reconcile=False)) and not _pin_retry_after_held(ctx, route, hd[2]): pin = hd[2]
+        return {"model_role": role, "model_route": {}, "credential_profile_id": pin} if role else {"model_role": switched, "credential_profile_id": pin}
+    if (model, use_local) != previous or ctx is None or plan is None or use_local: return None
+    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
+                                               is_adopted_fallback, live_slot_unusable, standing_carried_pin)
+    from ouroboros.provider_models import provider_for_model
+    if (not hasattr(plan, "account_pin") or plan.account_pin is None
+            or (getattr(plan, "model", "") and not _same_route_dest((plan.model, False), route))
+            or (str(getattr(plan, "provider", "") or "") != "claudexor" and (getattr(plan, "provider", "") or provider_for_model(route[0], use_local=False) != "claudexor"))):
+        return None
+    from ouroboros.llm_route_options import slot_foreign_account; from ouroboros.model_slots import acting_model_role, kept_route_binding; from ouroboros.route_choice import live_route_scope
+    plan_prov = bool(getattr(plan, "account_pin_provisional", False) or getattr(plan, "account_pin_unverified", False))
+    act_role = str(getattr(plan, "model_role", "") or "") or acting_model_role(ctx) or "main"
+    ov = (getattr(waiter, "overrides", None) or {}).get(act_role) or {}
+    if ov and _same_route_dest((ov.get("model"), bool(ov.get("use_local"))), route) and "model_account_override" in ov:
+        ov_pin = ov.get("model_account_override")
+        if ov_pin is not None and (not _plan_pin_matches(plan, str(ov_pin)) or plan_prov):
+            ctx._adopted_fallback_pin = None; return {"model_role": act_role, "model_route": {}, "credential_profile_id": ov_pin}
+        return None
+    with live_route_scope():
+        if (carried := standing_carried_pin(ctx, act_role, route)) is not None:
+            if not _plan_pin_matches(plan, str(carried)) or (plan_prov and not getattr(carried, "unsettled_provisional", False)):
+                if isinstance(ap := getattr(ctx, "_adopted_fallback_pin", None), tuple) and len(ap) == 3 and ap[0] == act_role and str(ap[2]) != str(carried): ctx._adopted_fallback_pin = None
+                return {"model_role": act_role, "model_route": {}, "credential_profile_id": carried}
+            return None
+        if is_adopted_fallback(ctx, act_role, route[0], False):
+            if slot_foreign_account(act_role, route[0], False, any_dest=True):
+                if (a_pin := adopted_fallback_pin(ctx, act_role, route)) is not None and (not _plan_pin_matches(plan, a_pin) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+                    return {"model_role": act_role, "model_route": {}, "credential_profile_id": a_pin}
+                return None
+            if (live := kept_route_binding(route[0], False, act_role)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (not _plan_pin_matches(plan, str(live[2])) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+                ctx._adopted_fallback_pin = None; return {"model_role": act_role, "model_route": {}, "credential_profile_id": live[2]}
+        else:
+            from ouroboros.compatible_profiles import task_binding_or_fallback
+            lookup = _effective_followed_role(ctx, act_role, act_role, acting=True)
+            bound_acct, ok = task_binding_or_fallback(
+                {"model_role": act_role, "task_metadata": getattr(ctx, "task_metadata", {}) or {}},
+                context_fit_plan=None, overrides=getattr(waiter, "overrides", None), send_route=route, fallback=None)
+            if not ok:
+                return None
+            if bound_acct is not None:
+                if not _plan_pin_matches(plan, str(bound_acct)) or (plan_prov and not _has_unsettled_wait(ctx, act_role)):
+                    return {"model_role": act_role, "model_route": {}, "credential_profile_id": str(bound_acct)}
+            elif (live := kept_route_binding(route[0], False, lookup)) and not live_slot_unusable(ctx, act_role, live, reconcile=False) and (not _plan_pin_matches(plan, str(live[2])) or (plan_prov and not _has_unsettled_wait(ctx, act_role))):
+                return {"model_role": act_role, "model_route": {}, "credential_profile_id": live[2]}
+    return None
+
+
+def forced_acting_account_fn(ctx: Any):
+    import functools
+    return functools.partial(forced_acting_account, ctx)
+
+
+from ouroboros.llm_helper_window import (  # noqa: E402
+    isolate_preview_exclusions as isolate_preview_exclusions,
+    mark_consumed_unsettled_waits as mark_consumed_unsettled_waits,
+    restore_carried_excluded_pins as restore_carried_excluded_pins,
+    restore_route_exclusions as restore_route_exclusions,
+    restore_waiter_exclusions as restore_waiter_exclusions,
+    serialize_carried_excluded_pins as serialize_carried_excluded_pins,
+    serialize_waiter_exclusions as serialize_waiter_exclusions,
+)
+
+
+def adopted_verified_pin_ok(ctx: Any, role: str, watched_role: str, model: str, use_local: bool, current_pin: str, ignored: tuple = ()) -> bool:
+    from ouroboros.compatible_profiles import _fitted_plan_pin, _pin_retry_after_held, carried_ignored_slot, is_adopted_fallback, merge_exclusions, pin_is_excluded, same_route_binding
+    from ouroboros.llm_route_options import slot_foreign_account; from ouroboros.model_slots import kept_route_binding
+    route = (str(model or ""), bool(use_local))
+    if ctx is None or not watched_role.startswith("fallback:") or not is_adopted_fallback(ctx, role, *route) or _fitted_plan_pin(ctx, role, route) != str(current_pin or ""): return False
+    if not slot_foreign_account(watched_role, *route, any_dest=True) and not same_route_binding(kept_route_binding(*route, watched_role), (*route, str(current_pin or ""))): return False
+    return not pin_is_excluded(role, route, current_pin, merge_exclusions(ignored, carried_ignored_slot(ctx, role, acting=True, reconcile=False))) and not _pin_retry_after_held(ctx, route, current_pin)
+
+
+def resolve_adopted_foreign_pin(waiter: Any, ctx: Any, role: str, model: str, use_local: bool, ignored: tuple = (), *, plan_pin: str | None = None) -> str | None:
+    from ouroboros.compatible_profiles import _fitted_plan_pin, _has_unsettled_wait, _pin_retry_after_held, _reconcile_lock, adopted_fallback_pin, carried_excluded_pin, carried_ignored_slot, merge_exclusions, pin_is_excluded, unsettled_provisional_pin
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.provider_models import provider_for_model; from ouroboros.route_choice import ROUTE_MOVED_WAKE
+    route, lock_target = (str(model or ""), bool(use_local)), (waiter if waiter is not None else ctx)
+    with (_reconcile_lock(lock_target) if lock_target is not None else contextlib.nullcontext()):
+        all_ig, fit_a = merge_exclusions(ignored, carried_ignored_slot(ctx, role, reconcile=False)), (plan_pin if plan_pin is not None else _fitted_plan_pin(ctx, role, route))
+        if role in (getattr(ctx, "_unsettled_busy_entries", None) or {}):
+            prov = unsettled_provisional_pin(ctx, role, route, reconcile=False)
+            if prov is None or pin_is_excluded(role, route, prov, all_ig) or _pin_retry_after_held(ctx, route, str(prov)): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            if fit_a is not None and str(prov) != fit_a:
+                if ctx is not None: ctx._account_fit_drifted = True
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            return str(prov)
+        carried, a_pin = carried_excluded_pin(ctx, role, route, reconcile=False), adopted_fallback_pin(ctx, role, route)
+        cand = (str(carried) if (carried is not None and not pin_is_excluded(role, route, carried, all_ig)) else a_pin if (a_pin is not None and not pin_is_excluded(role, route, a_pin, all_ig)) else None)
+        if cand is not None:
+            if fit_a is not None and cand != fit_a:
+                if ctx is not None: ctx._account_fit_drifted = True
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            if _pin_retry_after_held(ctx, route, cand): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            return cand
+        if provider_for_model(route[0], use_local=route[1]) == "claudexor":
+            if _has_unsettled_wait(ctx, role): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            raise ConnectionUnavailable(route[0][:120], "account_pinned_on_another_engine")
+    return None
+def pending_settlement_or_recovery(waiter: Any, ctx: Any, role: str, lookup: str, route: tuple[str, bool], active_ignored: tuple, llm: Any = None, *, overridden: bool = False) -> bool:
+    from ouroboros.compatible_profiles import _has_unsettled_wait, _reconcile_lock, carried_ignored_slot, merge_exclusions, pin_is_excluded, standing_carried_pin
+    from ouroboros.llm_route_options import followed_route_moved
+    lock_target = waiter if waiter is not None else ctx
+    with (_reconcile_lock(lock_target) if lock_target is not None else contextlib.nullcontext()):
+        ig_now = merge_exclusions(active_ignored, () if overridden else carried_ignored_slot(ctx, role, reconcile=False))
+        rec = None if overridden else standing_carried_pin(ctx, role, route, reconcile=False)
+        busy_m = getattr(ctx, "_unsettled_busy_entries", None) or {}
+        has_rec = rec is not None and not pin_is_excluded(role, route, rec, ig_now)
+        pending = (role in busy_m or lookup in busy_m or _has_unsettled_wait(ctx, role) or (lookup != role and _has_unsettled_wait(ctx, lookup)) or has_rec)
+    return pending or followed_route_moved(ctx, llm, ignored_slot=ig_now, reconcile=False)
