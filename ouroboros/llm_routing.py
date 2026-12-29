@@ -520,6 +520,7 @@ class _ProviderRoutingMixin:
         model_turn_state: Any = None,
         stream: bool = False,
         tools_optional: bool = False,
+        follow_settings_slot: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send remote chat. ``no_proxy`` asks for a client of this one call, closed after it, with no live catalogue or
         tariff read beside it; the way to the provider is the process's (``net_transport.reaches_directly``).
@@ -539,6 +540,7 @@ class _ProviderRoutingMixin:
                 model_operation_observer=model_operation_observer,
                 model_account_override=model_account_override,
                 model_turn_state=model_turn_state,
+                **({"follow_settings_slot": False} if not follow_settings_slot else {}),
             )
         if target.get("provider") == "anthropic":
             return self._chat_anthropic(
