@@ -4113,7 +4113,8 @@ def test_claude_follow_up_uses_exact_take_after_lost_transport_receipt(delivery_
     assert targets == [(SID, ""), (SID, profile), (SID, profile)]  # no lookup of an identically named other profile
 
 
-@pytest.mark.parametrize("case", ["waiting", "absorbed", "legacy_waiting", "legacy_expired", "legacy_foreign"])
+@pytest.mark.parametrize("case", ["waiting", "absorbed", "legacy_waiting", "legacy_expired", "legacy_foreign",
+                                  "missing_session", "legacy_empty_session"])
 def test_claude_follow_up_can_prove_a_distinct_question_before_poll_or_after_upgrade(skill, masker, monkeypatch, case):
     from ouroboros import packaged_cli
 
@@ -4150,11 +4151,22 @@ def test_claude_follow_up_can_prove_a_distinct_question_before_poll_or_after_upg
     prompt = f"<cross-session-message>\n{signed}\n</cross-session-message>"
     peer = {"type": "user", "sessionId": SID, "isMeta": True, "origin": origin,
             "message": {"role": "user", "content": prompt}}
+    answer = ({"type": "assistant", "sessionId": SID, "uuid": "leaf", "message": {
+        "role": "assistant", "content": [{"type": "text", "text": ANSWER}], "stop_reason": "end_turn"}},
+        {"type": "last-prompt", "sessionId": SID, "leafUuid": "leaf"})
     if case in ("waiting", "legacy_foreign"):
         _append(path, {**peer, "sessionId": OTHER}, {**peer, "origin": {"kind": "human"}})
-    assert "letter_taken" not in svc.read(correlation_id=ref, ctx=_ctx())["correlation"] and len(looks) == 1
+    elif case == "missing_session":
+        del peer["sessionId"]
+        _append(path, peer, *answer)
+    elif case == "legacy_empty_session":
+        _append(path, {**peer, "sessionId": ""}, *answer)
+    facts = svc.read(correlation_id=ref, ctx=_ctx())["correlation"]
+    assert "letter_taken" not in facts and len(looks) == 1
+    assert not {"reply_text", "observed_reply"} & facts.keys()
     assert follow()["reply_to"]["basis"] == "declared"
-    if case == "legacy_foreign":
+    if case in ("legacy_foreign", "missing_session", "legacy_empty_session"):
+        assert looks == [saved["pre_send_watermark"]["offset"]] * 2
         assert not sends and svc.outbox.get(ref) == saved
         return
     if case == "absorbed":
@@ -4167,9 +4179,7 @@ def test_claude_follow_up_can_prove_a_distinct_question_before_poll_or_after_upg
     else:
         _append(path, peer)
     if case.startswith("legacy"):
-        _append(path, {"type": "assistant", "sessionId": SID, "uuid": "leaf", "message": {
-            "role": "assistant", "content": [{"type": "text", "text": ANSWER}], "stop_reason": "end_turn"}},
-            {"type": "last-prompt", "sessionId": SID, "leafUuid": "leaf"})
+        _append(path, *answer)
     looks.clear()
     assert follow(chat=2)["reply_to"]["basis"] == "declared" and not looks
     with monkeypatch.context() as changed:

@@ -2571,6 +2571,7 @@ def test_claude_late_take_binds_a_new_note_only_in_the_original_room_and_profile
             address = svc._origin(_Ctx())["return_to"]
             missing.setattr(svc.outbox, "get", lambda _: {**ended, "return_to": address})
             missing.setattr(svc, "_late_take", lambda _: pytest.fail("unproved room inspected a late take"))
+            missing.setattr(cc, "can_follow", lambda _: pytest.fail("unproved room inspected a follow-up"))
             assert follow()["reply_to"]["basis"] == "declared"
     room["incarnation"] = "reopened"
     assert follow()["reply_to"]["basis"] == "declared"

@@ -563,6 +563,22 @@ def _retire_dead_model_consumers(job: dict) -> None:
         owe_worker_exit(job["worker"], root=budget_root)
 
 
+def _carry_note_binding(job: dict, source: dict, target: dict) -> None:
+    """Under Q after _dead_job_is_current: the same attempt's live row and reaper copy can each lack the other's
+    binding. Use the queue ordinal (also the direct_turn_bound frame's) and fill only a gap in the same note."""
+    if not source.get("admission_author") or source.get("_project_scope_none"):
+        return
+    from ouroboros.project_admission import returned_basis
+    from supervisor.conversation_lane import conversation_row
+
+    if conversation_row(job["meta"]) and source["admission_author"] == target.get("admission_author"):
+        target.update(returned_basis(target, {
+            "task_id": source.get("id"), "task_attempt": source.get("_attempt", 1),
+            "project_id": source.get("project_id"), "chat_id": source.get("chat_id"),
+            "_project_admission": source.get("_project_admission"),
+        }, job["attempt"]))
+
+
 def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task: dict, task_id: str,
                                              attempt: int) -> tuple[bool, bool]:
     """Worker death DURING durable budget pausing: finish the park, retry nothing.
@@ -676,6 +692,8 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             if isinstance(running, dict) and isinstance(running.get("task"), dict):
                 running["task"].pop("_budget_pause_resume", None)
             source = "worker_death_before_grant_consumed"
+        # install_exact_budget_pause takes its copy from RUNNING.
+        _carry_note_binding(job, task, job["meta"]["task"])
     try:
         install_exact_budget_pause(_pool(), task_id, {"pause_id": row.get("pause_id")},
                                    source=source, defer_unknown_owner_fence=True)
@@ -913,7 +931,14 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # UNREADABLE pause record, fences the ordinary retry exactly like an
     # owner-wait checkpoint: completed work is never replayed (#1196).
     from supervisor.conversation_lane import conversation_row
+    from ouroboros.terminal_time import captured_task_attempt
+
     pooled = not conversation_row(meta)
+    # The first direct launch records physical attempt 0 for queue attempt 1.
+    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    if (not pooled and task.get("admission_author") and current and current.get("task_attempt") == physical_attempt):
+        from ouroboros.project_admission import returned_basis
+        task = {**task, **returned_basis(task, current, attempt)}
     parked, budget_pausing = _complete_exact_budget_pause_after_death(job, root, task, task_id, attempt)
     if parked:
         return
@@ -921,11 +946,8 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # never generated again: the dead attempt is finalized from the outbox's bytes
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
-    from ouroboros.terminal_time import captured_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
 
-    # The answer and bound room belong to the physical attempt. Retry and checkpoint numbering stays ordinal.
-    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
     registry = outbox_read(job, registry_root)
     try:
@@ -996,10 +1018,6 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
         prepared_retry = job.get("_prepared_scheduled_crash_retry")
         if prepared_retry is None:
             prior_task, task = task, dict(task)
-            if (not pooled and task.get("admission_author") and current
-                    and current.get("task_attempt") == physical_attempt):
-                from ouroboros.project_admission import returned_basis
-                task.update(returned_basis(prior_task, current, attempt))
             task["_attempt"], task["_worker_crashes"] = attempt + 1, crashes
             # The existing same-ID retry continues the saved work, not the original prompt.
             from ouroboros.working_checkpoint import attach_recovery
@@ -1179,6 +1197,10 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
                 placement = pending_placement(queue.DRIVE_ROOT, task)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise TerminalFileRecoveryPending("conversation crash retry placement is unreadable") from exc
+            # A carrier can die after sending its binding but before recording its start.
+            # Its frame may have reached this exact row since the reaper took its copy.
+            if not placement:
+                _carry_note_binding(job, meta["task"], candidate)
         # #1183: the dead attempt's own active fence must not refuse its retry.
         # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):

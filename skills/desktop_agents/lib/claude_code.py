@@ -903,7 +903,8 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool, recipient: 
             mark["compact_summary_seen"] = True
         incoming = _input(row)
         queued = row["attachment"] if incoming == "queued" else None
-        if expected and row.get("sessionId") == expected and (key := _command_key(row, queued, mark)):
+        addressed = bool(expected and row.get("sessionId") == expected)
+        if addressed and (key := _command_key(row, queued, mark)):
             if key == (absorption if queued else command):
                 return "steered", None, _checkpoint(mark, seen=True, took=True, turn_effect="steered")
             mark["peer_command" if queued else "peer_absorption"] = key
@@ -914,8 +915,10 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool, recipient: 
                        or _exact_prompt(queued.get("prompt"), mark)):
             return _ambiguous(mark)
         ours = incoming == "prompt" and _peer_letter(row.get("origin"), mark)
+        if ours and expected and not addressed:
+            return _ambiguous(mark)  # An unnamed peer input cannot prove a take by this recipient.
         if ours and take_only:
-            return "running", None, {"took": row.get("sessionId") == expected}
+            return "running", None, {"took": addressed}
         if command and (incoming in ("prompt", "uncertain") or row.get("type") == "assistant"):
             # A card answer stays in the turn where the native receipt may still prove our queued letter's take.
             if ours:

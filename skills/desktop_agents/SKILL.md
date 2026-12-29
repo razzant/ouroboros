@@ -274,10 +274,13 @@ CLI `user_message`). A copy in model history alone is insufficient. A concurrent
 letter to the same turn leaves `attribution_pending` until its outcome is known. A possible take,
 mixed input, missing proof or a gap in that turn gives `reply_ambiguous`. The send and the sending room's read report
 `letter_taken: true` when the rollout proves the letter was taken, even if no answer can be tied
-to it. After an ambiguous, interrupted or expired watch or a lost queue receipt, a read in that room
-checks one more rollout window for the take alone. `check_reply: false` shows only saved
-correlation facts. Older attributed answers without proof stay in the record's history; this version
-does not return them as replies or announce them.
+to it. A CLI timeout or missing receipt leaves the watch open: an attributable answer can still
+arrive. After an ambiguous, interrupted or expired watch, a read in that room checks one more
+rollout window for the take alone. The same applies if the sender died, recovery marked the
+outcome `unknown` and we have the original queue position and file witness.
+`check_reply: false` shows only saved correlation facts.
+Older attributed answers without proof stay in the record's history; this version does not return
+them as replies or announce them.
 
 Never used: `claude --resume`, `codex exec resume`, `agy /resume`, Cursor's desktop bridge (it
 clears the composer draft), screen control of any app, or writes into the person's repositories.
