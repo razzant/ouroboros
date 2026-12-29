@@ -17,9 +17,9 @@ a record is locked only while that one copy changes, and git serializes its own
 metadata (``worktree add`` marks a new worktree "initializing" against ``prune``).
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
-Snapshot blobs live in the source's object database and outlive the pins: they are left to that repository's own
-``git gc``, which Git starts by the number of objects, never by their size, and by a term the app's own checkout does
-not have (``body_git_store``). So a copy's record says what it took along that Git does not track (``workspace_copies``).
+Snapshot blobs live in the source's object database and outlive the copy and its pins: when they go is left to that
+repository's own ``git gc`` (for the app's own checkout ``body_git_store``). So a copy's record says what it took along
+that Git does not track (``workspace_copies``).
 """
 
 from __future__ import annotations

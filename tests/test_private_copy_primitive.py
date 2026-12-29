@@ -345,7 +345,8 @@ def test_a_copy_records_the_files_git_does_not_track_that_it_put_into_the_source
     # advice: an ignore rule for a small new source file would hide the work itself from the next helper.
     def told(sizes, gone=()):
         return untracked_facts(weigh_untracked(sizes, b"".join(
-            b"100644 blob 0\t" + os.fsencode(name) + b"\0" for name in ("tracked.txt", *sizes) if name not in gone)))
+            b"100644 blob 0\t" + name.encode("utf-8", "surrogateescape") + b"\0"  # as Git's listing is read, on Windows too
+            for name in ("tracked.txt", *sizes) if name not in gone)))
 
     small = {f"src/{n}.py": 1000 for n in range(20)}
     assert told(small) == {"untracked_files": {"count": 20, "bytes": 20000}}

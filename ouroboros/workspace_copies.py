@@ -160,9 +160,11 @@ def weigh_untracked(sizes: Mapping[str, int], manifest: bytes) -> dict:
     largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``).
     ``manifest``, the snapshot's ``ls-tree -r -z``, leaves out a file that went before it was staged. A size is the
     file's own as the snapshot read it: a filter such as Git LFS puts the bytes elsewhere in the same ``.git``."""
+    if not sizes:
+        return {}
     held = {row.partition(b"\t")[2] for row in manifest.split(b"\0")}
     taken = [(size, name) for path, size in sizes.items() if (name := path.encode("utf-8", "surrogateescape")) in held]
-    large = sorted((row for row in taken if row[0] > _PATCH_MAX_UNTRACKED_FILE_BYTES), reverse=True)
+    large = sorted((row for row in taken if row[0] > _PATCH_MAX_UNTRACKED_FILE_BYTES), key=lambda row: (-row[0], row[1]))
     weighed: dict = {"count": len(taken), "bytes": sum(size for size, _ in taken)} if taken else {}
     if large:  # a name that is no UTF-8 is spelled with escapes: every reader has to be able to keep it
         weighed["largest"] = [{"path": name.decode("utf-8", "backslashreplace"), "bytes": size}
