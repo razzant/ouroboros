@@ -12,7 +12,8 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   digest: a reader's ref keeps its path, size and sha256), a live call's ``conversation-wire.jsonl`` and what a
   work's end saved of its folder and of a helper's memory (``_SAVED``, at the top and in ``captures/<id>/``; the
   writers compress it themselves, so one found plain is older than that or was refused then), its row read
-  again right before each replace; a terminal task not proven over yet waits and is asked again on later passes;
+  again right before each replace; a terminal task not proven over yet, or one a test run still writes into
+  (``_test_still_runs``), waits and is asked again on later passes;
 - ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers ``in_place`` (copy gone,
   task proven over the same way; a home another home's copy still names is kept from removal, never from this
   job: its receipt is read by the same paths and bytes): their ``evidence*`` and ``.test-evidence`` folders,
@@ -37,7 +38,7 @@ also requiring a task proven over. Compression preserves its age. Three planes (
 
 Never ``area``/``area.noindex`` or a ``.git`` path; every file passes the one floor
 (``artifact_storage.compression_outcome``). The job reaps only its own interrupted siblings
-(``artifact_storage.is_compression_sibling``) in the folders it walks (under the seat lock in a home;
+(``artifact_storage.is_compression_sibling``) in the folders it walks (under the task's custody or a home's seat lock;
 ``temp_sweep`` never enters ``state/review_checkouts`` or ``archive/``); any other atomic-signature name
 is neither a candidate nor reaped. A folder it cannot list is counted (``unreadable``), never taken for empty.
 ``in_scope`` names the evidence and seat places to read-only lineage staging, which streams uncompressed
@@ -61,6 +62,7 @@ record: the Storage count stays the ground truth.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import os
 import pathlib
 import re
@@ -195,6 +197,20 @@ def _has_evidence(base: pathlib.Path) -> bool:
     return False
 
 
+def _test_still_runs(base: pathlib.Path) -> bool:
+    """Whether a test run that keeps its output in this task's evidence still goes. One that somebody started in the
+    task's kept copy is no process of the task: its launcher's record (``owner.json``) alone shows it, and a run
+    without that record is the task's own. A folder that cannot be listed answers no: the walk passes it by too."""
+    from ouroboros.storage_free import _run_finished
+
+    try:
+        with os.scandir(base / "source_handles" / "test-evidence") as listing:
+            runs = [pathlib.Path(entry.path) for entry in listing]
+    except OSError:
+        return False
+    return any((run / "owner.json").exists() and not _run_finished(run) for run in runs)
+
+
 def _seat_part(parts: Tuple[str, ...], directory: bool) -> bool:
     """A home's ``evidence``, ``evidence-<capture>`` and ``.test-evidence`` folders (never its copy)."""
     return (parts[0].startswith("evidence") or parts[0] == ".test-evidence") and (directory or len(parts) > 1)
@@ -228,11 +244,12 @@ def _linked(entry: os.DirEntry) -> bool:
 
 
 def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], after: Tuple[str, ...],
-           counts: Dict[str, int]) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
+           counts: Dict[str, int], serial: Optional[Callable[[], Any]] = None) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
     """Regular files under BASE that WANTED keeps, in the order of their parts (siblings by name, a folder
     in its place among them), strictly after AFTER; never through a link, never into ``.git``. This job's
-    own interrupted sibling is reaped, any other atomic-signature name passed by, and a folder that cannot
-    be listed is counted (COUNTS ``reaped``, ``unreadable``), never taken for empty."""
+    own interrupted sibling is reaped under SERIAL (whoever holds that lock may be writing it), any other
+    atomic-signature name passed by, and a folder that cannot be listed is counted (COUNTS ``reaped``,
+    ``unreadable``), never taken for empty."""
     def walk(directory: str, parts: Tuple[str, ...]) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
         try:
             with os.scandir(directory) as listing:
@@ -250,11 +267,15 @@ def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], 
                 if entry.is_dir(follow_symlinks=False):
                     if wanted(here, True) and (here >= after or after[:len(here)] == here):
                         yield from walk(entry.path, here)
-                elif entry.is_file(follow_symlinks=False) and (wanted(here, False) or (
-                        original := artifact_storage.compression_sibling_of(entry.name)) and wanted((*parts, original), False)):
-                    if artifact_storage.is_compression_sibling(entry.name):  # this job's interrupted sibling
-                        os.unlink(entry.path)
-                        counts["reaped"] += 1
+                elif entry.is_file(follow_symlinks=False):
+                    original = artifact_storage.compression_sibling_of(entry.name)
+                    if not wanted(here, False) and not (original and wanted((*parts, original), False)):
+                        continue
+                    if original:
+                        with (serial() if serial is not None else contextlib.nullcontext(True)) as held:
+                            if held:
+                                os.unlink(entry.path)
+                                counts["reaped"] += 1
                     elif not is_atomic_temp(entry.name) and here > after:
                         yield here, entry
             except OSError:
@@ -292,7 +313,7 @@ class _Run:
         """Compress KEY's files under BASE; False once the run must stop (its budget or a stop)."""
         resume, tally = self.resume, self.planes[plane]
         after = tuple(resume.get("path") or ()) if (resume.get("plane"), resume.get("key")) == (plane, key) else ()
-        for parts, entry in _files(base, wanted, after, self.counts):
+        for parts, entry in _files(base, wanted, after, self.counts, serial):
             if self.should_stop() or self.left <= 0:
                 return False
             try:
@@ -346,12 +367,13 @@ class _Run:
             if not settled.get(task_id) or not _has_evidence(base):
                 waiting.discard(task_id)  # not terminal (its next terminal write brings it back) or nothing here
                 continue
-            if not self.proven_over(task_id):  # terminal, a process may still write: asked again on a later pass
+            if not self.proven_over(task_id) or _test_still_runs(base):  # terminal, a process may still write: asked again
                 waiting.add(task_id)
                 continue
             waiting.discard(task_id)
             if not self.files("evidence", task_id, base, _evidence_part,  # serial: the owner's release (payload_release)
-                              owned=lambda task_id=task_id: _settled(self.root, [task_id])[task_id],
+                              owned=lambda task_id=task_id, base=base: (
+                                  _settled(self.root, [task_id])[task_id] and not _test_still_runs(base)),
                               serial=lambda task_id=task_id: task_custody_lock(self.root, task_id, timeout_sec=0)):
                 return names[index:]
         self.cursor = {"plane": "seats", "key": "", "path": []}  # the plane is done for this pass

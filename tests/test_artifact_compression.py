@@ -129,16 +129,20 @@ def test_native_compression_syncs_its_verified_replacement_before_it_takes_the_n
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
-def test_a_replacement_that_cannot_be_synced_never_replaces_the_record(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refused_at", [1, 2], ids=["fork", "file"])
+def test_a_replacement_that_cannot_be_synced_never_replaces_the_record(tmp_path, monkeypatch, refused_at):
     import errno
 
     path = tmp_path / "record.jsonl"
     raw = b'{"seq":1}\n' * 20000
     path.write_bytes(raw)
-    before, replaced = path.stat(), []
+    before, replaced, asked, fsync = path.stat(), [], [], os.fsync
 
     def refused(fd):
-        raise OSError(errno.EIO, "flush refused")
+        asked.append(fd)
+        if len(asked) == refused_at:
+            raise OSError(errno.EIO, "flush refused")
+        return fsync(fd)
 
     monkeypatch.setattr(os, "fsync", refused)
     monkeypatch.setattr(os, "replace", lambda *args: replaced.append(args))
@@ -186,9 +190,10 @@ def test_a_file_that_only_begins_with_what_shrinks_stays_as_it_is(tmp_path):
     with open(holes, "wb") as sparse:
         sparse.write(b"a line\n" * 20)
         sparse.truncate(64 << 20)  # it takes one block; its compressed form would take more
-    before = path.stat(), holes.stat()
+    before = [storage.file_identity(file.lstat()) for file in (path, holes)]
     assert storage.compression_outcome(path) == storage.compression_outcome(holes) == "incompressible"
-    assert (path.stat(), holes.stat()) == before and sorted(tmp_path.iterdir()) == [holes, path]
+    assert [storage.file_identity(file.lstat()) for file in (path, holes)] == before
+    assert sorted(tmp_path.iterdir()) == [holes, path]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
@@ -218,7 +223,7 @@ def test_a_file_whose_resource_fork_cannot_be_asked_for_stays(tmp_path, monkeypa
 
     path = tmp_path / "record.log"
     path.write_bytes(b"+a compressible line\n" * 8192)
-    before, library = path.stat(), ctypes.CDLL
+    before, library = storage.file_identity(path.lstat()), ctypes.CDLL
 
     class Refusing:
         def __init__(self, real):
@@ -234,7 +239,7 @@ def test_a_file_whose_resource_fork_cannot_be_asked_for_stays(tmp_path, monkeypa
     monkeypatch.setattr(ctypes, "CDLL", lambda name, **kw: Refusing(library(name, **kw)) if name is None else library(name, **kw))
     monkeypatch.setattr(storage, "_clone_lives", lambda _path: False)
     assert storage.compression_outcome(path) == "failed"
-    assert path.stat() == before and list(tmp_path.iterdir()) == [path]
+    assert storage.file_identity(path.lstat()) == before and list(tmp_path.iterdir()) == [path]
 
 
 def _write_patch(tmp_path, monkeypatch, writer):

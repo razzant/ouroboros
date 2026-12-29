@@ -346,6 +346,30 @@ def test_evidence_files_ask_their_own_task_serial_and_the_other_planes_still_run
     assert set(seat.values()) <= set(recorded.serials), "the seat plane is still offered its files"
 
 
+def test_a_test_run_that_still_writes_keeps_its_ended_task_waiting(data, recorded):
+    """Somebody may start a run in the kept copy of an ended task. It is no process of that task, its output goes to
+    the task's evidence, and what it writes after a replacement would go to a file that has no name any more."""
+    import subprocess
+    from ouroboros.task_results import write_task_result
+
+    files = _evidence(data, "done", live_files=False)
+    run, launcher = files["test"].parent, json.dumps({"supervisor_pid": os.getpid()}).encode()
+    _write(run / "owner.json", launcher)
+    _run(data)
+    assert not recorded and maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == ["done"]
+    _write(run / "result.json", b"{}")  # written once its streams are closed
+    write_task_result(data, "other", "completed")  # the next pass
+    _run(data)
+    owned = dict(recorded)
+    assert set(files.values()) <= set(owned) and maintenance_jobs.job(data, job.JOB)["waiting"]["evidence"] == []
+    later = _write(run.with_name("run-2") / "owner.json", launcher)
+    assert owned[files["evidence"]]() is False, "a run begun meanwhile: asked again right before the replacement"
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    _write(later, json.dumps({"supervisor_pid": ended.pid}).encode())
+    assert owned[files["evidence"]]() is True, "a launcher that died without a result writes no more"
+
+
 def test_new_terminal_writes_make_the_job_due_and_only_their_records_are_read(data, recorded):
     from ouroboros.task_results import write_task_result
 
@@ -397,6 +421,22 @@ def test_a_killed_runs_own_sibling_is_reaped_and_another_temporary_is_left(data,
     offered = {path for path, _owned in recorded}
     assert not offered & {*own, foreign} and foreign.exists(), "another writer's temporary: neither a record nor ours"
     assert keep in offered and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 3
+
+
+def test_a_copy_that_is_still_being_written_is_no_leftover(data, recorded):
+    """A memory export can be saved after its task's answer; its writer holds the task's custody meanwhile."""
+    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.task_results import write_task_result
+
+    files = _evidence(data, "done", live_files=False)
+    unfinished = _write(artifact_storage.compression_sibling(files["evidence"].parents[4] / "memory_export.json"))
+    with task_custody_lock(data, "done") as held:
+        assert held
+        _run(data)
+    assert unfinished.exists() and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 0
+    write_task_result(data, "done", "completed")  # the next pass
+    _run(data)
+    assert not unfinished.exists() and maintenance_jobs.job(data, job.JOB)["last"]["reaped"] == 1
 
 
 def test_published_evidence_named_like_a_temporary_is_neither_offered_nor_reaped(data, recorded):
