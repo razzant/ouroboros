@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -208,6 +209,7 @@ def test_a_call_of_a_skill_stays_a_file_for_whoever_is_told_that_its_message_did
                                manifest={"tool": extension_surface_name("telegram", "send"), "invocation_id": "e" * 32})
     assert call_record_fold.fold(tmp_path, TASK)[0] == "folded"
     assert _files(tmp_path) == {f"{call}.json", *(f"{family}_1.json" for family in DECIDED)}
+    tss.call_container_path(tmp_path, TASK).write_bytes(b"damaged" * 20)  # which is no reason to refuse that report
     assert len(list(tool_call_log.dispatch_times(tmp_path, TASK, extension_name_prefix("telegram")))) == 1
 
 
@@ -507,11 +509,17 @@ def test_a_stopped_walk_goes_on_from_where_it_was_and_a_short_disk_keeps_the_tas
     assert _walk(install)[1]["totals"]["calls"]["compressed"] == 5
 
 
-def test_a_volume_without_file_locks_keeps_its_records_as_they_are(install, monkeypatch):
+@pytest.mark.parametrize("why", ["no_file_locks", "linked_records"])
+def test_a_data_root_whose_records_must_stay_says_why_once_and_is_asked_again_when_that_ends(install, monkeypatch, why):
+    from ouroboros import evidence_packs
+
     _finished(install, "old")
-    with monkeypatch.context() as lockless:
-        lockless.setattr(call_record_fold, "_lockless", lambda _root: True)
-        assert _due(install) and _walk(install)[1]["unsupported"] and not _due(install) and _dense(install, "old") == [False]
+    with monkeypatch.context() as kept:
+        if why == "no_file_locks":
+            kept.setattr(evidence_packs, "index_tier", lambda _root: store.TIER_NAME)
+        else:
+            kept.setattr(call_record_fold, "_at_home", lambda _root, *_folders: False)
+        assert _due(install) and _walk(install)[1]["unsupported"] == why and not _due(install) and _dense(install, "old") == [False]
     assert _due(install) and _walk(install)[0]["items"] == 1 and "unsupported" not in maintenance_jobs.job(install, call_record_fold.NAME)
 
 
@@ -524,6 +532,57 @@ def test_the_job_has_a_lane_of_its_own_and_its_child_runs_it(install):
 
 
 # ---- the way back -----------------------------------------------------------------------------------------------
+
+LINKED = pytest.mark.parametrize("linked", [f"calls/{TASK}", "calls", "call_containers", "."])
+LINKS = pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+
+
+def _light_copy(tmp_path, linked):
+    """A copy of a data root whose folder LINKED is the original's: ``(copy, what every file of the original holds)``."""
+    original, copy = tmp_path / "original", tmp_path / "copy"
+    place, target = (pathlib.Path(os.path.normpath(root / "observability" / linked)) for root in (copy, original))
+    shutil.rmtree(place)
+    place.symlink_to(target)
+    return copy, lambda: {path: path.read_bytes() for path in original.rglob("*") if path.is_file()}
+
+
+@LINKS
+@LINKED
+def test_the_records_a_light_copy_only_links_to_are_never_taken_from_the_original(tmp_path, linked):
+    for root in ("original", "copy"):
+        written(tmp_path / root, TASK)
+    copy, original = _light_copy(tmp_path, linked)
+    before = original()
+    assert call_record_fold.fold(copy, TASK) == ("foreign", 0) and original() == before
+    (tmp_path / "link").symlink_to(tmp_path / "original")
+    assert call_record_fold.fold(tmp_path / "link", TASK)[0] == "folded", "a link to the data root itself is that root"
+
+
+@LINKS
+@LINKED
+def test_the_way_back_puts_nothing_behind_a_link_and_keeps_what_the_container_holds(tmp_path, linked):
+    for root in ("original", "copy"):
+        folded(tmp_path / root, TASK)
+    copy, original = _light_copy(tmp_path, linked)
+    before = original()
+    with pytest.raises(OSError, match="behind a link"):
+        call_record_fold.unfold(copy, TASK)
+    assert original() == before and is_dense(copy, TASK)
+
+
+@pytest.mark.parametrize("stands", ["a folder", pytest.param("a link", marks=LINKS)])
+def test_the_way_back_takes_only_a_file_for_a_newer_card(tmp_path, stands):
+    cards, other = folded(tmp_path, TASK), tmp_path / "other"
+    path = observability.call_manifest_path(tmp_path, TASK, "safety_1")
+    other.write_text("{}", encoding="utf-8")
+    path.mkdir() if stands == "a folder" else path.symlink_to(other)
+    with pytest.raises(OSError, match="is no file"):
+        call_record_fold.unfold(tmp_path, TASK)
+    assert is_dense(tmp_path, TASK)
+    path.rmdir() if stands == "a folder" else path.unlink()
+    assert _cards(tmp_path) == cards and call_record_fold.unfold(tmp_path, TASK) and _cards(tmp_path) == cards
+    assert other.read_text(encoding="utf-8") == "{}"
+
 
 def test_the_way_back_and_the_removal_of_the_files_never_lose_a_card_between_them(tmp_path, monkeypatch):
     """The job has listed the files it may remove; the command runs to its end before the job takes the lock."""
@@ -643,10 +702,19 @@ def test_the_command_for_every_task_goes_by_what_a_container_holds_and_not_by_it
             raise PermissionError(path)
         return look(path)
 
-    with monkeypatch.context() as disk:  # ``os.path.lexists``, which the shared opener asks, calls any refusal an absence
-        disk.setattr(pathlib.Path, "lstat", refuses)
-        disk.setattr(tss.os.path, "lexists", lambda path: pathlib.Path(path) != refused and there(path))
-        assert call_record_fold.main(command) == 1 and "one: left as it is" in capsys.readouterr().out
+    for both in (True, False):
+        with monkeypatch.context() as disk:  # ``os.path.lexists``, which the shared opener asks, calls any refusal an absence
+            if both:
+                disk.setattr(pathlib.Path, "lstat", refuses)
+            disk.setattr(tss.os.path, "lexists", lambda path: pathlib.Path(path) != refused and there(path))
+            assert call_record_fold.main(command) == 1 and "one: left as it is" in capsys.readouterr().out
+        assert maintenance_jobs.job(install, call_record_fold.NAME)["began"]
+    containers, aside = refused.parent, refused.parent.with_name("aside")
+    containers.rename(aside)
+    containers.write_text("", encoding="utf-8")  # it stands there, and nobody can list it
+    assert call_record_fold.main(command) == 1 and "could not be listed" in capsys.readouterr().out
+    containers.unlink()
+    aside.rename(containers)
     assert maintenance_jobs.job(install, call_record_fold.NAME)["began"]
     assert call_record_fold.main([*command, "nobody"]) == 0 and "0 tasks" in capsys.readouterr().out, "it keeps no container"
     assert call_record_fold.main(command) == 0 and _dense(install, "one") == [False]

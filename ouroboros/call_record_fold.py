@@ -37,6 +37,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import time
 from datetime import datetime
@@ -137,6 +138,15 @@ def _prepare(conn: sqlite3.Connection, folder: pathlib.Path, task_id: str,
     return form if form.finish(should_stop) else None
 
 
+def _at_home(root: pathlib.Path, *folders: str) -> bool:
+    """Whether the records, those of the call folders FOLDERS too, lie in the data root itself. Behind a link they are
+    another drive's (a light copy of a data root links its heavy folders), whose writers hold another lock and whose
+    program may not know the dense form: nothing is taken from there, and nothing put there."""
+    home = os.path.join(os.path.realpath(root), "observability")
+    places = [os.path.join(home, *parts) for parts in (("call_containers",), ("calls",), *(("calls", name) for name in folders))]
+    return all(os.path.normcase(os.path.realpath(place)) == os.path.normcase(place) for place in places)
+
+
 def fold(root: pathlib.Path, task_id: str, should_stop: Callable[[], bool] = lambda: False) -> Tuple[str, int]:
     """Give one finished task's records their dense form and release the card files it holds: the answer and the bytes that
     came back. The caller has proven that the task is over. ``folded``, ``joined`` (late records joined the dense ones),
@@ -145,6 +155,8 @@ def fold(root: pathlib.Path, task_id: str, should_stop: Callable[[], bool] = lam
     from ouroboros.observability import call_manifest_directory
 
     place, folder, answer = tss.call_container_path(root, task_id), call_manifest_directory(root, task_id), "done"
+    if not _at_home(root, folder.name):
+        return "foreign", 0
     with tss._container_lock(place, timeout_sec=0):  # an ordinary open: a dead writer's journal rolls back, an old log goes
         before, conn = scratch_bytes(place), tss._connect(place, create=False, drive_root=root)
     if conn is None:
@@ -212,10 +224,21 @@ def _release_cards(conn: sqlite3.Connection, root: pathlib.Path, task_id: str, f
     return "", freed
 
 
+def _newer(path: pathlib.Path) -> bool:
+    """Whether a card file stands at PATH; anything else that does is an ``OSError``."""
+    try:
+        if stat.S_ISREG(path.lstat().st_mode):
+            return True
+    except FileNotFoundError:
+        return False
+    raise OSError(f"{path.name} stands among its records and is no file: put it aside first")
+
+
 def unfold(root: pathlib.Path, task_id: str) -> bool:
     """The task's records in their ordinary form again: its card files, then its rows in one transaction. False when it
     holds no dense ones. A file or a row that stands there already is newer and stays. All of it under the custody lock, or
-    the job could remove a file this has seen standing and passed. A disk without room for it is an ``OSError``."""
+    the job could remove a file this has seen standing and passed. A disk without room for it is an ``OSError``, and so are
+    records behind a link and what stands at a card's address and is no file: the container keeps the only copy."""
     from ouroboros.observability import _chmod_private, _chmod_private_dir, call_manifest_directory
     from ouroboros.task_custody import CustodyBusy, task_custody_lock
     from ouroboros.utils import _atomic_overwrite, fsync_folder
@@ -239,6 +262,8 @@ def unfold(root: pathlib.Path, task_id: str) -> bool:
             with contextlib.closing(conn):
                 if not dense.here(conn):
                     return False
+                if not _at_home(root, folder.name):
+                    raise OSError(f"its records lie behind a link: put their folder itself back into {root} first")
                 # The ordinary form takes no more than its raw text, the journal no more than the file as it is.
                 raw = conn.execute("SELECT start + size FROM frame ORDER BY start DESC LIMIT 1").fetchone() or (0,)
                 if shutil.disk_usage(place.parent).free < raw[0] + place.stat().st_size:
@@ -247,7 +272,7 @@ def unfold(root: pathlib.Path, task_id: str) -> bool:
                 folder.mkdir(parents=True, exist_ok=True)
                 _chmod_private_dir(folder)
                 for name, (mtime_ns, _) in dense.cards(conn).items():
-                    if not (folder / name).exists():
+                    if not _newer(folder / name):
                         raw = dense.card(conn, name)
                         _atomic_overwrite(folder / name, lambda path, raw=raw, at=mtime_ns: draft(path, raw, at))
                 fsync_folder(folder)
@@ -285,11 +310,14 @@ def _rows(root: pathlib.Path, which: str, values: Any) -> List[Tuple[str, int, b
                    for task_id, sequence, status, owes, ended in rows), key=lambda row: row[1])
 
 
-def _lockless(root: pathlib.Path) -> bool:
-    """A volume without file locks cannot prove that nobody has a container open: its records stay as they are."""
+def _kept_from(root: pathlib.Path) -> str:
+    """Why the records of this data root stay as they are, if they do: a volume without file locks cannot prove that nobody
+    has a container open; those behind a link are another drive's (``_at_home``)."""
     from ouroboros import evidence_packs
 
-    return evidence_packs.index_tier(root) != store.TIER_ENFORCED
+    if evidence_packs.index_tier(root) != store.TIER_ENFORCED:
+        return "no_file_locks"
+    return "" if _at_home(root) else "linked_records"
 
 
 def _term_sec() -> int:
@@ -303,8 +331,8 @@ def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> b
     """The first look of a body that knows the job; then a walk its stop cut short, or rows written terminal beyond the
     last one passed, the first of them now out of the owner's term."""
     root = pathlib.Path(root)
-    if _lockless(root):
-        return "unsupported" not in row
+    if why := _kept_from(root):
+        return row.get("unsupported") != why
     counter, body = _store_facts(root)
     if not body or row.get("first_body", body) == body:
         return bool(body) and "first_body" not in row
@@ -320,8 +348,8 @@ def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
 
     root = pathlib.Path(root)
     with store.name_lock(root, LOCK_NAME, timeout_sec=0):
-        if _lockless(root):
-            maintenance_jobs.record(root, NAME, state="done", unsupported="no_file_locks")
+        if why := _kept_from(root):
+            maintenance_jobs.record(root, NAME, state="done", unsupported=why)
             return {"state": "done", "items": 0}
         with store.open_store(root, write=True) as txn:
             row = maintenance_jobs.forget_in(txn, NAME, "unsupported")
@@ -420,11 +448,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             place = tss.call_container_path(root, task_id)
             try:
                 try:
-                    place.lstat()
+                    if not place.lstat().st_size:
+                        continue
                 except FileNotFoundError:
                     continue  # it keeps no container; any other refusal to look is no absence
                 with tss._ro_conn(root, task_id, place) as (conn, *_):  # what is in it, not what its header says
-                    dense_form = conn is not None and dense.here(conn)
+                    if conn is None:
+                        raise OSError("its container does not open now")
+                    dense_form = dense.here(conn)
                 if dense_form and unfold(root, task_id):
                     done += 1
                     print(f"{task_id}: ordinary files and rows again", flush=True)
