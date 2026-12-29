@@ -17,19 +17,14 @@ from math import prod
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros.git_observation import git_directory_scan_warning, local_git_objects, nul_git_rows
+from ouroboros.git_observation import TargetReadError, git_directory_scan_warning, local_git_objects, nul_git_rows, read_target_files
 from supervisor import git_ops as _g
 from supervisor import update_candidate as _uc
 from supervisor.update_carriers import resolve_carrier_conflicts
 
 
 def _um():
-    """The parent module, read at call time.
-
-    ``supervisor.update_merge`` owns ``managed_update_constitution_present``
-    and tests monkeypatch it on the parent. Reading it through the module keeps
-    one binding; a from-import here would freeze the value this module saw at
-    import time."""
+    """Read the coordinator's recovery probe at call time."""
     from supervisor import update_merge
 
     return update_merge
@@ -505,7 +500,13 @@ def plan_managed_update_merge(
             "error": target_error or head_error or "could not resolve target/HEAD",
             **pins,
         }
-    if not _um().managed_update_constitution_present(target_sha):
+    try:
+        constitution = read_target_files(_g.current_repo_dir(), target_sha, ("BIBLE.md",))["BIBLE.md"]
+    except TargetReadError as exc:
+        _g.log.warning("Cannot verify the update's BIBLE.md: %s", exc)
+        return {"available": False, "kind": "unavailable", "reason": "target_unreadable",
+                "error": "Could not read the selected version locally. Check the server log before retrying.", **pins}
+    if not constitution:
         return {
             "available": False,
             "kind": "unavailable",

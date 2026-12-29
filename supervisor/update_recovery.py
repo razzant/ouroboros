@@ -649,8 +649,9 @@ def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
         code, step=step, details=str(result.get("stash_note") or ""), instruction=command)}
 
 
+@local_git_objects()
 def rollback_to_version(tag_or_sha: str, reason: str = "manual_rollback") -> Tuple[bool, str]:
-    """Restore one exact commit after pinning committed and dirty local state.
+    """Restore one exact local commit after pinning committed and dirty local state. Never fetch at reset.
 
     A refusal during preparation says ``before_tree_effects`` on the tuple outcome.
     Git's refusal to lock its sole reset carries the same fact on ``IndexLockRefusal``.

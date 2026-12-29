@@ -141,8 +141,11 @@ def test_cancelled_http_await_does_not_finish_the_running_executor(monkeypatch):
 
     monkeypatch.setattr(control, "_apply_smart_update_fenced", execute)
 
+    async def body():
+        return {"strategy": "auto_merge", "expected_base_sha": "a" * 40, "expected_target_sha": "b" * 40}
+
     async def exercise():
-        task = asyncio.create_task(control._apply_smart_update(None, expected_base_sha="a", expected_target_sha="b"))
+        task = asyncio.create_task(control.api_update_apply(SimpleNamespace(json=body)))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             task.cancel()
@@ -1061,10 +1064,13 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
     monkeypatch.setattr(git_ops, "prepare_managed_update", lambda *_args, **_kwargs: (
         True, {"update_intent": {"strategy": "replace"}, "keep_branch": "local-keep-x"}))
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _intent: None)
+    from tests._workspace_git import stub_switch_target
+
     for deferred in (False, True):
         update_merge.clear_update_tx()
-        monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_args, deferred=deferred, **_kwargs: (
-            True, "checked out", deferred))
+        stub_switch_target(monkeypatch, {"ouroboros/store.py": None} if deferred else {})
+        monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_args, readers, **_kwargs: (
+            True, "checked out", store_switch.defers_switch(readers.needs)))
         answer = control._apply_replace_recovery_fenced(None, expected_base_sha=_BASE, expected_target_sha=_TARGET)
         assert json.loads(answer.body)["status"] == "restart_required"
         real_marker.status(f"replace:{'deferred' if deferred else 'checked'}")

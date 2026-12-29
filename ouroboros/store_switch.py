@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -47,14 +48,15 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from ouroboros import evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store
-from ouroboros.git_selection import selected_git
+from ouroboros.git_observation import TargetReadError, host_git_env, local_git_objects, read_target_files
+from ouroboros.git_selection import BootCheckoutUnverified, require_local_git_environment
 from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +89,14 @@ class UnappliedSwitch(NamedTuple):
     message: str
     deferred: bool
     before_tree_effects = True
+
+
+class UnreadableSwitch(UnappliedSwitch):
+    """The message carries Git diagnostics for recovery and the caller's Details."""
+
+
+class ResetRecordError(TargetReadError):
+    """The current profile cannot say whether the target must finish a Reset."""
 
 
 def _progress(root: pathlib.Path, phase: str, **facts: Any) -> None:
@@ -141,12 +151,14 @@ def report_outcomes(root: pathlib.Path, owner_chat_id: int) -> None:
         # output) is the notice's detail, whole, beside the target.
         reason, message = str(outcome.get("reason") or ""), str(outcome.get("message") or "")
         cause = VERSION_SWITCH_CAUSES.get(reason) or ("" if reason or message else VERSION_SWITCH_NO_CAUSE)
-        raw = "" if reason in VERSION_SWITCH_CAUSES else "; ".join(part for part in (reason, message) if part)
+        raw = message if reason in VERSION_SWITCH_CAUSES else "; ".join(part for part in (reason, message) if part)
         if len(lines := raw.splitlines()) > 1:  # Git's whole output stays in this outcome's own record, never overwritten
             raw = f"{' '.join(lines[0].split())} (whole message: {PROGRESS_REL}, outcome at {outcome.get('at') or 'unknown'})"
+        retry = (intent.get("door") in ("ui_rollback", "update_replace")
+                 and reason not in ("missing_constitution", "reset_record_unreadable"))
         send_with_budget(owner_chat_id, version_switch_copy(door, cause), role="system", system_type="storage_switch_notice", require_write=True,
                          progress_meta=fields("version_switch_refused", details=f"{door} to {target}" + (f": {raw}" if raw else ""),
-                                              step="press_again" if intent.get("door") in ("ui_rollback", "update_replace") else ""))
+                                              step="press_again" if retry else ""))
         outcome["reported"] = utc_now_iso()
         atomic_write_json(root / PROGRESS_REL, progress, fsync=True)
 
@@ -167,8 +179,8 @@ def record_switch_intent(root: Any, *, target_sha: str, target_ref: str, reason:
     return intent
 
 
-def read_switch_intent(root: Any) -> Optional[Dict[str, Any]]:
-    return read_json_dict(pathlib.Path(root) / INTENT_REL)
+def read_switch_intent(root: Any, *, strict: bool = False) -> Optional[Dict[str, Any]]:
+    return (read_json_strict if strict else read_json_dict)(pathlib.Path(root) / INTENT_REL)
 
 
 def _refused_intent_path(root: pathlib.Path, attempt_id: Any) -> Optional[pathlib.Path]:
@@ -177,13 +189,17 @@ def _refused_intent_path(root: pathlib.Path, attempt_id: Any) -> Optional[pathli
     return root / INTENT_REL.with_name(f"{INTENT_REL.stem}.refused-{attempt}.json") if attempt.isalnum() else None
 
 
-def refused_switch(root: Any, door: str, attempt_id: Any) -> Optional[Dict[str, Any]]:
+def refused_switch(root: Any, door: str, attempt_id: Any, target_sha: str | None = None) -> Optional[Dict[str, Any]]:
     """The intent ``door`` recorded for ``attempt_id`` as ``_refuse`` set it aside, or ``None``. That atomic rename,
     synced before any later write, happens only before an intent is consumed, so no switching owner ever received
-    it: the decisive record, whatever became of the progress row after it."""
+    it. An unreadable or inconsistent record at this attempt's own address must hold recovery."""
     path = _refused_intent_path(pathlib.Path(root), attempt_id)
-    intent = read_json_dict(path) if path is not None else None
-    return intent if isinstance(intent, dict) and (intent.get("door"), intent.get("attempt_id")) == (door, attempt_id) else None
+    intent = read_json_strict(path) if path is not None else None
+    if intent is not None and (intent.get("door") != door or intent.get("attempt_id") != attempt_id
+                               or not intent.get("target_sha")
+                               or (target_sha is not None and intent["target_sha"] != target_sha)):
+        raise JsonDamaged(f"{path} does not identify this switch")
+    return intent
 
 
 def _receipt(root: pathlib.Path, intent: Dict[str, Any]) -> Dict[str, Any]:
@@ -204,39 +220,49 @@ def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
 
 
 def target_file_bytes(repo_dir: Any, sha: str, rel: str) -> Optional[bytes]:
-    """The bytes of ``rel`` in the target commit, ``None`` when the target lacks it. A Git that does not answer in
-    30 s raises ``subprocess.TimeoutExpired``."""
-    result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
-    return result.stdout if result.returncode == 0 else None
+    """The commit's bytes, None for a proven absence, TargetReadError for an incomplete observation."""
+    return read_target_files(repo_dir, sha, (rel,))[rel]
 
 
-def switch_needs(repo_dir: Any, target_sha: str) -> Dict[str, bool]:
-    """What the target tree cannot read, computed from the target before anything moves: a store module it
-    lacks, or (``threads``) a dialogue store that does not name ``dialogue_store.THREAD_FORMAT``."""
+_STORE_FILES = (
+    "ouroboros/store.py", "ouroboros/usage_store.py", "ouroboros/evidence_packs.py", "ouroboros/dialogue_store.py",
+)
+_BINDINGS_READER = "ouroboros/store_bindings.py"
+_RESET_READER = "supervisor/state_initialization.py"
+_RESTART_READER = "ouroboros/delegate_restart_records.py"
+
+
+def _switch_needs(files: Mapping[str, bytes | None]) -> dict[str, bool]:
+    """Only a proven absence, or a dialogue store without the current thread marker, calls for export."""
     from ouroboros.dialogue_store import THREAD_FORMAT
 
-    dialogue = target_file_bytes(repo_dir, target_sha, "ouroboros/dialogue_store.py")
-    return {"facts": target_file_bytes(repo_dir, target_sha, "ouroboros/store.py") is None,
-            "money": target_file_bytes(repo_dir, target_sha, "ouroboros/usage_store.py") is None,
-            "handles": target_file_bytes(repo_dir, target_sha, "ouroboros/evidence_packs.py") is None,
+    dialogue = files["ouroboros/dialogue_store.py"]
+    return {"facts": files["ouroboros/store.py"] is None,
+            "money": files["ouroboros/usage_store.py"] is None,
+            "handles": files["ouroboros/evidence_packs.py"] is None,
             "dialogue": dialogue is None, "threads": THREAD_FORMAT.encode("ascii") not in (dialogue or b"")}
 
 
-def lacks_wake_chain_reader(repo_dir: Any, target_sha: str) -> bool:
+def switch_needs(repo_dir: Any, target_sha: str) -> Dict[str, bool]:
+    """Stores and formats the target cannot read. Bindings have their own handoff."""
+    return _switch_needs(read_target_files(repo_dir, target_sha, _STORE_FILES))
+
+
+def defers_switch(needs: Mapping[str, bool]) -> bool:
+    """Only the restart exit can export these stores after the last writer stops."""
+    return any(needs.get(name) for name in ("facts", "dialogue", "threads"))
+
+
+def lacks_wake_chain_reader(repo_dir: Any, target_sha: str) -> Optional[bool]:
     """Whether the target tree lacks the reader of the accepted wake transition chain, so a door first writes the
     accepted transitions back in the form it reads (``_export_wake_transitions``). Not one of the ``switch_needs``:
     such a body reads every store, so this never defers or refuses a switch (the safe-restart fallback refuses a
     recovery point on any need, ``supervisor.git_ops_reset._recovery_checkout``)."""
-    return target_file_bytes(repo_dir, target_sha, "ouroboros/consciousness_transitions.py") is None
-
-
-def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
-    """Whether the target tree lacks the reader of the task bindings rows, so their file is written back first
-    (``store_bindings.export_for_older_body``). Not one of the ``switch_needs`` (the safe-restart fallback would
-    refuse every recovery point before it); a failed export of bindings refuses the switch at every door, as a
-    store that cannot be handed off does, and an install that never had one writes nothing and proceeds."""
-    return target_file_bytes(repo_dir, target_sha, "ouroboros/store_bindings.py") is None
+    try:
+        return target_file_bytes(repo_dir, target_sha, "ouroboros/consciousness_transitions.py") is None
+    except TargetReadError as exc:
+        log.warning("Skipping wake transition export for %s, reader unknown: %s", target_sha[:12], exc)
+        return None
 
 
 def container_target_kind(tree_file: Optional[bytes]) -> str:
@@ -333,19 +359,52 @@ def _abandon_bindings(root: pathlib.Path, exported: bool) -> None:
         log.warning("The task bindings export of an unapplied switch was not withdrawn", exc_info=True)
 
 
-_DEFERRING = ("facts", "dialogue", "threads")  # the needs only the seam meets, at the restart exit (every writer dead)
+class _TargetReaders(NamedTuple):
+    """One call's mandatory observations of a commit. Only the Reset witness can change under the door."""
+
+    sha: str
+    needs: Dict[str, bool]
+    bindings_out: bool
+    reset_refusal: str | None  # None if no Reset required a probe
+    legacy_reader: bool | None  # only Restore withdraws the earlier restart's promises
+    constitution: bool | None = None  # Replace requires a nonempty regular BIBLE.md
 
 
-def reset_profile_refusal(root: Any, repo_dir: Any, target_sha: str) -> str:
-    """Can the target finish a Reset that is still unfinished? A completed Reset set the old Project
-    shelves aside under a dot name no body reads as a room, so it never restricts a rollback."""
+def target_readers(root: Any, repo_dir: Any, target_sha: str, observed: _TargetReaders | None = None,
+                   *, restore: bool = False, replace: bool = False) -> _TargetReaders:
+    """Read every required file together. Once writers stop, recheck the live Reset witness.
+
+    A newly pending Reset needs just its initializer from the same commit. A completed Reset
+    has already set the old Project shelves aside under a name no body reads as a room.
+    """
     from ouroboros.launch_roots import RESETTING, read_witness
 
-    if read_witness(root)[0] != RESETTING:
-        return ""
-    initializer = target_file_bytes(repo_dir, target_sha, "supervisor/state_initialization.py") or b""
-    return ("" if b"def accept_runtime_reset(" in initializer
-            else "The target version cannot preserve the unfinished Reset.")
+    if observed is not None and observed.sha != target_sha:
+        raise TargetReadError("The inspected commit differs from the switch target")
+    state, _ = read_witness(root)
+    if state in ("unreadable", "invalid"):
+        raise ResetRecordError(f"Cannot verify pending Reset: the local initialization record is {state}. Check it before retrying.")
+    resetting = state == RESETTING
+    paths = [*_STORE_FILES, _BINDINGS_READER] if observed is None else []
+    if resetting and (observed is None or observed.reset_refusal is None):
+        paths.append(_RESET_READER)
+    if restore and (observed is None or observed.legacy_reader is None):
+        paths.append(_RESTART_READER)
+    if replace and (observed is None or observed.constitution is None):
+        paths.append("BIBLE.md")
+    files = read_target_files(repo_dir, target_sha, paths) if paths else {}
+    if observed is None:
+        needs = _switch_needs(files)
+        # A standalone bindings module cannot read rows from a missing store.
+        bindings_out = files[_BINDINGS_READER] is None or needs["facts"]
+        observed = _TargetReaders(target_sha, needs, bindings_out, None, None)
+    refusal = observed.reset_refusal if resetting else None
+    if _RESET_READER in paths:
+        refusal = ("" if b"def accept_runtime_reset(" in (files[_RESET_READER] or b"")
+                   else "The selected version cannot finish the pending Reset. Choose a newer version.")
+    legacy = files[_RESTART_READER] is None if _RESTART_READER in paths else observed.legacy_reader
+    constitution = bool(files["BIBLE.md"]) if "BIBLE.md" in paths else observed.constitution
+    return observed._replace(reset_refusal=refusal, legacy_reader=legacy, constitution=constitution)
 
 
 class HistoryHandoff:
@@ -395,7 +454,7 @@ def current_history_handoff() -> HistoryHandoff:
 
 def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: str, reason: str, door: str,
                     reset: Callable[[], Tuple[bool, str]], handoff: Optional[HistoryHandoff] = None,
-                    attempt_id: str = "") -> Tuple[bool, str, bool]:
+                    attempt_id: str = "", readers: Optional[_TargetReaders] = None) -> Tuple[bool, str, bool]:
     """A door's one decision after its writers are stopped: a target WITHOUT the store, or one that cannot
     read a dialogue row held by reference, records the intent and moves nothing (the seam exports and
     switches at the restart exit the door requests next); any other runs the door's own reset now, after the
@@ -403,14 +462,18 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     outcome logged: ``_export_wake_transitions``). Remote handoff follows a confirmed checkout, not the intent.
     Direct Replace keeps its restart check after smoke. Returns ``(ok, message, deferred)``."""
     try:
-        if refusal := reset_profile_refusal(root, repo_dir, target_sha):
-            return UnappliedSwitch(False, refusal, False)
-        needs = switch_needs(repo_dir, target_sha)
-        deferred = any(needs.get(name) for name in _DEFERRING)
+        readers = target_readers(root, repo_dir, target_sha, readers)
+        if readers.reset_refusal:
+            return UnappliedSwitch(False, readers.reset_refusal, False)
+        deferred = defers_switch(readers.needs)
         if not deferred:
             wakes_out = lacks_wake_chain_reader(repo_dir, target_sha)
-            bindings_out = lacks_bindings_reader(repo_dir, target_sha)
+            bindings_out = readers.bindings_out
             kind = _target_kind(repo_dir, target_sha)
+    except ResetRecordError as exc:
+        return UnappliedSwitch(False, str(exc), False)
+    except TargetReadError as exc:
+        return UnreadableSwitch(False, f"Could not read the switch target {target_sha[:12]}: {exc}", False)
     except Exception as exc:
         exc.before_tree_effects = True  # only these probes precede both an intent publication and reset
         raise
@@ -543,7 +606,7 @@ def next_engine_pin(repo_dir: Any, target_sha: str):
     return None if raw is None else load_runtime_pin(data=raw)
 
 
-def switching_owner(door: str) -> Owner:
+def switching_owner(door: str, *, readers: _TargetReaders | None = None) -> Owner:
     """The door's original owner, preserving rescue/verification/handoff and the intent's reason.
     Update doors refuse a managed record naming another target; the seam verifies HEAD."""
     if door in {"ui_rollback", "vcs_rollback"}:
@@ -573,7 +636,8 @@ def switching_owner(door: str) -> Owner:
         def replace(intent: Dict[str, Any]) -> Tuple[bool, str]:
             recorded = str((git_ops._read_update_intent() or {}).get("target_sha") or "")
             return _unbound(recorded, intent, "the managed update intent targets") or _checkout_outcome(
-                git_ops.BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset")
+                git_ops.BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset",
+                **({"verified_replace_sha": readers.sha} if readers and readers.constitution else {}))
 
         return replace
     raise ValueError(f"unknown switch door: {door}")
@@ -591,12 +655,24 @@ def rev_parse(repo_dir: Any, ref: str) -> str:
     """The commit ``ref`` names in ``repo_dir``, ``""`` when it names none; an installed package names only its own."""
     if packaged_body(repo_dir):
         return packaged_commit(repo_dir) if ref == "HEAD" else ""
-    try:
-        result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
-                                capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
-    except subprocess.TimeoutExpired:
+    if not repo_dir:
         return ""
-    return result.stdout.strip() if result.returncode == 0 else ""
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
+    from supervisor.git_ops import _run_git_process_bounded
+
+    try:
+        with local_git_objects():
+            env = host_git_env()
+            require_local_git_environment(env)
+            rc, output, _ = _run_git_process_bounded(
+                ["git", "--git-dir=.git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+                cwd=pathlib.Path(repo_dir), env=env, timeout=30, raise_start_failure=True)
+    except InterruptedError:
+        raise
+    except (BootCheckoutUnverified, CommandAdmissionClosed, OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+    sha = output.strip() if rc == 0 else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha) else ""
 
 
 
@@ -736,6 +812,7 @@ def _refuse(root: pathlib.Path, intent: Dict[str, Any], receipt: Dict[str, Any],
 
 
 def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, blockers: Sequence[str] = (),
+                    readers: Optional[_TargetReaders] = None,
                     restore_handles: Optional[Callable[[pathlib.Path], Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Export then switch; order and durability: module docstring. Any unconfirmed blocker refuses.
     Owner defaults to the door; restore_handles provides A+ across retained descendant drives."""
@@ -752,9 +829,18 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         return _refuse(root, intent, receipt, "second_failure", attempts=receipt["attempts"])
     if blockers:
         return _refuse(root, intent, receipt, "quiescence_unconfirmed", blockers=list(blockers))
-    if refusal := reset_profile_refusal(root, repo_dir, intent["target_sha"]):
-        return _refuse(root, intent, receipt, refusal)
-    needs, wake = switch_needs(repo_dir, intent["target_sha"]), lacks_wake_chain_reader(repo_dir, intent["target_sha"])
+    replace = intent["door"] == "update_replace"
+    try:
+        readers = target_readers(root, repo_dir, intent["target_sha"], readers, replace=replace)
+    except ResetRecordError as exc:
+        return _refuse(root, intent, receipt, "reset_record_unreadable", message=str(exc))
+    except TargetReadError as exc:
+        return _refuse(root, intent, receipt, "target_unreadable", message=str(exc))
+    if replace and not readers.constitution:
+        return _refuse(root, intent, receipt, "missing_constitution", message=f"Missing or empty BIBLE.md at {readers.sha[:12]}")
+    if readers.reset_refusal:
+        return _refuse(root, intent, receipt, readers.reset_refusal)
+    needs, wake = readers.needs, lacks_wake_chain_reader(repo_dir, intent["target_sha"])
     roots, refusal = _roots(root) if needs["facts"] else ([], "")
     _progress(root, "preflight", needs=needs, attempt=receipt["attempts"])
     try:
@@ -802,7 +888,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             _progress(root, "wake_transitions")
             steps["wake_transitions"] = _export_wake_transitions(root)  # a failure is its record, never the switch's
             _write_receipt(root, receipt)
-        if lacks_bindings_reader(repo_dir, intent["target_sha"]):  # before the store retires; a failure fails the export
+        if readers.bindings_out:  # before the store retires; a failure fails the export
             _progress(root, "bindings")
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
             _write_receipt(root, receipt)
@@ -825,7 +911,9 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     receipt["retired"] = {str(drive): _retire(drive) for drive in roots}
     _write_receipt(root, receipt)
     _progress(root, "switching", door=intent["door"], target_sha=intent["target_sha"])
-    ok, message = (owner or switching_owner(intent["door"]))(intent)
+    if owner is None:
+        owner = switching_owner("update_replace", readers=readers) if replace else switching_owner(intent["door"])
+    ok, message = owner(intent)
     head = rev_parse(repo_dir, "HEAD")
     if ok and head != (rev_parse(repo_dir, intent["target_sha"]) or intent["target_sha"]):  # the owner's word is not HEAD
         ok, message = False, f"the switching owner returned but HEAD is {head[:12] or 'unreadable'}, not the target " \
@@ -1012,6 +1100,18 @@ def when_ready(root: Any, *steps: Callable[[], Any]) -> None:
     threading.Thread(target=lambda: [_step(step) for step in steps], daemon=True, name="store-ready-steps").start()
 
 
+def _checkout_readers(root: Any, repo_dir: Any, head: str, refusal: str = "") -> Optional[_TargetReaders]:
+    """Missing evidence about an already landed checkout cannot authorize a conversion or hold a restart."""
+    try:
+        if not head:
+            raise TargetReadError(refusal or "Could not resolve HEAD locally")
+        return target_readers(root, repo_dir, head)
+    except TargetReadError as exc:
+        log.critical("Restart continues without a store switch. Could not verify readers at %s: %s", head or "HEAD", exc)
+        supervisor_row(pathlib.Path(root), "target_unreadable", {"head": head, "error": str(exc)})
+        return None
+
+
 def restart_preflight(root: Any, repo_dir: Any) -> str:
     """At a restart REQUEST, while this body still serves and before any teardown (S10a): a checkout already moved
     outside the doors to a tree without the bindings reader gets the verified export (and its fence) now. A failure
@@ -1023,12 +1123,13 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
     if not repo_dir or packaged_body(repo_dir):  # a package starts the files in its folder again: no checkout moved
         return ""
     try:
-        head = "" if read_switch_intent(root) else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
+        if read_switch_intent(root) is not None:
+            return ""  # the seam qualifies a door's intent at exit
     except Exception:
         return ""  # unknown here: the restart exit's own branch decides and records it
-    if not head:
-        return ""
-    if lacks_bindings_reader(repo_dir, head):
+    head = rev_parse(repo_dir, "HEAD")
+    readers = _checkout_readers(root, repo_dir, head)
+    if readers and readers.bindings_out:
         try:
             log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
                      store_bindings.export_for_older_body(root, door="checkout").get("status"))
@@ -1042,7 +1143,8 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
     return ""
 
 
-def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blockers: Sequence[str] = ()) -> Dict[str, Any]:
+def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, bindings_out: bool,
+                         blockers: Sequence[str] = ()) -> Dict[str, Any]:
     """A checkout moved outside the doors to a tree without the bindings reader: this still-running body writes the
     file before the older one starts (unless the restart request's preflight already did, ``restart_preflight``). A
     failure here, the last line of defence, cannot hold that start (the exit is under way): it is recorded loudly,
@@ -1050,7 +1152,7 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
     older kind gets the same best-effort export for the body it holds (``export_sources_for_older_body``); a current
     one gets nothing and waits for nothing."""
     out: Dict[str, Any] = {"status": "no_intent"}
-    if head and lacks_bindings_reader(repo_dir, head):
+    if bindings_out:
         if done := store_bindings.completed_export(root):
             out["bindings"] = done
         else:
@@ -1113,12 +1215,20 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     if intent is not None and git_refusal:  # leave even an empty record untouched, as at boot (resume_pending_switch)
         log.warning("Deferred store switch kept at restart: %s", git_refusal)
         return {"status": "git_checkout_unverified", "message": git_refusal}
+    readers = None
     if intent is None:
-        head = "" if git_refusal else rev_parse(repo_dir, "HEAD")
-        needs = switch_needs(repo_dir, head) if head else {}
-        if not any(needs.get(name) for name in _DEFERRING):
-            # an unreadable HEAD still gets the working tree's own reader check
-            return _export_for_checkout(root, repo_dir, head, blockers=blockers) if repo_dir else {"status": "no_intent"}
+        if not repo_dir or packaged_body(repo_dir):
+            return {"status": "no_intent"}
+        with exit_finalization():
+            head = "" if git_refusal else rev_parse(repo_dir, "HEAD")
+            readers = _checkout_readers(root, repo_dir, head, git_refusal)
+        if readers is None or not defers_switch(readers.needs):
+            # The working tree independently determines whether the source containers need exporting.
+            out = _export_for_checkout(root, repo_dir, head, bindings_out=bool(readers and readers.bindings_out),
+                                       blockers=blockers)
+            if readers is None:
+                out["status"] = "target_unreadable"
+            return out
         # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
         # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
         # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.
@@ -1128,7 +1238,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     wait_ready(root)  # a boot-smoke rollback can arrive while this process still imports: the export reads a published store
     try:
         with exit_finalization():
-            outcome = run_switch_seam(root, repo_dir=repo_dir, owner=owner, blockers=blockers,
+            outcome = run_switch_seam(root, repo_dir=repo_dir, owner=owner, blockers=blockers, readers=readers,
                                       restore_handles=evidence_packs.restore_checkpoint_handles)
     except Exception as exc:
         log.critical("Authority switch at the restart exit raised; the intent waits for the next boot", exc_info=True)

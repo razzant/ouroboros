@@ -24,9 +24,11 @@ log = logging.getLogger(__name__)
 
 
 def _git(repo_dir: pathlib.Path, *args: str) -> Tuple[int, str]:
+    from ouroboros.git_observation import host_git_env, local_git_objects
     from ouroboros.work_domain import run  # a work repository's Git runs as the work domain
 
-    result = run(["git", *args], cwd=repo_dir, capture_output=True, text=True, timeout=10)
+    with local_git_objects():
+        result = run(["git", *args], cwd=repo_dir, env=host_git_env(), capture_output=True, text=True, timeout=10)
     return result.returncode, result.stdout.strip()
 
 

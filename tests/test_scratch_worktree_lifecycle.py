@@ -265,7 +265,7 @@ def test_other_nul_listing_errors_do_not_start_a_second_read(tmp_path, answer):
 
 
 def _diverged(tmp_path, monkeypatch):
-    repo = _make_repo(tmp_path, {"a.txt": "a\n"})
+    repo = _make_repo(tmp_path, {"a.txt": "a\n", "BIBLE.md": "constitution\n"})
     # A managed checkout carries a repository-local identity (``git_ops._ensure_git_identity``); the planner's merge
     # needs one, and a CI host cannot auto-detect an e-mail address. This fixture's is fictional.
     git(repo, "config", "user.name", "Fixture Author")
@@ -283,7 +283,6 @@ def _diverged(tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "_managed_update_target", lambda *_a: ("managed", "ouroboros", "managed/ouroboros"))
     monkeypatch.setattr(git_ops, "_resolve_managed_update_target", lambda *_a: ("managed/ouroboros", target, ""))
-    monkeypatch.setattr("supervisor.update_merge.managed_update_constitution_present", lambda _sha: True)
     return repo
 
 

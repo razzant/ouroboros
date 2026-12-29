@@ -114,6 +114,21 @@ def test_clean_fast_forward_lands_exact_official_sha(tmp_path, monkeypatch):
     assert _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip() == head
 
 
+def test_plan_distinguishes_an_unreadable_constitution_from_a_deleted_one(tmp_path, monkeypatch):
+    repo, head = _init_repo(tmp_path)
+    _git(repo, "checkout", "-qb", "remote-sim").check_returncode()
+    (repo / "BIBLE.md").write_text("other constitution\n")
+    _git(repo, "commit", "-qam", "new version").check_returncode()
+    oid = _git(repo, "rev-parse", "HEAD:BIBLE.md").stdout.strip()
+    _git(repo, "checkout", "-q", head).check_returncode()
+    _point_at(monkeypatch, repo)
+    (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(tmp_path / "unavailable")
+
+    plan = update_merge.plan_managed_update_merge(fetch=False, build=True)
+    assert not plan["available"] and plan["reason"] == "target_unreadable"
+    assert "does not preserve" not in plan["error"]
+
+
 def test_plan_rejects_official_target_that_deletes_constitution(tmp_path, monkeypatch):
     repo, head = _init_repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "remote-sim")

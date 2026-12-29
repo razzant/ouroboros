@@ -198,12 +198,29 @@ def test_an_adoption_candidate_is_told_apart_untouched_changed_or_unknown(tmp_pa
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("none", None)
 
 
-def test_an_unreadable_marker_gives_no_guarantee(world, monkeypatch):
+@pytest.mark.parametrize("broken", ["marker", "malformed", "route"])
+def test_only_a_proven_absent_marker_allows_the_route_probe(world, monkeypatch, broken):
     from ouroboros import store_switch
 
-    repo, sha = _tree(world["tmp"], FULL, "unread")
-    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *a: None)  # what a failed git read returns
+    marker, route = remote_engines.CAPABILITY_MARKER, "ouroboros/remote_engines.py"
+    repo, _ = _tree(world["tmp"], {"marker": FULL, "malformed": b"{", "route": None}[broken], "unread")
+    (repo / route).write_bytes(b"# route reader")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "reader")
+    sha = _git(repo, "rev-parse", "HEAD")
+    if broken != "malformed":
+        oid = _git(repo, "rev-parse", f"{sha}:{route if broken == 'route' else marker}")
+        (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(repo / ".git" / "missing")
+    probes = []
+    read = store_switch.target_file_bytes
+
+    def observe(repo, sha, path):
+        probes.append(path)
+        return read(repo, sha, path)
+
+    monkeypatch.setattr(store_switch, "target_file_bytes", observe)
     assert remote_engines.target_kinds(repo, sha) is None
+    assert probes == ([marker, route] if broken == "route" else [marker])
     assert remote_engines.downgrade_report(None)["guaranteed"] is False
 
 
@@ -229,11 +246,58 @@ def test_a_mac_without_a_local_claudexor_still_runs_the_check(world, monkeypatch
     assert [event[0] for event in world["events"]].count("main") == 1
 
 
-def test_a_target_that_reads_every_binding_has_no_report_and_no_stop(world):
+@pytest.mark.parametrize("target", ["compatible", "legacy", "panic"])
+def test_restart_reads_remote_capabilities_after_stop(world, monkeypatch, target):
+    """Exercise both Git admissions without starting a child. Panic can arrive between HEAD and its marker."""
+    from ouroboros import claudexor_daemon, config, server_control, server_restart, store_switch
+    from ouroboros.tools import shell_process
+    from supervisor import git_ops
+
+    repo, sha, marker = world["tmp"], "a" * 40, remote_engines.CAPABILITY_MARKER
+    reads = []
+
+    def head(argv, **kwargs):
+        with shell_process.tracked_start():
+            reads.append(argv[-1])
+            if target == "panic":
+                monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+            return 0, sha, ""
+
+    def files(directory, commit, paths):
+        with shell_process.tracked_start():
+            reads.append((directory, commit, tuple(paths)))
+            return {marker: FULL if target == "compatible" else b'{"reads":[]}'}
+
+    def close():
+        with pytest.raises(shell_process.CommandAdmissionClosed), shell_process.tracked_start():
+            pytest.fail("the tunnel stop inherited Git admission")
+        world["events"].append(("close",))
+        return {}
+
+    monkeypatch.setattr(config, "REPO_DIR", repo)
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: False)
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", head)
+    monkeypatch.setattr(store_switch, "read_target_files", files)
+    monkeypatch.setattr(remote_engines, "_close_tunnels", close)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: True)
+    assert store_switch.rev_parse(repo, "HEAD") == ""
+    server_restart._stop_owned_daemon_for_new_pin()
+    assert store_switch.rev_parse(repo, "HEAD") == ""
+    assert reads == ["HEAD^{commit}"] + ([] if target == "panic" else [(repo, sha, (marker,))])
+    if target == "legacy":
+        assert [event[0] for event in world["events"]] == ["cancel", "cancel", "close", "main"]
+        assert "does not read" in world["events"][-1][1]
+    else:
+        assert world["events"] == []
+        assert remote_deadline.read("inv-live").get("owed_stop") is not True
+
+
+def test_a_target_that_reads_every_binding_has_no_report_and_no_stop(world, monkeypatch):
+    assert remote_engines.downgrade_report(frozenset(remote_engines.BINDING_KINDS))["lines"] == []
+    monkeypatch.setattr(remote_engines, "downgrade_report", lambda *a, **kw: pytest.fail("unneeded Project scan"))
     for split in (b'{"reads": %s, "note": "split modules"}' % json.dumps(list(remote_engines.BINDING_KINDS)).encode(),
                   FULL):
         assert remote_engines.before_next_generation("update", remote_engines.capability_kinds(split)) is None
-    assert remote_engines.downgrade_report(frozenset(remote_engines.BINDING_KINDS))["lines"] == []
     assert world["events"] == []
     assert remote_deadline.read("inv-live").get("owed_stop") is not True
 
@@ -290,16 +354,14 @@ def test_an_old_record_without_its_whole_binding_is_named_never_stopped_through_
 def test_remote_handoff_waits_for_actual_checkout(exit_path, checkout, tmp_path, monkeypatch):
     from ouroboros import store_switch
     from supervisor import update_merge
+    from tests._workspace_git import stub_switch_target
 
     root = tmp_path / "data"
     target, head = "a" * 40, "b" * 40
     events = []
     monkeypatch.setattr(update_merge._g, "REPO_DIR", tmp_path, raising=False)
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", root, raising=False)
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_: "")
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: dict.fromkeys(
-        ("facts", "money", "handles", "dialogue"), False) | {"threads": exit_path != "direct"})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    stub_switch_target(monkeypatch, {"ouroboros/dialogue_store.py": b"# no shared threads"} if exit_path != "direct" else {})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: "")
     monkeypatch.setattr(store_switch, "_preflight", lambda *_: "")
     monkeypatch.setattr(store_switch, "_write_receipt", lambda *_: None)
@@ -376,7 +438,7 @@ def test_returning_to_the_pr_commit_keeps_mains_engine_route_and_names_the_rest(
     if subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{PR_COMMIT}^{{commit}}"],
                       capture_output=True).returncode != 0:
         pytest.skip(f"{PR_COMMIT} is not in this checkout's history")
-    kinds = remote_engines.target_kinds(REPO, PR_COMMIT)
+    kinds = remote_engines.target_kinds(REPO, _git(REPO, "rev-parse", PR_COMMIT))
     assert kinds == frozenset({"remote_main", "remote_room_model"})  # it parses claudexor@<name>:: itself
     report = remote_engines.before_next_generation(PR_COMMIT, kinds, door="ui_rollback")
     lines = " ".join(report["lines"])
@@ -440,7 +502,8 @@ def test_the_body_before_sends_only_along_the_routes_the_report_names(world, tmp
     assert result.returncode == 0, result.stderr[-2000:]
     out = json.loads(result.stdout.strip().splitlines()[-1])
     assert out[REMOTE] == "refused:connection_unavailable"
-    named = " ".join(remote_engines.downgrade_report(remote_engines.target_kinds(REPO, ROLLBACK_BASE))["lines"])
+    kinds = remote_engines.target_kinds(REPO, _git(REPO, "rev-parse", ROLLBACK_BASE))
+    named = " ".join(remote_engines.downgrade_report(kinds)["lines"])
     sendable = [model for model in FALLBACKS.split(",") if not out[model].startswith("refused")]
     assert sendable and all(model in named for model in sendable)
     assert out["attempts"] == []
@@ -562,7 +625,8 @@ def test_returning_to_the_pr_commit_sends_main_only_along_an_outcome_the_report_
                             cwd=str(old), timeout=180)
     assert result.returncode == 0, result.stderr[-2000:]
     out = json.loads(result.stdout.strip().splitlines()[-1])
-    named = " ".join(remote_engines.downgrade_report(remote_engines.target_kinds(REPO, PR_COMMIT))["lines"])
+    kinds = remote_engines.target_kinds(REPO, _git(REPO, "rev-parse", PR_COMMIT))
+    named = " ".join(remote_engines.downgrade_report(kinds)["lines"])
     assert out["main"] == {"provider": "claudexor", "connection": "vps"}
     # One projection: the PR body serves Main's engine route itself, so the report invents no refusal for it.
     assert "Main runs on" not in named and out["attempts"] == []
@@ -619,7 +683,8 @@ def test_returning_to_the_pr_commit_reaches_build_box_for_main_with_no_fallbacks
     reached = [call["path"] for call in host.state["calls"][before:]]
     assert out["connection"] == "vps" and out["engine"] == "vps" and out["sources"] == ["codex"]
     assert "/v2/handshake" in reached and "/v2/model-sources" in reached  # it was sent, and to build-box
-    named = " ".join(remote_engines.downgrade_report(remote_engines.target_kinds(REPO, PR_COMMIT))["lines"])
+    kinds = remote_engines.target_kinds(REPO, _git(REPO, "rev-parse", PR_COMMIT))
+    named = " ".join(remote_engines.downgrade_report(kinds)["lines"])
     assert "Main runs on" not in named  # what the report says is what that body did
 
 
@@ -683,5 +748,6 @@ def test_returning_to_the_pr_commit_sends_mains_model_request_to_build_box(host,
     assert "/v2/model-operations" in paths, (paths, out)  # the model request was sent, and to build-box
     uploaded = b"".join(item.get("bytes") or b"" for item in host.state.get("uploads", {}).values())
     assert b"gpt-6-remote" in uploaded and b"Reply with one word." in uploaded, "Main's own request, its model and words"
-    named = " ".join(remote_engines.downgrade_report(remote_engines.target_kinds(REPO, PR_COMMIT))["lines"])
+    kinds = remote_engines.target_kinds(REPO, _git(REPO, "rev-parse", PR_COMMIT))
+    named = " ".join(remote_engines.downgrade_report(kinds)["lines"])
     assert "Main runs on" not in named  # what the report says is what that body did

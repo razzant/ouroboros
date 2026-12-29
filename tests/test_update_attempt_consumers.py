@@ -4,7 +4,6 @@ Readiness, smoke checks and restart exit are controlled boundaries; no native
 restart is claimed. All storage and Git work belong to replace_scene.
 """
 import json
-import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -627,7 +626,8 @@ def test_a_failed_rematerialization_keeps_its_cause_apart_from_the_rollback_fail
     assert (view["error"], view["stash_note"]) == ("fixture conflicts could not be staged", "fixture rollback refused")
 
 
-def test_a_boot_smoke_rollback_door_that_raises_is_a_known_failure(replace_scene, retained_attempt, monkeypatch):
+@pytest.mark.parametrize("typed", [False, True], ids=["unexpected-oserror", "unreadable-target"])
+def test_a_boot_smoke_rollback_door_that_raises_is_a_known_failure(replace_scene, retained_attempt, monkeypatch, typed):
     """#2671 (A): the authority switch's own Git probe raising before any reset is the door's unfinished rollback,
     not a finalizer exception that leaves the attempt unconcluded; the phase keeps its own Restart."""
     from ouroboros import store_switch
@@ -639,14 +639,21 @@ def test_a_boot_smoke_rollback_door_that_raises_is_a_known_failure(replace_scene
     resets = []
     monkeypatch.setattr(update_merge, "rollback_managed_update", lambda *_a, **_kw: resets.append(True))
 
-    def exhausted(*_args, **_kwargs):
+    def exhausted(repo, sha, paths):
+        assert repo == scene.repo and sha == scene.base and "ouroboros/store.py" in paths
+        if typed:
+            raise store_switch.TargetReadError("missing local blob")
         raise OSError(24, "Too many open files")
 
-    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=exhausted, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(store_switch, "read_target_files", exhausted)
     result = retained_attempt.boot("server-b")
     assert result.get("error") != "exception" and result["rolled_back"] is False and resets == []
     assert result["observed"] == {"outcome": "failed", "attempt_id": tx["attempt_id"], "reason": "rollback_incomplete"}
-    assert result["msg"] == "rollback raised OSError: [Errno 24] Too many open files"
+    if typed:
+        assert result["msg"] == f"Could not read the switch target {scene.base[:12]}: missing local blob"
+    else:
+        assert result["msg"] == "rollback raised OSError: [Errno 24] Too many open files"
+    assert store_switch.no_switch_intent(scene.data)
     status = retained_attempt.status()
     assert (status["update_tx"]["phase"], status["update_tx"]["attempt_id"]) == ("pending_boot_smoke", tx["attempt_id"])
     view = status["update_progress"]

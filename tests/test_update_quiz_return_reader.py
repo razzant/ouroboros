@@ -54,7 +54,7 @@ def test_replace_names_quiz_only_for_the_exact_receiver(runtime, monkeypatch, re
     def target_file(repo, commit, rel):
         probes.append((repo, commit, rel))
         if reader is None:
-            raise OSError("target unreadable")
+            raise store_switch.TargetReadError("target unreadable")
         return reader
 
     monkeypatch.setattr(store_switch, "target_file_bytes", target_file)

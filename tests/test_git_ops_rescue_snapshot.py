@@ -793,12 +793,12 @@ def _target_commit(tmp_path, repo, relative, data, *, remove=""):
 
 def _arm_replace(monkeypatch, branch, target):
     """A Replace or branch switch: ``checkout_and_reset`` moves to the armed target SHA."""
-    from supervisor import git_ops_reset, update_merge
+    from supervisor import update_merge
+    from tests._workspace_git import stub_switch_target
 
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: (
         "valid", {"phase": "applying_replace", "target_sha": target, "pre_update_branch": branch}))
-    monkeypatch.setattr(git_ops._update_source, "official_ref_has_constitution", lambda *_a, **_k: True)
-    monkeypatch.setattr(git_ops_reset, "_target_lacks_store", lambda _sha: False)
+    stub_switch_target(monkeypatch)
     git_ops._write_update_intent({"branch": branch, "target_sha": target})
 
 

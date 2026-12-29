@@ -301,20 +301,39 @@ def test_packaged_launcher_counts_helpers_it_loaded_from_its_bundle(tmp_path, mo
 # --------------------------------------------------------------------------- #
 # 5. The planned restart compares the engine the NEXT generation selects
 # --------------------------------------------------------------------------- #
-def test_next_generation_pin_comes_from_the_bound_candidate_when_the_switch_changes_it(monkeypatch):
+def test_next_generation_pin_comes_from_the_bound_candidate_when_the_switch_changes_it(body, monkeypatch):
     from ouroboros import server_restart
     from ouroboros.claudexor_runtime import _PIN_FILENAME
+    from ouroboros.git_observation import TargetReadError
 
+    repo, data = body
+    monkeypatch.setattr(server_restart, "DATA_DIR", data)
     calls = []
     monkeypatch.setattr("ouroboros.claudexor_runtime.load_runtime_pin",
                         lambda path=None, data=None: calls.append(data) or SimpleNamespace(data=data))
-    monkeypatch.setattr(body_adoption, "bound_candidate_file", lambda data_dir, rel: None)
     assert server_restart._next_generation_pin().data is None  # the landed checkout's own pin
+
+    directory = body_adoption.helper_dir(data)
+    directory.mkdir(parents=True)
+    path = "ouroboros/" + _PIN_FILENAME
     candidate = b'{"schema_version": 1, "release": null}'
-    monkeypatch.setattr(body_adoption, "bound_candidate_file",
-                        lambda data_dir, rel: candidate if rel.endswith(_PIN_FILENAME) else None)
-    pin = server_restart._next_generation_pin()
-    assert pin.data == candidate and calls == [None, candidate]  # the candidate's bytes, through the one loader
+    base = git(repo, "rev-parse", "HEAD")
+    added = candidate_commit(repo, files={path: candidate.decode()})
+    deleted = candidate_commit(repo, delete=(path,))
+
+    def bind(old, cand):
+        body_switch.write_handoff(str(directory), {
+            "phase": "authorized", "restart_bound": True, "repo_dir": str(repo), "cand": cand,
+            "switch": body_adoption._switch_rows(repo, old, cand)})
+
+    bind(base, deleted)  # only mod_a.py changed
+    assert server_restart._next_generation_pin().data is None
+    bind(base, added)
+    assert server_restart._next_generation_pin().data == candidate
+    bind(added, deleted)
+    with pytest.raises(TargetReadError):
+        server_restart._next_generation_pin()
+    assert calls == [None, None, candidate]
 
 
 # --------------------------------------------------------------------------- #

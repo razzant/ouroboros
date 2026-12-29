@@ -125,11 +125,25 @@ def test_a_retag_between_preview_and_confirm_cannot_change_what_runs(ctx):
 
 
 def test_the_preview_says_an_engine_effect_that_could_not_be_checked(ctx, monkeypatch):
-    """Item 28 (Astra C4): a target whose pin cannot be read is not silent in the mind's preview: the same uncertainty
-    line Restore's dialog shows, under the same heading; the call stays possible."""
-    from ouroboros import claudexor_daemon, update_impact
+    """The commit is local but its pin and remote capability are unknown. Both warnings allow confirmation."""
+    from ouroboros import claudexor_daemon, config, store_switch, update_impact, work_domain
+    from ouroboros.git_observation import TargetReadError
     from ouroboros.tools.git_rollback import _rollback_to_target
 
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
+    run, reads = work_domain.run, []
+
+    def observe(cmd, **kwargs):
+        reads.append((cmd[1], kwargs.get("env") or {}))
+        return run(cmd, **kwargs)
+
+    def unreadable(*_args):
+        raise TargetReadError("remote capability blob unavailable locally")
+
+    monkeypatch.setattr(work_domain, "run", observe)
+    monkeypatch.setattr(store_switch, "target_file_bytes", unreadable)
+    monkeypatch.setattr(config, "load_settings", lambda **_kw: {"OUROBOROS_MODEL": "claudexor@vps::codex=gpt-6"})
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda **_kw: True)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("no pin, no handshake"))
     monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
@@ -137,6 +151,16 @@ def test_the_preview_says_an_engine_effect_that_could_not_be_checked(ctx, monkey
     assert ("Claudexor on this computer after this change:\n  The engine effect of this change could not be checked: "
             "the selected version's Claudexor pin could not be read.") in preview
     assert "confirm=true" in preview and "ROLLBACK_ERROR" not in preview
+    assert "Main runs on vps" in preview and "may be refused" in preview
+    assert {"rev-parse", "log"} <= {command for command, _ in reads}
+    preview_reads = len(reads)
+    ctx.event_queue, ctx.task_id = queue.Queue(), "task-1"
+    answer = _rollback_to_target(ctx, target="HEAD", confirm=True)
+    assert "pin could not be read" in answer and "may be refused" in answer
+    assert ctx.event_queue.get_nowait()["type"] == "rollback_request"
+    assert any(command == "rev-parse" for command, _ in reads[preview_reads:])
+    for _, env in reads:
+        assert env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_ALLOW_PROTOCOL"] == ""
 
 
 def test_rollback_confirm_failure(ctx):

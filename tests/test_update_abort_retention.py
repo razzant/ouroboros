@@ -253,6 +253,7 @@ def _open_door(system, monkeypatch, door):
     """One of the four doors up to its stop of the writers, that stop and all after it real; returns its press."""
     from supervisor import git_ops_rescue, update_merge
     from tests.test_update_apply_routing import BASE, TARGET, _plan, _Request
+    from tests._workspace_git import stub_switch_target
     from ouroboros import store_switch
     from ouroboros.gateway import update_progress
 
@@ -262,7 +263,7 @@ def _open_door(system, monkeypatch, door):
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_k: _plan())
     monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_a, **_k: "")
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_a: "")
+    stub_switch_target(monkeypatch)
     monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_a, **_k: pytest.fail("a refused stop moves no file"))
 
     def press():

@@ -131,18 +131,32 @@ def test_merge_and_replacement_disclose_their_own_pin(scene, monkeypatch):
 def test_the_live_pin_read_keeps_stop_aware_git(scene, monkeypatch):
     """Astra C10: Apply's and Restore's pin read runs through the tracked Git runner (Stop refuses or ends it), parsed
     by the one parser; a refused admission leaves the pin unknown, never invented."""
-    _repo, plan, _stops = scene
+    from ouroboros import config
+    from ouroboros.gateway import engine_connections
+
+    repo, plan, _stops = scene
+    monkeypatch.setattr(config, "REPO_DIR", repo)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
     real, ran = git_ops._run_git_process_bounded, []
 
     def tracked(cmd, **kw):
-        ran.append(cmd[1:3])
+        env = kw["env"]
+        ran.append((cmd[1:3], env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_ALLOW_PROTOCOL")))
         return real(cmd, **kw)
 
     monkeypatch.setattr(git_ops, "_run_git_process_bounded", tracked)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: Gateway(("4.5.0", "b" * 40)))
+    restore = engine_connections._remote_impact("HEAD", engine=True)
+    assert restore["target"] == plan["target_sha"] and restore["engine"]["target"]["version"] == "4.6.0"
+    assert (["rev-parse", "--verify"], "1", "") in ran
+    assert (["cat-file", "-p"], "1", "") in ran
+    ran.clear()
     assert update_impact.update_effects(plan)["engine"]["target"]["version"] == "4.6.0"
-    assert ["cat-file", "-p"] in ran, "the pin is read through the tracked runner"
+    assert (["cat-file", "-p"], None, "file") in ran, "Apply keeps its own transport"
     monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda *_a, **_kw: (127, b"", "admission closed by Stop"))
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert impact["target"] is None and impact["action"] == "unknown" and impact["lines"]
     effects = update_impact.update_effects(plan)
     assert effects["engine"]["target"] is None and effects["engine"]["action"] == "unknown"
 
