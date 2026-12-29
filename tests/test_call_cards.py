@@ -348,5 +348,9 @@ def test_the_file_tools_open_list_and_search_a_moved_card_at_its_address(tmp_pat
     assert after[0] == before[0] and sorted(after[1]) == sorted(before[1]) and after[2] == before[2] and after[3] == before[3]
     everywhere = _code_search(ctx, query=INVOCATIONS[0], root="runtime_data", path="observability/calls")
     assert name in everywhere and len(cards) == len(before[1])
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project" / "observability").write_text(INVOCATIONS[0], encoding="utf-8")  # somebody's own file of that name
+    found = _code_search(ctx, query=INVOCATIONS[0], root="runtime_data", path="project")
+    assert "Found 1 match" in found and "could not be listed" not in found
     remove_store_tree(_path(tmp_path, name).parent)  # a copy that brought the container alone
     assert seen()[0] == before[0] and set(after[2]) <= set(seen()[2])
