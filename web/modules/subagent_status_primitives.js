@@ -5,8 +5,8 @@
 // this module only decides which positive/negative facts a card may honestly
 // claim.
 
-import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, INCLUDED_USAGE_DENIED, nextUpAccount,
-    quotaConstraintFact, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
+import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, humanizeResetAt, INCLUDED_USAGE_DENIED, nextUpAccount,
+    quotaConstraintFact, quotaWindowIsGeneral, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { fmt, translateString, tx } from './i18n.js';
 import { agentEngineKey, agentShowsEngine, awayEngine, sameAgentEngineAs } from './agent_computer_field.js';
@@ -149,8 +149,9 @@ const LIMIT = ['Limit reached', 'warn'];
 const REREAD = 'reopen this page to read again';
 const SOME_UNREAD = `some accounts' lists are not read yet · ${REREAD}`;
 
-function verdict([label, tone], text, { specific = false } = {}) {
-    return { label, tone, text, reason: specific ? text : '' };
+// `quoted`: the engine's own words behind it, which the card's Details show as written.
+function verdict([label, tone], text, { specific = false, quoted = '' } = {}) {
+    return { label, tone, text, reason: specific ? text : '', ...(quoted && { quoted }) };
 }
 
 // Actors store the pin as `credential_profile_id`, reviewer rows as
@@ -158,6 +159,20 @@ function verdict([label, tone], text, { specific = false } = {}) {
 // judged as an unpinned one.
 function routePin(route) {
     return String(route?.credential_profile_id || route?.profile_id || '');
+}
+
+/** The limit that every one of these accounts stands at, or null while the engine names no live block on one of them: when
+ * the first account resets (its last window counts; unknown where one has no date), which is not yet a promise that it
+ * serves (a reserve may still hold it), and whether the limit is for every model. The page's quota read names no model, so
+ * of a window that some models have to themselves (Antigravity's) it cannot say whether a card's model is one of them. */
+function limitOnAll(snapshot, harness, accounts, nowMs) {
+    const blocks = accounts.map((account) => (snapshot.quota || []).filter((row) => row?.subject?.harness === harness
+        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id
+        && (datedQuotaBlock([row], nowMs) || undatedTextQuotaBlock(row, snapshot.availability_scope, nowMs)))
+        .flatMap((row) => (row.constraints || []).filter((window) => row.availability.blocking_constraints?.includes(window.id))));
+    if (!blocks.every((windows) => windows.length)) return null;
+    const resets = blocks.map((windows) => Math.max(...windows.map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
+    return { resets_at: new Date(Math.min(...resets)), every_model: blocks.every((windows) => windows.some(quotaWindowIsGeneral)) };
 }
 
 // Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
@@ -243,7 +258,17 @@ function sessionRouteAvailability(row, state, nowMs) {
     if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · account ready; quota not checked`);
     const pool = nextUpAccount(state.snapshot, harness);
     if (pool?.kind === 'none' || pool?.kind === 'api_key_route') {
-        return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        // The engine offers no account and names the cause only in prose, which is quoted and never read. A session asks
+        // for a subscription, so an API key alone is no account; a limit is what the accounts' own blocks prove; any
+        // other cause (the owner's saved reserve, a sign-in that is not ready) leaves them signed in and unusable.
+        const seats = usable.filter((account) => account.credential_kind !== 'api_key');
+        if (!seats.length) return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        const said = { specific: true, quoted: String(pool.reason || '') };
+        const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
+        if (!limit) return verdict(UNAVAILABLE, named(`accounts are signed in, but none is offered now${said.quoted && ' · see Details & history'}`), said);
+        const when = humanizeResetAt(limit.resets_at, nowMs);
+        return verdict(LIMIT, fmt(`{agent} · all usable subscription accounts reached a limit${model && !limit.every_model ? ' for some models' : ''}${
+            when && ' · first one resets {when}'}`, { agent: harness, when: { own: when } }), said);
     }
     const carriers = new Set(applicable.map((match) => match.profile));
     const attributed = carriers.size && !carriers.has('');
