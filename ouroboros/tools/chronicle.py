@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -639,13 +640,15 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     source = chat_chain.iter_room_rows(root, room, from_addr=bounds.get("from") or None,
                                        to_addr=bounds.get("to") or None, task_ids=[task_id] if task_id else None,
                                        period=bounds.get("period") or None, gaps=gaps)
-    if bounds.get("untold"):
-        source = memory_inventory.untold_rows(root, room, source)
+    if bounds.get("untold"):  # before the page is filled: a told stretch, however long, takes no room of it
+        every = source
+        pages = iter(lambda: list(islice(every, 200)), [])
+        source = (entry for page in pages for entry in memory_inventory.open_candidate_rows(root, room, page))
     filters = [f"{key} {bounds[key]}" for key in ("from", "to", "task_id") if bounds.get(key)]
     if bounds.get("period"):
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")
     if bounds.get("untold"):
-        filters.append("untold only: what a telling or page holds is left out")
+        filters.append("untold only: what a telling, a page or the imported old memory tells is left out")
     head = f"room {room}; rows" + ("; " + "; ".join(filters) if filters else "")
     offset = max(int(start or 0), 0)
     alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
@@ -1095,13 +1098,13 @@ def chronicle_tools() -> List[ToolEntry]:
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
-        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row; from/to, task_id and period filter stored order. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
+        "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (imported earlier rows too); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},
         "to": {"type": "string", "description": "rows: the last row's address."},
-        "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
+        "task_id": {"type": "string", "description": "rows: of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
-        "untold": {"type": "boolean", "description": "rows: only those no telling or page of mine holds."},
+        "untold": {"type": "boolean", "description": "rows: only those not told yet."},
         "source_ref": source,
         "start": {"type": "integer", "minimum": 0, "description": "Character position in a record, source, long row, story or owner_words (the previous page's next_start or start)."},
         "revision": {"type": "string", "description": "With node_id: the original and the corrections up to this revision (its own or a correction id, as an account's sources name them); later ones are named, not shown."},

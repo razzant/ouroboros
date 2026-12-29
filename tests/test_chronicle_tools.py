@@ -554,20 +554,20 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
         assert kept.endswith("\nperiod ignored: only rows=true takes them") and "; rows" not in kept.split("\n")[0]
 
 
-def test_an_untold_read_leaves_out_what_a_telling_or_a_page_holds_before_it_fills_its_page(tmp_path):
-    """A day whose works I told: the read shows and credits the rest alone, however long the told run between, goes on by the
-    same filter, and a withdrawn telling gives its rows back. The ordinary read still shows them all."""
+def test_an_untold_read_leaves_out_what_is_told_before_it_fills_its_page(tmp_path):
+    """A day whose works I told: the read shows the rest alone, however long the told run between, goes on by the same
+    filter, and a withdrawn telling gives its rows back. The ordinary read still shows them all."""
     rows = chat(tmp_path, [{"chat_id": 1, "direction": "out", "ts": ts(n), "task_id": f"work{n:04d}", "text": f"row {n:03d} " + "w" * 900}
-                           for n in range(1, 261)])
-    told = write(ctx_for(tmp_path), kind="telling", room_id="1", text="What came of them.", over=[{"from": addr(rows[1]), "to": addr(rows[199])}])
-    write(ctx_for(tmp_path), kind="page", text="And of these.", covers={"from": addr(rows[210]), "to": addr(rows[211])})
-    ctx, period, shown, start = ctx_for(tmp_path), {"from": ts(1), "to": ts(259)}, [], {}
+                           for n in range(1, 521)])
+    told = write(ctx_for(tmp_path), kind="telling", room_id="1", text="What came of them.", over=[{"from": addr(rows[1]), "to": addr(rows[449])}])
+    write(ctx_for(tmp_path), kind="page", text="And of these.", covers={"from": addr(rows[460]), "to": addr(rows[461])})
+    ctx, period, shown, start = ctx_for(tmp_path), {"from": ts(1), "to": ts(519)}, [], {}
     while start is not None:
         text = _memory_read(ctx, untold=True, period=period, **start)  # it asks for rows by itself, as a period does
-        assert "; untold only: what a telling or page holds is left out" in text.split("\n")[0] and len(text) <= LIMIT
+        assert "; untold only: " in text.split("\n")[0] and len(text) <= LIMIT
         shown += re.findall(r"row (\d{3}) ", text)
         start = {"from": found[1]} if (found := re.search(r"next: from=(\S+) ", text)) else None
-    assert [int(n) for n in shown] == [1, *range(201, 211), *range(213, 260)]
+    assert [int(n) for n in shown] == [1, *range(451, 461), *range(463, 520)]
     assert len(re.findall(r"row \d{3} ", _memory_read(ctx, rows=True, period={"from": ts(1), "to": ts(5)}))) == 5
     assert write(ctx_for(tmp_path), kind="decision", target_ids=[told["node_id"]], accepted=False, reason="told too early")["ok"]
     assert "row 002 " in _memory_read(ctx, rows=True, untold=True, period={"from": ts(1), "to": ts(5)})

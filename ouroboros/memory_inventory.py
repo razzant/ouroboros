@@ -756,13 +756,6 @@ def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every:
     return [entry for entry in unsealed if entry[0]["row_sha256"] in held]
 
 
-def untold_rows(root: Any, room_id: Any, entries: Iterable[Entry]) -> Iterator[Entry]:
-    """Those of ``entries`` (one room's rows, in their order) that no telling or page holds, a page read at a time."""
-    entries = iter(entries)
-    while page := list(islice(entries, 200)):
-        yield from open_candidate_rows(root, room_id, page)
-
-
 def open_room_rows(root: Any, room_id: Any, gaps: Optional[set] = None, *,
                    runs: Optional[List[List[Entry]]] = None, every: Optional[List[Entry]] = None) -> List[Entry]:
     """``(address, row_meta, pos)`` of one room's open rows in reading order: append order, or in a room

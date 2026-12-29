@@ -1204,8 +1204,9 @@ def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.da
 
 def _dated_range(root: Any, after: Optional[_dt.datetime], before: Optional[_dt.datetime], lower: int, upper: int) -> Tuple[int, int]:
     """``[lower, upper)`` cut to the coordinates that hold every row of the period, whatever its chat, by the rooms' time
-    index (Main walks the stream itself: ``_timed_probes``). A row stored late with an early time is between them. A
-    stamp starts with its own zone's date, less than a day off its UTC one, so a day more on each side misses none."""
+    index (Main walks the stream itself: ``_timed_probes``). A row stored late with an early time is between them. Every
+    stamp the host writes starts with its own zone's date, YYYY-MM-DD, less than a day off its UTC one, so a day more on
+    each side misses none."""
     day = _dt.timedelta(days=1)
     first = (after - day).date().isoformat() if after and after.year > 1 else "0"  # a readable stamp starts with a digit
     past = (before + 2 * day).date().isoformat() if before and before.year < 9999 else ":"
