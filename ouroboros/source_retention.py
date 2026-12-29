@@ -30,6 +30,7 @@ from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
 _RECORD_CARRIERS = ("response_ref", "shared_part")
+_VERSION_BATCH, _VERSION_BATCH_BYTES = 128, 16 << 20  # card versions one transaction keeps
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
 MEMO_JOB = "child_ref_promotion"
 
@@ -357,7 +358,7 @@ def memo_epoch() -> str:
 
 
 def _inventory_manifest(directory, path, task_id):
-    """Validate who owns this entry before queuing its closure. Never infer from the folder or coerce ids."""
+    """Validate who owns this entry before queuing its closure: its ref and bytes. Never infer from the folder or coerce ids."""
     from ouroboros import observability as obs
     from ouroboros.confined_files import open_regular_file
 
@@ -378,9 +379,9 @@ def _inventory_manifest(directory, path, task_id):
         # A sibling identity is legitimate here only if its own physical address is this directory.
         sibling = address.parent
         if sibling == directory or (not sibling.is_symlink() and sibling.exists() and sibling.samefile(directory)):
-            return None
+            return None, b""
         raise InvalidRetainedSource("call inventory identity does not match its address", observed=(path, info))
-    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "call_id": call}
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "call_id": call}, raw
 
 
 def _within_observability(root, path, *, strict=True):
@@ -424,6 +425,7 @@ class RetentionWalk:
         self.current_node = None
         # A verified PARENT read per (digest, kind, lookup scope). Neither a hint nor a child refill proves it.
         self.parent_proven: dict[tuple[str, str, str], tuple[pathlib.Path | None, bool]] = {}
+        self.versions: set[tuple[str, str]] = set()  # (digest, task) of the card versions the parent gave back
         self.order = PackedReadOrder()
         self._packed_replay = None  # witnesses, not decoded bytes, survive a second drain of this walk
 
@@ -815,6 +817,31 @@ class RetentionWalk:
             carried += 1  # written, not proven: the skeleton's check reads it back
         return carried
 
+    def _keep_versions(self, task, cards) -> None:
+        """Keep each card's exact bytes as a version in the parent's call container of its task (``manifest_version_ref``;
+        a loose file where the container refuses), all in one transaction, and read each back from the parent alone: the
+        file it came from is replaced next, or goes with its drive."""
+        from ouroboros import observability as obs
+
+        fresh = {digest: raw for raw in cards if (digest := hashlib.sha256(raw).hexdigest(), task) not in self.versions}
+        obs._store_bodies(self.parent, task, {obs.call_body_name(digest, "txt"): raw for digest, raw in fresh.items()})
+        for digest, raw in fresh.items():
+            if packs.blob_bytes(self.parent, manifest_version_ref(self.parent, digest), expected_kind="txt", task_id=task) != raw:
+                raise ValueError("retained manifest identity changed")
+            self.versions.add((digest, task))
+
+    def _prime_versions(self, task, cards) -> None:
+        """Many cards' versions in one transaction, ahead of the walk that would commit each alone. One that did not land
+        here is written, or owed, at its card's own turn."""
+        from ouroboros.task_custody import PublicationClosed
+
+        try:
+            self._keep_versions(task, cards)
+        except PublicationClosed:
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+
     def _manifest(self, node, data):
         from ouroboros import observability as obs
         from ouroboros.confined_files import open_regular_file
@@ -846,9 +873,9 @@ class RetentionWalk:
                     previous_manifest.get("call_id")) != (task, call):
                 raise InvalidRetainedSource("different or unproven call owns the destination", target,
                                             observed=(target, info))
-        version = obs.write_blob(self.parent, raw.decode("utf-8"), kind="txt")
-        if version["sha256"] != ref["sha256"]:
+        if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
             raise ValueError("retained manifest identity changed")
+        self._keep_versions(task, [raw])
         call_type = str(manifest.get("call_type") or "")
         carrier = ("call_request" if call_type.endswith("_request") else "call_response"
                    if call_type.endswith(("_response", "_error", "_review_collected")) else "metadata")
@@ -872,7 +899,7 @@ class RetentionWalk:
             return dict(ref)
         projection["promoted_call_manifest"] = True
         if previous is not None:
-            obs.write_blob(self.parent, previous.decode("utf-8"), kind="txt")
+            self._keep_versions(task, [previous])
             if not previous_manifest.get("promoted_call_manifest"):
                 # An imported version must not hide a native seal from the
                 # monetary auditor. Its exact version is already held in CAS.
@@ -1000,16 +1027,24 @@ class RetentionWalk:
         except (OSError, ValueError) as exc:
             failed(directory, exc)
             paths, inventory_ok = (), False
+        cards = []
         for path in paths:
             _check_open()
             try:
-                ref = _inventory_manifest(directory, path, task_id)
+                ref, raw = _inventory_manifest(directory, path, task_id)
             except (OSError, ValueError) as exc:
                 inventory_ok = False
                 failed(path, exc)
                 continue
             if ref is not None:
                 self.reference(ref, task_id)
+                cards.append(raw)
+                with suppress(OSError):  # the card this one displaces
+                    cards.append(obs.call_manifest_path(self.parent, task_id, ref["call_id"]).read_bytes())
+                if len(cards) >= _VERSION_BATCH or sum(map(len, cards)) >= _VERSION_BATCH_BYTES:
+                    self._prime_versions(task_id, cards)
+                    cards = []
+        self._prime_versions(task_id, cards)
         self.drain()
         try:
             after = obs.call_inventory_mtime(directory)

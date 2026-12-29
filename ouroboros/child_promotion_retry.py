@@ -162,8 +162,9 @@ def _unavailable_basis(parent, child, task_id, result):
         elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
             watched.update(call_manifest_path(root, owner, ref["call_id"]) for root in (parent, child))
             if re.fullmatch(r"[0-9a-f]{64}", digest):
-                watched.update(pathlib.Path(retention.manifest_version_ref(root, digest)["path"])
-                               for root in (parent, child))
+                for root in (parent, child):  # its exact version: a loose file, else a row of the owner's call container
+                    watched.update((pathlib.Path(retention.manifest_version_ref(root, digest)["path"]),
+                                    root / "observability" / "call_containers" / f"{owner}.sqlite"))
         else:
             return None
         original = pathlib.Path(str(ref["path"]))
