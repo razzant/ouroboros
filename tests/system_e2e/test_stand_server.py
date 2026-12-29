@@ -583,6 +583,8 @@ def test_s43_e7_a_degraded_turn_is_disclosed(scenario, step, surface):
 def test_s43_e7_nothing_spawns_in_a_marker_window(scenario):
     starts = [row for row in scenario["recovery"]["doors_seen"] if row["door"] == "spawn_in_marker_window"]
     assert not starts, sorted({row["caller"] for row in starts})
+    # The previous step's spawn refusal can still be remembered when this turn runs.
+    assert {row["reason"] for row in scenario["recovery"]["window"]["disclosed_row"]} == {"repo_writer_gate_closed"}
 
 
 # ---- E9: Stop and Panic ----------------------------------------------------------------------------------------------------

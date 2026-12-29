@@ -5,7 +5,7 @@ it: `docs/DESIGN.md` "References and actions". Rows are sorted by text so that t
 the same thing sit together: when your diff adds a row, read its neighbours.
 
 410 controls with fixed text in 381 rows, 255 distinct texts;
-405 more controls build their text at run time and are not listed.
+406 more controls build their text at run time and are not listed.
 
 ## Fixed control text
 

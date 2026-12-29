@@ -10,9 +10,8 @@ What is pinned, on fake process objects (no child is ever forked here):
 * no ``worker_ready`` inside the window -> the child is torn down (process tree), the slot is
   replaced through ``respawn_worker`` and a typed ``worker_ready_timeout`` row names slot, pid,
   wait and reason; its own entry progress permits one extension to the birth-relative ceiling;
-* the replacement loop is bounded: at ``WORKER_READY_MAX_ATTEMPTS`` the slot is parked (kept
-  ``reaping``, no further respawn) and the owner is told;
-* a refused custody registration costs a readiness attempt; other boot deaths go to the crash detector;
+* the replacement loop parks at ``WORKER_READY_MAX_ATTEMPTS``. Conversation retries on its own interval;
+* a refused custody registration costs a readiness attempt; other project boot deaths go to the crash detector;
 * the event reader treats a missing ``events.jsonl`` as an EMPTY read (not written yet at spawn,
   the rotator's rename->touch instant, removed by hand): the watcher keeps polling and the row is
   found on whichever side of a rotation it landed;
@@ -732,7 +731,7 @@ def test_the_replacement_loop_is_bounded_then_parked_and_reported(pool, seam, mo
 
     assert seam.respawned == [(1, {"ready_attempt": 2})], "no respawn at the bound"
     assert seam.killed == [5011, 5012]
-    assert last.reaping is True, "parked: never assignable, never respawned again"
+    assert last.reaping is True, "the failed project slot stays parked"
     assert last.readiness_exhausted and disabled == [True]
     rows = _rows(seam.supervisor, "worker_ready_timeout")
     assert [row["action"] for row in rows] == ["respawn", "parked"]
@@ -741,14 +740,19 @@ def test_the_replacement_loop_is_bounded_then_parked_and_reported(pool, seam, mo
     for wid in (2, 3):
         if wid == 3:
             fresh = _booting_slot(pool, 0, 5000)
-            fresh.lane = "conversation"
+            fresh.lane = "conversation" if lane == "project" else "project"
             assert pool.lifecycle._open_ready_slot(0, fresh, {"pid": 5000}, "", 0, time.time(), 1)
         failed = _booting_slot(pool, wid, 5012 + wid)
         failed.lane = lane
         pool.lifecycle._replace_unready_slot(wid, failed, 7, time.time(), 2)
         assert failed.readiness_exhausted and failed.reaping and not failed.booting
-        assert len(seam.sent) == wid - 1, "only the first park since a successful ready tells the owner"
-    assert "slot 3" in seam.sent[-1][1] and "Restart Ouroboros" in seam.sent[-1][1]
+        assert len(seam.sent) == (wid - 1 if lane == "project" else 2)
+    assert "Restart Ouroboros" in seam.sent[0][1]
+    if lane == "project":
+        assert "slot 3" in seam.sent[-1][1] and "Restart Ouroboros" in seam.sent[-1][1]
+    else:
+        assert "slot 2" in seam.sent[-1][1] and "keeps trying" in seam.sent[-1][1]
+        assert "Restart Ouroboros" not in seam.sent[-1][1]
     assert [row["action"] for row in _rows(seam.supervisor, "worker_ready_timeout")] == ["respawn"] + ["parked"] * 3
     assert disabled == [True] * (3 if lane == "project" else 1)
 
