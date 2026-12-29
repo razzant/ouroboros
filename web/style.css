@@ -1989,7 +1989,7 @@ html[data-layout="docked"] .app-page-header[data-lead]::-webkit-scrollbar { disp
    control the row grows below the band). An open place's head is such a band in its window everywhere. */
 :root[data-window-chrome="integrated"][data-layout="docked"] .app-page-header[data-lead],
 html[data-layout="docked"] .place-window > .page > .app-page-header[data-lead] {
-    --lead-inset: min(10px, max(0px, calc((var(--window-chrome-row) - var(--control-h-float)) / 2)));
+    --lead-inset: min(10px, max(0px, calc((var(--page-header-row-h) - var(--control-h-float)) / 2)));
     min-height: var(--page-header-row-h);
 }
 :root[data-window-chrome="integrated"][data-layout="docked"] .app-page-lead .app-tab-strip,
