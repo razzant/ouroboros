@@ -242,9 +242,10 @@ def test_a_changed_line_ending_rule_never_leaves_the_old_bytes(stand, monkeypatc
     assert ends() == b"same\r\n"
     stand.commit({}, "pkg/.gitattributes")
     own.write_bytes(b"*.txt text\n")
-    assert ends() == b"same\n"
-    config.write_bytes(b"[core]\n\teol = crlf\n")
-    assert ends() == b"same\r\n"
+    ends()  # an ending nobody names: each system has its own, and the control above says which
+    for eol, ending in (("lf", b"same\n"), ("crlf", b"same\r\n")):
+        config.write_bytes(f"[core]\n\teol = {eol}\n".encode())
+        assert ends() == ending
 
 
 def test_what_a_setting_or_the_process_gives_a_file_never_comes_from_another_ones_copy(stand):
