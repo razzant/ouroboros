@@ -1399,6 +1399,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
     from ouroboros.work_stop import continuation_refusal
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
+    from supervisor.program_turn import recover_note_binding
     from supervisor.restart_retention import conserve_unreadable_pending
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
@@ -1504,6 +1505,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 continue
             if task.get("suggested_name") and (existing or {}).get("suggested_name"):  # #2107: a lost frame left
                 task["suggested_name"] = existing["suggested_name"]  # the saved copy older than its result's name
+            if task.get("admission_author") and _exact_pause_row(task) and existing:
+                recover_note_binding(task, existing, task.get("_attempt", 1))
             if (not _exact_pause_row(task) and not task.get("_owner_wait_resume")
                     and not task.get("_project_admission_restore_hold")
                     and restored_handoff_unproven(task, existing, ancestor_unknown=_descends_from(task, lineage_unknown, pending_by_id))):
@@ -1538,15 +1541,11 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
             if not cancel_authority_unreadable and str(task.get("parent_task_id") or "") and not _exact_pause_row(task) and _descends_from(
                 task, interrupted, pending_by_id
             ):
-                # #1104: a planned shutdown already refuses to start these
-                # (`kill_workers(preserve_pending=True)`); an unplanned one
-                # left them in the snapshot, where reviving one starts a child
-                # whose parent no longer exists. Everything above has just
-                # proved this row is otherwise revivable and unowned, so it
-                # takes the SAME shutdown-custody marker the planned path
-                # writes: the boot's own kill step settles it with a
-                # ledger-reconstructed cost and publishes its task_done. Rows
-                # without a parent — roots, schedules, evolution — never match;
+                # #1104: a planned shutdown already refuses these (`kill_workers(preserve_pending=True)`).
+                # An unplanned stop left a revivable child here with no parent. The checks above proved it
+                # unowned, so use the same shutdown marker. Boot's kill step reconstructs the cost
+                # from the ledger, settles it and publishes task_done. Rows without parents
+                # (roots, schedules, evolution) never match;
                 # nor does an exact mid-run pause (#1196: saved work, not unstarted).
                 task = dict(task)
                 task["_terminalization_retry"] = {

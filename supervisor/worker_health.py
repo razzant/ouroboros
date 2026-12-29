@@ -37,6 +37,7 @@ from ouroboros.store import narrow_busy_timeout
 from ouroboros.usage_origin import payer_root
 from ouroboros.utils import utc_now_iso
 from supervisor.log_addressing import resolve_project_chat
+from supervisor.program_turn import carry_note_binding, recover_note_binding
 from supervisor.queue import _queue_lock
 from supervisor.state import control_is
 
@@ -563,22 +564,6 @@ def _retire_dead_model_consumers(job: dict) -> None:
         owe_worker_exit(job["worker"], root=budget_root)
 
 
-def _carry_note_binding(job: dict, source: dict, target: dict) -> None:
-    """Under Q after _dead_job_is_current: the same attempt's live row and reaper copy can each lack the other's
-    binding. Use the queue ordinal (also the direct_turn_bound frame's) and fill only a gap in the same note."""
-    if not source.get("admission_author") or source.get("_project_scope_none"):
-        return
-    from ouroboros.project_admission import returned_basis
-    from supervisor.conversation_lane import conversation_row
-
-    if conversation_row(job["meta"]) and source["admission_author"] == target.get("admission_author"):
-        target.update(returned_basis(target, {
-            "task_id": source.get("id"), "task_attempt": source.get("_attempt", 1),
-            "project_id": source.get("project_id"), "chat_id": source.get("chat_id"),
-            "_project_admission": source.get("_project_admission"),
-        }, job["attempt"]))
-
-
 def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task: dict, task_id: str,
                                              attempt: int) -> tuple[bool, bool]:
     """Worker death DURING durable budget pausing: finish the park, retry nothing.
@@ -667,6 +652,7 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
                 # or terminal. Preserve exact source and grant identity even if
                 # neither the result store nor the snapshot is writable.
                 held = dict(task)
+                carry_note_binding(job["meta"], attempt, held, job["meta"]["task"])
                 held.setdefault("_budget_pause", exact_pause_marker(row, default_root=task_id))
                 hold = continuation_refusal(held)
                 if not hold:
@@ -693,7 +679,7 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
                 running["task"].pop("_budget_pause_resume", None)
             source = "worker_death_before_grant_consumed"
         # install_exact_budget_pause takes its copy from RUNNING.
-        _carry_note_binding(job, task, job["meta"]["task"])
+        carry_note_binding(job["meta"], attempt, job["meta"]["task"], task)
     try:
         install_exact_budget_pause(_pool(), task_id, {"pause_id": row.get("pause_id")},
                                    source=source, defer_unknown_owner_fence=True)
@@ -721,6 +707,7 @@ def _settle_later(job: dict, task: dict, task_id: str, attempt: int, pause: dict
     with _parking_lock() as revoked:
         if not _dead_job_is_current(job):
             return False
+        carry_note_binding(job["meta"], attempt, task, job["meta"]["task"])
         fence = queue.ACCEPTANCE_FENCES.get(str(pause.get("root_task_id") or task.get("root_task_id") or task_id))
         settling = settling_row(task, attempt, pause, pause_source="worker_death_during_pausing", observed_at=observed,
                                 external_runs=external_runs, crash=crash,
@@ -936,9 +923,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     pooled = not conversation_row(meta)
     # The first direct launch records physical attempt 0 for queue attempt 1.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
-    if (not pooled and task.get("admission_author") and current and current.get("task_attempt") == physical_attempt):
-        from ouroboros.project_admission import returned_basis
-        task = {**task, **returned_basis(task, current, attempt)}
+    if not pooled and task.get("admission_author") and current and physical_attempt is not None:
+        task = dict(task)
+        recover_note_binding(task, current, attempt, physical_attempt=physical_attempt)
     parked, budget_pausing = _complete_exact_budget_pause_after_death(job, root, task, task_id, attempt)
     if parked:
         return
@@ -1200,7 +1187,7 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
             # A carrier can die after sending its binding but before recording its start.
             # Its frame may have reached this exact row since the reaper took its copy.
             if not placement:
-                _carry_note_binding(job, meta["task"], candidate)
+                carry_note_binding(meta, attempt, candidate, meta["task"])
         # #1183: the dead attempt's own active fence must not refuse its retry.
         # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):
