@@ -56,6 +56,8 @@ _AT_SLOTS = ("SELECT json_group_array(json_array(asked.key, d.seq)) FROM json_ea
              "AND d.ts=json_extract(asked.value, '$[1]')")
 _ORDERED_STAMPS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM (SELECT seq, ts, chat_id FROM dialogue "
                    "WHERE stream=? AND seq>=? AND seq<? ORDER BY seq LIMIT ?)")
+_DATED_ENDS = ("SELECT MIN(seq), MAX(seq) FROM dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' AND (ts>=? AND ts<? "
+               "OR ts<>'' AND ts NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')")
 _PAGE_END = "SELECT seq FROM dialogue WHERE stream='chat' AND seq>=? AND seq<? ORDER BY seq LIMIT 1 OFFSET ?"
 _TOUCHED = ("SELECT sum(length(CAST(body AS BLOB))) FROM dialogue "  # a body read whole, its size alone given back
             "WHERE stream=? AND seq IN (SELECT value FROM json_each(?))")
@@ -1200,6 +1202,19 @@ def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.da
     return bounds[0], bounds[1]
 
 
+def _dated_range(root: Any, after: Optional[_dt.datetime], before: Optional[_dt.datetime], lower: int, upper: int) -> Tuple[int, int]:
+    """``[lower, upper)`` cut to the coordinates that hold every row the period can take, in any chat: one pass over the
+    index of chats and times, whose pages hold no bodies (Main's walk reads the table itself: ``_timed_probes``). A row
+    stored late with an early time is between them. A date is its own zone's, less than a day off the UTC one, so a day
+    more on each side misses none; a time written any other way is always inside, for the parser to decide."""
+    day = _dt.timedelta(days=1)
+    first = (after - day).date().isoformat() if after and after.year > 1 else "0"
+    past = (before + 2 * day).date().isoformat() if before and before.year < 9999 else ":"
+    with ds.transaction(root, write=False) as conn:
+        least, most = conn.execute(_DATED_ENDS, (first, past)).fetchone()
+    return (lower, lower) if least is None else (max(lower, least), min(upper, most + 1))
+
+
 def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: Any = None,
                    task_ids: Optional[Iterable[str]] = None, period: Any = None,
                    lower: int = 0, upper: Optional[int] = None, gaps: Optional[set] = None,
@@ -1214,6 +1229,8 @@ def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: A
     tasks = None if task_ids is None else {str(task) for task in task_ids}
     after, before = _period_bounds(period)
     dated = after is not None or before is not None
+    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
+        lower, upper = _dated_range(root, after, before, lower, upper)
 
     def in_period(stamp: Any) -> bool:
         moment = parse_deadline_ts(stamp)
