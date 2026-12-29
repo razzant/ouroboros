@@ -14,7 +14,7 @@ from ouroboros.model_wait import TaskModelWait, execution_elapsed_seconds, opera
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import worker_owner_wait
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
-from tests._execution_clock_seams import agent_start
+from tests._execution_clock_seams import capture_start
 from tests.test_execution_clock_resume_handover import clock  # noqa: F401
 from tests.test_resume_handover import _dispatch_one
 from tests.test_warm_restart_retention import _handoff, _pool_events, _stop_boot
@@ -85,9 +85,10 @@ def _return_native(root, monkeypatch, now, *, bounded, reason="sleep"):
     launched = _dispatch_one(SimpleNamespace(root=root, pending=workers.PENDING), monkeypatch)
     meta = workers.RUNNING[task_id]
     with monkeypatch.context() as start_patch:
-        fresh_waiter = agent_start(launched, root, start_patch)
+        captured = capture_start(launched, root, start_patch)
+    fresh_waiter, fresh = captured.waiter, captured.ctx
     fresh_waiter.closed = False  # The fixture's stop sentinel ended scope; this test now drives that restored stack.
-    fresh = fresh_waiter.tool_context
+    fresh_waiter.tool_context = fresh
     return SimpleNamespace(root=root, task_id=task_id, queue=queue, workers=workers,
         launched=launched, meta=meta, ctx=fresh, waiter=fresh_waiter, checkpoint=checkpoint,
         source=source, messages=messages, first_started=started, reason=reason)

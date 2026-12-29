@@ -26,7 +26,7 @@ import pytest
 
 from ouroboros.model_wait import execution_elapsed_seconds
 from ouroboros.task_results import write_task_result
-from tests._execution_clock_seams import agent_start as _agent_start
+from tests._execution_clock_seams import capture_start
 from tests.test_retained_work_recovery import _saved
 from tests.test_worker_crash_retry import _isolate_worker_crash_state, _reserved_job  # noqa: F401
 
@@ -101,7 +101,8 @@ def test_crash_retry_carries_execution_once_through_assignment(tmp_path, monkeyp
     else:
         assert running["task"].get("_execution_consumed_sec", 0) == pytest.approx(ended_total if bounded else 0)
         assert running["started_at"] == clock[0]
-    waiter = _agent_start(sent[0], tmp_path, monkeypatch)
+    captured = capture_start(sent[0], tmp_path, monkeypatch)
+    waiter = captured.waiter
     clock[0] += 10
     assert waiter.executed_seconds() == pytest.approx(execution_elapsed_seconds(running, clock[0]), abs=1e-6)
     expected = ended_total + 10 if bounded else (ended_total + queue_delay + 10 if saved_work else 10)
@@ -111,7 +112,7 @@ def test_crash_retry_carries_execution_once_through_assignment(tmp_path, monkeyp
         from ouroboros.working_checkpoint import load_recovery
         from ouroboros.owner_wait import restore_continuation_state
 
-        ctx = waiter.tool_context
+        ctx = captured.ctx
         saved = load_recovery(ctx)
         restore_continuation_state(SimpleNamespace(_ctx=ctx), saved, [], {}, {}, set())
         # A subsequent pause reads this carrier from the restored loop context.

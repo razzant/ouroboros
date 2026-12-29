@@ -165,12 +165,14 @@ def collect_legacy_contributions(ctx: Any, legacy: Mapping[str, Any], *, state_r
     if not isinstance(wave, Mapping) or not wave.get("actors"):
         return out
     from ouroboros.review_operation import collect_recorded_review_actor
+    from ouroboros.review_wave import review_task_context
 
+    collector = review_task_context(ctx) if ctx is not None else None
     contributions, owed, unknown, failed = [], [], [], []
     for row in wave["actors"]:
         seat = str(row.get("slot_id") or "")
         actor = collect_recorded_review_actor(state_root, task_id=task_id, surface="plan_review", row=dict(row),
-                                              retry_key=str(wave.get("retry_key") or ""), usage_ctx=ctx)
+                                              retry_key=str(wave.get("retry_key") or ""), usage_ctx=collector)
         state = str(actor.get("operation_state") or "")
         if state == "custody_lost":
             unknown.append(seat)

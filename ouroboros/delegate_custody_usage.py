@@ -14,7 +14,8 @@ from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple, Type
 
 from ouroboros._usage_response import provider_cost_value
 from ouroboros.credit_admission_evidence import (
-    HOST_USAGE_FIELDS, OPERATION, captured_create_refusal, create_refusal_fields, failure_fields, host_refused_create, raw_fields,
+    HOST_USAGE_FIELDS, OPERATION, captured_create_refusal, create_refusal_fields, failure_fields, host_refused_create,
+    of_attempt_execution, raw_fields,
 )
 
 log = logging.getLogger(__name__)
@@ -339,6 +340,7 @@ def _recorded_session_costs(root: Any, entries: Iterable[Any], *, allow_stale: b
         costs[entry.run_id] = {**disclosed_cost({}), "cost_partial": True} if not books_run(row, entry) else {
             "cost_usd": price["cost"], "cost_estimated": price["cost_estimated"],
             "cost_partial": row.get("cost_partial") is True, "cost_final": price["cost_final"],
+            **({"credit_selection_observed": True} if any(of_attempt_execution(row.get("attempt_execution"))) else {}),
             **({"cost_unsettled": True} if row.get("cost_unsettled") else {}),
             **({"cost_included": True} if _settled_plan_work(row) else {})}
     return costs

@@ -780,17 +780,12 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
     import copy
 
     panel = panel or compose_review_panel(reviewers or (), reason, surface="skill", chosen_by=chosen_by)
-    # Capture the real caller before returning from install/update. The review
-    # runs later, but its authority, money and room still belong to this task.
-    # A separate carrier keeps the runner's temporary review fields out of the
-    # author's next tool call; contextvars retain the host's usage/source scope.
-    review_ctx = copy.copy(ctx) if ctx is not None else _MarketplaceReviewCtx(
+    from ouroboros.review_wave import review_task_context
+
+    review_ctx = review_task_context(ctx) if ctx is not None else _MarketplaceReviewCtx(
         pathlib.Path(drive_root), pathlib.Path(repo_dir or REPO_DIR))
     if ctx is not None:
-        review_ctx.task_metadata = dict(getattr(ctx, "task_metadata", None) or {})
-        review_ctx.messages = list(getattr(ctx, "messages", None) or [])
-        review_ctx.pending_events = []
-        review_ctx.owner_wait_callback = review_ctx.review_wait_callback = None
+        review_ctx.task_constraint = copy.deepcopy(getattr(ctx, "task_constraint", None))
     # This worker owns no author slot. Give the ordinary review operation a
     # frozen task frame, without the author's live waits/typing or call clocks.
     # Its own operation wait still retains Stop, Pause, custody and billing.

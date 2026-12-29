@@ -205,10 +205,10 @@ def test_successive_review_change_calls_report_the_current_wake(tmp_path, monkey
 
     def run(ctx, **_kwargs):
         key, reason = next(calls)
-        with change._wave_context(ctx, _wake_wave(key)):
+        with change._wave_context(ctx, _wake_wave(key)) as (wave, _):
             if reason:
-                ctx._review_detached_operations.append({"retry_key": key, "reason": reason})
-                ctx._left_review_wait = {"retry_key": key, "surface": "change"}
+                wave._review_detached_operations.append({"retry_key": key, "reason": reason})
+                wave._left_review_wait = {"retry_key": key, "surface": "change"}
         return {"message": "result"}
 
     monkeypatch.setattr(change, "run_review_change", run)
@@ -220,20 +220,109 @@ def test_successive_review_change_calls_report_the_current_wake(tmp_path, monkey
     assert ctx._review_detached_operations == []
 
 
+@pytest.mark.parametrize("next_step", ["required", "rejoin", "presence", "new_turn"])
+def test_late_change_cannot_rearm_a_host_wait_or_new_turn(tmp_path, monkeypatch, next_step):
+    """The host calls run_review_change directly, outside the interactive tool wrapper."""
+    from ouroboros import loop, preflight_receipts
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools import review_change as change, review_result as delivery
+
+    ctx, subject = _ctx(tmp_path), SimpleNamespace(diff_sha="result")
+    latest = {"surface": "result", "retry_key": "new", "msg_id": "result-review-settled:new"}
+    monkeypatch.setattr(preflight_receipts, "execution_exhibit", lambda _ctx: {"status": "unobserved"})
+    monkeypatch.setattr(delivery, "_read", lambda *_: {"fingerprints": {"retry_key": "new"}})
+
+    def run(author, **kwargs):
+        if kwargs["subject"] == "result":
+            assert kwargs.get("_rejoin_retry_key") == ("new" if next_step == "rejoin" else None)
+            with change._wave_context(author, _wake_wave("new", subject="result")) as (wave, _):
+                if next_step != "presence":  # a departed author has no wait to resume
+                    wave._left_review_wait = latest
+                wave._review_detached_operations.append({"retry_key": "new"})
+            return {"state": "pending", "record_id": "new"}
+
+        with change._wave_context(author, _wake_wave("old")) as (wave, _):
+            wave._left_review_wait = {"surface": "change", "retry_key": "old"}
+            wave._review_detached_operations.append({"retry_key": "old", "reason": "addressed_event"})
+            # Complete the next step on the live caller before the old handler hands back.
+            if next_step == "new_turn":
+                loop._reset_turn_state(ctx)
+            elif next_step == "presence":
+                assert not delivery._presence_result_review(ctx, "answer", {}, subject, None, owed=True)
+            else:
+                running = "new" if next_step == "rejoin" else ""
+                assert delivery._owed_wave(ctx, "answer", {}, [].append, subject, subject, running,
+                                           required="answer_required", other=None) == (True, None)
+        return {"state": "pending"}
+
+    monkeypatch.setattr(change, "run_review_change", run)
+    with invocation_scope(invocation := {}):  # the loop stopped waiting for this call: nobody takes its wait
+        assert change._handle_review_change(ctx, subject="index").startswith("An addressed message reached you")
+    assert invocation["_review_wait"][0]["retry_key"] == "old"
+    assert ctx._left_review_wait is (latest if next_step in {"required", "rejoin"} else None)
+    assert ctx._review_detached_operations == ([] if next_step == "new_turn" else [{"retry_key": "new"}])
+    if next_step in {"new_turn", "presence"}:
+        assert ctx._review_wait_selection is None
+
+
+def test_a_call_ends_the_turns_review_wait_only_with_a_wait_of_its_own(tmp_path, monkeypatch):
+    """A refused call, a conclusion, and reading or collecting another review leave the turn's wait as it is. A rejoin
+    that leaves its reviewers running, a call on the awaited review itself and an accepted new review replace it."""
+    from ouroboros import preflight_receipts
+    from ouroboros.tools import review_change as change, review_collection
+
+    monkeypatch.setattr(preflight_receipts, "execution_exhibit", lambda _ctx: {"status": "unobserved"})
+    monkeypatch.setattr(review_collection, "conclude_change", lambda *_a: {"concluded": True})
+    awaited, other = {"record_id": "awaited"}, {"record_id": "other"}
+
+    def after(call, *, refused=False, reviewers=False, noticed=False):
+        ctx = _ctx(tmp_path)
+        had = ({**awaited, "noticed": noticed}, {"selection": {}}, [{"retry_key": "awaited"}])
+        left = (dict(other), {"selection": {}}, [{"retry_key": "other"}])
+
+        def collect(author, reference, *_args, **_kwargs):
+            waiting.take_review_wait(author, left if reviewers else (None, {"selection": {}}, []))
+            if refused:
+                raise ValueError("unknown review")
+            return {**reference, "state": "pending"}
+
+        monkeypatch.setattr(review_collection, "collect_change", collect)
+        monkeypatch.setattr(change, "run_review_change", lambda *_args, **_kwargs: (
+            {"dispatch_refusal": {"kind": "limit"}} if refused else {"message": "result"}))
+        waiting.take_review_wait(ctx, had)
+        change._handle_review_change(ctx, **call)
+        now = (ctx._left_review_wait, ctx._review_wait_selection, ctx._review_detached_operations)
+        for name, wait in (("kept", had), ("taken", left)):
+            if all(value is same for value, same in zip(now, wait)):
+                return name
+        return "ended" if now[0] is None and now[2] == [] else now
+
+    for call in ({"read": True}, {"continue_seats": [{}]}, {"wake_on": {"later": 1}},
+                 {"review_reference": other, "subject": "index"}, {"review_reference": other, "author_conclusion": {}},
+                 {"review_reference": other}):  # the last one found nobody still reviewing
+        assert after(call) == "kept", call
+    assert after({"subject": "index"}, refused=True) == after({"review_reference": other}, refused=True) == "kept"
+    assert after({"review_reference": other, "read": True}, reviewers=True) == "kept"
+    assert after({"review_reference": other, "read": True}, reviewers=True, noticed=True) == "taken", "that wait was over"
+    assert after({"review_reference": other}, reviewers=True) == "taken"
+    for call in ({"review_reference": awaited}, {"review_reference": awaited, "read": True}, {"subject": "index"}):
+        assert after(call) == "ended", call
+
+
 def test_nested_review_cannot_supply_the_commit_wake(tmp_path, monkeypatch):
     from ouroboros import review_ledger
     from ouroboros.tools import commit_gate, git, git_review_cycle, review_change
 
     ctx = _ctx(tmp_path)
-    with review_change._wave_context(ctx, _wake_wave("empty")):
-        assert ctx._review_detached_operations == []
+    with review_change._wave_context(ctx, _wake_wave("empty")) as (wave, _):
+        assert wave._review_detached_operations == []
     assert not hasattr(ctx, "_review_detached_operations")
 
     outer = [{"retry_key": "commit", "reason": "addressed_event"}]
     inner = {"retry_key": "preflight", "reason": "wake_at"}
     ctx._review_detached_operations, ctx._current_review_retry_key = outer, "commit"
-    with review_change._wave_context(ctx, _wake_wave("preflight", subject="worktree", surface="preflight")):
-        ctx._review_detached_operations.append(inner)
+    with review_change._wave_context(ctx, _wake_wave("preflight", subject="worktree", surface="preflight")) as (wave, _):
+        wave._review_detached_operations.append(inner)
     assert ctx._review_detached_operations is outer
     assert outer == [{"retry_key": "commit", "reason": "addressed_event"}, inner]
     assert ctx._current_review_retry_key == "commit"

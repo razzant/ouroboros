@@ -1,34 +1,25 @@
-"""An author's chosen view of exact review history, without changing review authority.
+"""An author's working view of exact review history.
 
-Pure projection of full producer history; runtime uses existing readers and the task-result writer, no second store.
-The producer owns retrieval and current facts; specs, typed decisions, gaps, substantive attachments and unknown fields
-stay mandatory. Explicit actor notes shorten source-bound prose or select
-settled answers of ``concluded`` changes: rows stay, letters are said once. Exact-bound dispute
-fields are selectable bodies. Attachment-to-spec transfers are never inferred.
+The producer owns full history. Notes may shorten source-bound prose, or letters
+on concluded changes. Decisions, operative subjects, attachments without an explicit
+transfer and gaps stay. The fold measures the candidate with its receipt before
+publishing a task-source pointer outside current_attempt, only on an applied receipt.
+Typed units bind the capsule to its sources. Cold views and new packets share the reader.
+review_index_view keeps decisions verbatim and addresses letters, receipts, routes and
+manifests by exact reader. Unknown fields remain mandatory.
 
-Typed transcript units carry those bindings as source refs. The fold measures its initial candidate, retains the exact capsule,
-re-measures with the receipt row, and publishes one task-source pointer in the task result outside ``current_attempt`` only on an applied receipt.
-Cold author views and new packets share the reader; dispatched packets stay unchanged.
-Missing custody keeps full bodies with a gap, leaving verdicts and review spend untouched.
-
-The resident ``[Current review decisions]`` row is the 6A view of the mandatory
-part (``review_index_view``): every decision verbatim, the operative subject,
-untransferred attachments and gaps, with reviewer letters,
-receipts, route/custody metadata and manifests behind one address table of exact
-readers. The plan family is one row; the change family is the task's one dispute
-(``review_history.review_dispute_history``, any checkout) as parts: one row per review
-record and one task accounts row (``review_resident_rows.change_parts``). Its identity's
-hash is taken over the full view; a row is appended only when it differs from the last
-copy of its own identity (A, then B, then A again appends A) and is never rewritten in
-place between folds, so an earlier display of the same decisions stays current
-(``_same_index``). How a written row is displayed, read back and superseded is
-``review_resident_rows``'s.
+Current decisions live in one plan row and one part per change plus a task accounts
+row (review_resident_rows). A row is appended only when it differs from the last copy of
+its own identity (A, B, then A again appends A) and is not rewritten between folds.
+Unobserved or missing custody keeps full bodies with a gap. The view changes neither
+dispatched packets, review authority nor spend.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import threading
 from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY,
                                             _DECISION_KINDS, _FAMILY_KINDS, _binding, _bytes, _decision_ref,
@@ -984,15 +975,26 @@ def publish_review_history_view(ctx: Any, capsule: dict, receipt: dict, *, trans
     return pointer
 
 
+_NOTICES = threading.Lock()
+
+
+def acknowledge_review_context(ctx, observed):
+    """Only clear the snapshot actually delivered. Even another 'plan' may mean a new reply."""
+    with _NOTICES:
+        if getattr(ctx, "_pending_review_context", None) is observed:
+            ctx._pending_review_context = {}
+
+
 def queue_review_history_context(ctx: Any, *, family: str, repo_root: Any = None, record_id: str = "") -> None:
     """Typed producer notification, consumed once at the completed tool boundary. The change family is the task's
     one dispute, whatever checkout ``repo_root`` named; ``record_id`` names the producing record, so an ordinary
     update reads it by name beside the index."""
-    pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
-    pending["plan" if family == "plan" else "commit"] = ""
-    if family != "plan" and record_id:
-        pending["record:" + str(record_id)] = str(record_id)
-    ctx._pending_review_context = pending
+    with _NOTICES:
+        pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
+        pending["plan" if family == "plan" else "commit"] = ""
+        if family != "plan" and record_id:
+            pending["record:" + str(record_id)] = str(record_id)
+        ctx._pending_review_context = pending
 
 
 def current_plan_history(ctx: Any, *, state: dict | None = None) -> tuple[dict, Any]:

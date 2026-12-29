@@ -1259,7 +1259,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     return "", join_pending_source_delivery(actor, owned)
 
 
-def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subject_error="", decision_attempt=None):
+def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subject_error="", decision_attempt=None, producer=None):
     """Read an existing seat without preparing a checkout or posting a start; default to observation only."""
     from ouroboros.review_dispatch import recorded_invocation_tokens
     from ouroboros.review_operation import COLLECTED, _observe_delegated_review, recorded_review_assignment
@@ -1274,7 +1274,7 @@ def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subjec
         if not bound:
             return actor
     actor, fact = _observe_delegated_review(root, request, slot, row, str(row["operation_id"]),
-                                            usage_ctx=usage_ctx, prompt_ref=prompt_ref)
+                                            usage_ctx=usage_ctx, prompt_ref=prompt_ref, producer=producer)
     if fact == COLLECTED:
         publish_seat_execution(request, slot, actor, usage_ctx)
     return actor
@@ -1343,12 +1343,13 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
             raise_review_read_contention(exc, enabled=raise_source_busy)
             log.debug("The claimed start of seat %s is not yet observable", operation_id, exc_info=True)
         if held is not None and held.run_id and held.invocation_id == token:
+            pending = _frozen_actor(row, slot)
             if (bound.get("state"), bound.get("run_id")) == ("started", held.run_id):  # the newly bound STARTED as read
                 observed = _attach_only_run(root, request, slot, operation_id, held.run_id, bound,
-                                            usage_ctx, prompt_ref, wait, raise_source_busy=raise_source_busy, stop=stop)
+                                            usage_ctx, prompt_ref, wait, raise_source_busy=raise_source_busy, stop=stop, pending=pending)
                 if observed is not None and observed is not False:
                     return observed, COLLECTED
-            pending = bound_run_pending(_frozen_actor(row, slot), held.run_id, gap, lookup_only=True)
+            pending = bound_run_pending(pending, held.run_id, gap, lookup_only=True)
             if credit:
                 pending.usage["start_lookup"] = "bound"
             return pending, DEFERRED

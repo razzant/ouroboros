@@ -5,7 +5,7 @@ import pytest
 
 from ouroboros import budget_pause, owner_pause, tool_custody
 from ouroboros.presence_continuation import _custody_blockers
-from tests._invocation_harness import _registry, claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, released_future, run
 
 
 
@@ -48,7 +48,7 @@ def test_late_confirmation_waits_for_actual_runner_hold(tmp_path, monkeypatch, b
         assert outcomes[0]["closed"] and len(claims(tmp_path)) == 1
         if bound:
             row = outcomes[0]["future_row"]
-            assert row["future"].done() and row["holds"] == 1
+            assert released_future(row) and row["holds"] == 1
             assert not row["settled"].is_set()
         confirm_now.set()
         assert confirmed.wait(5) and not errors

@@ -394,9 +394,32 @@ def worker_unstarted(entry, slot, retry_state, pending_attempts, usage_ctx, resu
     release_review_operation(entry)
 
 
-def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncaught: bool = False):
-    """Start ``fn(*args)`` in its own daemon thread under a copy of this context; return its future
-    (``done``, when the caller already holds it to handle a start that raises).
+def copy_review_context() -> contextvars.Context:
+    """Keep the host's scope (usage, Settings, operator, deadlines, Pause and wave).
+    Invocation-local receipts, admission and preparation callbacks belong to the caller.
+    Reset only our copy, never a sidecar still in use by another tool.
+    """
+    from ouroboros.extension_late_result import _CALL_REF
+    from ouroboros.model_wait import _REPREPARE
+    from ouroboros.owner_pause import _ADMITTED, _CALL_END, _TOOL_OPERATION
+    from ouroboros.place_guard import _OWNER_DM_CALL
+    from ouroboros.presence_carrier import _CARRIER
+    from ouroboros.tool_call_log import _ACTIVE_CALL
+    from ouroboros.tools.tool_result import _TOOL_RESULT_STATE
+
+    copied = contextvars.copy_context()
+    for var in (_TOOL_OPERATION, _ADMITTED, _CALL_END, _ACTIVE_CALL, _TOOL_RESULT_STATE,
+                _CALL_REF, _OWNER_DM_CALL, _REPREPARE, _CARRIER):
+        if var in copied:
+            copied.run(var.set, None)
+    return copied
+
+
+def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncaught: bool = False,
+                   context: contextvars.Context | None = None):
+    """Start ``fn(*args)`` in its own daemon thread under ``context`` (default: a copy of this
+    context); return its future (``done``, when the caller already holds it to handle a start that
+    raises).
 
     A caller waiting on the future never joins the thread: interrupted, it leaves at once while
     the producer goes on to settle into custody, and process exit does not wait for it either."""
@@ -414,9 +437,10 @@ def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncau
         else:
             done.set_result(result)
 
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
-                              name=name or f"ouroboros-review-observed-{getattr(fn, '__name__', 'call')}")
     try:
+        run_context = copy_review_context() if context is None else context
+        thread = threading.Thread(target=run_context.run, args=(run,), daemon=True,
+                                  name=name or f"ouroboros-review-observed-{getattr(fn, '__name__', 'call')}")
         thread.start()
     except BaseException as exc:
         if done.cancel():
@@ -448,28 +472,116 @@ def run_review_coroutine(coro, leave=None):
 _DETACHED, _DETACHED_LOCK = {}, threading.Lock()
 
 
-class ReviewCallView:
-    """The caller's live ctx while it waits on its started review run (normal path: every read
-    and write is the caller's own), then a shallow copy of that call once the caller has left."""
+def review_task_context(ctx):
+    """The attempt's own addresses, usable after its tool returns and its model wait closes."""
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.review_custody import _ACTIVE_LOCK
+    from ouroboros.tools.tool_context import review_task
+    from ouroboros.usage_admission import review_credit_cost_authority
 
-    def __init__(self, ctx):
-        object.__setattr__(self, "_target", ctx)
+    task = review_task(ctx)
+    # Standalone review callers also own retries, even when they have no ToolContext.
+    if not hasattr(task, "_task_reviews"):
+        with _ACTIVE_LOCK:
+            for name in ("_review_settled_attempts", "_review_pending_invocations"):
+                table = getattr(ctx, name, None)
+                if not isinstance(table, dict):
+                    table = {}
+                    setattr(ctx, name, table)
+                setattr(task, name, table)
+    task._review_author = getattr(ctx, "_review_author", None)
+    parent = current_model_wait()
+    task.model_wait_context = parent
+    if task._review_author is None and parent is not None:
+        owner = getattr(parent, "tool_context", None) or ctx
+        metadata = getattr(owner, "task_metadata", None)
+        task._review_author = (dict(metadata) if isinstance(metadata, dict) else None,
+                               review_credit_cost_authority(owner, parent.task_id))
+    return task
 
-    def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "_target"), name)
 
-    def __setattr__(self, name, value):
-        setattr(object.__getattribute__(self, "_target"), name, value)
+def review_call(ctx):
+    """Start a wave before the first thread. Only this purchase's reservation and
+    rejoin inputs travel beside the task. Its mutable outputs start empty.
+    """
+    if ctx is None:
+        return None
+    call = review_task_context(ctx)
+    for name in ("_review_paid_stamp", "_review_pending_invocation_checkpoint", "_review_reserved_operations",
+                 "_current_review_tool_name", "_current_review_contract_fingerprint", "_current_review_retry_key",
+                 "_current_review_record_id", "_current_review_attempt_number",
+                 "_review_reconcile_only", "_pending_review_attempt", "_review_frozen_rows", "_review_read_only",
+                 "_review_continuation_seats", "_review_continuation_sends", "_review_receptive_continuation",
+                 "_review_continuation_first_send_only", "_review_live_join_only"):
+        if hasattr(ctx, name):
+            setattr(call, name, getattr(ctx, name))
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    stamp = getattr(call, "_review_paid_stamp", None)
+    if isinstance(stamp, ReviewPaidStamp):
+        stamp.reserve = None  # only synchronous preparation may reserve or withdraw the roster
+    call._review_detached_operations = []
+    call._last_review_slot_executions = {}
+    call._review_custody_lost = False
+    return call
 
-    def __copy__(self):  # a collector's copy isolates itself from this call as ``copy.copy(ctx)`` does
-        return copy.copy(object.__getattribute__(self, "_target"))
+
+def _receipt_identity(row):
+    ref = row.get("response_ref") or {}
+    return row.get("operation_id"), ref.get("call_id"), ref.get("manifest_ref")
 
 
-def detach_review_call(view, task_id, checkout, run):
-    """The caller left a started run: keep its call (stamp, reserved roster, results) as it was
-    at leaving, apart from the next call on the same ctx, and keep its checkout read until it ends."""
-    call = copy.copy(object.__getattribute__(view, "_target"))
-    object.__setattr__(view, "_target", call)
+def observe_review_execution(call, surface, slot, actor, record_id):
+    """Bind a pending actor's execution before the panel compacts away its usage.
+
+    A finished run can owe a read. A timeout can name that same run without
+    seeing its receipt. Use the ledger collector's dispatch evidence on the
+    returned actor, including when the worker published on another call.
+    """
+    from ouroboros.reviewer_slot_config import _LAST_EXECUTION_LOCK, collected_slot_execution
+
+    if call is None or not actor.operation_id:
+        return
+    sid = slot.slot_id
+    requested = {**vars(slot), "route": getattr(slot.route, "value", slot.route), "profile": slot.session_profile}
+    observed = collected_slot_execution({"seat_id": sid, "requested": requested}, vars(actor),
+                                        surface=surface, record_id=record_id).get(sid)
+    if observed:
+        with _LAST_EXECUTION_LOCK:
+            rows = getattr(call, "_last_review_slot_executions", None) or {}
+            # Preserve our own publication's timestamp for the later Settings binding.
+            receipt = {**rows.get(sid, observed), "_returned_for": _receipt_identity(vars(actor))}
+            call._last_review_slot_executions = {**rows, sid: receipt}
+
+
+def returned_execution(call, actor):
+    """A late publication alone cannot supply a drain that left before it."""
+    from ouroboros.review_ledger import seat_open
+
+    receipt = call._last_review_slot_executions.get(actor.get("slot_id"))
+    if receipt and "_returned_for" in receipt:
+        return receipt if receipt["_returned_for"] == _receipt_identity(actor) else None
+    # Cold recovery can publish a terminal loss without calling the live drain observer.
+    if not seat_open(actor) and (not actor.get("late_result_pending") or actor.get("operation_state") == "custody_lost"):
+        return receipt
+    return None
+
+
+def return_review_call(ctx, call, actors):
+    """Hand back only what the caller observed, once. A late seat still publishes
+    to Settings and its own durable operation, never to the next gate on this ctx.
+    """
+    if ctx is None:
+        return
+    ctx._last_review_slot_executions = {
+        actor["slot_id"]: {key: value for key, value in receipt.items() if key != "_returned_for"}
+        for actor in actors if (receipt := returned_execution(call, actor))}
+    ctx._review_custody_lost = call._review_custody_lost or bool(
+        getattr(ctx, "_review_reconcile_only", False) and getattr(ctx, "_review_custody_lost", False))
+    ctx._review_detached_operations = list(call._review_detached_operations)
+
+
+def detach_review_call(call, task_id, checkout, run):
+    """Keep the checkout until the interrupted run registers its readers or ends."""
     if not checkout:
         return
     reserved = getattr(call, "_review_reserved_operations", None) or {}

@@ -336,6 +336,9 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     """Through the REAL substrate: the ask returns at the dispatch barrier with every seat
     pending, each settlement lands in the plan record through the custody hook, the last one
     writes ONE system frame, and a later READ sends nothing again."""
+    from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
+
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: harness.drive / "last.json")
     executor = _install_real_substrate(monkeypatch, answer=CLEAN)
     ctx = harness.make_ctx()
     try:
@@ -352,7 +355,10 @@ def test_an_ask_returns_at_the_barrier_and_its_seats_settle_into_the_plan_record
     [frame] = _mailbox_entries(harness.drive, "task-1")
     assert frame["provenance"] == "system"
     assert frame["text"].startswith("Plan ask a1: every participant settled — 3 answered; no open objection")
-    assert [p["status"] for p in _record(harness)["asks"][0]["participants"]] == ["answered"] * 3
+    ask = _record(harness)["asks"][0]
+    assert [p["status"] for p in ask["participants"]] == ["answered"] * 3
+    executions = reviewer_slot_last_executions()
+    assert {executions[p["seat_id"]]["review_record_id"] for p in ask["participants"]} == {ask["record_id"]}
     text, result = _call(ctx)
     assert result.meta["plan_pending_asks"] == 0 and executor.execute_calls == 3
 

@@ -1009,6 +1009,7 @@ def test_unavailable_room_dispatches_system_review_without_a_workspace(h: Harnes
     assert json.loads(reviewed.text)["report"] == "Synthetic system report"
     refused = registry.execute_result("review_change", {"subject": "index"})
     assert note in refused.text
+    assert calls == [(h.ctx, "Check the system")] and not h.wave.calls
 
     ceiling = PresenceCapabilityCeiling(
         skill_name="behavior", skill_content_hash="a" * 64, profile_fingerprint="b" * 64,
@@ -1017,7 +1018,7 @@ def test_unavailable_room_dispatches_system_review_without_a_workspace(h: Harnes
     )
     h.ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(ceiling)}
     assert "PRESENCE_RESOURCE_BLOCKED" in registry.execute_result("review_change", args).text
-    assert calls == [(h.ctx, "Check the system")] and not h.wave.calls
+    assert len(calls) == 1 and not h.wave.calls
 
 
 def test_unavailable_room_reviews_explicit_checkout_and_collects_its_reference(h: Harness, monkeypatch, tmp_path_factory) -> None:
