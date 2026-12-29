@@ -21,7 +21,8 @@ const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
 
 /**
  * `pane` is the column levels stand in; `shown()` says Settings is the place on screen; `ctx` is what a registered page
- * is mounted with; `title` names a path; `onTitled(level)` hears that a page learned its name while it drew.
+ * is mounted with; `title` names a path; `onTitled(level)` hears that a page learned its name while it drew,
+ * also one that lies under the open page: Back over it says that name.
  */
 export function createSectionLevels({ pane, layers = null, shown = () => false, ctx = {}, title = (path) => path,
     own = () => null, onTitled = () => {} } = {}) {
@@ -85,7 +86,7 @@ export function createSectionLevels({ pane, layers = null, shown = () => false, 
         const retitle = () => {
             if (level.literalTitle === undefined) level.el.setAttribute('aria-label', title(level.path));
             else patchChromeAttribute(level.el, 'aria-label', null, level.literalTitle);
-            if (level === top()) onTitled(level);
+            if (levels.includes(level)) onTitled(level);
         };
         const setLiteralTitle = (label) => {
             if (level.closed || level.literalTitle === label) return;
@@ -167,6 +168,8 @@ export function createSectionLevels({ pane, layers = null, shown = () => false, 
     // it. Crossing 40rem changes only which local levels hide their parent, never the owed jump or its return;
     // reinstating a lower level keeps it below any already placed higher level and its owed jump.
     function layer(beside, onClose) {
+        const back = (under) => (!under ? { label: 'Settings' } : under.literalTitle === undefined ? { label: title(under.path) }
+            : { label: under.literalTitle, steps: [{ literal: under.literalTitle }] });  // a name a person gave stays as written
         if (!layers) return;
         const owed = level => level.jump && layers.has(level.jump) ? level.jump : undefined;
         const wanted = !shown() ? [] : levels.filter((level, at) => at > 0 || !(beside || owed(level)));
@@ -190,7 +193,7 @@ export function createSectionLevels({ pane, layers = null, shown = () => false, 
             wanted.forEach((level, at) => {
                 layers.push({ id: level.id, el: level.el, page: true, modal: false, focus: false, opener: null,
                     before: beforeOf(level, at),
-                    back: { label: levels.indexOf(level) > 0 ? title(levels[levels.indexOf(level) - 1].path) : 'Settings' },
+                    back: back(levels[levels.indexOf(level) - 1]),
                     onClose: () => onClose(level) });
                 layered.add(level.id);
             });

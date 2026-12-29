@@ -142,7 +142,7 @@ export function initSettings(ctx = {}) {
         return { go, pages };
     }
     const sectionLevels = createSectionLevels({ pane: levelsEl, layers, shown, ctx: pageCtx,
-        title: settingsTitle, own: (path) => liveLevel(path) || held?.pages.get(path), onTitled: () => paintLead() });
+        title: settingsTitle, own: (path) => liveLevel(path) || held?.pages.get(path), onTitled: (level) => { if (level === top()) paintLead(); else syncLayers(); } });
     // Which level stands on screen, said whenever it may have changed (the levels change without an event of their own),
     // and whether it was opened now or is returned to: Settings shown again, a level over it closed.
     const tellPages = (how) => {

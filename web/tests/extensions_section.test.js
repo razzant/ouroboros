@@ -399,7 +399,7 @@ test('a room\'s button opens one MCP server\'s page from Main with its first ste
     assert.equal(card?.dataset.entryId, 'notes');
     assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in again');
     assert.equal(card.querySelector('[data-mcp-state]').textContent, 'Stopped · the sign-in expired', 'the page leads with the cause');
-    assert.deepEqual([w.stack(), w.goes(), w.layers.returnPage()], ['Settings › Extensions › Notes › Notes', 'Back to notes', null], 'its service\'s page lies under it; closing the window is the way back');
+    assert.deepEqual([w.stack(), w.goes(), w.layers.returnPage()], ['Settings › Extensions › Notes › Notes', 'Back to Notes', null], 'its service\'s page lies under it; closing the window is the way back');
     assert.deepEqual(w.posts, []);
     assert.deepEqual(w.env.calls.filter((url) => ['/api/mcp/sign-in', '/api/mcp/refresh', '/api/mcp/test'].includes(url)), []);
     await w.close('window');
@@ -768,4 +768,18 @@ test('a page named after its server says that name as written in the head, and t
     assert.deepEqual([said(), w.level('tools/settings').getAttribute('aria-label')], [['settings', false], 'settings']);
     ctx.refreshTitle('tools');
     assert.deepEqual(said(), ['settings', false], 'a late read of a page under it names nothing');
+});
+
+test('Back says the name the page under the open one learned late, as a person wrote it', async t => {
+    const w = settingsWorld(t);
+    const before = settingsPageFor('extensions/server/slack');
+    t.after(() => registerSettingsPage('extensions/server', before));
+    let under;
+    registerSettingsPage('extensions/server', { title: (path) => path.split('/').at(-1), mount(_body, { ctx }) { under = ctx; } });
+    await w.open('tools/slack', { map: true });
+    assert.equal(w.goes(), 'Back to slack');
+    under.setLiteralTitle('Team chat › Slack');
+    assert.deepEqual([w.goes(), w.name()], ['Back to Team chat › Slack', 'slack'], 'the open page keeps its own');
+    await w.close('button');
+    assert.deepEqual([w.state.settingsPath, w.name(), w.goes()], ['extensions/server/slack', 'Team chat › Slack', 'Back to Extensions']);
 });
