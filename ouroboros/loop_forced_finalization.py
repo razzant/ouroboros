@@ -523,7 +523,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
         schemas = list(getattr(ctx, "tool_schemas", None) or [])
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
-            tool_schemas=schemas, model_role=role, credential_profile_id=str(account) if account is not None else None,
+            tool_schemas=schemas, model_role=role, credential_profile_id=account,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
             start_mode=mode, reasoning_effort=ctx.active_effort, long_to_nano=True)

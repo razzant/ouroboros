@@ -5,6 +5,7 @@ import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll } from '../modules/chat_render_batch.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { createChatStatus } from '../modules/chat_status.js';
+import { rowsRide } from '../modules/motion.js';
 import { room } from './work_fixture.js';
 
 // The feed rests once two frames pass without a scroll, the last scroll's own frame not one of them; what the engine
@@ -44,6 +45,25 @@ function fixture(t, exact = true, restoreTo = 80, onNavigate) {
         ready: () => { ready = true; }, hide: () => { visible = false; },
         changed: () => changes, restored: () => restored, frame: () => { const work = frames.splice(0); work.forEach(callback => callback()); } };
 }
+
+test('a hand on the feed, and a landing, have its riding rows stand first', t => {
+    const f = fixture(t), row = { inFeed: true, closest: () => null };
+    t.after(f.reading.bindGestures(() => {}));
+    f.ready(); f.reading.cancel();
+    let ends = 0;
+    const by = (event) => { const before = ends; rowsRide(f.feed, () => { ends += 1; }); f.gesture(event); f.gesture(event); return ends - before; };
+    assert.equal(by({ type: 'wheel', deltaY: -40, timeStamp: 1 }), 1, 'once');
+    assert.equal(by({ type: 'pointerdown', target: row, button: 0, pointerType: 'mouse', pointerId: 1 }), 1, 'words about to be selected, or a finger');
+    f.gesture({ type: 'pointerup', pointerId: 1 });
+    assert.equal(by({ type: 'keydown', key: 'PageUp', timeStamp: 2 }), 1);
+    assert.equal(by({ type: 'keydown', key: 'a', timeStamp: 3 }), 0, 'a letter moves nothing');
+    assert.equal(by({ type: 'pointerdown', target: {}, button: 0, pointerType: 'mouse', pointerId: 2 }), 0, 'nor does a press elsewhere');
+    const token = f.reading.claim(true) && f.reading.arriving;
+    let standing = false;
+    rowsRide(f.feed, () => { standing = true; });
+    f.reading.land(() => { assert.equal(standing, true, 'an opening lands by where they stand'); return 0; }, token);
+    assert.equal(standing, true);
+});
 
 test('explicit navigation clears approximate position and immediately republishes status', t => {
     const f = fixture(t, false);

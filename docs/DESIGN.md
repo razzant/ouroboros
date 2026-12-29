@@ -1755,7 +1755,7 @@ owner's own Stop press (moving), and `Starting…` with the boot phases that ref
 (no work mark; the owner's amber stays). The title
 ellipsizes first, and a new word never moves a neighbour or resizes the bar.
 The transcript's typing bubble stands under the owner's last message, unless it is in doubt, until its own work
-puts words, a question or its card there; another work's card never hides it. Its dots move in a live chip's ink
+puts words, a question or its card there; another work's card never hides it. That first row grows out of the bubble as it comes, once and holding back no word; found in history it stands at once. Its dots move in a live chip's ink
 with that work, else stand grey. Work that answers no message here shows it only while no card runs.
 Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every

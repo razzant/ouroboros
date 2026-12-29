@@ -699,6 +699,7 @@ def test_lost_answer_recovery_drops_evidence_on_mid_probe_same_source_native_mod
     continue_unknown_transport and revokes any already-granted continuation before dispatch (with positive controls)."""
     from datetime import datetime, timezone
     import json
+    import time
     from ouroboros import failure_classification, llm_claudexor, loop_transport, window_learning
     from ouroboros.model_wait import ModelWaitInterrupted
 
@@ -723,7 +724,8 @@ def test_lost_answer_recovery_drops_evidence_on_mid_probe_same_source_native_mod
     monkeypatch.setattr(llm_claudexor, "model_catalog", make_catalog(move_model=False))
     owner = SimpleNamespace(task_id="t-move", task_metadata={}, model_role="main", active_model=CODEX,
                             active_use_local=False, route_choice=route_choice.following("main"), context_fit_plan=None)
-    ep_ok = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", outcome_custody=previous)
+    ep_ok = loop_transport.TransportWaitEpisode(
+        wait_cause="provider_outcome_unknown", outcome_custody=previous, started_at=time.time() - 1)
     msgs_ok, usage_ok = [], {"_pending_transport_outcome": dict(previous)}
     assert loop_transport.continue_unknown_transport(
         ep_ok, llm=object(), tools=SimpleNamespace(_ctx=owner), messages=msgs_ok, accumulated_usage=usage_ok,
@@ -742,7 +744,8 @@ def test_lost_answer_recovery_drops_evidence_on_mid_probe_same_source_native_mod
 
     # Negative case 1: mid-probe move to newer-model (same source and pin) drops evidence and keeps pending outcome.
     monkeypatch.setattr(llm_claudexor, "model_catalog", make_catalog(move_model=True))
-    episode = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", outcome_custody=previous)
+    episode = loop_transport.TransportWaitEpisode(
+        wait_cause="provider_outcome_unknown", outcome_custody=previous, started_at=time.time() - 1)
     messages, usage = [], {"_pending_transport_outcome": dict(previous)}
     granted = loop_transport.continue_unknown_transport(
         episode, llm=object(), tools=SimpleNamespace(_ctx=owner), messages=messages, accumulated_usage=usage,
@@ -781,10 +784,12 @@ def test_strict_binding_callers_stay_allowlisted():
         ("ouroboros/failure_classification.py", "PrimaryContinuationRetry.attempt_account", "task_model_binding"),
         ("ouroboros/failure_classification.py", "replacement_account", "task_model_binding"),
         ("ouroboros/lead_fact.py", "named_route_binding", "task_model_binding"),
+        ("ouroboros/llm_helper_window.py", "capture_vision_slot_options", "route_binding"),
         ("ouroboros/compatible_profiles.py", "task_binding_or_fallback", "task_model_binding"),
         ("ouroboros/gateway/state.py", "_media_recipients", "route_binding"),
         ("ouroboros/loop_forced_finalization.py", "_call_forced_model_once", "wrapup_model_options"),
         ("ouroboros/loop_transport.py", "_acting_binding", "task_model_binding"),
+        ("ouroboros/main_context_authority.py", "bind_send", "route_binding"),
         ("ouroboros/mermaid_repair.py", "_ask", "task_model_binding"),
         ("ouroboros/model_slots.py", "kept_route_binding", "route_binding"),
         ("ouroboros/model_slots.py", "prepared_model_binding", "task_model_binding"),
@@ -802,7 +807,6 @@ def test_strict_binding_callers_stay_allowlisted():
         ("ouroboros/tools/vision_media_recipient.py", "chosen_vision_recipient", "route_binding"),
         ("ouroboros/vision_routing.py", "_round_image_binding", "task_model_binding"),
         ("ouroboros/vision_routing.py", "image_route_key", "route_binding"),
-        ("ouroboros/window_learning.py", "bind_send", "route_binding"),
         ("ouroboros/window_learning.py", "sent_as", "task_model_binding"),
     }
     root = pathlib.Path(__file__).resolve().parent.parent

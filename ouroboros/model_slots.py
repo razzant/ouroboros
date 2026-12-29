@@ -554,8 +554,8 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
             with live_route_scope() if settings is None else nullcontext():
                 model, local = (send_route if send_route is not None else (
                     following_route(followed) if settings is None else following_route(followed, read=lambda k: settings.get(k, ""))))
-                pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, settings=settings,
-                                            model=model, use_local=local) or "")
+                raw_pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, settings=settings, model=model, use_local=local) or "")
+                from ouroboros.compatible_profiles import settings_pin; pin = settings_pin(raw_pin, (model, bool(local), raw_pin), acting_pin=True)
         else:
             pin = str((cognitive or route).get("credential_profile_id") or "")
             if pin and send_route is not None:
@@ -926,8 +926,7 @@ def safety_slot_watch(watch: SafetySlotWatch | None):
 def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explicit: bool = False,
                       ignored_slot: tuple = ()) -> dict:
     """Project a moved slot or an accepted Switch. Switch keeps the call's captured tier and caller-owned options."""
-    from ouroboros.compatible_profiles import merge_exclusions, settings_pin
-
+    from ouroboros.compatible_profiles import is_acting_round_call, merge_exclusions, settings_pin
     model, local, account = binding
     role = str(kwargs.get("model_role") or "")
     prev = kwargs.get("model_account_override")
@@ -938,7 +937,8 @@ def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explic
         updated["model_account_override"] = str(account)
     elif "model_account_override" in updated or account or ignored:
         updated["model_account_override"] = settings_pin(
-            account, (model, bool(local), account), restore_none=restore_none, ignored_slot=ignored)
+            account, (model, bool(local), account), restore_none=restore_none, ignored_slot=ignored,
+            acting_pin=getattr(prev, "acting_pin", None) if getattr(prev, "acting_pin", None) is not None else (is_acting_round_call(role) if role else None))
     if not explicit and "processing_preference" in updated:
         updated["processing_preference"] = resolve_processing_preference(role, model=model, use_local=local)
     if role == "safety" and not explicit and (watch := SAFETY_SLOT_WATCH.get()) is not None:
