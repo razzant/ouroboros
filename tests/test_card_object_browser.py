@@ -21,6 +21,7 @@ import pytest
 
 from tests._card_model_stand import _launch
 from tests._real_chat_browser import _evidence_dir, _open_chat
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
@@ -214,16 +215,18 @@ def test_a_classic_card_keeps_its_own_exhibit_through_its_life(direct_server_wit
             room.go_to(astrolabe)
             room.says(astrolabe, "Brass astrolabe, version 3")
 
-            # Leaving the room and coming back; the ordinary card on Widgets has no object and shows the list.
+            # Under the window of Widgets the room stands as it was, its cards' frames too; the ordinary card there has no
+            # object and shows the list.
+            frame = room.at(astrolabe).locator("iframe").element_handle()
             page.click('[data-nav-page="widgets"]')
-            room.resting(astrolabe)
             board = page.locator(f'[data-widget-key="{SKILL}:classic"]')
             board.get_by_role("button", name="Start").click()
             expect(board.frame_locator("iframe").locator("h2")).to_have_text("All exhibits", timeout=30_000)
             expect(board.frame_locator("iframe").get_by_role("button", name="Tide clock")).to_be_visible()
             board.scroll_into_view_if_needed()
             page.screenshot(path=str(evidence / f"card-object-{engine}-widgets.png"), animations="disabled")
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
+            assert frame.evaluate("(node) => node.isConnected"), "the very frame he left"
             room.go_to(astrolabe)
             room.says(astrolabe, "Brass astrolabe, version 3")
             room.says(clock, "Tide clock, version 1")

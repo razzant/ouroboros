@@ -17,6 +17,7 @@ from ouroboros import dialogue_store as ds
 from ouroboros.chat_references import reference_from_row
 from ouroboros.projects_registry import create_project
 from tests._shared import producer_evidence_dir
+from tests._shell_navigation import close_place, rest
 from tests.test_chat_history_paging_browser import _FRAMES, _open, MAIN
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
@@ -670,8 +671,9 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                     head.first.click()
                     page.evaluate(_SETTLED)
 
-                # 7c. A press that leaves Main (Settings) folds the open group where it lies, at once: what Settings shows
-                #     keeps the keyboard, and Main comes back with the reader's line where it was and nothing moving.
+                # 7c. A place opened by its icon, pressed or by a key, leaves the open group as it is under its window; the
+                #     window has the keyboard. Closed, by its × or by a free Escape, the reader's line stands where it was
+                #     and nothing moves.
                 page.locator(ACT_A).click()
                 page.evaluate(_SETTLED)
                 band_top = page.evaluate(_BAND_TOP)
@@ -684,68 +686,29 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 before = page.evaluate(tops)
                 focus = """() => { const el = document.activeElement;
                     return { name: el?.id || el?.className || el?.tagName || '', main: Boolean(el?.closest?.('#page-chat')) }; }"""
-                page.locator(FRONT_A).evaluate("""front => {
-                    const feed = front.parentElement;
-                    window.__hiddenFold = null;
-                    const watch = new MutationObserver(() => {
-                        if (front.dataset.deck !== 'closed') return;
-                        watch.disconnect();
-                        window.__hiddenFold = {
-                            away: !document.querySelector('#page-chat.active'),
-                            moving: feed.getAnimations({subtree: true}).some(a => a.constructor.name === 'Animation'
-                                && ['running', 'paused'].includes(a.playState)),
-                            pictures: Boolean(feed.parentElement.querySelector(':scope > .chat-deck-pictures')),
-                        };
-                    });
-                    watch.observe(front, { attributeFilter: ['data-deck'] });
-                }""")
                 settings = page.locator('#primary-sidebar [data-nav-page="settings"]')
-                settings.click()
-                page.locator("#page-settings.active").wait_for(state="attached")
-                landed = page.evaluate(focus)
-                page.wait_for_function("() => window.__hiddenFold !== null")
-                at_fold = page.evaluate("() => window.__hiddenFold")
-                assert at_fold == {"away": True, "moving": False, "pictures": False}, at_fold
-                page.wait_for_timeout(300)
-                away = {"focus": page.evaluate(focus), "deck": _deck(page, FRONT_A)}
-                page.locator('#primary-sidebar [data-nav-page="chat"]').click()
-                page.locator("#page-chat.active").wait_for(state="attached")
-                page.evaluate(_FRAMES)
-                moving = page.evaluate("""() => Boolean(document.querySelector('.chat-deck-pictures'))
-                    || document.getAnimations().some((a) => a.playState === 'running'
-                        && a.effect?.target?.parentElement === document.querySelector('#chat-messages'))""")
-                rested = page.evaluate(_STILL)
-                back = page.evaluate(tops)
+                seen = {}
+                for way in ("pressed", "by a key"):
+                    settings.click() if way == "pressed" else settings.press("Enter")
+                    page.locator("#page-settings.active").wait_for(state="attached")
+                    rest(page)
+                    under = {"focus": page.evaluate(focus), "deck": _deck(page, FRONT_A), "tops": page.evaluate(tops)}
+                    if way == "pressed":
+                        close_place(page)
+                    else:
+                        page.evaluate("() => document.activeElement?.blur()")
+                        page.keyboard.press("Escape")
+                        page.wait_for_function("() => !document.documentElement.dataset.placeOpen")
+                        rest(page)
+                    page.evaluate(_FRAMES)
+                    seen[way] = {"under": under, "still": page.evaluate(_STILL), "back": page.evaluate(tops), "deck": _deck(page, FRONT_A)}
                 (evidence / f"{tag}-leave-and-return.json").write_text(json.dumps(dict(
-                    band_top=band_top, before=before, landed=landed, at_fold=at_fold, away=away, moving=moving, back=back)),
-                    encoding="utf-8")
-                assert away["deck"] == "closed", "the group folded while Main was away"
-                assert away["focus"] == landed and not landed["main"], (landed, away)
-                assert not moving and rested, "Main came back still"
-                # The line read lies in the front card, which stays drawn: the folded cards above it took no place from it.
-                assert abs(back["front-a"] - before["front-a"]) <= 1.5, (before, back)
-                page.locator(ACT_A).click()
-                page.evaluate(_SETTLED)
-
-                # 7d. Keyboard navigation leaves the group open. A free Escape in Settings belongs to that page,
-                #     and the pointer press to return begins outside Main too.
-                assert _deck(page, FRONT_A) == "open"
-                settings.press("Enter")
-                page.locator("#page-settings.active").wait_for(state="attached")
-                page.evaluate("""() => {
-                    document.activeElement?.blur();
-                    document.addEventListener('keydown', (e) => { window.__settingsEscape = e; }, { capture: true, once: true });
-                }""")
-                page.keyboard.press("Escape")
-                key = page.evaluate("""() => { const e = window.__settingsEscape;
-                    return e && { trusted: e.isTrusted, body: e.target === document.body, prevented: e.defaultPrevented };
-                }""")
-                assert key == {"trusted": True, "body": True, "prevented": False}, key
-                assert page.locator("#page-settings.active").count() == 1 and _deck(page, FRONT_A) == "open"
-                page.locator('#primary-sidebar [data-nav-page="chat"]').click()
-                page.locator("#page-chat.active").wait_for(state="attached")
-                page.evaluate(_SETTLED)
-                assert _deck(page, FRONT_A) == "open"
+                    band_top=band_top, before=before, seen=seen)), encoding="utf-8")
+                for way, one in seen.items():
+                    assert one["under"]["deck"] == one["deck"] == "open" and not one["under"]["focus"]["main"], (way, one)
+                    assert one["still"], (way, "Main stands still")
+                    for tops_then in (one["under"]["tops"], one["back"]):
+                        assert all(abs(tops_then[name] - before[name]) <= 1.5 for name in before), (way, before, one)
 
             # 8. A docked Project takes the first Escape; changing rooms leaves no head and no pictures behind.
             if not touch:
@@ -983,8 +946,8 @@ def test_a_press_on_a_cards_map_folds_no_group(tmp_path):
         assert any(e["type"] == "click" and e["member"] and e["trusted"] for e in trace["press"]), trace
         assert trace["plate"] and trace["group"] == "open", trace
 
-        # The map's own Back gives the list back and folds nothing either; a press on the card's face does.
-        card.locator('.task-map-head > [data-back]').tap()
+        # The way back on the helper's card gives the list back and folds nothing either; a press on the card's face does.
+        card.locator('.chat-live-summary > [data-back]').tap()
         expect(hits.first).to_be_visible()
         expect(plate).to_have_count(0)
         expect(group).to_have_attribute("data-deck", "open")

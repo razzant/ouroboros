@@ -70,6 +70,7 @@ import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources,
 import { harnessPresentation } from './harness_presentation.js';
 import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 import { fmt, tx } from './i18n.js';
+import { isLeaving } from './layout.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
@@ -288,11 +289,6 @@ export function enginePhase(status) {
     if (verdict !== 'down') return verdict;
     return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
-
-// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
-// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
-export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
 
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
@@ -1453,7 +1449,7 @@ export function bindStatusSurface(store, {
     const visible = () => {
         if (!elementId) return true;
         const el = getDoc()?.getElementById?.(elementId);
-        return Boolean(el) && el.offsetParent != null;
+        return Boolean(el) && el.offsetParent != null && !isLeaving(el);
     };
     const disposers = [store.subscribe(listener, { visible })];
     const target = getWin();

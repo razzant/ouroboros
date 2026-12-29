@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data  # noqa: F401
 
 pytestmark = [pytest.mark.ui_browser]
@@ -201,7 +202,7 @@ def test_completion_toggle_is_independent_of_reply_editing(direct_server_with_da
             expect(current.locator('[name="TELEGRAM_SILENT_MODE"]')).to_have_value("on")
             current.locator('[name="TELEGRAM_NOTIFY_TASKS"]').scroll_into_view_if_needed()
             page.screenshot(path=str(evidence / f"telegram-completion-settings-{engine}.png"))
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             _wait_socket_open_quiescent(page)
             record = _record("verification_output")
             summary = _project_row("notice-visual", record, {}, {"chat_id": 1})

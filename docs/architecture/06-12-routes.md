@@ -37,21 +37,23 @@ Code: `section_floor.py` (the blocks), `context_fit.py` (the marks), `llm_messag
 
 ### How tokens are counted
 
-The host estimates tokens from characters and corrects the estimate by what a provider counted before: as a rule for the refusal it is recovering from, else for the last accepted request of this focus on the same model, else for a comparable request on this route. Without a count the estimate stays cold: one token for every four characters, for every 2.7 on Claude models, and a fifth more tokens through Claude Code. Only an accepted request corrects later estimates. The size that a refusal states corrects its own retry alone, because a wrong number would misprice every later request. Counts belong to what turns text into tokens, the model and its server, not to an account. The budget reserves money by the plain estimate, because for money too high an estimate is the safer error.
+The host starts at four characters per token, 2.7 on Claude, with a fifth more tokens through Claude Code. It adjusts by the provider's count for the refusal being retried, else this focus's last accepted request on that model, else a comparable one on this route. A wrong refusal count would misprice every later request, so it corrects only that retry. Accepted counts follow the model and server across accounts. For money the host keeps the plain estimate to avoid reserving too little.
 
-On the built-in model an exact count costs a pass on the server that also writes my replies. So a start in a Nano my human chose may reuse the counts of a comparable accepted start and count anew only the text that changed.
+To spare the built-in server a counting pass, an owner-selected Nano start may reuse a comparable accepted start's counts and recount only changed text.
 
-**The memory meter** in Settings → Models shows how much space my lasting memory takes in a small Nano start of Main, and how much it may take beside the fixed texts and tools, the reply and the work. It informs and never limits what I write. It gives numbers only where the host has verified how my human's own server counts a Qwen 3.5 or Gemma 4 model.
+**The memory meter** in Settings → Models shows lasting memory used and available in a small Main Nano start beside fixed texts, tools, reply and work. It never limits writing. Numbers require verified counting on my human's Qwen 3.5 or Gemma 4 server.
 
 Code: `context_anchor.py`, `density_identity.py`, `local_index_form.py`, `llm_local.py`, `memory_budget.py`, `nano_budget_reference.py`, `web/modules/settings_main_memory.js`.
 
 ### How long a reply may be
 
-Main normally asks for 65,536 tokens (§7 "LLM output token budgets"), and as a rule for up to 131,072 where the route states such a maximum, the window is known and the input leaves the space. With only 65,536, reasoning alone can fill the reply and leave a task without an answer. More than 131,072 is asked for only on an API and up to a maximum my human entered for this route. Through Claudexor no limit is sent; the number only keeps space free.
+Main normally asks for 65,536 tokens (§7 "LLM output token budgets"). Reasoning can use them all, so it asks for up to 131,072 when the stated maximum and known room after input allow it. Only an API with a higher owner maximum can ask for more, up to that maximum. Claudexor reserves space without sending a limit.
 
-A longer reply never takes space from the input. A maximum my human entered counts however old it is and comes before a catalogue's, which counts for 24 hours. If a provider refuses only a length above 131,072 and names its highest, the same request is as a rule sent once more within it. A request refused for its size usually gives up any reply length above 65,536 first, then parts of my view (§6.6 "When a request does not fit").
+A longer reply never displaces input. Owner maxima always precede catalogue maxima, which expire after 24 hours. A refusal solely of a length above 131,072 naming the maximum usually gets one retry within it. Size refusals normally cost reply space above 65,536 first, then parts of my view (§6.6 "When a request does not fit").
 
-Code: `llm_helper_window.py`, `context_budget.py`, `llm_attempt.py`, `local_model.py`.
+`inspect_route` reads saved window records (including OpenRouter's catalogue) for role, reserve and input room. On fallback `retry_target` shows where Return goes now, including wait choices and held load. A fresh unique sign-in on a pin can locate one past accepted input even after its model's entry expires. Another model lends no size. Auto counts past sign-ins and shows up to four anonymously. Another spelling is history only. Ollama keeps this work's load and role cap apart from the next load, dated model maximum and owner confirmation. A switch remeasures, may shorten history and can be refused.
+
+Code: `route_window.py`, `llm_helper_window.py`, `context_budget.py`, `llm_attempt.py`, `local_model.py`.
 
 ### When a reply is no answer
 
@@ -99,7 +101,7 @@ Several places may start another attempt, each with its own bound. Nobody may ad
 
 Other sections own the requests after a refusal for size (§6.6), for pictures and originals (`vision_routing.py`, §6.14; a retry drops unconfirmed originals first unless the engine named a picture), after a wait for access (`model_wait.py`, §6.8 "Quota and auth waits"), of the safety check (`safety.py`, §6.1), of web search (`tools/search.py`) and the final summary (`loop_forced_finalization.py`, §6.1).
 
-**Waiting for a model.** When no route answers, the round waits if a request to a server elsewhere never left, if an answer was lost, if the provider named a long `Retry-After`, or if the focus was told to wait for its primary and the refusal is temporary. The last two cases do not apply to a helper bound to one route or a turn in an outside chat. Spent quota and sign-in have a wait of their own (§6.8). Any other failure of every route as a rule ends the focus as `provider_unavailable`. The pause grows from 4 to 60 seconds, and after many lost answers up to 30 minutes, because every new request may be charged. The number of tries has no limit. A message, a question or Hurry can end the pause, but never before the time in `Retry-After`; if my human picks another model or account, that clock no longer holds. A wait that ends buys no summary.
+**Waiting for a model.** After all routes fail, wait for an unsent remote request, a lost reply, a long `Retry-After` or a temporary refusal on a primary chosen for waiting. The latter two exclude pinned helpers and outside chats. Quota and sign-in have separate waits (§6.8). Otherwise expect `provider_unavailable`. Pauses rise from 4 to 60 seconds, up to 30 minutes after repeated losses because each retry may cost money. No attempt cap applies. See §6.8 for helpers without readers. Mail, questions or Hurry can end a pause. Only a change of model or account lifts `Retry-After` early. Ending a wait buys no summary.
 
 **No walk starts** for a helper bound to one route. If my human or I chose to wait for the primary (`primary="wait"`), none follows a temporary refusal, a content refusal, a lost answer or spent access. After a first lost answer the primary, if a check reaches it, is asked again before any walk. A full local queue or this computer's Claudexor still silent before dispatch keeps the route: no model request went out. The local engine waits within the call's deadline, interruptible by Stop or Pause (§9); a failed local start or an exhausted wait on a remote engine follows the usual failure rules. If saved preferences for OpenRouter's providers cannot be read, nothing is sent there, because they may limit who receives my messages; the other routes are still asked.
 

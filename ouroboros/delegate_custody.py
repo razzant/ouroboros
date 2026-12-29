@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ ENGINE_CLAIM = "delegate_run_engine_claim"  # the start claim a START saved befo
 ENGINE_CLAIM_OBSERVED = "delegate_run_engine_claim_observed"  # accepted, without a readable original command
 ENGINE_CLAIM_RETURNED = "delegate_run_engine_claim_returned"  # the exact claim writer left its send
 TERMINAL_OBSERVED = "delegate_run_terminal_observed"
+TERMINAL_READ_ABSENT = "delegate_run_terminal_read_absent"
 INTERACTIONS_OBSERVED = "delegate_run_interactions_observed"
 LEDGER_RECORDED = "delegate_run_ledger_recorded"
 SETTLED = "delegate_run_settled"
@@ -63,11 +65,12 @@ PROJECT_RETIRE_FAILED = "delegate_run_project_retire_failed"
 REGISTRATION_OWED = "delegate_run_registration_owed"  # a creation no run row owns (delegate_registration_policy)
 REMOTE_COPY_RETIRED = "delegate_run_remote_copy_retired"  # a staged host copy removed (``remote_workspace``)
 REMOTE_START_PHASE = "delegate_run_remote_start_phase"  # ``RemoteEngineGateway._record_phase``, ``remote_stops.unsent``
-START_LOOKED_UP = "delegate_run_start_looked_up"  # what leaves an ended review's start unknown (``look_up_ended_review_starts``)
+START_LOOKED_UP = "delegate_run_start_looked_up"  # its engine's last word on it, or what was proven of it when that was lost
 CANCEL_HANDOFF = "delegate_run_cancel_handoff"
 CANCEL_OUTCOME = "delegate_run_cancel_outcome"
 UNCONFINED = "delegate_run_unconfined"
 CONTAINMENT_FAULT = "delegate_run_containment_fault"
+OBSERVATION_FAULTS = ("peer_observation_lost", "run_absence_identity_unproven")
 CONTAINMENT_RESOLVED = "delegate_run_containment_resolved"
 RECONCILED = "delegate_run_reconciled"
 OUTPUT_SPILLED = "delegate_run_output_spilled"
@@ -176,6 +179,7 @@ class RunCustody:
     authority_fingerprint: str = ""
     ledger_recorded: bool = False
     settled: bool = False
+    terminal_read_owed: Optional[bool] = None  # no recorded decision on older bills
     closed_absent_store_id: str = ""  # Exact CLOSED_ABSENT, distinct from a terminal bill.
     terminal_state: str = ""  # Engine terminal observation; independent of monetary settlement.
     terminal_source: Dict[str, Any] = field(default_factory=dict)
@@ -364,25 +368,21 @@ def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_conte
     return written
 
 def daemon_says_absent(exc: Any, *, gateway: Any = None, run: Optional[RunCustody] = None) -> bool:
-    """A run's 404 proves absence in its owning store.
-
-    A run bound to a store is absent only when the 404 itself names that store (the
-    ``context.storeId`` of ``GET /v2/runs/:id``): another store, or none (a control, answer or
-    event-stream 404 names none), leaves it unknown. An unbound run (an older engine or a
-    receipt without identity) keeps the earlier contract: the one managed daemon's 404 closes
-    it. Either way that store keeps no record of the run; no executor, effect or new start is
-    proven or licensed by it.
+    """Only the run's engine can prove absence. For a bound run the 404 itself must name
+    its store (``context.storeId`` on the detail, missing on controls and streams). An unbound
+    run still accepts its daemon's 404. Absence proves nothing about effects or a safe restart.
     """
-    return int(getattr(exc, "status_code", 0) or 0) == 404 and (run is None or _absence_provable(run, exc, gateway))
-
-
-def _absence_provable(run: RunCustody, absence: Any, gateway: Any = None) -> bool:
     from ouroboros.execution_domain import is_peer_ref, recorded_ref, same_engine
-    if is_peer_ref(recorded_ref(run)):  # the link's own server (``same_engine``: its place and link) names the letter
-        return (not run.terminal_source and same_engine(gateway, run)
-                and (getattr(absence, "refusal_code", "") or getattr(absence, "code", "")) == "letter_not_found")
-    return not run.terminal_source and same_engine(gateway, run) and (
-        not run.daemon_store_id or run.daemon_store_id == answering_store_id(absence))
+
+    if int(getattr(exc, "status_code", 0) or 0) != 404:
+        return False
+    if run is None:
+        return True
+    if run.terminal_source or not same_engine(gateway, run):
+        return False
+    if is_peer_ref(recorded_ref(run)):
+        return (getattr(exc, "refusal_code", "") or getattr(exc, "code", "")) == "letter_not_found"
+    return not run.daemon_store_id or run.daemon_store_id == answering_store_id(exc)
 
 
 def answering_store_id(exc: Any) -> str:
@@ -573,13 +573,9 @@ from ouroboros.delegate_source_coverage import (
 )
 
 def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
-    """Merge duplicate STARTED facts for durable replay and the in-process memo.
-    Progress, the settlement's closing facts (cost, disclosure, model/profile,
-    terminal state) and an unresolved containment fault always carry forward;
-    binding facts are truthy-first-wins per field; the SHAPE GROUP (access/mode/isolation/delegated) plus the resource
-    reference is first-wins as a UNIT, keyed on the first row that CARRIED a
-    shape — so a recorded ``delegated=False`` survives a later ``True`` and an
-    empty ``resource_ref`` is never "filled" by a later row.
+    """A repeated STARTED keeps progress, settlement and open faults in replay and in memory.
+    Each binding keeps its first known value. The first shape binds as a unit, including
+    ``delegated=False`` and an empty ``resource_ref``.
     """
     for attr in (*_STARTED_PROGRESS_FLAGS, *_STARTED_SETTLEMENT_FACTS):
         setattr(entry, attr, getattr(previous, attr))
@@ -592,11 +588,8 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
                  "output_terminal_sha", "named_evidence", "collection_attempt", "capture_job", "patch_applied_paths",
                  "patch_apply_refusals", "patch_apply_unknown", "patch_delivery"):
         setattr(entry, attr, copy.deepcopy(getattr(previous, attr)))
-    entry.output_reader_receipts = previous.output_reader_receipts
     entry.daemon_store_id = previous.daemon_store_id or entry.daemon_store_id
-    entry.patch_apply_key, entry.patch_apply_by = previous.patch_apply_key, previous.patch_apply_by
     entry.project_owned = previous.project_owned and entry.project_owned
-    entry.registration_outcome = previous.registration_outcome
     entry.project_persistent = previous.project_persistent or entry.project_persistent
     for attr in _STARTED_FIRST_WINS_FACTS:
         prior = getattr(previous, attr)
@@ -716,6 +709,7 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             custody.terminal_state = terminal
             custody.terminal_reason = str(row.get("reason") or "")
             custody.terminal_source = dict(source)
+            custody.terminal_read_owed = False
             custody.pending_interaction_ids = []
         elif not custody.terminal_state:
             custody.interaction_source = dict(source)
@@ -769,10 +763,18 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             custody.patch_disposed_by = str(row.get("disposed_by_task_id") or "")
             custody.patch_result_lost = bool(row.get("result_lost"))
             custody.patch_apply_pending = False  # a recorded disposition completes the apply-intent story
+    elif kind == TERMINAL_READ_ABSENT:
+        if (row.get("task_id") == custody.task_id and row.get("invocation_id") == custody.invocation_id
+                and (not custody.daemon_store_id or row.get("daemon_store_id") == custody.daemon_store_id)):
+            custody.terminal_read_owed = False
+            if custody.containment_fault.get("reason") in OBSERVATION_FAULTS:
+                custody.containment_fault = {}
     elif kind == SETTLED:
-        # A RUN-level fact: it no longer clears the registration obligation -
-        # PROJECT_RETIRED is the only discharging row (historical logs always
-        # emitted it before SETTLED, so replay is unaffected).
+        # Only the first bill can owe a read. A late bill cannot undo a saved source or a proven absence.
+        if not custody.settled and not custody.terminal_source:
+            custody.terminal_read_owed = row.get("terminal_read_owed")
+        elif not custody.terminal_state and custody.terminal_read_owed is None:
+            custody.terminal_read_owed = False  # A legacy CLOSED_ABSENT may lack both store ID and read decision.
         custody.ledger_recorded = custody.settled = True
         custody.terminal_state = str(row.get("state") or "") or custody.terminal_state
         custody.terminal_reason = str(row.get("outcome_reason") or "") or custody.terminal_reason
@@ -788,14 +790,14 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
             custody.cost_usd = float(row["cost_usd"]) if custody.spend_disclosed else None
         except (TypeError, ValueError):
             custody.cost_usd, custody.spend_disclosed = None, False
-        if not row.get("preserve_containment"):
+        if not row.get("preserve_containment") or custody.containment_fault.get("reason") in OBSERVATION_FAULTS:
             custody.containment_fault = {}
     elif kind == TERMINAL_ACKNOWLEDGED:
         if str(row.get("task_id") or "") == custody.task_id:  # only the owner's own transcript
             custody.terminal_ack_attempt = str(row.get("attempt_key") or "")
     elif kind == CLOSED_ABSENT:
         # The run leaves open custody without a bill; registration release is separate.
-        custody.settled = True
+        custody.settled, custody.terminal_read_owed = True, False
         if (row.get("task_id"), row.get("invocation_id"), row.get("daemon_store_id")) == (
                 custody.task_id, custody.invocation_id, custody.daemon_store_id):
             custody.closed_absent_store_id = custody.daemon_store_id
@@ -1235,32 +1237,31 @@ def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustod
 
 
 def close_absent_run(drive_root: Any, gateway: Any, custody: RunCustody, reason: str, *, absence: Any) -> None:
-    """Close one owning-store absence without fabricating terminal output or money.
-
-    ``absence`` is the 404 that proved it: the locked recheck judges the current row by that
-    same answer, never by a cached handshake identity."""
-    from ouroboros.delegate_custody_current import run
+    """Recheck the same 404 under the actor lock. After settlement it ends only the missing read."""
+    from ouroboros.delegate_custody_current import run, terminal_read_due
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     with actor_decision_lock(drive_root, custody.task_id):
         current = run(drive_root, custody.run_id) or custody
-        if current.settled:
+        if current.settled and not terminal_read_due(current):
             custody.settled = True
             return
-        if not _absence_provable(current, absence, gateway):
+        if not daemon_says_absent(absence, gateway=gateway, run=current):
             raise ClaudexorUnavailable("daemon_store_identity_unproven", "Run absence is unproven in its owning store")
-        custody.settled = emit(drive_root, CLOSED_ABSENT, {
+        kind = TERMINAL_READ_ABSENT if current.settled else CLOSED_ABSENT
+        landed = emit(drive_root, kind, {
             "run_id": custody.run_id, "task_id": custody.task_id, "route": custody.route_id,
             "project_id": custody.project_id, "reason": reason, "daemon_store_id": answering_store_id(absence),
-            "invocation_id": current.invocation_id,
+            "invocation_id": current.invocation_id, **({"engine_ref": current.engine_ref} if current.engine_ref else {}),
         })
-    # Network retirement is independent of the closed fact, outside the actor lock.
-    retire_project(drive_root, gateway, custody)
-    if custody.settled:
-        # The fault projection has its OWN writer pair: reconciliation never passes _cancel_result to clear it.
+        current.settled = custody.settled = current.settled or landed
+    if not landed:
+        return
+    if kind == CLOSED_ABSENT:
+        retire_project(drive_root, gateway, custody)
         resolve_containment_fault(drive_root, custody, "closed_absent")
-        from ouroboros.delegate_capture_attempt import refresh_after_absence
-        refresh_after_absence(drive_root, custody)
+    from ouroboros.delegate_capture_attempt import refresh_after_absence
+    refresh_after_absence(drive_root, current)
 
 
 def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[str, Any]) -> Dict[str, Any]:
@@ -1268,12 +1269,14 @@ def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[
     from ouroboros.delegate_collection import observe_run, record_terminal_money
 
     try:
-        observe_run(drive_root, custody, detail)
-    except Exception:
+        owed = observe_run(drive_root, custody, detail) is None
+    except Exception as exc:
+        owed = isinstance(exc, (OSError, RuntimeError, sqlite3.Error)) and not isinstance(exc, RecursionError)
         log.warning("Terminal observation was not retained for %s", custody.run_id, exc_info=True)
 
     already_settled = custody.settled
-    result = record_terminal_money(drive_root, custody, detail)
+    missing = {"terminal_read_owed": True} if owed else {}
+    result = record_terminal_money(drive_root, custody, detail, **missing)
     if result.get("deferred") == "custody_owner_mismatch":
         return result
     retire = not custody.invocation_id if custody.review_owned else custody.project_persistent

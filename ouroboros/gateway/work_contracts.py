@@ -13,6 +13,8 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import NotRequired, TypedDict  # type: ignore[assignment]
 
+from ouroboros.cost_projection import CostPresentation
+
 
 class ChatModelRoute(TypedDict):
     """A model route shared by room choices, Main and owner recents."""
@@ -120,7 +122,7 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules.
+    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules | unknown (legacy departure).
     # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
@@ -131,7 +133,14 @@ class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
 
     basis: NotRequired[str]
+    cited: NotRequired[CitedModelWords]
     own: NotRequired[Literal[True]]
+
+
+class WorkRetryRoute(ChatModelRoute):
+    """Return and Wait's destination. A followed role moves with Settings. A wait_card choice stays fixed."""
+
+    basis: NotRequired[str]
 
 
 # Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with
@@ -144,6 +153,7 @@ class WorkLead(WorkPrimaryRoute):
     since: NotRequired[str]  # an ISO instant in UTC.
     cause: NotRequired[str]  # a short code or phrase: `switch_model`, a failure's code, `configured fallback`.
     pending: NotRequired[WorkPendingRoute]
+    retry_target: NotRequired[WorkRetryRoute]  # Return/Wait destination when its route or scope differs from primary.
 
 
 ProcessingTier = Literal["", "standard", "fast", "economy", "ultrafast"]  # '' = no tier of its own: the default resolution
@@ -546,6 +556,15 @@ class WorkEpisode(TypedDict):
     live: bool
 
 
+class WorkMemberUsage(TypedDict):
+    """What one unfinished helper has spent itself, without its own helpers."""
+
+    cost_presentation: CostPresentation  # scope ``own``: the same carrier and words as every card's
+    # Its settled calls' prompt and completion tokens. Absent, never 0, while a session of an outside agent is open or
+    # its bill has not come, when a settled call did not report its count, and before its first settled call.
+    total_tokens: NotRequired[int]
+
+
 class WorkMemberState(TypedDict):
     """One task's own activity. Concurrent execution is reported separately in its addressed tails."""
 
@@ -571,6 +590,10 @@ class WorkMemberState(TypedDict):
     last_line: NotRequired[str]  # its newest words, or those of the run it watches: at most 240 characters
     last_line_at: NotRequired[str]
     started_at: NotRequired[float]  # when its running attempt began, epoch seconds; absent while no worker holds it
+    # Also a helper's only: what its own card may offer (wrap_up, stop), said while this read confirms it, and what it
+    # has spent, absent when the ledger could not be read. An ended helper is no member: its stored result has both.
+    controls: NotRequired[List[WorkControl]]
+    usage: NotRequired[WorkMemberUsage]
 
 
 class WorkMembers(TypedDict):

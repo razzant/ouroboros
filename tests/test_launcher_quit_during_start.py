@@ -10,6 +10,7 @@ orderings use fake PIDs behind ``native_guard`` (no Job, CREATE_SUSPENDED or res
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -59,11 +60,12 @@ def agent(monkeypatch, tmp_path):
 
 def _held_server(release, created, code=READS_QUIT):
     """A real child that ends on the launcher's ``quit`` line, returned only once ``release`` is set."""
+    from launcher import _hidden_popen
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     def popen(_cmd, **kwargs):
-        proc = subprocess.Popen([sys.executable, "-c", code], stdin=kwargs["stdin"], stdout=kwargs["stdout"],
-                                stderr=kwargs["stderr"], **subprocess_new_group_kwargs())
+        proc = _hidden_popen([sys.executable, "-c", code], stdin=kwargs["stdin"], stdout=kwargs["stdout"],
+                             stderr=kwargs["stderr"], **subprocess_new_group_kwargs())
         created.append(proc)
         assert release.wait(20), "the test never released the publication"
         return proc
@@ -106,6 +108,9 @@ def test_quit_during_popen_waits_within_its_grace_and_stops_the_published_child(
         stop.join(15)
         starter.join(15)
         assert stopped == [True] and created[0].returncode == 0, "published, then asked to quit and confirmed"
+        if launcher.IS_LINUX:
+            with pytest.raises(ChildProcessError):  # reaped before the next generation, even with a live reference
+                os.waitpid(created[0].pid, os.WNOHANG)
         assert time.monotonic() - began < launcher.LAUNCHER_STOP_GRACE_SEC, "one grace, not a second one"
         assert launcher._agent_proc is None and launcher._agent_start is None
     finally:

@@ -331,46 +331,6 @@ def test_cursor_owned_editor_keeps_ordinary_choices_when_windows_fail(role_ui):
     assert len(reads) == 1 and not roster_writes(ui)
 
 
-def test_setup_cursor_work_roster_keeps_manual_choices_without_service_catalog(subscription_ui):
-    from playwright.sync_api import expect
-
-    ui, pin = subscription_ui, "work-only"
-    ui["bootstrap"]["contract"]["nativeSessionAccountScope"] = "work"
-    ui["fixture"]["preview"]["available_subagents"]["items"] = [{"subagent_id": "managed-reviewer",
-        "recommended_use": "Review a change.", "review_eligible": True,
-        "route": {"kind": "agent_session", "target_id": f"cursor={NEON}-xhigh", "credential_profile_id": pin}}]
-    status = ui["fixture"]["status"]  # keep the fixture's connected Codex for Main
-    cursor, = (item for item in status["harnesses"] if item["id"] == "cursor")
-    cursor.update(enabled=False, status="error", models=[{"id": "service-only-model", "credential_profile_id": pin}])
-    status["profiles"]["profiles"].append({"profile": {"profile_id": pin, "display_name": "Service same-ID account",
-        "harness_id": "cursor", "enabled": True}, "status": {"verification": "passed"}})
-    page = ui["page"]
-    page.goto(ui["url"] + "/onboarding")
-    page.locator("#next-btn").click()
-    page.locator('[data-collapse="subagents"] > summary').click()
-    reviewer = page.locator("[data-subagent-row]").first
-    source = reviewer.locator('[data-subagent-field="route"]')
-    expect(source).to_have_value("session:cursor")
-    expect(source.locator('option[value="session:cursor"]')).to_be_enabled()
-    expect(reviewer.locator("[data-subagent-status]")).to_have_text("Not checked")
-    account = reviewer.locator('[data-subagent-field="account"]')
-    expect(account).to_have_value(pin)
-    expect(account.locator("option")).to_have_text(["Automatic rotation", f"{pin} (not checked)"])
-    model = reviewer.locator('[data-subagent-field="model"]')
-    expect(model).to_have_value(f"{NEON}-xhigh")
-    model.fill("")  # no filter: a service-only option would be visible here
-    model.press("ArrowDown")
-    chooser = page.locator('[role="listbox"]:visible')
-    expect(chooser).to_be_visible()
-    expect(chooser.locator('[data-model-value]')).to_have_text(["Engine default model"])
-    model.press("Escape")
-    model.fill("manual-work-model")
-    expect(model).to_have_value("manual-work-model")
-    expect(reviewer.locator("[data-subagent-context-facet]")).to_have_count(0)
-    assert not any(parse_qs(urlparse(url).query).get("harness_id") == ["cursor"]
-                   for url in ui["reads"] if urlparse(url).path == "/api/model-catalog")
-
-
 def test_managed_cursor_editor_uses_the_work_catalog_for_all_choices(role_ui):
     from playwright.sync_api import expect
 

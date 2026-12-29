@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bridgeChunkBuffer, moduleBridgeScript, moduleResizeScript } from './widget_frame.js';
 import { boundedNumber, WIDGET_DISPOSE_ACK_TIMEOUT_MS, WIDGET_REQUEST_TIMEOUT_MS } from './widget_job.js';
 import { fmt } from './i18n.js';
+import { shellLayers } from './layers.js';
 import { onThemeChange } from './theme_palette.js';
 import { openWidgetAssetLease, readWidgetAsset, revokeWidgetAssetLease, maintainWidgetAssetLease, reopenWidgetAssetLease } from './widget_assets.js';
 import { setWidgetCardFault } from './widget_card.js';
@@ -561,6 +562,10 @@ function attachFrameBridge(iframe, mount, tab, {
             if (nextHeight === appliedHeight) return;
             appliedHeight = nextHeight;
             setFrameHeight(iframe, appliedHeight);
+            return;
+        }
+        if (msg.type === 'ouro-widget-back') {  // of the board alone, and only while the frame has the keyboard
+            if (board && document.activeElement === iframe) shellLayers()?.back(msg.reason === 'shortcut' ? 'shortcut' : 'escape');
             return;
         }
         if (msg.type === 'ouro-widget-error') {

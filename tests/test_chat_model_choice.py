@@ -193,7 +193,7 @@ def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
     assert lead_fact.project_lead(task=work, queued=True) == {"model": "local-model", "use_local": True, "basis": "room", "copied": True}
     assert "copied" not in lead_fact.project_lead(task=in_main, queued=True)
     assert lead_fact.chooser_words("room", copy) == "the initial model of this room; my human did not choose it here"
-    assert lead_fact.chooser_words("room", in_main["metadata"]["lead"]) == "set by my human for this chat"
+    assert lead_fact.chooser_words("room", in_main["metadata"]["lead"]) == "this chat's model when the work started"
     assert "copied" not in route_choice.lead_snapshot({**copy, "source": "owner"}), "only a room's model is a copy"
     # The Main chat's later choice reaches no room that exists; a pick in the room makes its model the owner's own,
     # and so does picking the very model it started with.
@@ -203,7 +203,7 @@ def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
     assert "model_choice_copied" not in _registry_row(root, "copied")
     chosen = {"id": "after-the-pick", "project_id": "copied"}
     route_choice.capture_lead(chosen, root)
-    assert chosen["metadata"]["lead"] == LEAD and lead_fact.chooser_words("room", LEAD) == "set by my human for this chat"
+    assert chosen["metadata"]["lead"] == LEAD and lead_fact.chooser_words("room", LEAD) == "this chat's model when the work started"
     client.post("/api/owner/chat-model", json={**FIRST, "project_id": "from-main"})
     row = _registry_row(root, "from-main")
     assert row["model_choice"] == FIRST and "model_choice_copied" not in row

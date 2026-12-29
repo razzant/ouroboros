@@ -9,7 +9,9 @@ from ouroboros.subagent_metrics import PRODUCERS, set_name
 
 
 def tree_inputs(root, root_id, *, task=None):
-    from ouroboros.store_hot_facts import tree_requests
+    from ouroboros.execution_domain import PEER_ENGINE
+    from ouroboros.obligations import ObligationsUnavailable
+    from ouroboros.store_hot_facts import closed_claim_cost_rows, tree_requests
     from ouroboros.terminal_time import terminal_time_fact
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
@@ -58,6 +60,12 @@ def tree_inputs(root, root_id, *, task=None):
                            "reason": str((facts.get("failure") or {}).get("reason") or "")}
                           for name, key, facts in tree_requests(txn, root_id, refused=True)
                           if name == "custody_refused" and not (request := facts.get("request") or {}).get("review_wave_id")]
+        # The engine closed these, a review seat's too, with no run or attempt to price: as on the tree's cost card, no
+        # total. A store older than their index cannot say whether there are any.
+        try:
+            unpriced_starts = sum(kind != PEER_ENGINE for *_, kind in closed_claim_cost_rows(txn, "", root_id, ""))
+        except ObligationsUnavailable:
+            unpriced_starts = None
         measurements = _measurements(txn, ids)
         cursor = txn.meta("subagent_metrics_cursor") or {}
     # Receipt refresh runs on ordinary producer threads. It uses retained facts;
@@ -89,6 +97,7 @@ def tree_inputs(root, root_id, *, task=None):
     if cursor.get("missing_producers"):
         gaps.append("missing_measurement_publications")
     return {"actors": list(actors.values()), "edges": edges, "waits": waits, "usage": usage, "refused_starts": refused_starts,
+        "unpriced_starts": unpriced_starts,
         "coverage": {"tree": "complete" if not gaps else "unknown", "gaps": gaps,
                      "usage": usage_coverage, "causal_edges": "unknown",
                      "history_before_instrumentation": "unknown"},

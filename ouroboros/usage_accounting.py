@@ -343,10 +343,12 @@ class PhysicalAttemptCapture:
     connection_revision: InitVar[str] = ""  # live refusal attribution even without a fit; never serialized
     connection_profile: InitVar[Optional[str]] = None  # same private capture; '' means ordinary, None unobserved
     density_scope: Optional[str] = None  # the answer's observed scope, never its prepared target
+    refused_key: InitVar[str] = ""  # per-attempt OpenRouter payment refusal, independent of connection revisions
 
-    def __post_init__(self, connection_revision: str, connection_profile: Optional[str]) -> None:
+    def __post_init__(self, connection_revision: str, connection_profile: Optional[str], refused_key: str) -> None:
         object.__setattr__(self, "connection_revision", connection_revision)
         object.__setattr__(self, "connection_profile", connection_profile)
+        object.__setattr__(self, "refused_key", refused_key)
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -1427,6 +1429,10 @@ def _record_attempt_capture(
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
     private = private_batch_diagnostic(exc)
+    refused_key = ""
+    if request.provider_receipt_binding and state in ("settled", "unresolved") and not private:
+        from ouroboros.route_health import refused_key_stamp
+        refused_key = refused_key_stamp(request, reservation.attempt_id, status, exc, response_payload)
     capture = PhysicalAttemptCapture(
         attempt_id=reservation.attempt_id,
         model=reservation.model,
@@ -1444,6 +1450,7 @@ def _record_attempt_capture(
         physical_context=request.physical_context,
         connection_revision=reservation.connection_revision,
         connection_profile=request.connection_profile if request.connection else None,
+        refused_key=refused_key,
         provider_status_code=status,
         provider_code="" if private else code,
         provider_error_type="" if private else error_type,

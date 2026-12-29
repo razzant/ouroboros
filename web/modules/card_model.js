@@ -50,14 +50,29 @@ export const APPLIED_WORDS = Object.freeze({
     next_step: 'Switches at the next step; the running call finishes.',
     at_start: 'Applies when it starts.',
 });
+// Return and Wait only ask for another try: their toast names the target of the accepted receipt, never a model that
+// has answered, and no target where the receipt says none.
+const RETRY_WORDS = Object.freeze({
+    return: {
+        next_step: ['Will try {model} at the next step; the running call finishes.',
+            'Will try again at the next step; the running call finishes.'],
+        at_start: ['Will try {model} when it starts.', 'Will try again when it starts.'],
+    },
+    wait: {
+        next_step: ['Waits for {model} through quota limits and temporary failures.',
+            'Waits through quota limits and temporary failures.'],
+    },
+});
 // Why a work is on its model, by the fact's `basis`; any other basis is a role the work follows.
 const BASIS_WORDS = Object.freeze({
     main: ['model.basis.main', 'follows Main'],
-    room: ['model.basis.room', 'this room\'s model'],
+    room: ['model.basis.room_at_start', 'this room\'s model when the work started'],
     copied: ['model.basis.initial', 'this room\'s initial model'],  // a room's model nobody chose there (`lead.copied`)
     owner: ['model.basis.owner', 'you chose it'],
-    owner_words: ['model.basis.owner_words', 'you asked for it'],
-    owner_press: ['model.basis.owner_press', 'you pressed this option'],
+    // A different chooser needs new translation keys: old pins describe the owner's action alone.
+    owner_words: ['model.basis.cited_words', 'Ouroboros chose it, citing your words'],
+    owner_press: ['model.basis.cited_option', 'Ouroboros chose it, citing the option you selected'],
+    wait_card: ['model.basis.wait_card', 'your temporary choice'],  // `owner` with cause `wait_card`
     mind: ['model.basis.mind', 'Ouroboros switched to it'],
     own: ['model.basis.own', 'Ouroboros chose it in Cyber Pro'],  // the work's own model by its decision (`lead.own`)
     place: ['model.basis.place', 'its place\'s model'],
@@ -65,10 +80,9 @@ const BASIS_WORDS = Object.freeze({
     presence: ['model.basis.presence', 'started on Light'],
     rules: ['model.basis.rules', 'by your rules'],
 });
-// The bases a card's face names: a model somebody, or the owner's model rules, chose for this work. An inherited one
-// (Main, its room, place or circle, a role it follows, Presence's Light) is the routine case, so its words stay in
-// the sheet, the fact's accessible name and Details.
-const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind', 'own', 'rules']);
+// Bases shown in full on the face. For cited choices only the chooser stands there. Inherited bases
+// and the source of a citation stay in the sheet, the fact's accessible name and Details.
+const FACE_BASES = new Set(['owner', 'wait_card', 'mind', 'own', 'rules']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
 // a server engine this computer may not send to yet, nor for a model that declined the request under its content
@@ -143,6 +157,15 @@ const nodeOf = (doc, tag, className, text) => {
     return made;
 };
 const write = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+// What the buttons of Return and Wait name, in the view they stand in.
+const retryTargetName = ({ said, main }) => said.retryName || (main ? shortName(main) : '');
+// What an accepted Return or Wait will try by its own receipt: another window may have moved it since the press.
+const receiptTarget = (lead, index) => (lead?.basis === 'fallback' && leadView(lead, { index })?.retryName) || '';
+
+// A published citation, its words untouched.
+const citation = (fact) => (typeof fact?.cited?.text === 'string' && fact.cited.text.length
+    ? { text: fact.cited.text, clipped: fact.cited.clipped === true } : null);
+const sameCitation = (a, b) => Boolean(a && b) && a.text === b.text && a.clipped === b.clipped;
 
 /** Why a work is on its model, in the product's short words; '' for a fact without a basis. */
 export function basisWords(basis) {
@@ -163,7 +186,10 @@ const rulesPending = (lead) => lead?.basis === 'rules' && lead.model === '';
  *   why      why this model, or what a fallback left; '' for a work that follows Main (the sheet's head)
  *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES), rules that could not choose and what a
  *            fallback left, never an inherited basis
- *   pending  the route the next step uses when it differs, with when the change lands
+ *   pending  the route, binding or cited choice changing at the next step
+ *   cited    what was cited for the primary (the acting choice when the fact names no primary)
+ *   nextCited  what was cited for the waiting choice: `lead.pending.cited` alone, whatever else the fact lacks
+ *   retryName  what Return and Wait will try, which can differ from the primary left (Main only for a follower)
  */
 export function leadView(lead, { index = null, since = '', queued = false, routing = null } = {}) {
     const said = describeRoute(index, lead);
@@ -177,12 +203,24 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     const primary = normalizeRoute(lead.primary);
     const pending = normalizeRoute(lead.pending);
     // A newly accepted primary can be published before the acting call changes (CLIENT_CONTRACT §5).
-    const awaitingPrimary = sameRoute(primary, pending) && (!sameRoute(pending, said.route)
-        || Boolean(lead.pending.basis && lead.pending.basis !== basis));
-    const hasPending = Boolean(pending && !sameRoute(pending, said.route));
+    const sameModel = sameRoute(pending, said.route);
+    // The same route and person, another scope: a wait card's move becomes the work's own choice.
+    const workChoice = sameModel && lead.cause === 'wait_card' && lead.pending?.basis === 'owner';
+    // A fallback, a switch or a wait card left the `primary`; without any of them it is only named, never "left".
+    const departed = fallback || Boolean(lead.cause || lead.since);
+    const pendingCited = citation(lead.pending);
+    // Cited with words the acting choice does not have, the same model is still a new choice.
+    const bindingChanged = workChoice || (pendingCited && !sameCitation(pendingCited, citation(lead)))
+        || (lead.pending?.basis && (lead.pending.basis !== basis
+            || (basis === 'mind' && Boolean(lead.pending.own) !== Boolean(lead.own))));
+    const hasPending = Boolean(pending && (!sameModel || bindingChanged));
+    const nextCited = hasPending ? pendingCited : null;
+    const primaryCited = citation(primary ? lead.primary : lead);
+    // Nothing was left and the waiting choice carries the primary's own quotation: one record, said once.
+    const repeated = !departed && sameRoute(primary, pending) && sameCitation(primaryCited, nextCited);
     const pendingSaid = hasPending ? describeRoute(index, pending) : null;
-    const primarySaid = primary && !awaitingPrimary ? describeRoute(index, primary) : null;
-    const pendingCollides = Boolean(pendingSaid && pendingSaid.short === said.short);
+    const primarySaid = primary ? describeRoute(index, primary) : null;
+    const pendingCollides = Boolean(!sameModel && pendingSaid && pendingSaid.short === said.short);
     const primaryCollides = Boolean(primarySaid && !sameRoute(primary, said.route) && primarySaid.short === said.short);
     const forceDisambiguate = pendingCollides || primaryCollides;
     const sameSourceCollision = (other) => Boolean(other && shortSourceLabel(said, index) === shortSourceLabel(other, index)
@@ -200,29 +238,56 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     };
     // What the acting route left: Main for a work that followed it, else the model that was the work's own.
     const leftMain = primary && lead.primary.basis === 'main';
-    const primaryLabel = primary ? qualifyShort(primarySaid || describeRoute(index, primary), primaryCollides, said) : '';
-    const leftName = primary ? (leftMain ? 'Main' : primaryLabel) : '';
-    const left = primary && !awaitingPrimary ? (leftMain ? fmt('left Main ({model})', { model: primaryLabel })
+    const primaryLabel = qualifyShort(primarySaid, primaryCollides, said);
+    const leftName = primary ? (leftMain ? tx('Main') : primaryLabel) : '';
+    // `primary` is history, `retry_target` the future: its basis `main` follows Main, another names its model. A
+    // target without a basis stays named; without a target the primary answers.
+    const targeted = fallback && Boolean(normalizeRoute(lead.retry_target));
+    const retryBasis = targeted ? String(lead.retry_target.basis || '') : '';
+    const retryFollows = targeted ? retryBasis === 'main' : Boolean(leftMain);
+    const retry = targeted && retryBasis !== 'main' && describeRoute(index, lead.retry_target);
+    const retryMain = retryFollows && !retry;
+    const retryPeer = retry && [primarySaid, said].find((other) => other?.short === retry.short && !sameRoute(other.route, retry.route));
+    const retryName = retry ? qualifyShort(retry, retryPeer || retry.computer || retry.route.use_local, retryPeer)
+        : retryMain ? tx('Main') : leftName;
+    const leftWords = primary && departed ? (leftMain ? fmt('left Main ({model})', { model: primaryLabel })
         : fmt('left {model}', { model: leftName })) : '';
+    // The waiting route is the primary's own: the card's face names it once, in the pending words.
+    const left = hasPending && sameRoute(primary, pending)
+        && (!lead.pending.basis || lead.pending.basis === lead.primary.basis) ? '' : leftWords;
     const origin = tr('model.fallback.settings', 'fallback from Settings');
-    // CLIENT_CONTRACT §5: on the primary the cite rides the lead; away from it, the primary it names.
-    const quote = primary ? lead.primary.cited : lead.cited;
-    const cited = typeof quote?.text === 'string' && quote.text.length ? { text: quote.text, clipped: quote.clipped === true } : null;
     const facePrefix = cardFaceSourcePrefix(said, index, { forceDisambiguate });
     const modelWord = fallback && facePrefix ? `${facePrefix} · ${displayModel}` : displayModel;
     const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
     // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`), and a primary
     // Ouroboros chose itself (`lead.own`) is no passing switch.
-    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis === 'mind' && lead.own === true ? 'own' : basis;
+    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis === 'mind' && lead.own === true ? 'own'
+        : basis === 'owner' && lead.cause === 'wait_card' ? 'wait_card' : basis;
     // The chat's own model opened a work its rules could not choose for; a model picked since is said as that choice.
     const unruled = rulesUnapplied(routing) && ['main', 'room'].includes(basis) ? tr('model.basis.unruled', 'your model rules were not applied') : '';
+    const faceBasis = basisKey === 'owner_words' || basisKey === 'owner_press'
+        ? tr('model.basis.cited_choice', 'Ouroboros chose it')
+        : FACE_BASES.has(basisKey) ? basisWords(basisKey) : unruled;
+    // When the route stays, the fact that changes is who chooses it. Say the choice in place of a second model name.
+    const nextBasis = lead.pending?.own ? 'own' : lead.pending?.basis;
+    const nextBasisWords = !hasPending || !sameModel ? ''
+        : workChoice ? tr('model.pending.work_choice', 'your choice for this work') : basisWords(nextBasis);
+    const nextChoice = nextBasis === 'owner' && !workChoice ? tr('model.pending.owner_choice', 'your choice')
+        : ['owner_words', 'owner_press', 'mind', 'own'].includes(nextBasis)
+            ? tr('model.pending.mind_choice', "Ouroboros's choice") : nextBasisWords;
+    const nextStep = (choice) => fmt(queued ? 'At start: {choice}' : 'Next step: {choice}', { choice });
     return {
-        said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
+        said, basis, basisKey, fallback, primary, departed, repeated, primaryLabel, leftName, retryName, retryMain,
+        retryFollows, since, parts, nextCited,
+        cited: repeated ? null : primaryCited,
+        pendingWhy: nextBasisWords ? nextStep(nextBasisWords) : '',
         name: parts.filter(Boolean).join(' · '),
         why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), unruled, left].filter(Boolean).join(' · '),
-        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : unruled, left].filter(Boolean).join(' · '),
-        pending: hasPending
-            ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
+        // The sheet names what was left even where the face leaves it to the pending words.
+        headWhy: fallback ? '' : [basis === 'main' ? '' : basisWords(basisKey), unruled, leftWords].filter(Boolean).join(' · '),
+        faceWhy: fallback ? left : [faceBasis, left].filter(Boolean).join(' · '),
+        pending: !hasPending ? '' : sameModel ? nextStep(nextChoice)
+            : fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }),
         cause: causeWords(lead.cause),
     };
 }
@@ -374,7 +439,7 @@ export function workTier(view) {
     const own = String(view?.processing?.choice || '');
     if (rulesPending(view?.lead)) return own;
     if (typeof view?.processing?.resolved === 'string') return view.processing.resolved;
-    const follows = view?.said?.basis === 'main' || Boolean(view?.said?.fallback && view?.said?.leftMain);
+    const follows = view?.said?.basis === 'main' || Boolean(view?.said?.fallback && view?.said?.retryFollows);
     return resolvedTier({ choice: own, follows, tiers: view?.tiers || null });
 }
 
@@ -593,7 +658,7 @@ export function openCardModel(record) {
     let actsKey = null, mediaKey = null, mediaRead = null;
     let mediaAllowed;
     let headKey = null;
-    let unwatchHead = () => {};
+    const unwatchHead = [];
     let sheet = null;
     // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
     // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
@@ -678,9 +743,12 @@ export function openCardModel(record) {
                 adoptAnswer(record, state, origin, { processing: reply?.processing });
                 return;
             }
-            if (!mediaScope) deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: origin.said.leftName || kept })
-                : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept })
-                    : APPLIED_WORDS[reply?.applied] || 'The model was changed.', 'ok');
+            const retried = RETRY_WORDS[action]?.[reply?.applied] || RETRY_WORDS[action]?.next_step;
+            const target = retried ? receiptTarget(reply?.lead, store.index()) : '';
+            const words = target ? fmt(retried[0], { model: target })
+                : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept }) : '';
+            const said = words || retried?.[1] || APPLIED_WORDS[reply?.applied] || 'The model was changed.';
+            if (!mediaScope) deps.toast(said, 'ok', { translate: !words });
             // The answer's own fact stands on the card until the next state body says it again.
             adoptAnswer(record, state, origin, { lead: reply?.lead });
             void store.readRecents();  // the server wrote this act into the recent models
@@ -721,61 +789,86 @@ export function openCardModel(record) {
         return run('set', route);
     };
 
+    // What the sheet's head says, in lines of `[words, citation]`: a quotation stands on the line of the record it was
+    // published on, so the waiting choice never shares a line with the primary's.
+    function headLines() {
+        const now = view();
+        const said = now.said;
+        const primary = said.repeated ? null : now.lead.primary;
+        const primaryWhy = primary?.own ? basisWords('own') : said.cited && primary ? basisWords(primary.basis) : '';
+        const current = said.fallback
+            ? [said.cause, said.leftName
+                ? fmt(said.since ? 'Left {model} at {time}' : 'Left {model}', { model: said.leftName, time: said.since })
+                : said.name]
+            : [tr('model.popover.title', 'Model for this work'), said.said ? (said.headWhy || basisWords(said.basisKey)) : said.name];
+        // A primary nothing left takes a neutral word, where the sheet has something to say about it.
+        if (!said.departed && (primaryWhy || (primary && said.cited))) {
+            current.push(fmt('Primary: {model}', { model: said.primaryLabel }));
+        }
+        current.push(primaryWhy);
+        // The waiting choice's words say who made it where its own marker does not.
+        const change = [said.pendingWhy || said.pending,
+            said.nextCited && !said.pendingWhy ? basisWords(now.lead.pending.basis) : ''];
+        const line = (words, cited) => [words.filter(Boolean).join(' · '), cited];
+        return said.cited && change.some(Boolean) ? [line(current, said.cited), line(change, said.nextCited)]
+            : [line([...current, ...change], said.cited || said.nextCited)];
+    }
+
+    function releaseHead() {
+        unwatchHead.splice(0).forEach((unwatch) => unwatch());
+        for (const line of title.querySelectorAll('.card-model-pop-line')) releaseClampFade(line);
+    }
+
+    function quoteLine(heading, cited) {
+        const words = nodeOf(doc, 'span', 'card-model-pop-words', heading);
+        if (!cited) { title.append(words); return; }
+        const line = nodeOf(doc, 'p', 'card-model-pop-line');
+        const quote = nodeOf(doc, 'span', 'card-model-cited', cited.text);
+        quote.dataset.i18nAuthored = '';
+        line.append(words, nodeOf(doc, 'span', '', ' “'), quote, nodeOf(doc, 'span', '', '”'));
+        title.append(line);
+        if (cited.clipped) title.append(nodeOf(doc, 'span', 'card-model-cited-note',
+            tr('model.cited.excerpt', 'Excerpt; the original quotation is longer.')));
+        // The published words stay intact, including whitespace and case. Only CSS clips them.
+        const cut = () => line.scrollHeight > line.clientHeight + 1;
+        const toggle = clampWithToggle(line, title, {
+            scrollRegion: tr('model.cited.source', 'What Ouroboros cited'),
+            fit: (_node, _text, _lines, onFit) => onFit(cut()),
+            onDomWrite: (write) => {
+                const changed = write();
+                if (line.dataset.expanded !== '1') line.scrollTop = 0;
+                sheet?.reposition();
+                return changed;
+            },
+        });
+        unwatchHead.push(observeLayout(doc.defaultView, [line], () => {
+            if (line.dataset.expanded !== '1') toggle.hidden = !cut();
+            sheet?.reposition();
+        }));
+    }
+
     function paintHead() {
         const now = view();
         const said = now.said;
-        let heading = said.fallback
-            ? [said.awaitingPrimary ? [said.name, said.pending].filter(Boolean).join(' · ')
-                : said.leftName ? fmt(said.since ? 'Left {model} at {time}' : 'Left {model}', { model: said.leftName, time: said.since })
-                    : said.name, said.cause].filter(Boolean).join(' · ')
-            : [tr('model.popover.title', 'Model for this work'), said.said ? (said.why || basisWords(said.basis)) : said.name,
-                said.pending].filter(Boolean).join(' · ');
-        const leftOwn = said.primary && now.lead.primary.own === true;
-        if (leftOwn || (said.cited && said.primary)) heading += ` · ${basisWords(leftOwn ? 'own' : now.lead.primary.basis)}`;
-        const nextHead = JSON.stringify([heading, said.cited]);
+        const lines = headLines();
+        const nextHead = JSON.stringify(lines);
         if (nextHead !== headKey) {
             headKey = nextHead;
-            unwatchHead();
-            unwatchHead = () => {};
-            releaseClampFade(title.querySelector('.card-model-pop-line'));
-            const words = nodeOf(doc, 'span', 'card-model-pop-words', heading);
-            title.replaceChildren(words);
-            if (said.cited) {
-                const line = nodeOf(doc, 'p', 'card-model-pop-line');
-                const quote = nodeOf(doc, 'span', 'card-model-cited', said.cited.text);
-                quote.dataset.i18nAuthored = '';
-                line.append(words, nodeOf(doc, 'span', '', ' “'), quote, nodeOf(doc, 'span', '', '”'));
-                title.replaceChildren(line);
-                if (said.cited.clipped) title.append(nodeOf(doc, 'span', 'card-model-cited-note',
-                    tr('model.cited.excerpt', 'Excerpt; the original quotation is longer.')));
-                // The published words stay intact, including whitespace and case. Only CSS clips them.
-                const cut = () => line.scrollHeight > line.clientHeight + 1;
-                const toggle = clampWithToggle(line, title, {
-                    scrollRegion: tr('model.cited.scroll_region', 'Quoted model choice'),
-                    fit: (_node, _text, _lines, onFit) => onFit(cut()),
-                    onDomWrite: (write) => {
-                        const changed = write();
-                        if (line.dataset.expanded !== '1') line.scrollTop = 0;
-                        sheet?.reposition();
-                        return changed;
-                    },
-                });
-                unwatchHead = observeLayout(doc.defaultView, [line], () => {
-                    if (line.dataset.expanded !== '1') toggle.hidden = !cut();
-                    sheet?.reposition();
-                });
-            }
+            releaseHead();
+            title.replaceChildren();
+            for (const [heading, cited] of lines) quoteLine(heading, cited);
         }
         write(served, receiptWords(now.processing?.last));
         write(servedSizer, RECEIPT_SIZER());
-        const mainName = now.main ? shortName(now.main) : '';
         // A fallback's exits (`wait` is omitted when the turn's surface cannot park on a wait card); any other work
         // is moved from the list alone (its Main row follows Main).
+        const target = retryTargetName(now);
         const offered = said.fallback ? [
-            ['return', fmt('Return to {model}', { model: said.leftName || mainName }),
-                said.leftMain && mainName ? fmt('{model} · at the next step', { model: mainName }) : tr('model.act.return.sub', 'at the next step')],
-            ...(now.canWait === false ? [] : [['wait', fmt('Wait for {model}', { model: said.leftName || mainName }),
-                tr('model.act.wait.sub', 'no paid calls until it answers')]]),
+            ['return', fmt('Return to {model}', { model: target }),
+                said.retryMain && now.main ? fmt('{model} · at the next step', { model: shortName(now.main) })
+                    : tr('model.act.return.sub', 'at the next step')],
+            ...(now.canWait === false ? [] : [['wait', fmt('Wait for {model}', { model: target }),
+                tr('model.act.wait.sub_temporary', 'through quota and temporary failures')]]),
             ['keep', fmt('Keep on {model}', { model: said.said.short }), tr('model.act.keep.sub', 'your choice from now on')],
         ] : [];
         const { route, explicit, pending } = next();
@@ -842,8 +935,7 @@ export function openCardModel(record) {
         acts.removeEventListener('click', onActs);
         retry.removeEventListener('click', onRetry);
         unsubscribe();
-        unwatchHead();
-        releaseClampFade(title.querySelector('.card-model-pop-line'));
+        releaseHead();
         disposeServedFade();
         sheet?.close({ focus: false });
         if (openPopover === handle) openPopover = null;

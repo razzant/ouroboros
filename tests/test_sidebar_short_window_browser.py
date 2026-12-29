@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests._shell_navigation import CROWD, NEED, open_drawer, settle
+from tests._shell_navigation import close_place, CROWD, NEED, open_drawer, settle
 from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
 from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
@@ -815,7 +815,7 @@ CHOSEN = """() => ({page: document.querySelector('.page.active')?.id || '',
 def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_path):
     """Extensions has no place in the rail (owner 24.11, «как задумано»), but every way in still opens it: its own
     address `#skills`, the app's own `ouro:open-skills`, and Settings › Connections' door, whose ordinary Back returns
-    to Settings. While it shows, Settings stands chosen for it, as the current one of the set, not the page itself."""
+    to Settings. The window of a place chooses nothing in the sidebar: Main stays the room chosen."""
     page = seed_page(shell_ui, 1280, 860, touch=False)
     facts = {'engine': shell_ui['engine']}
     try:
@@ -823,12 +823,13 @@ def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_
         page.locator('#page-skills').wait_for(state='visible')
         settle(page)
         facts['address'] = page.evaluate(CHOSEN)
-        page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+        close_place(page)
         page.locator('#page-chat').wait_for(state='visible')
         page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {}}))")
         page.locator('#page-skills').wait_for(state='visible')
         settle(page)
         facts['event'] = page.evaluate(CHOSEN)
+        close_place(page)
         page.locator('#primary-sidebar [data-nav-page="settings"]').click()
         page.locator('#page-settings').wait_for(state='visible')
         settle(page)
@@ -846,9 +847,9 @@ def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_
     finally:
         evidence(tmp_path, f'sidebar-rail-extensions-door-{shell_ui["engine"]}', facts)
         page.close()
-    under = {'page': 'page-skills', 'chosen': [['settings', 'true']], 'rows': 0}
+    under = {'page': 'page-skills', 'chosen': [['chat', 'page']], 'rows': 0}
     assert facts['address'] == facts['event'] == facts['door'] == under, facts
-    assert facts['settings'] == facts['returned'] == {'page': 'page-settings', 'chosen': [['settings', 'page']], 'rows': 0}, facts
+    assert facts['settings'] == facts['returned'] == {**under, 'page': 'page-settings'}, facts
     assert facts['back'] == 'Back to Settings', facts
 
 

@@ -8,7 +8,7 @@ Read this before you start or end a process, or change a shutdown, a Restart, Pa
 
 **Choose the way to start by who waits for the process.**
 
-- **Nobody waits, or the wait has no limit.** `spawn_supervised` writes the process into the ledger, `state/process_ledger.jsonl`. A sweep ends what has lost its owner, by the `scope` you give: `task` after the task that `owner_task_id` names, `session` and every `task` at the server's next start, `daemon` never, except a skill companion, which the next server ends. After your own `Popen`, call `record_process` at once. A `multiprocessing` child calls it itself before any work, because the number (PID) its parent holds may already be a stranger's, whatever `is_alive()` says.
+- **Nobody waits, or the wait has no limit.** `spawn_supervised` writes the process into the ledger, `state/process_ledger.jsonl`. A sweep ends what has lost its owner, by the `scope` you give: `task` after the task that `owner_task_id` names, `session` and every `task` at the server's next start, `daemon` never, except a skill companion, which the next server ends. After your own `Popen`, call `record_process` at once. A `multiprocessing` child calls it itself before any work: the number (PID) its parent has may be a stranger's by then.
 - **The call waits, but a Stop must reach the process.** See "Commands that a call waits for".
 - **The call waits for a limited time and itself ends the process on every failure.** A plain `Popen` is enough.
 
@@ -27,36 +27,33 @@ Code: `process_custody.py`, `process_census.py`, `supervisor/inline_carrier.py`.
 
 ### Proving whose process it is
 
-**Prove that a process is ours before you signal it,** and measure its birth once more just before. A name, a command line or a port alone proves nothing, because numbers are reused and another installation can run the same command. Two things are proof:
+**Prove ownership before signalling.** Recheck birth just before delivery; hold a Linux scope target by descriptor (`HeldPid`). Names, commands and ports can match another installation, even for skill companions (`tests/test_companion_tree_stop.py`). Proof:
 
 - **A row of the ledger,** if the process that has the number now was born at the recorded moment. If a row holds only a weaker start time, such as a `ps` date, the hash of the command must agree too.
-- **Membership in a task, in one start of a service or in the installation,** shown by a marker in the environment, a process recorded with its birth, or a recorded group as long as its leader or a member proved otherwise is in it. Once the leader is reaped, the number of its group may be a stranger's, so on macOS and Linux services and maintenance children keep it unreaped (`contain=contained_popen`) until the group is measured. Record a group or a process beside the marker, because macOS hides the environment of its own programs. A process that does not lead its group gives no right to signal that group.
+- **Membership** by mark, recorded birth or group with a proven leader or independently proven member. Panic keeps Linux ticks across retries even without a boot ID. Recheck ticks, saved boot ID and required marks under a pidfd. Record identities or groups too as macOS can hide marks. Only leaders register groups. Keep POSIX service and maintenance leaders unreaped (`contain=contained_popen`). Without pidfd signalling, use only a published, retained group after exclusions. A target's denial stands.
+- **Linux workers** (`hold_child`) enter through a proven forkserver descriptor or as direct children, whose numbers stay reserved until reap. Use `child_runs` and signal through `Process`. Broker reports can arrive late or give 255 on broker death. Unknown ownership blocks updates (`tests/test_unproven_process_group.py`).
 
-**In doubt, spare the process and keep its row.**
-
-**What could not be read or ended is unverified, not gone.** Only this closes a record:
+**What could not be read or ended is unverified, not gone: spare it and keep its row.** Only this closes a record:
 
 - The exit has been measured. A service has ended only when the members of its group are gone too; on Windows only the process that stopped it can see its whole tree end, and otherwise the record stays until Windows counts a new start of the computer (`exit_unmeasured`).
-- Another birth has been measured under the number or, for a row with only a `ps` date, another date and another command. Then the process is a stranger and gets no signal. A changed command alone, a failed measurement, a refused signal or a passed deadline shows no such thing.
+- Another birth has been measured under the number or, for a row with only a `ps` date, another date and another command.
 - The cleanup after a finished task or a Panic has recorded an outcome that no later try could change.
 
-Write the evidence down first; if that fails, keep the record. Remove only the row you have judged, because the number may have been recorded anew.
+Save evidence first. Remove only rows read before proving exit: the number may recur. Neither timeout nor command change alone proves exit.
 
-Code: `process_scope.py`, `owned_shutdown.py`, `workspace_executor.py`, `launcher.py`; `tests/test_owned_stop_identity.py`, `tests/test_task_scope_lifetime.py`, `tests/test_launch_stop.py`.
+Code: `platform_process_target.py`, `platform_linux_abi.py`, `process_scope.py`, `owned_shutdown.py`, `workspace_executor.py`, `launcher.py`; `tests/test_owned_stop_identity.py`, `tests/test_task_scope_lifetime.py`, `tests/test_launch_stop.py`.
 
 ### Ending a process
 
 **Ending work starts none.** When a task ends or is stopped, at a Restart and at Quit, settle only what is already running. Start no engine and leave an unanswered start recorded for the periodic sweep, or a task's end could buy a run. Use `attach_only_gateway`, never `ensure_owned_gateway` (`tests/test_exit_does_not_admit.py`).
 
-**Except in Panic, which ends the engine too, end the tree of a worker only through `kill_worker_tree`** (`supervisor/worker_pool_lifecycle.py`). A worker can be the engine's parent, and an ordinary tree kill would end everybody's paid runs. This function spares every live `daemon` of the ledger, the engine among them, with all under it, unless the ledger cannot be read. Spare no other process this way. Pass `keep_services=True` only when a task is cancelled or runs out of time or an idle worker is retired. If it answers `False`, something of the tree was not seen to end; an update looks again and is blocked while that stays so. A call of `kill_pid_tree` anywhere else in `supervisor/` is a defect (`tests/test_claudexor_custody_lifetime.py`).
+**Except in Panic, which ends the engine too, end the tree of a worker only through `kill_worker_tree`** (`supervisor/worker_pool_lifecycle.py`). A worker can be the engine's parent, and an ordinary tree kill would end everybody's paid runs. This one spares every live `daemon` of the ledger with all under it, unless the ledger cannot be read; spare nothing else this way. Pass `keep_services=True` only when a task is cancelled or runs out of time or an idle worker is retired. `False` says that something of the tree was not seen to end; an update looks again and is blocked meanwhile. Elsewhere in `supervisor/` a call of `kill_pid_tree` is a defect (`tests/test_claudexor_custody_lifetime.py`).
 
-**The launcher spares the engine too when it ends a server.** It signals a server from its record only if the recorded birth proves it or, if no birth can be compared, the server holds the lock of this data folder. Only for an old record without a birth do path, command and, on POSIX, group decide; never copy that into new code. The launcher starts no new server until the signalled one is seen to exit.
-
-**A port gives no right to a signal,** a skill companion's port included (`tests/test_companion_tree_stop.py`).
+**The launcher spares the engine too.** On Linux only `LinuxChild` signals and reaps its direct child. A recorded server needs a matching birth or, if incomparable, this folder's lock. Only legacy records without birth use path, command and POSIX group. Never extend this exception. Confirm exit before starting another server.
 
 **Let the code that holds a process end it,** because it also knows of a start that the ledger does not show yet. It looks for what a child has started while the child still runs, ends all of it together, and before it frees the number closes the record or notes in it what stays unconfirmed (`ouroboros/held_launches.py`, `tests/test_maintenance_child.py`).
 
-**Look at every member before files are replaced.** Before an update every process of a recorded group counts, an unreadable one as living (`tests/test_process_custody_liveness.py`). The one exception, never signalled, is maintenance of an earlier server of which only the group's number is left (`unproven_group`). This covers recorded maintenance children, services and commands; give any other writer its own stop.
+**Before an update every process of a recorded group counts,** an unreadable one as living (`tests/test_process_custody_liveness.py`). The one exception, never signalled, is maintenance of an earlier server of which only the group's number is left (`unproven_group`). This covers recorded maintenance children, services and commands; give any other writer its own stop.
 
 Code: `delegate_custody_reconcile.py`, `launcher.py`, `launcher_server_reaper.py`, `extension_companion.py`.
 
@@ -86,7 +83,7 @@ Code: `claudexor_daemon.py`, `claudexor_startup_failure.py`, `engine_pin_policy.
 
 **Never exchange the engine's version under a running engine.** A requested restart stops the engine if the next server asks for another version or build. An engine with a newer `x.y.z` version stays, because its data may be closed to an older one. Any engine stays if a version cannot be read (`tests/test_planned_restart_engine_pin.py`).
 
-**Nothing takes an accepted Panic back or makes it wait** (BIBLE "Emergency Stop Invariant"). Every part that holds processes is asked on its own. A new part needs a request that does not wait (`request_only`) and an attempt of its own in `execute_panic_stop` (`ouroboros/server_control.py`, `tests/test_server_control_panic_daemon.py`).
+**Nothing takes an accepted Panic back or makes it wait** (BIBLE "Emergency Stop Invariant"). Every part that holds processes needs a request that does not wait (`request_only`) and an attempt of its own in `execute_panic_stop` (`ouroboros/server_control.py`, `tests/test_server_control_panic_daemon.py`).
 
 **Test what a restart gives back with all four kinds of work:** saved work, a planned delegated run, a wait for the owner and a task held for its Project (`tests/test_planned_delegate_assignment.py`). Saved work and the queue return only to the very next server, which hands on what it could not apply. A wait for the owner and a planned run not yet handed out keep their own conditions, so add no record that would let them return only once.
 

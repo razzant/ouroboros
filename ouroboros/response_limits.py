@@ -389,18 +389,18 @@ def record_response_ack(drive_root, *, provider, model, base_url="", options=Non
 
 def resolve_response_limit(drive_root, *, provider, model, base_url="", options=None,
                            allow_fetch=False, api_key=None, read_failed=False, observed=None,
-                           target=None) -> ResponseLimit:
-    """Resolve the owner's limit or the metadata just read for this route."""
+                           target=None, snapshot=None) -> ResponseLimit:
+    """Resolve the owner's limit or metadata. An inspection snapshot never triggers discovery."""
     from ouroboros.capability_evidence import _read
 
-    data = _read(drive_root)
+    data = _read(drive_root) if snapshot is None else snapshot
     # A legacy number is still an owner ceiling, but says nothing about this endpoint's capacity.
     fp, ack, legacy_ceiling = _owner_record(data.get("response_acks", {}), provider=provider, model=model,
                                             base_url=base_url, options=options)
     if ack and ack.get("max_output_tokens"):
         return ResponseLimit(**ack)
     limit = _resolve_metadata_limit(drive_root, data, fp, provider=provider, model=model, base_url=base_url,
-                                    options=options, allow_fetch=allow_fetch, api_key=api_key,
+                                    options=options, allow_fetch=allow_fetch and snapshot is None, api_key=api_key,
                                     read_failed=read_failed, observed=observed, target=target)
     if legacy_ceiling and (limit.stale or not limit.max_output_tokens or legacy_ceiling <= limit.max_output_tokens):
         return ResponseLimit(legacy_ceiling, "reconfirmation_required", "legacy_owner_ceiling", route_fp=fp)
@@ -649,7 +649,7 @@ def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:
 
 
 def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool = False,
-                         read: dict | None = None, target: dict | None = None) -> ResponseLimit:
+                         read: dict | None = None, target: dict | None = None, snapshot=None) -> ResponseLimit:
     """The output fact beside a window probe, bound to the endpoint its send reaches: that probe's own catalog read
     answers it (``read``), or is named as failed (``read_failed``), instead of a second read."""
     from ouroboros.utils import utc_now_iso
@@ -659,7 +659,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
     if provider == "claudexor" and evidence.account_fingerprint:
         options.update(source_id=evidence.source_id, credential_profile_id=evidence.credential_profile_id,
                        account_fingerprint=evidence.account_fingerprint)
-    allow_fetch = route.get("allow_fetch", True)
+    allow_fetch = snapshot is None and route.get("allow_fetch", True)
     eff_target = target or {"provider": provider, "model": route["model"], "base_url": base_url}
     if provider == "openrouter" and allow_fetch:
         from ouroboros.llm_routing import routing_admits_any_endpoint
@@ -673,7 +673,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
             _read_endpoint_catalog(route["model"], allow_live_fetch=True)
     res = resolve_response_limit(drive_root, provider=provider, model=route["model"], base_url=base_url,
         options=options or None, allow_fetch=allow_fetch, api_key=api_key, read_failed=read_failed,
-        observed=read or None, target=target)
+        observed=read or None, target=target, snapshot=snapshot)
     if provider == "openrouter" and res.source not in {"owner_ack", "legacy_owner_ceiling"}:
         pinned = _pinned_openrouter_endpoint_limits(eff_target, drive_root=drive_root)
         if pinned is not None:
@@ -682,12 +682,27 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
     return res
 
 
+def preview_reserve(evidence, role, *, use_local, serving_window=None):
+    """Role's reply allowance. A passive reader supplies zero for an unknown local buffer."""
+    from ouroboros.context_fit import main_output_reserve_tokens
+
+    if role not in {"light", "deep_review"}:
+        return main_output_reserve_tokens(use_local=use_local, evidence=evidence, serving_window=serving_window)
+    from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
+    from ouroboros.deep_self_review import _DEEP_MAX_OUTPUT_TOKENS
+    reserve = LIGHT_ANSWER_CEILING_TOKENS if role == "light" else _DEEP_MAX_OUTPUT_TOKENS
+    if use_local:
+        from ouroboros.llm_local import local_context_limits
+        window = None if serving_window is None else {"confirmed": True, "context_window": serving_window}
+        reserve = local_context_limits(reserve, window)[1]
+    return ResponseLimit(**evidence.response_limit).ceiling(reserve)
+
+
 def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None,
                            window_from="", window_account="") -> dict:
     """Owner projection: stored API evidence and a live local subscription catalog, without writes; ``route_notes``:
     what the route's server showed of its chat template (``local_role_order.route_notes``)."""
     from ouroboros import capability_evidence as ce
-    from ouroboros.context_fit import main_output_reserve_tokens
     from ouroboros.context_view_facts import window_projection
     from ouroboros.context_window import resolve_window, route_observation_scope
     from ouroboros.local_role_order import route_notes
@@ -754,15 +769,7 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         use_local=bool(route.get("use_local", route["provider"] == "local")),
         window=window, window_from=window_from, window_account=window_account, account_pin=account)
     limit = response if int(response.get("max_output_tokens") or 0) else reply_limit or response
-    reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=replace(evidence, response_limit=limit))
-    if role in {"light", "deep_review"}:
-        from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
-        from ouroboros.deep_self_review import _DEEP_MAX_OUTPUT_TOKENS
-        reserve = LIGHT_ANSWER_CEILING_TOKENS if role == "light" else _DEEP_MAX_OUTPUT_TOKENS
-        if route.get("use_local"):
-            from ouroboros.llm_local import local_context_limits
-            reserve = local_context_limits(reserve)[1]
-        reserve = ResponseLimit(**limit).ceiling(reserve)
+    reserve = preview_reserve(replace(evidence, response_limit=limit), role, use_local=bool(route.get("use_local")))
     scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
                             load=(target or {}).get("requested_load_window"))

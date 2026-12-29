@@ -24,7 +24,7 @@ Code: `places.py`, `gateway/places_api.py`, `places_migration.py`, `place_projec
 
 ### What happens to an arrival
 
-1. **It is checked and saved.** The message and its files are recorded in the room before anything is decided, so a Paused place or an empty budget loses no message. An event for a place that is not connected, or with a file from outside the skill's own state folder, is refused and not recorded.
+1. **It is checked and saved.** The message and its files are recorded in the room before anything is decided, so a Paused place or an empty budget loses no message. An event for a place that is not connected, or with a file from outside the skill's own state folder, is refused and not recorded. A connector whose people wait for room can have their messages saved first and ask for the turns later. So nobody waits unseen by my human or by my other work, and the turn that begins at last can start by reading what its person has written meanwhile.
 2. **Four cases end here.** The event is only recorded, reaches no running work and does not come back later, if the place is Paused, Consciousness is Off (work letters of a linked Ouroboros are an exception), a Panic is in force, or it came from the account I write under, unless that is my human's own.
 3. **Work that is already there may take it.** One **author** at a time speaks in a conversation, and a new event goes to that author, or else as a rule to the one unfinished work that still reads this conversation. It arrives as a message, without my human's authority unless it is theirs. The host gives no event to two receivers.
 4. **Otherwise a new turn may begin,** but not if it needs paid requests and the total budget is spent or, as a rule, if the kind is not on the list. If the day's allowance is spent or the ledger cannot be read, the connector is asked to send it again later.
@@ -37,6 +37,8 @@ Code: `gateway/host_service_places.py`, `presence_admission.py`, `presence_event
 ### A turn in a place
 
 As a rule the turn runs in a worker for conversations, and `OUROBOROS_PRESENCE_MAX_ACTIVE` limits how many run at once. It has the autonomy level of Consciousness and all my usual tools, and may spend what is left of the day's allowance, at most the limit of one task. If another turn holds the conversation, my words there are refused.
+
+**A busy store does not end a turn.** If another writer holds it when a model call is about to leave, the turn waits, because nobody in the outside chat could press Resume. Stop, Pause and the turn's deadlines still end it. A turn that meets it before its running record is written leaves the event as it was, to come again.
 
 **Nothing is done twice.** A turn records its event before acting. A resend joins the turn or gets its saved outcome. I reject it if the final record cannot identify the event. Once started, a turn may run again only on proof that no model was reached and nothing was done. A route with an API key never gives that proof.
 

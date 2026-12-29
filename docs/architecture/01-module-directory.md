@@ -23,7 +23,7 @@ supervisor/__init__.py — only marks `supervisor/` as a Python package
 supervisor/state.py, state_initialization.py, first_meeting.py — `state/state.json`, budget left, new or reset installation (§2)
 supervisor/work_stop_migration.py, direct_roots.py — one-time takeover of what older versions saved about tasks
 supervisor/message_bus.py, message_ingress.py, log_addressing.py, ouroboros/owner_commands.py — messages taken once, addressed, commands (§4.1)
-supervisor/worker_chat_lane.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation turns: no queue, workers of their own (§5)
+supervisor/worker_chat_lane.py, program_turn.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation workers and admission (§5)
 supervisor/worker_promotion.py, events_project_routing.py, events_coop_checkpoint.py, ouroboros/promotion_source.py — tasks and Projects begun from chat, a Project folder's commit (§6.7)
 supervisor/events.py, event_observation.py, event_taxonomy.py, events_worker_reports.py — the event bus from the workers (§5)
 supervisor/events_task_done.py, events_chat_delivery.py, card_delivery.py, progress_writer.py, progress_delivery.py — a task's progress, chat messages and cards, up to Done (§5.1)
@@ -49,7 +49,7 @@ supervisor/steering.py, ouroboros/owner_source.py — notes to running tasks, an
 owner_quiz.py, quiz_input_facts.py, answer_facts.py, question_answers.py — my questions to my human and how answers get back (§5, §11.1)
 model_wait.py, reply_wait.py, supervisor/task_model_wait.py — waiting for a model's quota or login (§6.8)
 process_custody.py, process_scope.py, process_census.py, process_identity.py, launch_custody.py, held_launches.py, engine_scopes.py, owned_shutdown.py, ouroboros/gateway/kept_services.py — the processes and services I start, and who stops them (§9)
-process_containment.py, process_lifeline.py, process_overload.py, test_parallelism.py, command_memory.py — contained test runs and the memory bounds of commands (§9)
+process_containment.py, process_lifeline.py, process_overload.py, test_parallelism.py, command_memory.py — contained test runs and memory bounds of commands (§9)
 ```
 
 **Gateway, server and web interface.** Every request passes `ouroboros/server_auth.py` first. A new endpoint is a handler in `ouroboros/gateway/`, mounted in `router.py` and listed in `endpoint_index.py`.
@@ -65,7 +65,7 @@ server_auth.py, browser_boundary.py, peer_door.py — who may reach the server: 
 starlette_backport.py, multipart_backport.py — later fixes for two libraries kept for Python 3.10 (DEPLOYMENT)
 gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — routes, endpoint list and checks of bodies (§4, §11)
 gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
-gateway/state.py, state_publication.py, work_projection.py, work_status.py — `/api/state` and each work's status (§3.1)
+gateway/state.py, state_publication.py, work_projection.py, work_status.py, member_usage.py — `/api/state`, each work's status and what its helpers spent (§3.1)
 gateway/main_decisions.py, ouroboros/obligations.py — what is still owed and what waits for my human in Main (§3.1)
 server_owner_routing.py, server_routing_context.py, work_reply.py, room_reader.py — where my human's message goes (§5)
 client_surface.py, chat_references.py, peer_letter_reply.py — a message's screen and quoted words (§11.1)
@@ -78,7 +78,7 @@ gateway/history_reader.py, history_live.py, history_attribution.py — the child
 gateway/chat_search.py, chat_archive.py, recall.py, logs.py — read-only search of chats, room archive, log tails (§4)
 gateway/window_preview.py — the Window panel: one checked picture or command (§4)
 gateway/projects.py, files.py — Projects, folder browsing, files and attachments (§3, §6.15)
-gateway/cost_breakdown.py, cost_period.py — costs added up from the usage ledger (§6.2)
+gateway/cost_breakdown.py, cost_month.py, cost_period.py — costs added up from the usage ledger (§6.2)
 gateway/models.py, route_preferences_api.py — model catalog, provider test, local model, serving route (§4, §6.2)
 gateway/widgets.py, widget_assets.py, ui_holds.py, ui_preferences.py — the Widgets page and what pages remember or hold back (§3)
 gateway/claudexor_accounts.py, claudexor_passive.py, claudexor_quota.py, claudexor_credits.py — agent accounts, their quota and paid credits (§3.2)
@@ -91,8 +91,8 @@ gateway/host_service.py, host_service_places.py, host_notify.py, host_project_no
 gateway/host_telegram_feed.py, reply_preparation.py, supervisor/message_origin.py — Telegram: reply typing, source labels, my human's own bot (§13.1)
 gateway/contracts.py, client_contracts.py, management_contracts.py, health_contracts.py, update_contracts.py, project_folder_contracts.py — described shapes of the HTTP and WebSocket API (§11.1, CLIENT_CONTRACT)
 gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — shapes of work and chat data, including attachment receipts (CLIENT_CONTRACT)
-gateway/local_model_contracts.py, model_route_contracts.py, mcp_contracts.py, mcp_import_contracts.py, claudexor_contracts.py — described shapes of models, the engine and MCP (CLIENT_CONTRACT)
-gateway/skill_source_contracts.py, skill_mcp_contracts.py, sign_in_contracts.py, engine_connection_contracts.py, ui_i18n_contracts.py — described shapes of skills, computers and language (CLIENT_CONTRACT)
+gateway/local_model_contracts.py, model_route_contracts.py, mcp_contracts.py, mcp_import_contracts.py, claudexor_contracts.py — shapes of models, the engine and MCP (CLIENT_CONTRACT)
+gateway/skill_source_contracts.py, skill_mcp_contracts.py, sign_in_contracts.py, engine_connection_contracts.py, ui_i18n_contracts.py — shapes of skills, computers and language (CLIENT_CONTRACT)
 ```
 
 **Launcher, packaging, platform and common code.** The installed app starts with `launcher.py`, which runs `server.py` as a child. Code that needs the operating system imports `ouroboros/platform_layer.py`.
@@ -108,7 +108,7 @@ desktop_media.py, desktop_files.py, desktop_notifications.py — the app's micro
 packaged_cli.py, packaged_cli_install.py, cli.py, cli_peer.py, cli_local_http.py — the `ouroboros` command, a client of the server (§1)
 cli_interactive.py, cli_interactive_view.py, cli_interactive_wire.py, cli_rooms.py, cli_questions.py, cli_work_controls.py, cli_attachments.py, cli_receipts.py — `ouroboros interactive`, the chat in a terminal (§1)
 runtime_venv.py, git_selection.py, node_runtime.py — which Python environment, Git and Node are used (§2, §6.5)
-platform_layer.py, platform_lock_stamp.py, platform_win32_abi.py, platform_darwin_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — OS calls and lock stamps (§1)
+platform_layer.py, platform_lock_stamp.py, platform_win32_abi.py, platform_darwin_abi.py, platform_linux_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — OS calls and lock stamps (§1)
 loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections: no proxy, and who is at the other end
 win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
 win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)
@@ -155,6 +155,6 @@ safety_config.py, ouroboros/gateway/safety_settings.py — how much Safety check
 remote_placement.py, remote_recipients.py, ouroboros/gateway/engine_connections.py — engines on other computers, consent (§4, §6.3)
 search_routes.py, search_sources.py — which source answers `web_search` (§6.14)
 review_run_isolation.py — a contributor review's own data folder and money cap (§6.4)
-gateway/onboarding.py, onboarding_host.py, ouroboros/onboarding_wizard.py, launcher_onboarding.py, settings_setup_contract.py, subscription_install_presets.py — first setup: the page, one save, proposed agents (§2)
+gateway/onboarding.py, onboarding_host.py, ouroboros/onboarding_wizard.py, launcher_onboarding.py, settings_setup_contract.py, setup_bootstrap.py, subscription_install_presets.py — first setup: the page, one save, proposed agents (§2)
 ui_language.py, i18n_memory.py, i18n_cleanup.py, ui_translation.py, ouroboros/gateway/ui_i18n.py — the interface language and its translations (§3.2, §10)
 ```

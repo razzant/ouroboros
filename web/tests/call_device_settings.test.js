@@ -71,6 +71,15 @@ test('leaving a retained form stops its test but keeps the controls bound for re
         resolve({getTracks:() => [track()]});
         await settle();
         assert.equal(stopped, 2);
+
+        f.root.rects = [{}];
+        f.click('mic');
+        f.root.closest = selector => (selector === '[data-leaving]' ? {} : null);  // the window folds away, its page still drawn
+        f.env.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
+        assert.equal(currentHolder(), null, 'the closing press ends the test, a prompt still open too');
+        resolve({getTracks:() => [track()]});
+        await settle();
+        assert.equal(stopped, 3, 'a permission that comes late starts nothing');
     } finally { f.restore(); }
 });
 

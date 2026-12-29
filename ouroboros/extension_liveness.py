@@ -164,12 +164,12 @@ def retained_companions_for_directory(
     return supervisor.retained_companions(skill_name, resolved_skill_dir) if supervisor is not None else {}
 
 
-def left_running(skill_name: str) -> Dict[str, str]:
-    """PID and program of what this skill's companions had set apart from themselves and a stop left running."""
+def left_running(skill_name: str, pending: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """List measured survivors and add unresolved listeners to this card's pending exits."""
     from ouroboros.extension_companion import get_global_supervisor
 
     supervisor = get_global_supervisor()
-    return supervisor.left_running(skill_name) if supervisor is not None else {}
+    return supervisor.left_running(skill_name, pending) if supervisor is not None else {}
 
 
 def _process_role() -> str:

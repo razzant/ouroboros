@@ -230,9 +230,10 @@ def test_folded_settled_child_reads_detail_only_when_revealed(direct_server_with
             page.wait_for_timeout(300)
             expect(child).to_be_hidden()
             assert child_path not in page.evaluate("window.taskDetailReads")
-            pick_on_map(page, CHILD)  # revealed: a helper is read under its root's map once the reader picks it there
+            pick_on_map(page, CHILD)  # revealed: a helper is read on its root's map once the reader picks it there
             assert _handover_lines(page, child) == LINES
             assert page.evaluate("window.taskDetailReads").count(child_path) == 1
+            parent.locator(".task-map-hub").click()   # the root's own words again, the helper put away
             _open_details(parent)
             _open_details(parent)
             assert page.evaluate("window.taskDetailReads").count(child_path) == 1

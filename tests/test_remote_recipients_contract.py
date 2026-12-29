@@ -732,6 +732,25 @@ def _work_in_a_confirmed_room(monkeypatch, root, task_id, **held):
     return base, stamp
 
 
+def test_media_only_on_a_cited_lead_keeps_the_model_act_and_sends_no_wake(isolated_runtime, monkeypatch):
+    from supervisor import queue as q
+
+    root, tid = isolated_runtime, "cited-media"
+    _work_in_a_confirmed_room(monkeypatch, root, tid)
+    pick = {"action": "set", "model": THERE, "use_local": False}
+    owner_model.admit(tid, {**pick, "request_id": "picked", "cited": "take it"}, source="owner_words")
+    lead = {"model": THERE, "use_local": False, "basis": "owner_words", "cited": {"text": "take it", "clipped": False}}
+    q.RUNNING[tid].update(_lead_request_id="picked", lead=lead)
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_owner_message", lambda *_a, **_k: pytest.fail("unexpected wake"))
+    media = {**pick, "request_id": "files", "_media_on_existing_model": True,
+             "recipient": {**_who(), "purpose": "work", "media": True, "media_only": True}}
+    receipt = owner_model.request(tid, media)
+    assert receipt["lead"] == lead and owner_model.request(tid, media) == receipt
+    row = load_task_result(root, tid)
+    assert row["owner_model"]["request_id"] == "picked" and row["owner_model"]["receipts"]["files"]["_media_only"]
+    assert row["metadata"]["lead"]["source"] == "owner_words" and row["metadata"]["lead"]["cited"] == "take it"
+
+
 def test_a_media_only_card_preserves_the_primary_reply_recipient_before_and_after_a_mind_choice(
         isolated_runtime, monkeypatch):
     from ouroboros import route_rules, routing_policy, task_store

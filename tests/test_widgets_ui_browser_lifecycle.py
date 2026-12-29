@@ -20,6 +20,7 @@ import time
 import pytest
 
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
+from tests._shell_navigation import open_nav
 from tests.settings_section_helpers import press_nav
 
 direct_server_with_data = _direct_server_with_data
@@ -469,7 +470,7 @@ def test_ui_smoke_widget_launch_policy_and_ordered_stop(direct_server_with_data,
                     skill,
                 )
                 assert toggled["status"] == 200, toggled
-                page.click('[data-nav-page="widgets"]')
+                open_nav(page, "widgets")
                 for tab_id in ("manual", "auto", "hang", "gauge"):
                     page.locator(card(tab_id)).wait_for(state="visible", timeout=30_000)
 
@@ -937,7 +938,7 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 page.wait_for_timeout(300)
                 assert frame_count(page, "kept") == 1, "the read is still held; nothing may stop yet"
                 shown_page = """() => {
-                    const box = document.querySelector('#content > .page.active').getBoundingClientRect();
+                    const box = document.querySelector('.page.active').getBoundingClientRect();
                     return [box.left, box.top, box.width, box.height];
                 }"""
                 beside_kept = page.evaluate(shown_page)

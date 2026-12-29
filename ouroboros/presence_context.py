@@ -748,6 +748,7 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
     from ouroboros.presence_runner import presence_event_identity
     from ouroboros.places import (PlaceError, is_owner_account, observed_facts, owner_author, place_owner_accounts,
                                   place_model_route, wake_matches, writes_as_owner)
+    from ouroboros.telegram_owner_bot import owner_account_anywhere
     place = admission.place
     try:
         accounts = place_owner_accounts(drive_root) if drive_root is not None else {}
@@ -798,6 +799,8 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
                   **({"routed": True} if allowance.get("route") is True else {})},
         FOCUS_TRANSPORT_KEY: {key: getattr(event, key) for key in FOCUS_ROUTE_FIELDS},
         "focus_allowance": allowance,
+        # For the connector's own tools in this very turn: no frame, Safety check or later work reads it.
+        "speaker_owner_account": owner_account_anywhere(drive_root, event.provider, actor) if drive_root is not None else None,
     }
     remaining = allowance.get("remaining_usd")
     if remaining is not None and float(remaining) > 0:

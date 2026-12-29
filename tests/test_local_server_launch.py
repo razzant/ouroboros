@@ -265,7 +265,7 @@ def test_a_fresh_install_defaults_to_every_layer_on_a_gpu(monkeypatch):
     """No saved number: the shipped default, the launch values, the setup wizard's first state and autostart say -1."""
     from ouroboros import config
     from ouroboros.local_model_autostart import auto_start_local_model
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     assert config.SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"] == -1
     assert local_model.local_model_settings({})["LOCAL_MODEL_N_GPU_LAYERS"] == -1

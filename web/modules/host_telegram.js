@@ -16,9 +16,8 @@
  * `--inset-*`); Telegram's
  * `colorScheme` is the "System" appearance source through theme.js's one hook; and when the visual viewport
  * collapses under ~100px while a field is focused (Telegram-iOS #2235) the field is blurred and `hideKeyboard()`
- * (9.1) asked for. An SDK viewport event also asks the shell to sample its visual viewport. In fullscreen a page's name
- * and its one action share Telegram's row; the row is fitted to that action as drawn (style.css "A section shares
- * Telegram's row"). */
+ * (9.1) asked for. An SDK viewport event also asks the shell to sample its visual viewport. Where Telegram's Back
+ * answers the shell (`html[data-host-back]`), what it closes draws no × of its own (style.css). */
 
 import { pinchMagnified } from './layout.js';
 
@@ -27,11 +26,6 @@ const SDK_SCRIPT = 'script[src*="telegram-web-app.js"]';
 const LATE_POLL_MS = 250;
 const LATE_POLL_LIMIT_MS = 10000;
 const SIDES = ['top', 'bottom', 'left', 'right'];
-// Telegram's shared row: a page's header, its name and its one action (style.css "A section shares Telegram's row").
-const ROW_HEADER = '#content > .page:not(#page-chat) > .app-page-header';
-const ROW_TITLE = '.app-page-title, .app-page-lead-title';
-const ROW_ACTION = '.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh';
-const NAME_LEAST_REM = 4;  // the name keeps at least this beside the action (DESIGN "Telegram")
 
 /** Inside Telegram: the host stamp, or launch data the SDK only carries there. */
 export function isTelegramHost({ win = globalThis.window, doc = globalThis.document } = {}) {
@@ -104,43 +98,9 @@ export function createTelegramHost({
         }
     }
 
-    // ---- Telegram's shared row: a page's name and its one action stand in the host's row. The action is as wide as its
-    // label, which a translation sets, so the row is fitted to it as drawn: the name's track ends a gap before it, and
-    // where the name would keep less than its least width there the action takes the line below. A fit lands on the
-    // next frame: one inside the observer's delivery would resize what it watches.
-    let rowFrame = 0;
-    const fitSoon = () => { if (!rowFrame && win?.requestAnimationFrame) rowFrame = win.requestAnimationFrame(fitRows); };
-    const rowSizes = typeof win?.ResizeObserver === 'function' ? new win.ResizeObserver(fitSoon) : null;
-    const drawn = (node) => Boolean(node?.getClientRects().length);
-    function fitRow(header) {
-        const actions = [...header.querySelectorAll(ROW_ACTION)];
-        // Each one is watched, drawn or not: a page's action that appears (its tab chosen) or relabels resizes it alone.
-        for (const node of [header, ...header.querySelectorAll('.app-page-toolbar'), ...actions]) rowSizes?.observe(node);
-        const name = [...header.querySelectorAll(ROW_TITLE)].find(drawn);
-        const action = actions.find(drawn);
-        if (!name || !action) {  // no action in the row: the name keeps the whole slot
-            header.style.removeProperty('--telegram-row-action');
-            header.removeAttribute('data-telegram-row-full');
-            return;
-        }
-        const style = win.getComputedStyle(header);
-        const width = action.getBoundingClientRect().width;
-        const room = header.getBoundingClientRect().right - (parseFloat(style.getPropertyValue('--telegram-header-end')) || 0)
-            - width - (parseFloat(style.columnGap) || 0) - name.getBoundingClientRect().left;
-        const rem = parseFloat(win.getComputedStyle(doc.documentElement).fontSize) || 16;
-        header.style.setProperty('--telegram-row-action', `${width}px`);
-        header.toggleAttribute('data-telegram-row-full', room < NAME_LEAST_REM * rem);
-    }
-    function fitRows() {
-        rowFrame = 0;
-        if (doc?.documentElement?.dataset?.telegramFullscreen !== 'active') return;
-        for (const header of doc.querySelectorAll?.(ROW_HEADER) || []) fitRow(header);
-    }
-
     // Insets can move fixed controls without changing any observed border box (for example, a short host row).
     function syncHostChrome() {
         mirrorInsets();
-        fitSoon();
         if (win?.Event) win.dispatchEvent?.(new win.Event('ouro:host-chrome'));
     }
 
@@ -153,8 +113,7 @@ export function createTelegramHost({
     // ---- the host's Back control follows the layer stack and closes one layer
     const onBack = () => { layers?.back?.('host-back'); };
     function syncBack(snapshot = { size: layers?.size?.() || 0 }) {
-        const back = snapshot.size > 0;
-        callOn('BackButton', back ? 'show' : 'hide', '6.1');
+        const back = callOn('BackButton', snapshot.size > 0 ? 'show' : 'hide', '6.1') && snapshot.size > 0;
         // Which control Telegram draws at the start of its row (its Back or its Close): the room's bar keeps clear of it
         // (style.css "Telegram's shared row").
         if (doc?.documentElement?.dataset) doc.documentElement.dataset.telegramBack = back ? 'back' : 'close';
@@ -205,12 +164,12 @@ export function createTelegramHost({
         disposers.push(() => win?.removeEventListener?.('ouro:theme-changed', onThemePaint));
         bindTheme();
         if (callOn('BackButton', 'onClick', '6.1', onBack)) {
+            if (doc?.documentElement?.dataset) doc.documentElement.dataset.hostBack = '';
             disposers.push(() => callOn('BackButton', 'offClick', '6.1', onBack));
         }
         if (layers?.onChange) disposers.push(layers.onChange(syncBack));
         syncBack();
         disposers.push(() => callOn('BackButton', 'hide', '6.1'));
-        disposers.push(() => { rowSizes?.disconnect(); if (rowFrame) win.cancelAnimationFrame?.(rowFrame); rowFrame = 0; });
         const vv = win?.visualViewport;
         if (vv?.addEventListener) {
             vv.addEventListener('resize', recoverKeyboard);
@@ -266,6 +225,7 @@ export function createTelegramHost({
         if (doc?.documentElement?.dataset) {
             delete doc.documentElement.dataset.telegramFullscreen;
             delete doc.documentElement.dataset.telegramBack;
+            delete doc.documentElement.dataset.hostBack;
         }
     }
 

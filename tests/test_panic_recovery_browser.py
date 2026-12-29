@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._shell_navigation import close_place
+
 pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
 DESKTOP = {"width": 1100, "height": 750}
@@ -668,7 +670,7 @@ def _reads(page, core, more=2):
 
 def _main_left_and_back(page):
     page.locator('#primary-sidebar [data-nav-page="settings"]').click()
-    page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+    close_place(page)
 
 
 NONE = "() => document.querySelectorAll('#toast-stack .toast').length === 0"

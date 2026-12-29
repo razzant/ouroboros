@@ -209,6 +209,21 @@ export function loginStatusLine(envelope) {
     return 'Starting the sign-in…';
 }
 
+/** What a running sign-in waits for, for a person who has not met the engine (setup's sheet): its program being fetched, the
+ *  link, the person, the check. The engine's own preparation facts stay with `claudexorPreparationLine`, Settings' words. */
+export function loginWaitWords(active, { name = '', statusPayload = null } = {}) {
+    if (active.switching) return fmt('Ending the other sign-in');
+    if (active.confirming || active.verdict?.kind === 'success') return fmt('Confirming the sign-in');
+    if (active.preparingRuntime) {
+        const daemon = statusPayload?.daemon || {};
+        if (!daemon.ownership_problem && daemon.runtime?.state === 'installing') return fmt('Downloading what signs me in. Only the first time takes this long.');
+        return active.installing ? fmt('Installing {program} if it is not here yet', { program: name }) : fmt('Getting the sign-in ready');
+    }
+    if (jobStateSummary(active.envelope).phase === 'verifying') return fmt('Checking the sign-in');
+    if (!deviceCodeDisclosure(active.envelope)) return fmt('Waiting for the sign-in page');
+    return fmt('Waiting for {name}', { name });
+}
+
 export function jobStateSummary(envelope) {
     // Every operation now returns the same browser envelope {job, ...metadata}.
     // There is deliberately no bare-job or nested-envelope compatibility read:

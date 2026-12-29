@@ -19,6 +19,11 @@ from ouroboros.skill_source_catalog import tree_release_digest
 from tests._extension_loader_shared import extension_tool_answer, version_plugin
 from tests.test_skill_install_checks import registry_release, release  # noqa: F401  (fixtures)
 
+# The installer's own thread writes on after its review, for more than ten seconds on a busy disk (#6268): its end is
+# awaited at that thread, and the guard only ends a hang. A review the test holds must not give up first: the installer
+# reads an expired hold as a failed review and rolls the update back.
+HANG_GUARD_SEC, HOLD_SEC = 240, 600
+
 
 def _pending(release):  # noqa: F811
     drive, folder, row, item = release
@@ -196,7 +201,7 @@ def test_owner_skip_during_review_keeps_new_bytes(release, edited):  # noqa: F81
         reviewed = find_skill(drive, name)
         with lend_lifecycle_lane():
             waiting.set()
-            assert finish.wait(60)
+            assert finish.wait(HOLD_SEC)
         outcome = SkillReviewOutcome(skill_name=name, status="blockers", content_hash=item["digest"])
         _persist_projection(ctx, reviewed, drive, outcome)
         return outcome
@@ -458,7 +463,7 @@ def test_startup_returns_before_slow_update_settlement_finishes(tmp_path, monkey
     caller.start()
     try:
         assert entered.wait(30)
-        assert returned.wait(5), "startup waited for the restore instead of scheduling it"
+        assert returned.wait(30), "startup waited for the restore instead of scheduling it"
         assert not finished.is_set()
     finally:
         release_settle.set()
@@ -841,20 +846,20 @@ def test_install_review_waits_for_previous_revision(release, monkeypatch, replac
         result = run_skill_review_lifecycle_blocking(*args, review_impl=panel, **kwargs)
         if result.get("busy_content_hash"):
             waiting.set()
-            assert release_reply.wait(10)
+            assert release_reply.wait(HOLD_SEC)
         return result
 
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
-    installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent, task_id="B"))
+    starter = installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent,
+                                                                        task_id="B"))
     try:
-        assert waiting.wait(10)
-        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+        assert waiting.wait(HANG_GUARD_SEC)
         if replaced_again:
             (find_skill(drive, "demo").skill_dir / "edit.txt").write_text("C", encoding="utf-8")
         runner._write_review_job(path, {**first, "status": "completed"})
     finally:
         release_reply.set()
-    starter.join(10)
+        starter.join(HANG_GUARD_SEC)
     assert not starter.is_alive()
     assert reviewed == ([] if replaced_again else [digest])
     if replaced_again:  # nothing admitted the edit: the previous release runs again and the edit is kept aside
@@ -881,7 +886,7 @@ def test_a_continuation_of_the_previous_revision_leaves_the_update_to_its_own_re
 
     def continuation(ctx, name):  # the stopped seat of A's record answers; no reviewer is dispatched here
         continuing.set()
-        assert finish_continuation.wait(10)
+        assert finish_continuation.wait(HOLD_SEC)
         return SkillReviewOutcome(skill_name=name, status="clean", content_hash=old_digest, record_id="record-A")
 
     def own_review(ctx, name):
@@ -906,15 +911,16 @@ def test_a_continuation_of_the_previous_revision_leaves_the_update_to_its_own_re
     worker.start()
     starter = None
     try:
-        assert continuing.wait(10)
+        assert continuing.wait(HANG_GUARD_SEC)
         monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
-        installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent, task_id="B"))
-        assert waiting.wait(10)  # B's review waits for the lane the continuation holds
-        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+        starter = installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent,
+                                                                            task_id="B"))
+        assert waiting.wait(HANG_GUARD_SEC) and starter.is_alive()  # B waits for the lane the continuation holds
     finally:
         finish_continuation.set()
-    worker.join(10)
-    starter.join(15)
+        worker.join(HANG_GUARD_SEC)
+        if starter is not None:
+            starter.join(HANG_GUARD_SEC)
     assert not worker.is_alive() and not starter.is_alive()
     assert finished["result"]["content_hash"] == old_digest
     assert seen_by_own_review == [(digest, digest, True)], read_install_record(drive, "demo").get("update_rejected")
@@ -1084,7 +1090,9 @@ def test_a_late_end_of_one_update_does_not_undo_the_next(release, monkeypatch, e
 
     first, real = read_install_record(drive, "demo")["pending_update"], runner.run_skill_review_lifecycle_blocking
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", review_a)
-    installer.start_review(drive, "demo").join(30)
+    starter = installer.start_review(drive, "demo")
+    starter.join(HANG_GUARD_SEC)
+    assert not starter.is_alive()
     assert later["update"]["digest"] == first["digest"] and later["update"] != first
     assert owned() == later["owned"]
     # The refusal of these very bytes is on record; only the identity of the update keeps A from rolling B back.
@@ -1128,12 +1136,20 @@ def test_a_handler_that_runs_after_the_next_landing_does_not_settle_it(release, 
     b = land()
     assert a["needs_review"] and a["digest"] == b["digest"] and bool(a["pending_update"]) == (first == "update")
     assert b["pending_update"] == read_install_record(drive, "demo")["pending_update"] != a["pending_update"]
-    before, threads = installed(), set(threading.enumerate())
+    before, starters, start = installed(), [], installer.start_review
     real = runner.run_skill_review_lifecycle_blocking
+
+    def record_start(*args, **kwargs):
+        thread = start(*args, **kwargs)
+        starters.append(thread)
+        return thread
+
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", review)
+    monkeypatch.setattr(installer, "start_review", record_start)
     _after_install(drive, drive.parent)(a)
-    for thread in set(threading.enumerate()) - threads:
-        thread.join(30)
+    [starter] = starters
+    starter.join(HANG_GUARD_SEC)
+    assert not starter.is_alive()
     assert installed() == before and reviewed == [] and refused == [True]
 
 
@@ -1162,27 +1178,26 @@ def test_install_starter_holds_worker_through_fallback_settlement(release, monke
 
     def refused(*args, **kwargs):
         reviewing.set()
-        assert finish_review.wait(10)
+        assert finish_review.wait(HOLD_SEC)
         return {}
 
     def fallback(*args, **kwargs):
         settling.set()
-        assert finish_settling.wait(10)
+        assert finish_settling.wait(HOLD_SEC)
 
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", refused)
     monkeypatch.setattr(installer, "settle_pending_update", fallback)
-    installer.start_review(drive, "demo")
+    starter = installer.start_review(drive, "demo")
     try:
-        assert reviewing.wait(10)
-        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+        assert reviewing.wait(HANG_GUARD_SEC)
         during_review = local_work_settled()
         finish_review.set()
-        assert settling.wait(10)
+        assert settling.wait(HANG_GUARD_SEC)
         during_settlement = local_work_settled()
     finally:
         finish_review.set()
         finish_settling.set()
-    starter.join(10)
+        starter.join(HANG_GUARD_SEC)
     assert not during_review and not during_settlement
     assert not starter.is_alive() and local_work_settled()
 
@@ -1307,6 +1322,7 @@ def test_a_landing_review_waits_out_a_job_that_settles_another_update(release, m
     a = installer.run_in_lane(drive, "install", item["id"], lambda: installer.install_item(drive, item["id"]))
     real, real_running, handlers, panels, busy = (runner.run_skill_review_lifecycle_blocking, runner._running_payload,
                                                   [], [], threading.Event())
+    overlap = []
 
     def running_payload(*args, **kwargs):
         result = real_running(*args, **kwargs)
@@ -1321,16 +1337,19 @@ def test_a_landing_review_waits_out_a_job_that_settles_another_update(release, m
             assert b["pending_update"] and b["digest"] == a["digest"]
             handlers.append(installer.start_review(drive, "demo", digest=b["digest"],
                                                    expected_update=b["pending_update"]))
-            assert busy.wait(30), "B's review joined A's job"
+            overlap.append(busy.wait(HANG_GUARD_SEC / 2))  # the installer catches errors raised inside the panel
         save_review_state(drive, name, SkillReviewState(status="clean", content_hash=item["digest"]))
         return SkillReviewOutcome(skill_name=name, status="clean", content_hash=item["digest"])
 
     monkeypatch.setattr(runner, "_running_payload", running_payload)
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking",
                         lambda *args, **kwargs: real(*args, review_impl=panel, **kwargs))
-    installer.start_review(drive, "demo", digest=a["digest"], expected_update=a["pending_update"]).join(60)
-    handlers[0].join(60)
+    starter = installer.start_review(drive, "demo", digest=a["digest"], expected_update=a["pending_update"])
+    starter.join(HANG_GUARD_SEC)
+    assert not starter.is_alive()
+    handlers[0].join(HANG_GUARD_SEC)
     record = read_install_record(drive, "demo")
     assert len(panels) == 2 and not handlers[0].is_alive()
+    assert overlap == [True], "B must see A's running review before A finishes"
     assert "pending_update" not in record and not record.get("update_rejected")
     assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()

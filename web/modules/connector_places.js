@@ -8,7 +8,7 @@ import { tr, fmt } from './i18n.js';
 
 export function connectorPlacesHtml(count) {
     const words = count ? fmt(count === 1 ? '{n} place' : '{n} places', { n: count }) : tr('places.none', 'No place yet');
-    return `<h3>Places</h3><p>${escapeHtml(words)} · <button type="button" class="consciousness-inline-link ui-hit-area" data-circles-open>${tr('circles.link', 'Circles')}${doorSignHtml(true)}</button></p>`;
+    return `<h3>Places</h3><p>${escapeHtml(words)} · <button type="button" class="consciousness-inline-link ui-hit-area" data-circles-open>${tr('circles.link', 'Circles')}${doorSignHtml()}</button></p>`;
 }
 
 export function mountConnectorPlaces(host, connector, { leave, read = readPlaces } = {}) {

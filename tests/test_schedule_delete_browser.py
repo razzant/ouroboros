@@ -67,7 +67,7 @@ def test_schedule_delete_withdraws_rows_that_stay_visible_and_restorable(direct_
                         retained.click()
                         with page.expect_response(lambda response: response.url.endswith(f"/api/schedules/{schedule_id}/action")
                                                   and response.request.method == "POST") as changed:
-                            page.get_by_role("dialog").get_by_role("button", name="Delete", exact=True).click()
+                            page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Delete", exact=True).click()
                         result = changed.value.json()
                         assert result["status"] == "withdrawn" and result["schedule"] is not None, result
                         toast = page.locator(".toast").filter(has_text="Schedule withdrawn.").last
@@ -82,7 +82,7 @@ def test_schedule_delete_withdraws_rows_that_stay_visible_and_restorable(direct_
                     removable.click()
                     with page.expect_response(lambda response: response.url.endswith(f"/api/schedules/{clean_id}/action")
                                               and response.request.method == "POST") as removed:
-                        page.get_by_role("dialog").get_by_role("button", name="Delete", exact=True).click()
+                        page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Delete", exact=True).click()
                     result = removed.value.json()
                     assert result["status"] == "withdrawn" and result["schedule"] is not None, result
                     # Focus follows the withdrawn row into history, opening that group.

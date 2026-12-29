@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import queue
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -61,10 +62,61 @@ def test_the_quiz_frame_states_the_press_for_its_reader_and_keeps_the_free_answe
 
 
 FILE = {"upload": "u1", "name": "layout.png", "mime": "image/png", "kind": "image", "size": 12, "sha256": "ab" * 32}
+PART = {"text": 'exactly\nthis "reply"', "start_utf16": None}  # the part of the card their Reply quotes
 
 
-@pytest.mark.parametrize("answer", [{**CARD, "comment": "neither"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED],
+def _readings(block):
+    """One card answer as each reader of it prints it to a mind, by the reader's name."""
+    from ouroboros import owner_quiz
+    from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines
+    from ouroboros.consciousness_standing import _answered_card_line
+    from ouroboros.delegated_owner_projection import _card_in_brief
+    from ouroboros.dialogue_words import fields_of
+    from ouroboros.return_facts import _said
+    from ouroboros.tools.plan_dialogue import _on_card, _quiz_text
+
+    words, now = owner_quiz.late_answer_owner_text(block), datetime.datetime.fromisoformat("2026-11-13T20:00:00+00:00").timestamp()
+    row = {"type": "quiz_answer", "direction": "system", "source": "owner_quiz_answer", "task_id": "asker", "quiz": block,
+           "text": owner_quiz.recorded_answer_frame(block, asker="asker")}
+    compact = answered_card(block, words)
+    return {
+        "frame": row["text"], "frame for a model": owner_quiz.recorded_answer_frame(block, asker="asker", model_input=True),
+        "card": answered_card_reply(block, "asker")["text"], "compact card": answered_card_reply(compact, "asker")["text"],
+        "card in brief": _card_in_brief(block, {"author": "Ouroboros, task asker", "ref": "quiz q7 of task asker", "text": "the card"}),
+        "room": _quiz_text(row), "council": _quiz_text(row, provenance=True), "row by address": _quiz_text(row, addressed=True),
+        "folded quote": _on_card(row), "return": _said(row), "word search": "\n".join(field.text for field in fields_of(row)),
+        "wake": _answered_card_line("asker", "q7", block, now=now), "wake for Safety": _answered_card_line("asker", "q7", block, now=now, for_safety=True),
+        "Continue": "\n".join(continued_card_lines({"source": "owner_quiz_answer", "content": words, "source_task_id": "asker",
+                                                    "attachments": block.get("attachments"), "card": compact}))}
+
+
+@pytest.mark.parametrize("answer", [{**CARD, "comment": "not this one"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED],
                          ids=["words", "file alone", "press", "press with words"])
+def test_every_reader_names_the_part_of_the_card_they_quote_once_and_nothing_changes_without_one(answer):
+    """"Not this one" means nothing without the part it points at. The host names that part in one line of its own, the
+    same for the asking task, any other reader and Safety; it is no choice of an option and never quotable as their words."""
+    from ouroboros.answer_facts import quoted_part
+    from ouroboros.dialogue_provenance import quote_parts
+    from ouroboros.dialogue_words import Field, fields_of
+
+    line = quoted_part({"reply_excerpt": PART})
+    assert line == ('(host record: the owner\'s Reply quotes this part of the card, as their client reports it: '
+                    '"exactly\\nthis \\"reply\\"")'), "one line, whatever they quote"
+    plain, told = _readings(answer), _readings({**answer, "reply_excerpt": PART})
+    for reader, text in told.items():
+        assert text.count(line) == 1, reader
+        assert re.sub(r"(\n +|\n| |; )" + re.escape(line), "", text) == plain[reader], reader
+    assert told["compact card"] == told["card"], "a successor's short copy is the same card"
+    row = {"type": "quiz_answer", "task_id": "asker", "quiz": {**answer, "reply_excerpt": PART}, "text": told["frame"]}
+    assert quote_parts(row) == (str(answer.get("comment") or ""),)
+    assert Field("quoted part", line, "host", words=False) in fields_of(row), "shown with the answer, never a word of theirs to find"
+    if answer.get("attachments"):
+        assert plain["return"].startswith("card answer: with a file; the card: "), "a file is an answer, not a closed card"
+
+
+@pytest.mark.parametrize("answer", [{**CARD, "comment": "neither"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED,
+                                    {**CARD, "comment": "neither", "reply_excerpt": PART}],
+                         ids=["words", "file alone", "press", "press with words", "words about a part"])
 def test_a_delivered_answer_says_you_to_the_asking_task_alone_and_names_it_to_every_other_reader(answer):
     """Which task asked and which went on under the card's assumption are facts of the answer, whatever it holds: free
     words and a file name no label, so nothing else in the frame names the asker. A successor, a helper and a reader
@@ -334,6 +386,23 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
         assert not ow.owner_words_contain(SimpleNamespace(_owner_directives=[basis]), "Publish it")
 
 
+def test_safety_reads_which_part_of_the_card_their_yes_is_about(tmp_path):
+    """"This one you may do" beside a card of three acts permits none of them by name: Safety reads the part it quotes, as
+    the host's line in the card, never as words of theirs."""
+    from ouroboros import owner_words as ow
+
+    block = {**CARD, "question": "Delete folder A, rename folder B, publish folder C?", "comment": "This one you may do.",
+             "reply_excerpt": {"text": "rename folder B", "start_utf16": None}}
+    ctx = SimpleNamespace(task_id="asker")
+    _drain_answer(tmp_path, block, ctx)
+    [row] = [item for item in ow.safety_sources(ctx) if item.get("quiz_id") == "q7"]
+    assert (row["source"], row["content"]) == ("owner_quiz_answer", "This one you may do.") and "reply_citation" not in row
+    assert row["reply_to"]["text"].endswith(
+        "(host record: the owner's Reply quotes this part of the card, as their client reports it: \"rename folder B\")")
+    assert ow.owner_words_contain(ctx, "This one you may do.") and not ow.owner_words_contain(ctx, "rename folder B")
+    assert ow.cited_owner_basis(ctx, "rename folder B")[0] is None
+
+
 def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     """Capability kept: the card check (protected ``safety._owner_yes``) releases a call whose words the answered card
     holds once and whose addressee it names on a typed line of its own, outside them (``card_recipient``); a press
@@ -356,6 +425,12 @@ def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     said = {**card, "question": "Send to @alice:\nThanks, taking it up."}
     sentence = {**row, "reply_to": answered_card_reply(said, "a")}
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[sentence]), subject) == ""
+    # They quote those very words, the addressee's line with them, and answer: the card still holds them once, as lines.
+    marked = {**{key: card[key] for key in ("quiz_id", "question", "state", "options")}, "comment": "Yes, this",
+              "reply_excerpt": {"text": card["question"], "start_utf16": None}}
+    typed = {"source": "owner_quiz_answer", "content": "Yes, this", "quiz_id": "q9", "reply_to": answered_card_reply(marked, "a")}
+    assert "quotes this part" in typed["reply_to"]["text"]
+    assert safety._owner_yes(SimpleNamespace(_owner_directives=[typed]), subject) == "q9"
     # Pressed or typed, the same answer has two authors for the Supervisor, and only the typed one is quoted as their words.
     press, typed = (with_author({**row, "source": source}, {}) for source in ("owner_press", "owner_quiz_answer"))
     assert press["author"] != typed["author"]

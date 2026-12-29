@@ -143,8 +143,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
             meta={"reason_code": reason, "arrival_handed": True}))
     result = ((f"{handed} Its separate note: " if handed else "")
               + ("That work takes no message handed over now: this one goes there quoted, as your human's own words. " if crossed else "")
-              + f"Queued for delivery to {work}; relay_id={relay_id}. {RETURN_PROMISE} "
-                "Nothing to check or send again.")
+              + f"Queued for delivery to {work}; relay_id={relay_id}. Delivery of the note is not confirmed. {RETURN_PROMISE}")
     if replyable:
-        result += f"\nFor a reply confirming this handoff, use finish_task(about_work={task_id!r}, …) so Replies address it."
+        result += f"\nFor a reply about this queued note, use finish_task(about_work={task_id!r}, …) so Replies address it."
     return result

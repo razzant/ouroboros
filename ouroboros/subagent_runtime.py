@@ -238,7 +238,6 @@ def _api_review_cost_hint(slot: Any, price_of: Any, category: str = "", unit: st
     return review_row_price_text(price_of, row_id, model, category=category, unit=unit)
 
 
-# The wizard's summary prints the same sentence (``subagents_settings.js`` ``PACKET_ONLY_POOL_WARNING``).
 PACKET_ONLY_POOL_WARNING = (
     "Every reviewer is a Packet row, so none reads the repository and the coupling question (how the "
     "change fits the rest of the code) goes unanswered: every review of a commit to Ouroboros itself "

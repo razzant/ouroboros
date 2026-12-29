@@ -19,7 +19,7 @@ def test_delivery_choice_saves_and_reloads(role_ui, width):
     roles.configure_mixed(ui)
     roles.api_lane(ui, "openai")
     ui["page"].set_viewport_size({"width": width, "height": 900})
-    row = roles.open_agent(ui, "direct")
+    row = roles.open_agent(ui, "direct", settled=True)
     page = ui["page"]
     delivery = row.locator('[data-subagent-field="delivery"]')
     assert delivery.input_value() == "packet"
@@ -32,7 +32,7 @@ def test_delivery_choice_saves_and_reloads(role_ui, width):
     assert saved["review_eligible"] is True and "delivery" not in saved, "native is the default delivery"
     # The page shows what is stored after its Save, and so does a fresh opening.
     assert row.locator('[data-subagent-field="delivery"]').input_value() == "native"
-    delivery = roles.open_agent(ui, "direct").locator('[data-subagent-field="delivery"]')
+    delivery = roles.open_agent(ui, "direct", settled=True).locator('[data-subagent-field="delivery"]')
     assert delivery.input_value() == "native"
     delivery.select_option("packet")
     assert press_editor_save(page).startswith("Saved")

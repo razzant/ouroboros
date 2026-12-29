@@ -1573,8 +1573,8 @@ export function initSkills(ctx = {}) {
     paintFilters(null);
     onPageModuleFacts();
 
-    // `open` and `pressedAgain` are the app's doors to the section (app.js `openExtensions`, Settings' door).
-    return { open: section.open, capture: section.capture, pressedAgain: section.pressedAgain, destroy() {
+    // `open` is the app's door to the section (app.js `openExtensions`, Settings' door).
+    return { open: section.open, capture: section.capture, destroy() {
         destroyed = true;
         clearListingTimers();
         listingReadController?.abort();

@@ -148,7 +148,7 @@ def test_the_mind_gets_the_switch_as_a_fact_only_while_its_places_only_hear():
 
 
 def test_the_first_run_offer_carries_the_switch_words():
-    from ouroboros.settings_setup_contract import consciousness_offer
+    from ouroboros.setup_bootstrap import consciousness_offer
 
     words = consciousness_offer({}, enabled=False)["words"]
     assert words == V.FIRST_RUN and words["choice"] == V.position_words(True)

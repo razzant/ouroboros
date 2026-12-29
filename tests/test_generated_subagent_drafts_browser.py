@@ -6,10 +6,10 @@ import json
 
 import pytest
 
+from tests._subscription_browser_shared import open_agent
 from tests.settings_browser_helpers import open_entry, open_settings, press_editor_save
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests.test_subscription_setup_browser import capture
-from tests._wizard_walk import QUICK_STEPS, step_order, walk
 
 pytestmark = [pytest.mark.ui_browser]
 
@@ -72,74 +72,25 @@ def test_settings_first_press_on_a_generated_list_writes_the_shown_list_whole(su
     assert [row.get("enabled", True) for row in payload["items"]] == [False] + [True] * len(seed["items"])
 
 
-def test_wizard_same_preview_keeps_live_row_handler_and_finish_payload(subscription_ui):
-    ui, page = subscription_ui, subscription_ui["page"]
-    _watch_previews(page)
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.click("#next-btn")
-    page.wait_for_selector('[data-model-role="main"]')
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    page.wait_for_selector("#onboarding-available-subagents [data-subagent-row]")
-    _wait_for_two_previews(page)
-    page.evaluate("window.__rowBefore = document.querySelector('#onboarding-available-subagents [data-subagent-row]')")
-    field = page.locator("#onboarding-available-subagents [data-subagent-field='recommended_use']").first
-    field.fill("WIZARD EDIT 456")
-    assert page.evaluate("() => window.__rowBefore === document.querySelector('#onboarding-available-subagents [data-subagent-row]')")
-    page.click("#next-btn")
-    page.wait_for_selector("[data-reviewers-note]", state="attached")
-    walk(page, "review_mode", "budget")  # through Consciousness where it is offered
-    page.wait_for_selector('[data-collapse="api-budget"]')
-    page.click("#next-btn")
-    page.wait_for_selector(".summary-card")
-    with page.expect_response("**/api/onboarding/complete"):
-        page.click("#next-btn")
-    writes = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"]
-    assert len(writes) == 1
-    payload = writes[0]["OUROBOROS_SUBAGENTS"]
-    if isinstance(payload, str):
-        payload = json.loads(payload)
-    assert payload["items"][0]["recommended_use"] == "WIZARD EDIT 456"
-
-
 @pytest.mark.parametrize("width", [1360, 430])
-@pytest.mark.parametrize("surface", ["settings", "onboarding"])
-def test_session_access_is_visible_and_preserved_by_the_real_editor(subscription_ui, width, surface):
+def test_session_access_is_visible_and_preserved_by_the_real_editor(subscription_ui, width):
     ui, page = subscription_ui, subscription_ui["page"]
     page.set_viewport_size({"width": width, "height": 1000})
 
-    if surface == "settings":
-        page.goto(ui["url"] + "/#settings")
-        open_settings(page, "agents")
-        open_entry(page, "codex")
-    else:
-        page.goto(ui["url"] + "/onboarding")
-        page.wait_for_selector("#quick-start-btn:not([hidden])")
-        page.click("#next-btn")
-        page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    access = page.locator('[data-subagent-field="access"]').first
+    access = open_agent(ui, "codex", settled=True).locator('[data-subagent-field="access"]')
     assert access.input_value() == "full"
     assert "Full system access" in access.inner_text()
     access.select_option("workspace_write")
     assert access.input_value() == "workspace_write"
     access.scroll_into_view_if_needed()
-    capture(page, f"access-{surface}-{width}")
-    if surface == "settings":
-        assert press_editor_save(page).startswith("Saved")
-        ui["errors"].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
-        page.reload()
-        open_settings(page, "agents")
-        open_entry(page, "codex")
-        assert page.locator('[data-subagent-field="access"]').first.input_value() == "workspace_write"
-        path = "/api/owner/safety-model"
-    else:
-        offered = [selector for step, selector in QUICK_STEPS.items() if step in step_order(page)]
-        for selector in ("[data-reviewers-note]", *offered, '[data-collapse="api-budget"]', ".summary-card"):
-            page.click("#next-btn")
-            page.wait_for_selector(selector, state="attached")
-        with page.expect_response("**/api/onboarding/complete"):
-            page.click("#next-btn")
-        path = "/api/onboarding/complete"
+    capture(page, f"access-{width}")
+    assert press_editor_save(page).startswith("Saved")
+    ui["errors"].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
+    page.reload()
+    open_settings(page, "agents")
+    open_entry(page, "codex")
+    assert page.locator('[data-subagent-field="access"]').first.input_value() == "workspace_write"
+    path = "/api/owner/safety-model"
     written = next(body for endpoint, body in reversed(ui["posts"]) if endpoint == path)
     payload = written.get("settings", written)["OUROBOROS_SUBAGENTS"]
     payload = json.loads(payload) if isinstance(payload, str) else payload

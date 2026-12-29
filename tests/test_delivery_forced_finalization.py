@@ -386,7 +386,7 @@ def test_physical_budget_exit_discloses_stale_candidate_after_service_teardown(
     assert text == candidate.full_text
     assert text.startswith(old.full_text)
     assert "may be out of date" in usage["terminal_host_notice"]
-    assert "Continue the work or run it again" in usage["terminal_host_notice"]
+    assert "Ask for an updated answer" in usage["terminal_host_notice"]
     assert candidate is not old
     assert candidate.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert candidate.revision > old.revision
@@ -584,7 +584,7 @@ def test_provider_unavailable_preserves_stale_candidate_with_resume_disclosure(
     assert forced_calls == 1
     assert text.startswith(answer)
     assert "may be out of date" in usage["terminal_host_notice"]
-    assert "Continue the work or run it again" in usage["terminal_host_notice"]
+    assert "Ask for an updated answer" in usage["terminal_host_notice"]
     assert rebound is not old
     assert rebound.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert rebound.revision > old.revision
@@ -1347,7 +1347,7 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
     )
 
     assert calls == 2
-    assert "Resume the task" in text
+    assert "saved but remains unanswered" in text and "Continue" not in text
     assert "stale draft" not in text
     assert len(registry._ctx._owner_directives) == 2
     assert registry._ctx._delivery_candidate.full_text == text
@@ -1420,9 +1420,9 @@ def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_wor
 
 @pytest.mark.parametrize("met, line", [
     ("nothing", "⚠️ The limit was reached."),
-    ("a_draft_that_read_nothing_new", "⚠️ Another directive arrived. Resume the task for a current answer."),
-    ("an_unknown_outcome", "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend."),
-    ("a_refused_field", "⚠️ The provider rejected a request field. Your directive is saved; resume the task for a current answer."),
+    ("a_draft_that_read_nothing_new", "⚠️ Your latest directive is saved but remains unanswered."),
+    ("an_unknown_outcome", "⚠️ Provider outcome unknown. Your directive is saved. Check the result before trying again."),
+    ("a_refused_field", "⚠️ The provider rejected a request field. Your directive is saved but remains unanswered."),
 ])
 def test_words_that_land_during_a_last_call_that_cannot_answer_them_are_named_in_its_ending(tmp_path, monkeypatch, met, line):
     """The kept answer was current when the last call began. My human wrote while it ran, and no call is left that could
@@ -1540,7 +1540,7 @@ def test_forced_owner_refresh_does_not_resend_unknown_provider_outcome(tmp_path,
     )
 
     assert calls == 1
-    assert "Resume the task" in text
+    assert "Check the result before trying again" in text and "Continue" not in text
     assert len(registry._ctx._owner_directives) == 1
     assert returned_trace["forced_finalization"]["source"] == (
         "provider_outcome_unknown_no_resend"

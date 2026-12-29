@@ -132,8 +132,10 @@ def test_exclusion_needs_a_previewable_roster_not_just_a_surviving_agent(onboard
     assert offers == [False, False]
     assert not onboarding.settings_path.exists()
 
-    # A deliberate Main can review, even without a source catalog.
+    # A deliberate Main can review, even without a source catalog or a program of its plan, as long as somebody is signed in there.
     draft["OUROBOROS_MODEL"] = MANAGED
+    assert _refused(onboarding, PREVIEW, draft)["code"] == "main_without_access"
+    onboarding.calls["snapshot_payload"]["profiles"] = _routed("agy", "cursor", "codex")
     assert _refused(onboarding, PREVIEW, draft)["can_exclude"]
     shown = _post(onboarding, PREVIEW, {**draft, LEFT_OUT: ["cursor"]})["available_subagents"]
     assert _programs(shown) == ({"agy", "cursor"} if edited else {"agy"})
@@ -380,7 +382,8 @@ def test_skip_shows_saves_and_runs_the_reviewers_the_chosen_main_has_access_for(
     assert _reviewers(shown) == reviewers and _programs(shown) == set()
     _done, pool = _started_as_shown(onboarding, draft, shown)
     assert [row.profile_id for row in pool] == ["work" if "OUROBOROS_MODEL_ACCOUNTS" in draft else ""] * len(reviewers)
-    assert onboarding.calls["snapshot"] == 0
+    # Only a Main on a plan asks the engine, whether somebody is still signed in to it; one that does not answer says nothing.
+    assert onboarding.calls["snapshot"] == (2 if draft["OUROBOROS_MODEL"] == MANAGED else 0)
 
 
 def test_selective_recovery_after_language_save_requires_the_displayed_roster(onboarding):
@@ -431,7 +434,7 @@ def test_skip_cannot_treat_a_network_main_whose_name_ends_in_local_as_a_local_re
     for url in (PREVIEW, COMPLETE):
         refusal = _post(onboarding, url, draft, 400)
         assert "agent row cannot use this Main route" in refusal["error"] and refusal["saved"] is False
-    assert not onboarding.settings_path.exists() and onboarding.calls["snapshot"] == 0
+    assert not onboarding.settings_path.exists()
 
 
 def test_skip_without_a_posted_roster_requires_access_to_main_even_with_a_key_for_light(onboarding):

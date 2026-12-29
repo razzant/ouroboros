@@ -811,16 +811,18 @@ def late_input_names(root: Any, metadata: Dict[str, Any], owner_words: str) -> O
     starts, never its host frame: ``answered`` is what it answers (``owner_quiz.late_answer_name``,
     ``card_store.card_press_name``), the owner's words when that is empty. Derived as ``admission_names``
     derives: an authored ``metadata.title`` wins and needs no namer (naming input ``""``). Otherwise the one
-    Main namer at first work (``spawn_turn_namer``) reads the answered text and the owner's words, with the
-    admission name as its fallback; an input that later joins the head never renames it.
+    Main namer at first work (``spawn_turn_namer``) reads the answered text, the part of it their answer quotes and
+    the owner's words, with the admission name as its fallback; an input that later joins the head never renames it.
     None means no typed late-input provenance; a missing question does not discard accepted words.
     """
     from ouroboros.card_store import card_press_name
-    from ouroboros.owner_quiz import late_answer_name
+    from ouroboros.owner_quiz import late_answer_name, late_answer_ref
 
     answered = (late_answer_name(metadata["late_answer"]) if metadata.get("late_answer") is not None
                 else card_press_name(root, metadata.get("card_press")))
     if answered is None:
         return None
     title, name = admission_names(metadata, answered or owner_words)
-    return name, "" if title else "\n".join(part for part in (answered, owner_words) if part)
+    quiz = ((late_answer_ref(metadata.get("late_answer")) or {}).get("answer_snapshot") or {}).get("quiz") or {}
+    about = str((quiz.get("reply_excerpt") or {}).get("text") or "")  # bare: the host's English line would name a request in English
+    return name, "" if title else "\n".join(part for part in (answered, about, owner_words) if part)

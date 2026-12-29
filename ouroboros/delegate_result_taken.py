@@ -80,8 +80,8 @@ def owed(entry: Any) -> str:
 
     if not _candidate(entry):
         return ""
-    if not entry.settled:
-        return "wait"  # custody still open: the tree proof keeps the task waiting anyway
+    if not entry.settled or entry.terminal_read_owed is True:
+        return "wait"
     if entry.terminal_state not in TERMINAL_STATES:
         return ""  # closed without a terminal (proven absent): the engine holds no result
     if collection_pending(entry):

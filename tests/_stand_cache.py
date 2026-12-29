@@ -43,11 +43,11 @@ CHILD_TIMEOUT_SEC = 900  # a transport bound for one child, not a judgment about
 STAND_MARKS = [pytest.mark.serial("cost-stand"), pytest.mark.timeout(func_only=True)]
 
 
-def child(module: str, args: list, env: Dict[str, str], log: pathlib.Path) -> None:
+def child(module: str, args: list, env: Dict[str, str], log: pathlib.Path, *, timeout: int = CHILD_TIMEOUT_SEC) -> None:
     """One fresh interpreter; a timeout or an interrupt stops its whole process tree (tests/group_run.py)."""
     from tests.group_run import run_in_group
 
-    done = run_in_group([sys.executable, "-m", module, *args], timeout=CHILD_TIMEOUT_SEC, cwd=REPO, env=env)
+    done = run_in_group([sys.executable, "-m", module, *args], timeout=timeout, cwd=REPO, env=env)
     log.write_text(done.stdout + done.stderr, encoding="utf-8")
     if done.returncode != 0:
         raise RuntimeError(f"{module} exited {done.returncode}:\n{(done.stdout + done.stderr)[-6000:]}")
@@ -69,15 +69,15 @@ def build(home: pathlib.Path, k: int, journal: str = "") -> None:
           home / "build.log")
 
 
-def drive(home: pathlib.Path, **plan: Any) -> Dict[str, Any]:
-    """Boot and query the root in a fresh interpreter (cold); ``plan``: what the driver measures instead of the contract's
-    boundaries (the live-set axis, tests/test_cost_live_set.py; the stand, tests/test_stand_counts.py)."""
+def drive(home: pathlib.Path, *, timeout: int = CHILD_TIMEOUT_SEC, **plan: Any) -> Dict[str, Any]:
+    """Boot a fresh interpreter. Alternative plans: live_set (tests/test_cost_live_set.py),
+    stand (tests/test_stand_counts.py), registrations (tests/_registration_stand.py)."""
     root = home / "data"
     facts = json.loads((home / "facts.json").read_text(encoding="utf-8"))
     spec_path, out_path = home / "spec.json", home / "measured.json"
     spec_path.write_text(json.dumps({"root": str(root), "facts": facts, **plan}), encoding="utf-8")
     child("tests._cost_driver", [str(spec_path), str(out_path)], _environment(home, str(plan.get("journal") or "")),
-          home / "drive.log")
+          home / "drive.log", timeout=timeout)
     measured = json.loads(out_path.read_text(encoding="utf-8"))
     if measured["errors"]:  # a broken measurement is not an expected performance assertion
         raise RuntimeError(f"k={facts['k']}: the driver failed:\n" + "\n".join(measured["errors"]))

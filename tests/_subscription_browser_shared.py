@@ -266,7 +266,8 @@ def subscription_ui():
                         'review_eligible': True, 'minted_from': 'factory_default'}] if main else []}
             elif path == "/api/onboarding/complete":
                 assert "OUROBOROS_REVIEWER_SLOTS" not in payload, "the wizard never authors review lanes"
-                assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
+                if bootstrap["freshInstall"]:  # a used install names its list only where this run changed it
+                    assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
                 if backend.get("client"):
                     result = backend["client"].post(path, json=payload)
                     route.fulfill(status=result.status_code, content_type="application/json", body=result.text)
@@ -473,12 +474,20 @@ def open_agents(ui):
     return page
 
 
-def open_agent(ui, agent_id, *, fresh=True):
-    """One agent's page, opened from the list; returns the page's form (its `[data-subagent-row]`)."""
+def open_agent(ui, agent_id, *, fresh=True, settled=False):
+    """One agent's page, opened from the list; returns the page's form (its `[data-subagent-row]`). The form stands at once
+    as the last read of Settings has it and is drawn once more as the page's own read lands, with the words and the focus
+    it holds: `settled` returns it after that, for a test that keeps its nodes."""
     page = open_agents(ui) if fresh else ui["page"]
     if not fresh:
         open_settings(page, "agents").locator("[data-entry-id]").first.wait_for(state="visible")
-    return open_entry(page, agent_id).locator("[data-subagent-row]")
+    if not settled:
+        return open_entry(page, agent_id).locator("[data-subagent-row]")
+    with page.expect_response(lambda answer: urlparse(answer.url).path == "/api/settings") as own:
+        form = open_entry(page, agent_id).locator("[data-subagent-row]")
+    own.value.finished()
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    return form
 
 
 def roster_writes(ui):

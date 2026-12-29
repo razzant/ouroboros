@@ -146,7 +146,7 @@ MENU = """scope => {
 def test_a_rooms_menu_is_the_composers_first_control(shell_ui, tmp_path, room, height, theme):
     """In a room ☰ is the composer row's first control, left of Swarm, under the thumb: as tall as the capsules,
     the touch minimum centred on it as its finger target; the room's header has none. It opens the drawer, whose ×
-    stays in its head. A page without a composer keeps ☰ in its header. The light theme is the owner's: its
+    stays in its head. A place lies over the drawer and shows no ☰. The light theme is the owner's: its
     capsules have no glass, and a glass backdrop would itself hold the finger target on the button."""
     page = seed_page(shell_ui, 390, height)
     page.add_init_script(f"try {{ localStorage.setItem('ouroboros.theme', '{theme}'); }} catch (e) {{}}")
@@ -168,8 +168,7 @@ def test_a_rooms_menu_is_the_composers_first_control(shell_ui, tmp_path, room, h
         page.wait_for_timeout(300)
         if room == 'main':
             open_nav(page, 'settings')
-            facts['settings_menu_in_header'] = page.evaluate(
-                "() => [...document.querySelectorAll('#page-settings .app-page-header [data-mobile-nav-toggle]')].some(e => e.getClientRects().length)")
+            facts['menus_of_a_place'] = page.locator('#place-window [data-mobile-nav-toggle]').count()
     finally:
         evidence(tmp_path, f'shell-room-menu-{room}-{height}-{theme}-{shell_ui["engine"]}', facts)
         page.close()
@@ -183,7 +182,7 @@ def test_a_rooms_menu_is_the_composers_first_control(shell_ui, tmp_path, room, h
     assert facts['menu_after_open'] == 'true', facts
     assert facts['close']['y'] < 100, ('the drawer\'s × stays in its head', facts)
     if room == 'main':
-        assert facts['settings_menu_in_header'] is True, ('a page without a composer keeps ☰ in its header', facts)
+        assert facts['menus_of_a_place'] == 0, facts
 
 
 KEYBOARD = """scope => {

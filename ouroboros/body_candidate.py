@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
-from ouroboros import subagent_worktrees as _wt, worktree_removal
+from ouroboros import ready_copy, subagent_worktrees as _wt, worktree_removal
 from ouroboros.launch_roots import packaged_body
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -384,6 +384,7 @@ def _populate(row: Dict[str, Any], data_dir: Optional[Any] = None) -> Dict[str, 
     """
     if row.get("ready"):
         return row
+    ready_copy.start_from_ready(row["path"])
     _git(row["path"], "reset", "--hard", "--quiet", "--no-recurse-submodules")
     return _update_row(row, lambda entry: entry.__setitem__("ready", True), data_dir)
 
@@ -1190,7 +1191,7 @@ def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
     checkpoint()
     try:
         with _private_scratch(path, "obo-candidate-index-") as private:
-            env = _wt._git_env_index(private / "index")
+            env = _wt._host_env(GIT_INDEX_FILE=str(private / "index"))
             env.update({"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ouroboros@localhost",
                         "GIT_COMMITTER_NAME": "Ouroboros", "GIT_COMMITTER_EMAIL": "ouroboros@localhost"})
             # Start with the real index: what was staged before another edit is unique work too.

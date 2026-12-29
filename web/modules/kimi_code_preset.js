@@ -77,10 +77,9 @@ const FIELDS = {
 
 export const CHOSEN_MODEL_TEST_PRIORITY = 'the Main chat’s composer, the roles in Settings › Models with the Fallback models, switched-on saved '
     + 'API agents (only those marked Reviewer while Delegation is off), then Second check.';
-export const CHOSEN_MODEL_TEST_SETUP_HINT = 'Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys.';
 
 /** What a profiled key's form says of its Test. Before the save there is no Test: the key page says what comes next
- *  (`unsavedTestNote`), setup's row where to test it (`unsavedTestHint`). `testNote` stands beside a saved key's Test,
+ *  (`unsavedTestNote`). `testNote` stands beside a saved key's Test,
  *  which sends the first model on this key in the server's order (llm_probe.profile_test_model, CLIENT_CONTRACT §4):
  *  Main's composer, the Models roles with the Fallback chains, switched-on saved API agents (only marked Reviewers
  *  while Delegation is off), then Second check. */
@@ -88,10 +87,9 @@ const chosenModelTest = (own) => ({
     testNote: `Test makes one request ${own.cost} with the first model chosen on this ${own.what}, for example <code>${own.example}</code>, `
         + `looking in this order: ${CHOSEN_MODEL_TEST_PRIORITY} The result names the model tested.`,
     unsavedTestNote: `After Save, choose a model in Settings › Models. Test makes one request ${own.cost} with the first model chosen on this ${own.what}.`,
-    unsavedTestHint: CHOSEN_MODEL_TEST_SETUP_HINT,
 });
 
-/** A Kimi key's form in setup's card and on its own key page: its card under the plan's words, profile and notes. */
+/** A Kimi key's form on its own key page: its card under the plan's words, profile and notes. */
 export function kimiFormCard(card, plan) {
     const own = FIELDS[plan.profile];
     return { ...card, title: plan.title, profile: plan.profile, plan, lead: own.lead, note: NOTES[plan.profile],

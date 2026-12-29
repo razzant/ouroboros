@@ -53,7 +53,7 @@ export function composerMarkup() {
     return `
                 <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
                 <div class="chat-toolbar-row">
-                    ${renderMobileNavToggle({ inComposer: true })}
+                    ${renderMobileNavToggle()}
                     <div class="chat-model-mode" id="chat-model-mode"></div>
                     <div class="chat-subagents-mode" id="chat-subagents-mode"></div>
                     <div class="chat-context-mode" id="chat-context-mode" data-context-mode="max"></div>

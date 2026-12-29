@@ -250,6 +250,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         return line;
     };
     const readArea = () => band() || feed.getBoundingClientRect();
+    const veiled = () => Boolean(feed.closest?.('[data-covered]'));  // an open place lies over the room (room_retire.js)
     const placeOf = (node) => {
         let line = null;
         for (let box = node; box && box !== feed; box = box.parentElement) if (scroller(box)) line = box;
@@ -473,11 +474,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         const held = heldByLimit(anchor) ? flowTop(anchor.node) - anchor.offset : 0;
         // The words read stay those while they lie where they were read (a reflow or a take-back put them back): a line
         // wrapped anew begins with other words than they, and found again each time the place would walk off a line at a
-        // time (a handle dragged). A move of the reader's finds them anew at the band's top.
+        // time (a handle dragged). A move of the reader's finds them anew at the band's top; under an open place nobody
+        // reads on, and a point of the band shows the window over it: they stay the words read before.
         const dy = line && was?.node === line && was.word ? wordTop(line, was.word) : NaN;
         const word = !line ? null
             : Number.isFinite(dy) && Math.abs(topIn(line) + dy - held - was.word.y) < 1 ? { ...was.word, dy }
-                : wordAt(line, readArea().top, held);
+                : veiled() ? (Number.isFinite(dy) ? { ...was.word, dy, y: topIn(line) + dy - held } : null)
+                    : wordAt(line, readArea().top, held);
         // The same line keeps the part of a pixel its take-backs left (settle); `held`: how far the feed's end keeps the
         // bookmark's rows below their place (heldByLimit); `flow`: where the line lies, `next` and `gap`: what follows it
         // in its row and how far below (survivor); `word`: the words read in it.
@@ -1254,7 +1257,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'keydown' && (event.defaultPrevented
                         || event.target?.closest?.('input, textarea, select, [contenteditable="true"]')
                         || !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
-                        || !origin || !visible())) return;  // a key pressed elsewhere is no reading of a room left
+                        || !origin || !visible() || veiled())) return;  // a key pressed elsewhere is no reading of a room left
                 const y = event.touches?.[0]?.clientY;
                 const direction = event.type === 'wheel' ? Math.sign(event.deltaY)
                     : event.type === 'keydown' ? (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey) ? -1 : 1)

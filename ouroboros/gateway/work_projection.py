@@ -23,6 +23,7 @@ from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Optional, Tu
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.delegate_custody_current import open_work_custody, tree_unbound_starts
 from ouroboros.gateway import work_status as ws
+from ouroboros.gateway.member_usage import member_usage
 from ouroboros.owner_pause import fence_closed, owner_stopped
 from ouroboros.project_naming import without_continue, work_shown_name
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
@@ -732,6 +733,15 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     known = {str(row.get("activity_id") or "") for row in owners} | set(raw) | set(obs.previous)
     with snapshot([(drive_root, task_id) for task_id in known if task_id]):
         projected = _project(drive_root, owners, raw, complete, obs, bindings, questions, verdicts, custody=custody)
+    helpers = {str(row.get("activity_id") or ""): row for row in owners
+               if row.get("parent_task_id") or (raw.get(str(row.get("activity_id") or "")) or {}).get("parent_task_id")}
+    if helpers:
+        spent = member_usage(drive_root, [(task_id, _root_of(row, raw.get(task_id) or {}), _model_payer(raw.get(task_id) or {}))
+                                          for task_id, row in helpers.items()], obs)
+        for work in projected["works"]:
+            for task_id, state in work["members"]["states"].items():
+                if task_id in spent:
+                    state["usage"] = spent[task_id]
     obs.keep()
     if publication is not None:
         publication.update(roots=list(obs.dependency_roots), runs=obs.member_run_activity,

@@ -55,15 +55,16 @@ def unmeasured_parent(monkeypatch):
 ], ids=["absent_parent_birth", "absent_child_birth", "both_absent", "matching"])
 def test_readiness_compares_births_only_when_both_sides_measured_one(
         pool, seam, unmeasured_parent, parent, child):  # noqa: F811
-    slot = _booting_slot(pool, 0, 5001)
+    slot, kernel = _booting_slot(pool, 0, 5001), _KERNEL if child else ""
     slot.process_birth = parent
-    append_jsonl(seam.events, {**_READY_ROW, "process_birth": child})
+    append_jsonl(seam.events, {**_READY_ROW, "process_birth": child, "kernel_birth": kernel})
 
     seam.run({0: slot}, seam.cursor, 1)
 
     assert seam.killed == [] and seam.respawned == []
     assert pool.lifecycle.worker_ready(slot), "the child's own row opened the slot"
     assert slot.process_birth == (parent or child), "a parent without a birth adopts the child's own"
+    assert slot.kernel_birth == kernel, "and its kernel birth: the exit door retires the child's rows by both"
     assert slot.ready_identity == (5001, parent or child)
     assert unmeasured_parent == ([] if parent else [5001]), "only a birthless slot is measured, by its seam"
 

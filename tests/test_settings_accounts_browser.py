@@ -12,7 +12,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.test_harness_maintenance_browser import _inventory_row
-from tests.test_onboarding_layout_browser import ASKED_FOR, OPEN_JOB, UNCONFIRMED, creates, serve_open_login
+from tests.test_onboarding_signin_browser import ASKED_FOR, OPEN_JOB, UNCONFIRMED, creates, serve_open_login
 from tests.test_settings_partial_save import APP, _client, document as document, isolated_settings as isolated_settings
 from tests.settings_browser_helpers import open_settings, settings_page, open_entry, go_back, commit_row, press_editor_save, search_settings
 

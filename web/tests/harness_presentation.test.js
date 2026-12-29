@@ -153,7 +153,7 @@ test('Chat renders the executor evidence chip through the shared identity SSOT',
     const logSource = readFileSync(new URL('../modules/executor_card_facts.js', import.meta.url), 'utf8');  // executorChip
     assert.match(chatSource, /renderLiveCardMeta/);
     assert.match(activitySource, /const chip = record\.executorChip;/);
-    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact \}\)/);
+    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact, face \}\)/);
     const identitySource = readFileSync(new URL('../modules/harness_presentation.js', import.meta.url), 'utf8');
     assert.match(identitySource, /harnessIdentityMarkup\(chip\.harness/);
     assert.match(logSource, /harnessPresentation\(harness\)\.label/);
@@ -332,8 +332,8 @@ test('configured identity ignores stale daemon labels until the catalog read is 
     assert.match(provenHtml, />Stale daemon label · agent<\/span>/);
 });
 
-test('Chat, Logs, onboarding, and the subagent catalog consume the same mark owner', () => {
-    const modules = ['chat_activity.js', 'logs.js', 'onboarding_agents_step.js', 'subagents_settings.js'];
+test('Chat, Logs and the subagent catalog consume the same mark owner', () => {
+    const modules = ['chat_activity.js', 'logs.js', 'subagents_settings.js'];  // setup names every account in words alone
     for (const name of modules) {
         const source = readFileSync(new URL(`../modules/${name}`, import.meta.url), 'utf8');
         assert.match(source, name === 'chat_activity.js' ? /executorIdentityMarkup/ : /harnessIdentityMarkup/, `${name} bypasses harness presentation SSOT`);

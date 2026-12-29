@@ -24,7 +24,7 @@ Words: §10. A **route** is a provider with its address, key and model, for a su
 
 **If the file cannot be read,** the host sends no Chat request and no video order through OpenRouter, because the file may say who must never receive my human's messages (`serving_preferences_unreadable`). An unusable provider rule in Settings stops them, and web search, for the same reason. Only my human's clearing of all choices starts the file anew. A single choice that cannot be used stops only its model.
 
-**My choice gives way** in Chat where it is proven to make a request fail, cut its input or shorten its reply: the host drops it and says so in `route_drop`. If OpenRouter refuses a request before any work, the host may repeat it once without my choice. Settings and cited words are never set aside for these reasons.
+**My choice gives way** in Chat if it would block a request or shorten its input or reply (`route_drop`). After refusal before work, one retry may omit my choice, keeping Settings and cited words. An OpenRouter key at its spending limit gets no automatic retry, fallback or summary in this unanswered round.
 
 `state/route_health.json` keeps key, payment or access refusals for up to 64 connections until success or a connection change. `inspect_route` shows them, the rules and their authors, and recent calls by cause: lost connection, Stop, Restart, host timeout, unknown. It counts accounting errors after replies separately.
 

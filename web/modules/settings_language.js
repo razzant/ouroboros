@@ -9,7 +9,6 @@
 // light model into a tag and a profile (the gateway answers `language_needs_model` when
 // no model is configured, and the note says so).
 import { apiClient } from './api_client.js';
-import { settingsSection } from './settings_controls.js';
 import { showToast } from './toast.js';
 import { applyPayload, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr } from './i18n.js';
 
@@ -17,85 +16,53 @@ export const OTHER_VALUE = '__other__';
 export const ENGLISH_VALUE = 'en';
 
 /**
- * The Language control's markup, bound by `bindLanguageSettings`. In Settings (Appearance) it is rows: the language
- * with its status after the row's one line, the free field "Other…" opens, and the page's fold with the rare actions
- * on the translations themselves. `onboarding` is the block at the end of setup: its own lead, no Export and no
- * Regenerate (they act on a language the install does not have yet).
+ * The Language control's markup, bound by `bindLanguageSettings`: rows with the language and its status after the row's
+ * one line, the free field "Other…" opens, and the page's fold with the rare actions on the translations themselves.
+ * First-run setup has a chip of its own (onboarding_language_chip.js).
  */
-export function languageBlockHtml({ onboarding = false } = {}) {
-    if (!onboarding) {
-        return `<div class="settings-stack" data-i18n-settings>
-            <section class="ui-card settings-card" aria-labelledby="settings-language-title">
-                <h3 class="settings-card-title" id="settings-language-title">Everywhere</h3>
-                <div class="settings-rows">
-                    <div class="ui-row settings-row" data-setting-row="OUROBOROS_UI_LANGUAGE" data-kind="custom" data-wide>
-                        <label class="ui-row-title" for="ui-language-select">Language</label>
-                        <div class="ui-row-meta"><span id="ui-language-help">Menus and system messages, on every device. Ouroboros answers in the language you write.</span>
-                            <span class="settings-row-fact" id="ui-language-status" data-i18n-status data-i18n-skip role="status" aria-live="polite"></span></div>
-                        <div class="ui-row-actions"><select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help ui-language-status"></select></div>
-                    </div>
-                    <div class="ui-row settings-row" data-kind="custom" data-wide data-i18n-other hidden>
-                        <label class="ui-row-title" for="ui-language-other">Other language</label>
-                        <div class="ui-row-meta"><span id="ui-language-other-help">A code such as pt-BR, a name, or a description of a language to invent.</span></div>
-                        <div class="ui-row-actions">
-                            <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya" aria-describedby="ui-language-other-help ui-language-note">
-                            <button type="button" class="btn btn-default btn-sm" data-i18n-other-apply>Use this language</button>
-                        </div>
-                        <span class="ui-result settings-row-result" id="ui-language-note" data-i18n-note data-i18n-skip data-tone="warn" role="status" aria-live="polite"></span>
-                    </div>
+export function languageBlockHtml() {
+    return `<div class="settings-stack" data-i18n-settings>
+        <section class="ui-card settings-card" aria-labelledby="settings-language-title">
+            <h3 class="settings-card-title" id="settings-language-title">Everywhere</h3>
+            <div class="settings-rows">
+                <div class="ui-row settings-row" data-setting-row="OUROBOROS_UI_LANGUAGE" data-kind="custom" data-wide>
+                    <label class="ui-row-title" for="ui-language-select">Language</label>
+                    <div class="ui-row-meta"><span id="ui-language-help">Menus and system messages, on every device. Ouroboros answers in the language you write.</span>
+                        <span class="settings-row-fact" id="ui-language-status" data-i18n-status data-i18n-skip role="status" aria-live="polite"></span></div>
+                    <div class="ui-row-actions"><select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help ui-language-status"></select></div>
                 </div>
-            </section>
-            <section class="ui-card settings-card">
-                <details class="ui-disclosure" data-settings-fold>
-                    <summary>More: translations</summary>
-                    <div class="settings-rows">
-                        <div class="ui-row settings-row" data-setting-row="appearance:translations" data-kind="custom" data-wide>
-                            <p class="ui-row-title">Translations</p>
-                            <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span> <span data-i18n-cleaned data-i18n-skip hidden></span></div>
-                            <div class="ui-row-actions">
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
-                                <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-export>Export</button>
-                                <button type="button" class="btn btn-default btn-sm" data-i18n-regenerate>Regenerate</button>
-                            </div>
-                        </div>
-                    </div>
-                </details>
-            </section>
-        </div>`;
-    }
-    return settingsSection({
-        title: 'Language',
-        attrs: 'data-i18n-settings',
-        card: false,  // setup's step is the card already
-        lead: `Ouroboros can speak to you in your language. Pick one now — it is applied when setup finishes,
-           for the whole installation — or later in Settings → Appearance. A code such as <code>pt-BR</code>
-           needs nothing else; a language name or a description of a language to invent is worked out by
-           the model you just set up.`,
-        body: `<div class="settings-effort-card">
-                <div class="form-field ui-field">
-                    <label for="ui-language-select">Interface language</label>
-                    <select id="ui-language-select" class="ui-control" data-i18n-select data-i18n-skip aria-describedby="ui-language-help"></select>
-                    <div class="settings-inline-note ui-field-help" id="ui-language-help">Pick a language, or choose “Other…” and type a code such as <code>pt-BR</code>, a name, or describe a language to invent. Any language works.</div>
-                </div>
-                <div class="form-field ui-field" data-i18n-other hidden>
-                    <label for="ui-language-other">Other language</label>
-                    <div class="settings-toolbar">
-                        <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya, or a language to invent">
+                <div class="ui-row settings-row" data-kind="custom" data-wide data-i18n-other hidden>
+                    <label class="ui-row-title" for="ui-language-other">Other language</label>
+                    <div class="ui-row-meta"><span id="ui-language-other-help">A code such as pt-BR, a name, or a description of a language to invent.</span></div>
+                    <div class="ui-row-actions">
+                        <input id="ui-language-other" class="ui-control" type="text" data-i18n-other-input autocomplete="off" placeholder="Deutsch, pt-BR, Quenya" aria-describedby="ui-language-other-help ui-language-note">
                         <button type="button" class="btn btn-default btn-sm" data-i18n-other-apply>Use this language</button>
                     </div>
-                    <div class="settings-inline-note" data-i18n-note data-i18n-skip role="status" aria-live="polite"></div>
+                    <span class="ui-result settings-row-result" id="ui-language-note" data-i18n-note data-i18n-skip data-tone="warn" role="status" aria-live="polite"></span>
                 </div>
-                <div class="settings-inline-note" data-i18n-status data-i18n-skip role="status" aria-live="polite"></div>
-                <div class="settings-toolbar">
-                    <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
-                    <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
+            </div>
+        </section>
+        <section class="ui-card settings-card">
+            <details class="ui-disclosure" data-settings-fold>
+                <summary>More: translations</summary>
+                <div class="settings-rows">
+                    <div class="ui-row settings-row" data-setting-row="appearance:translations" data-kind="custom" data-wide>
+                        <p class="ui-row-title">Translations</p>
+                        <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span> <span data-i18n-cleaned data-i18n-skip hidden></span></div>
+                        <div class="ui-row-actions">
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
+                            <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-export>Export</button>
+                            <button type="button" class="btn btn-default btn-sm" data-i18n-regenerate>Regenerate</button>
+                        </div>
+                    </div>
                 </div>
-            </div>`,
-    });
+            </details>
+        </section>
+    </div>`;
 }
 
-function displayName(tag, fallback = tag) {
+export function displayName(tag, fallback = tag) {
     if (typeof Intl === 'undefined' || typeof Intl.DisplayNames !== 'function') return fallback;
     try {
         const name = new Intl.DisplayNames([tag, 'en'], { type: 'language' }).of(tag);
@@ -240,12 +207,10 @@ function outrun(fresh) {
 /**
  * Wire the `[data-i18n-settings]` block. Returns a disposer, whose `unsaved()` says that "Other…" holds words not
  * applied yet: the page keeps them while the owner is elsewhere (section_levels.js). `client`, `toast` and
- * `navigatorLanguages` are injectable for tests. With `stage`, a choice is not saved but handed
- * to that callback (the first-run wizard applies it after its completion transaction); `staged`
- * is the draft the caller already holds, shown again when the block is re-mounted.
+ * `navigatorLanguages` are injectable for tests.
  */
 export function bindLanguageSettings(page, {
-    client = apiClient, toast = showToast, stage = null, staged: initialStaged = '',
+    client = apiClient, toast = showToast,
     navigatorLanguages = (typeof navigator !== 'undefined' && navigator.languages) || [],
     openUrl = (url) => { if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener'); },
 } = {}) {
@@ -264,7 +229,6 @@ export function bindLanguageSettings(page, {
     const regenerateButton = root.querySelector('[data-i18n-regenerate]');
     let payload = null;
     let busy = false;
-    let staged = typeof stage === 'function' ? String(initialStaged || '').trim() : '';   // the wizard's retained draft
     let describing = false;  // "Other…" is chosen and its field open, until another choice or the described language applied
     let refusal = null;      // how the last refusal is said, again in the language chosen since
     for (const el of [status, note]) if (el && el.dataset) el.dataset.i18nSkip = '';
@@ -286,16 +250,10 @@ export function bindLanguageSettings(page, {
             return option;
         }));
         select.value = rows.some((row) => row.value === current) ? current : ENGLISH_VALUE;
-        if (staged && !describing) {
-            // A draft the list lacks opens the field as if typed there: a list that gains it later leaves the field alone.
-            describing = !rows.some((row) => row.value === staged);
-            if (!describing) select.value = staged;
-            else if (otherInput) otherInput.value = staged;
-        }
         if (describing) select.value = OTHER_VALUE;
         if (other) other.hidden = select.value !== OTHER_VALUE;
         setNote(refusal?.());
-        setStatus(staged ? fmt('Will be applied when setup finishes: {language}', { language: staged }) : describeStatus(payload));
+        setStatus(describeStatus(payload));
         for (const button of [exportButton, regenerateButton]) {
             if (button) button.disabled = !payload || payload.english;
         }
@@ -349,16 +307,6 @@ export function bindLanguageSettings(page, {
         if (!value || busy) return;
         const described = describing;  // a list choice's late answer does not close a field opened since
         refusal = null;
-        if (typeof stage === 'function') {
-            // First run: the choice is staged and applied through the same writer once the setup
-            // transaction has written settings.json — a write now would create that file ahead of
-            // completion and disqualify the install-time defaults and presets.
-            staged = value;
-            describing = false;
-            stage(value);
-            render();
-            return;
-        }
         busy = true;
         setNote('');
         let saved = '';  // the described language once saved: what can still fail is the request that adds its plural rules

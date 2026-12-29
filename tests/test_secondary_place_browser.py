@@ -17,6 +17,7 @@ import pytest
 from ouroboros import dialogue_store
 from tests._dialogue import advance_room_revision
 from tests._room_browser_shared import _nav
+from tests._shell_navigation import rest
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES
@@ -280,16 +281,17 @@ def test_hidden_logs_take_a_burst_without_drawing_and_shown_keep_filters_raw_sel
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_logs_sidebar_return_restores_reading_when_one_column_reopens_the_selected_row(direct_server_with_data, engine):
+def test_logs_come_back_at_their_readers_line_when_the_dashboard_is_opened_again(direct_server_with_data, engine):
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            page, _logs, errors = _page(browser, direct_server_with_data["url"], {"width": 900, "height": 700})
+            page, _logs, errors = _page(browser, direct_server_with_data["url"], {"width": 742, "height": 700})
             page.evaluate(_BURST, [150, "reading"])
             _nav(page, "dashboard")
             dashboard = page.locator("#page-dashboard")
+            assert dashboard.evaluate("place => place.clientWidth") == 590, "one column in a docked window"
             # The automatic view: one column draws the list alone, and no page has a box until its row is pressed.
             expect(dashboard).to_have_attribute("data-section-view", "auto")
             expect(page.locator("#page-logs")).to_be_hidden()
@@ -305,12 +307,10 @@ def test_logs_sidebar_return_restores_reading_when_one_column_reopens_the_select
             for _ in range(2):
                 _nav(page, "skills")
                 _nav(page, "dashboard")
-                expect(dashboard).to_have_attribute("data-section-view", "auto")
-                expect(body).to_be_hidden()
-                page.locator('[data-dashboard-tab="logs"]').click()
+                expect(dashboard).to_have_attribute("data-section-view", "page")
                 expect(body).to_be_visible()
                 page.evaluate(_SETTLE_RESTORE_FRAMES)
-                assert abs(body.evaluate("box => box.scrollTop") - place) <= 2, "the selected Logs row restores its reader"
+                assert abs(body.evaluate("box => box.scrollTop") - place) <= 2, "the Dashboard comes back on Logs, at its reader's line"
             centers = page.evaluate("""() => ['[data-shell-back]', '[data-dashboard-lead-name]',
                 '[data-log-kind=""]', '#btn-clear-logs'].map(selector => {
                     const r = document.querySelector('#page-dashboard ' + selector).getBoundingClientRect();
@@ -442,8 +442,11 @@ def test_received_raw_shown_again_keeps_its_page_scroll_and_selection_and_a_page
             }""")
             assert before["top"] == 200 and len(before["selected"]) == 80
             page.wait_for_timeout(200)
-            _nav(page, "settings")
-            _nav(page, "dashboard")
+            # Closed by a key: a mouse press ends marked words wherever it lands, on the window's × as on anything else.
+            for place in ("settings", "dashboard"):
+                page.keyboard.press("Escape")
+                rest(page)
+                _nav(page, place)
             expect(download).to_be_visible()  # its download built again
             after = raw.evaluate("""pre => ({text: pre.textContent, top: pre.scrollTop, sameNode: pre.firstChild === window.rawText,
                 selected: getSelection().toString(), status: pre.closest('.log-fold').querySelector('.log-raw-status').textContent})""")

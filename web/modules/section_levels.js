@@ -11,13 +11,14 @@
  * read repaints it). Each section keeps its own list, band words, landing, search, attention and doors. */
 
 import { fmt, patchChromeAttribute, translateNow } from './i18n.js';
+import { LIVE_LEVEL } from './live_pages.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { focusWaits } from './selection_lifecycle.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { setResult } from './ui_primitives.js';
 
 const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
-export const isVisible = (el) => Boolean(el?.isConnected && el.getClientRects?.().length);
 
 /**
  * `place` names the section (`settings`, `skills`) in level ids and in the shown signal; `pane` is the column levels
@@ -182,7 +183,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
                 layered.delete(id);
             }
             const beforeOf = (level, at) => {
-                const targets = new Set([owed(level)]);
+                const targets = new Set([owed(level), LIVE_LEVEL]);  // the shown page's own level lies over them all
                 for (const higher of wanted.slice(at + 1)) {
                     targets.add(higher.id);
                     targets.add(owed(higher));
@@ -201,17 +202,17 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     // The row a page was opened for: its fold opens, it scrolls into view, its control takes focus. A page drawn after
-    // a read gets it when the row appears.
-    function revealRow(level, id) {
+    // a read gets it when the row appears; the focus only while it is `free` to go there.
+    function revealRow(level, id, free = focusWaits()) {
         level.watch?.disconnect();
         if (!id || !onScreen(level.path)) return;
         const find = () => level.el.querySelector(`[data-setting-row="${quoted(id)}"]`);
         const reveal = (node) => {
-            if (settingsPageFor(level.path)?.revealRow?.(node)) return;
+            if (settingsPageFor(level.path)?.revealRow?.(node, { focus: free() })) return;
             for (let fold = node.closest('details'); fold; fold = fold.parentElement?.closest('details')) fold.open = true;
             node.scrollIntoView?.({ block: 'center' });
             const control = node.querySelector('[data-setting-control], [data-setting-value]') || node.querySelector('button, input, select, textarea');
-            (control || node).focus?.({ preventScroll: true });
+            if (free()) (control || node).focus?.({ preventScroll: true });
         };
         const node = find();
         if (node || typeof MutationObserver !== 'function') { if (node) reveal(node); return; }

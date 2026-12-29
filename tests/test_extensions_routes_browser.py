@@ -148,12 +148,13 @@ def test_settings_and_extensions_lead_to_each_other_and_back(subscription_ui, wi
     page.wait_for_function("() => document.activeElement?.closest('[data-entry-id]')?.dataset.entryId === 'docs'")
     assert page.evaluate(LAST_PAGE) == "tools"
 
-    # From Main (a place's Connect does the same): a fresh jump returns to Main.
+    # From Main (a place's Connect does the same): the window over Main, whose own × is the way back; inside it the page's
+    # Back leads to its list.
     _nav(page, "chat")
     assert page.evaluate("() => window.__ouroSettings.open('tools/docs')") is not False
     server = settings_page(page, "tools/docs")
     server.locator("[data-mcp-card]").wait_for(state="visible")
-    assert header_back(page).get_attribute("aria-label") == "Back to Main"
+    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
     assert page.locator(f"{EXTENSIONS} [data-shell-back]:visible").count() == 1
 
     # An explicit request (the dictation chooser, a place's connector) opens its page over the one this device last
@@ -1037,7 +1038,7 @@ def test_resumed_editor_back_order_survives_desktop_narrowing(subscription_ui, m
     assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
 
     # Narrow the section below 40rem while staying in the docked desktop shell.
-    page.set_viewport_size({"width": round(1360 - before_width + 590), "height": 900})
+    page.set_viewport_size({"width": 742, "height": 900})  # the window is 152 px narrower
     page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="hidden")
     page.wait_for_function(
         "() => window.__ouroLayers.ids().filter(id => id.startsWith('skills-level-')).length === 2"

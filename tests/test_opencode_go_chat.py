@@ -468,6 +468,74 @@ def test_review_slots_keep_distinct_sessions_and_cash_knowledge_in_live_and_save
         assert (event["cost"], event["cost_estimated"], event["cost_final"]) == (cash, estimated, not estimated)
 
 
+def _usage_stream(raw, *, complete=True, first=None, **outer):
+    chunk = {"id": "synthetic-reply", "object": "chat.completion.chunk", "created": 0, "model": "example-model"}
+    body = {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"},
+                                 "finish_reason": "stop" if complete else None}]}
+    if first is not None:
+        body["usage"] = first
+    trailer = ({**chunk, "choices": [], "usage": raw} if complete else
+               {"error": {"type": "synthetic_error"}, "usage": raw})
+    trailer.update(outer)
+    sse = "".join(f"data: {json.dumps(frame)}\n\n" for frame in (body, trailer))
+    if complete:
+        sse += "data: [DONE]\n\n"
+    return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+
+@pytest.mark.parametrize("url,stream,first,last,expected", [
+    ("https://other.test/v1", False, None, {"cost_usd": 0.02}, 0.02),
+    ("https://other.test/v1", True, None, {"cost_usd": "0.02"}, 0.02),
+    ("https://other.test/v1", True, None, {"cost": 0, "cost_usd": 0.02}, 0.0),
+    pytest.param("https://other.test/v1", True, {"cost": 0.03}, {"cost_usd": 0}, 0.03, id="zero-alias-in-trailer"),
+    pytest.param("https://other.test/v1", True, {"cost_usd": 0.06}, {"cost": 0.03}, 0.03, id="alias-before-cost"),
+    pytest.param("https://other.test/v1", True, {"cost": 0.03}, {"cost_usd": 0.02}, 0.03, id="alias-after-cost"),
+    pytest.param("https://other.test/v1", True, {"cost": 0.03, "total_cost": 0.04},
+                 {"cost_usd": 0.02}, 0.03, id="alias-keeps-single-report-priority"),
+    ("https://other.test/v1", True, {"is_byok": True, "cost": 0.01, "cost_details": {"upstream_inference_cost": 0.02}},
+     {"cost_usd": 0.02}, 0.03),
+    (GO_CHAT_BASE_URL, True, None, {"cost_usd": 0.02}, None),
+    (GO_CHAT_BASE_URL, True, {"cost": 0.03}, {"cost_usd": 0.02}, 0.03),
+])
+def test_only_the_generic_route_accepts_the_gateway_alias(monkeypatch, isolated, url, stream, first, last, expected):
+    raw = {"prompt_tokens": 23, "completion_tokens": 4, **last}
+    client = client_for(monkeypatch, lambda _: _usage_stream(raw, first=first) if stream else response(usage=raw), url)
+    with ua.usage_scope(isolated):
+        _, usage = client.chat([MESSAGE], MODEL, max_tokens=128, stream=stream)
+    row, = ua.read_usage_records(isolated.drive_root)
+    assert row["state"] == "settled" and row["completion_tokens"] == 4
+    assert row.get("cost_usd") == usage["cost"] == expected
+    assert bool(row["cost_final"]) is usage["cost_final"] is (expected is not None)
+
+
+@pytest.mark.parametrize("first,last,expected", [
+    pytest.param(None, {"cost_usd": 0.02}, None, id="outer-marker-beside-alias"),
+    pytest.param({"cost_usd": 0.02}, {}, None, id="outer-marker-after-alias"),
+    pytest.param({"cost": 0.03}, {"cost": 0.03}, 0.03, id="ordinary-reports-unchanged"),
+])
+def test_gateway_stream_keeps_the_outer_byok_marker(monkeypatch, isolated, first, last, expected):
+    raw = {"prompt_tokens": 23, "completion_tokens": 4, **last}
+    client = client_for(monkeypatch, lambda _: _usage_stream(raw, first=first, is_byok=True), "https://other.test/v1")
+    with ua.usage_scope(isolated):
+        _, usage = client.chat([MESSAGE], MODEL, max_tokens=128, stream=True)
+    assert (usage["cost"], usage["cost_final"]) == (expected, expected is not None)
+    assert_durable_price(isolated, expected, expected is not None)
+
+
+@pytest.mark.parametrize("bill", [{"cost": 0.03, "cost_usd": 0.02}, {"cost_usd": 0}],
+                         ids=["conflicting-prices", "bare-zero-after-work"])
+def test_gateway_stream_counters_cannot_settle_a_disputed_error_bill(monkeypatch, isolated, bill):
+    counters = {"prompt_tokens": 23, "completion_tokens": 4}
+    error = {"type": "synthetic_error", "usage": bill}
+    client = client_for(monkeypatch, lambda _: _usage_stream({}, complete=False, first=counters, error=error),
+                        "https://other.test/v1")
+    with ua.usage_scope(isolated), pytest.raises(ProviderStreamError) as caught:
+        client.chat([MESSAGE], MODEL, max_tokens=128, stream=True)
+    assert caught.value.stream_usage == counters
+    row, = ua.read_usage_records(isolated.drive_root)
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None
+
+
 @pytest.mark.parametrize("reported,complete,expected,final", [
     ({"cost": 0}, True, 0.0, True),
     ({}, False, None, False),
@@ -477,19 +545,11 @@ def test_review_slots_keep_distinct_sessions_and_cash_knowledge_in_live_and_save
 def test_sdk_stream_policy_matches_durable_settlement(monkeypatch, isolated, reported, complete, expected, final):
     sent, prices = [], []
     raw = {"prompt_tokens": 23, "completion_tokens": 4, "total_cost": 8, **reported}
-    chunk = {"id": "synthetic-reply", "object": "chat.completion.chunk", "created": 0, "model": "example-model"}
-    body = {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"},
-                                 "finish_reason": "stop" if complete else None}]}
-    trailer = ({**chunk, "choices": [], "usage": raw} if complete else
-               {"error": {"type": "synthetic_error"}, "usage": raw})
-    sse = "".join(f"data: {json.dumps(frame)}\n\n" for frame in (body, trailer))
-    if complete:
-        sse += "data: [DONE]\n\n"
 
     def peer(request):
         sent.append(request)
         assert json.loads(request.content)["stream_options"] == {"include_usage": True}
-        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+        return _usage_stream(raw, complete=complete)
 
     settle = ua.settle_attempt
 

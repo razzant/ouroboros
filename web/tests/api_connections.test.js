@@ -1,7 +1,7 @@
 // Several API keys per provider (OUROBOROS_CONNECTIONS): every key the owner adds under Accounts is its own
 // source in each picker, spelled `kind@name::model` by the editor, and a saved choice whose key is turned
-// off or removed stays visible and is never swapped for another key. The Accounts rows render from the same
-// document. Fixtures follow the settings API contract (`_meta.connections`, masked row secrets).
+// off or removed stays visible and is never swapped for another key. A key's page draws its form from the
+// provider cards. Fixtures follow the settings API contract (`_meta.connections`, masked row secrets).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -13,18 +13,15 @@ import {
 } from '../modules/route_editor_primitives.js';
 import { modelSourceGroups, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../modules/connection_labels.js';
-import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionRowHtml, providerSettingsCard } from '../modules/settings_provider_cards.js';
+import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionFieldsHtml } from '../modules/settings_provider_cards.js';
 import { otherKeyRows } from '../modules/settings_accounts.js';
 import { rowById } from '../modules/settings_rows.js';
 import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 
-// Setup retains the shared provider cards, each with its keys and forms.
-const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 import {
-    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage, keyHeads,
+    cacheHintsNote, connectionNameFor, connectionRows, connectionUsage, keyHeads,
 } from '../modules/settings_connections.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
-import { buttonsIn } from './helpers/button_html.js';
 import { overlaid } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
@@ -225,11 +222,9 @@ test("a route names its key in the owner's words: the chip, and the task card's 
     }
 });
 
-test('setup renders one card per provider with its Default row, and an added row with its own fields', () => {
-    const html = renderSettingsPage();
-    assert.equal([...html.matchAll(/data-connection-add="([^"]+)"/g)].length, PROVIDER_CARDS.length);
-    assert.equal([...html.matchAll(/data-connection-row data-kind="[^"]+" data-builtin="1"/g)].length, PROVIDER_CARDS.length);
-    // The built-in key keeps its flat setting, with one input per key on the whole page.
+test('each provider key has one input, on its own page, and an added key\'s form carries its stored fields', () => {
+    const html = PROVIDER_CARDS.map((card) => connectionFieldsHtml(card)).join('');
+    // The built-in key keeps its flat setting, with one input per key.
     for (const field of contract.providerFields.filter((field) => field.inputType === 'password')) {
         assert.equal(html.split(`data-secret-setting="${field.settingKey}"`).length - 1, 1, field.settingKey);
     }
@@ -245,67 +240,34 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.deepEqual([rowById('OUROBOROS_NETWORK_PASSWORD').page, rowById('OUROBOROS_SERVER_HOST').page], ['computer', 'computer']);
 
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    const row = connectionRowHtml(compatible, { uid: 'compatible-7', name: 'gigaagent', label: 'GigaAgent', enabled: false,
+    const form = connectionFieldsHtml(compatible, { uid: 'compatible-7', name: 'gigaagent', label: 'GigaAgent',
         values: { base_url: 'https://gigaagent.example.com/v1', api_key: 'ga-live-...' } });
-    assert.match(row, /data-uid="compatible-7" data-name="gigaagent" data-enabled="0"/);
-    assert.match(row, /<strong data-connection-title data-i18n-skip>GigaAgent<\/strong>/);
-    assert.match(row, /data-connection-label value="GigaAgent"/);
+    assert.match(form, /data-connection-label value="GigaAgent"/);
     // A row secret arrives masked and is kept as shown; it is no flat setting.
-    assert.match(row, /data-connection-field="api_key"[^>]*value="ga-live-\.\.\." data-applied-value="ga-live-\.\.\."[^>]*class="secret-input ui-control" type="password"/);
-    assert.match(row, /data-connection-field="base_url"[^>]*value="https:\/\/gigaagent\.example\.com\/v1"/);
-    assert.doesNotMatch(row, /data-secret-setting/);
-    assert.match(row, />Enable<\/button>/);
+    assert.match(form, /data-connection-field="api_key"[^>]*value="ga-live-\.\.\." data-applied-value="ga-live-\.\.\."[^>]*class="secret-input ui-control" type="password"/);
+    assert.match(form, /data-connection-field="base_url"[^>]*value="https:\/\/gigaagent\.example\.com\/v1"/);
+    assert.doesNotMatch(form, /data-secret-setting/);
     // Every field's accessible name says whose key it is.
-    assert.match(row, /aria-label="OpenAI Compatible GigaAgent API key"/);
-    const draft = connectionRowHtml(PROVIDER_CARDS[0], { uid: 'openrouter-8', draft: true });
-    assert.match(draft, /data-draft="1"/);
-    assert.match(draft, />New OpenRouter key</);
-    assert.match(draft, /placeholder="e\.g\. Claude credits"/);
+    assert.match(form, /aria-label="OpenAI Compatible GigaAgent API key"/);
+    assert.match(connectionFieldsHtml(PROVIDER_CARDS[0], { uid: 'openrouter-8', draft: true }), /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
-    assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
-    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
-    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
-        assert.deepEqual(buttonsIn(html, 'data-connection-remove').map(({ tone, words }) => [tone, words]), [['btn-danger', 'Remove']]);
-        assert.deepEqual(['data-connection-test', 'data-connection-toggle'].map((act) => buttonsIn(html, act)[0]?.tone), ['btn-default', 'btn-default']);
-    }
+    assert.match(connectionFieldsHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
 });
 
 test('a key\'s own label and an unknown stored word are never asked of the translator; the field\'s name and the sentence are', () => {
     const openai = PROVIDER_CARDS.find((card) => card.kind === 'openai');
-    const { page, asked } = overlaid(() => connectionRowHtml(openai, { uid: 'a', name: 'quill', label: 'Quill', values: { api_surface: 'quill-api' } })
-        + connectionRowHtml(openai, { uid: 'b', name: 'settings', label: 'Settings' }) + connectionRowHtml(openai));
+    const added = (row) => connectionFieldsHtml(openai, row, { choices: true });
+    const { page, asked } = overlaid(() => added({ uid: 'a', name: 'quill', label: 'Quill', values: { api_surface: 'quill-api' } })
+        + added({ uid: 'b', name: 'settings', label: 'Settings' }) + connectionFieldsHtml(openai));
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
     const names = (field) => page.querySelectorAll(`[data-connection-field="${field}"]`).map((node) => node.getAttribute('aria-label'));
     assert.deepEqual(names('api_key'), ['OpenAI Quill API key', 'OpenAI Settings API key', 'OpenAI API key']);
     assert.deepEqual(page.querySelectorAll('.ui-segment-group').map((node) => node.getAttribute('aria-label')), ['OpenAI Quill API', 'OpenAI Settings API']);
-    assert.deepEqual(page.querySelectorAll('[data-connection-title]').map((node) => node.textContent), ['Quill', 'Settings', 'Default']);
     assert.match(page.querySelector('[data-connection-choice-note]').textContent, /^Saved value “quill-api” is none of these\. Choose one\.$/);
     for (const key of ['API key', 'API', 'OpenAI API key', 'Saved value “{value}” is none of these. Choose one.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
-test('a row says what is true of its key now: status, use, and who provides it', () => {
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: true, source: 'settings', usedBy: ['Main', 'Fallback 2'] }),
-        { tone: 'ok', label: 'Ready', meta: 'Enabled · used by Main, Fallback 2' });
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: true, source: 'environment' }),
-        { tone: 'ok', label: 'Ready', meta: 'Provided by environment · not used by any role' });
-    assert.deepEqual(connectionRowFacts({ enabled: false, configured: true, usedBy: ['Fallback 2'] }),
-        { tone: 'neutral', label: 'Disabled', meta: 'Named by Fallback 2 · nothing is sent through it' });
-    assert.deepEqual(connectionRowFacts({ enabled: false }),
-        { tone: 'neutral', label: 'Disabled', meta: 'Not used by any role · nothing is sent through it' });
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: false, usedBy: ['Light'] }),
-        { tone: 'neutral', label: 'No key', meta: 'Used by Light' });
-    assert.deepEqual(connectionRowFacts({ draft: true, usedBy: ['Main'] }), { tone: 'neutral', label: 'Not saved', meta: '' });
-    // A built-in compatible row served by the legacy pair names that address and where it is edited.
-    const legacyAddress = 'http://127.0.0.1:8080/v1';
-    assert.deepEqual(connectionRowFacts({ configured: true, usedBy: ['Main'], legacyAddress }), { tone: 'ok', label: 'Ready',
-        meta: 'Legacy OpenAI Base URL http://127.0.0.1:8080/v1 with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main' });
-    assert.deepEqual(connectionRowFacts({ configured: false, usedBy: ['Main'], legacyAddress }), { tone: 'neutral', label: 'No key',
-        meta: 'Legacy OpenAI Base URL http://127.0.0.1:8080/v1 with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main' });
-    assert.equal(connectionRowFacts({ configured: true, source: 'environment', legacyAddress }).meta,
-        'Provided by environment · not used by any role');
-    assert.equal(connectionRowFacts({ enabled: false, legacyAddress }).label, 'Disabled');
-    assert.equal(connectionRowFacts({ draft: true, legacyAddress }).meta, '', 'an edited row says nothing it cannot vouch for');
-
+test('which roles and agents name a key, and a learned refusal of cache hints', () => {
     const usage = connectionUsage({ ...SETTINGS, OUROBOROS_SUBAGENTS: { items: [
         { route: { kind: 'api_model', target_id: 'openrouter@claude-credits::openai/gpt-6' } },
         { route: { kind: 'agent_session', target_id: 'codex=gpt-6' } },

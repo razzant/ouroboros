@@ -112,8 +112,49 @@ def same_route_binding(ours: tuple, our_role: str, theirs: tuple, their_role: st
     return bool(ours and theirs) and ours == theirs and (ours[2] is not None or our_role == their_role)
 
 
+def attempt_source(choice: Mapping | None) -> str:
+    """A held attempt can change who chose the send without changing the work's routing policy."""
+    return choice.get("attempt_source", choice.get("source", "")) if choice else ""
+
+
+def _retry_target(fact: dict, model: str, local: bool, basis: str) -> None:
+    """A choice of the same model can still stop following Main."""
+    target = {"model": model, "use_local": local, "basis": basis}
+    if all((fact.get("primary") or {}).get(key) == value for key, value in target.items()):
+        fact.pop("retry_target", None)
+    else:
+        fact["retry_target"] = target
+
+
+def primary_snapshot(ctx: Any, *, unknown: bool = False) -> dict:
+    """The bounded fact to keep with a departure, before a later Set can replace its carrier."""
+    primary = getattr(ctx, "primary_route", None) or {}
+    if not primary.get("model"):
+        return {}
+    basis = "unknown" if unknown else primary_basis(ctx)
+    carrier = (getattr(ctx, "task_metadata", None) or {}).get("lead")
+    if not isinstance(carrier, Mapping) or carrier.get("source") != basis:
+        carrier = None
+    return {"model": primary["model"], "use_local": bool(primary.get("use_local")), "basis": basis,
+            **cited_fields(carrier), **copied_fields(carrier)}
+
+
+def _with_retry(ctx: Any, fact: dict) -> dict:
+    """A held return keeps the acting fallback, but retries the current primary or its standing card."""
+    from ouroboros.owner_model import primary_target
+
+    if getattr(ctx, "primary_route", None):
+        model, local, role = primary_target(ctx)
+        choice = route_choice.opening_choice(ctx)
+        basis = route_choice.follows(choice) or choice["source"]
+        if _card_chose(getattr(ctx, "model_wait_context", None), role):
+            basis = "wait_card"
+        _retry_target(fact, model, local, basis)
+    return fact
+
+
 def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = None,
-              role: str | None = None) -> dict:
+              role: str | None = None, replacing: bool = False) -> dict:
     """Build one fact from the loop's route, retaining the departure's date and cause.
 
     Bindings include the account policy: a chain row on the same model but another
@@ -123,44 +164,49 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
     if not is_integrating_focus(ctx):
         return {}
     if held := getattr(ctx, "_lead_return_from", None):
-        return copy.deepcopy(held)
+        ctx._lead_return_from = _with_retry(ctx, dict(held))
+        return copy.deepcopy(ctx._lead_return_from)
     primary = getattr(ctx, "primary_route", None) or {}
     model = str(model if model is not None else getattr(ctx, "active_model", "") or "")
     if not model or not primary.get("model"):
         return {}
     local = bool(getattr(ctx, "active_use_local", False) if use_local is None else use_local)
-    source = (getattr(ctx, "route_choice", None) or {}).get("source")
-    role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_role({"task_metadata": getattr(ctx, "task_metadata", {})},
-                                     context_fit_plan=getattr(ctx, "context_fit_plan", None))
+    source = attempt_source(getattr(ctx, "route_choice", None))
+    role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_role(
+        {"task_metadata": getattr(ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None))
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     home = named_route_binding(primary["model"], bool(primary.get("use_local")), primary["role"], tool_ctx=ctx)
     acting = named_route_binding(model, local, role, overrides=overrides, tool_ctx=ctx)
-    basis = primary_basis(ctx)
+    # Moving a Settings slot onto a chain row cannot adopt it as the primary.
     departed = not same_route_binding(acting, role, home, primary["role"])
-    fact = {"model": model, "use_local": local, "basis": basis}
-    if source == "fallback" and departed:
+    automatic = source == "fallback" and (role.startswith("fallback:") or departed)
+    fact = {"model": model, "use_local": local, "basis": primary_basis(ctx)}
+    if automatic:
         fact.update(basis="fallback", role=role)
     elif source == "switch_model":
         fact["basis"] = "mind"
     elif source == "wait_card":
-        fact["basis"] = "owner"
-    if departed:
-        fact["primary"] = {"model": home[0], "use_local": home[1], "basis": basis}
-    if basis in route_choice.CITED_LEAD_SOURCES and (departed or fact["basis"] == basis):
-        (fact["primary"] if departed else fact).update(cited_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
-    if basis in ("room", "mind") and (departed or fact["basis"] == basis):
-        (fact["primary"] if departed else fact).update(copied_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
-    if source in {"fallback", "switch_model", "wait_card"} and departed:
-        identity = [model, local, fact["basis"], role, list(acting)]
-        episode = getattr(ctx, "_lead_episode", None) or {}
-        if episode.get("identity") != identity:
-            episode = {"identity": identity, "since": utc_now_iso(),
-                       "cause": (source if source in {"switch_model", "wait_card"} else str(
-                           getattr(ctx, "_lead_cause", "") or "configured fallback"))}
-            ctx._lead_episode = episode
-        fact.update(since=episode["since"], cause=episode["cause"])
-    else:
+        fact.update(basis="owner", cause="wait_card")
+    if not (automatic or departed):
         ctx._lead_episode = None
+        return fact if source in _ATTEMPT_SOURCES else {**primary_snapshot(ctx), **fact}
+
+    episode = getattr(ctx, "_lead_episode", None) or {}
+    identity = [model, local, fact["basis"], role, list(acting)]
+    # A legacy checkpoint can name the old route without its chooser. A newer
+    # carrier available at launch says nothing about who chose that old route.
+    saved = episode.get("primary") if episode.get("identity", identity)[:4] == identity[:4] else None
+    fact["primary"] = copy.deepcopy(saved) or primary_snapshot(ctx, unknown=replacing)
+    _with_retry(ctx, fact)
+    if source not in _ATTEMPT_SOURCES:
+        ctx._lead_episode = None
+        return fact
+    if episode.get("identity") != identity:
+        cause = source if source != "fallback" else str(getattr(ctx, "_lead_cause", "") or "configured fallback")
+        episode = {"identity": identity, "since": utc_now_iso(), "cause": cause}
+    if not episode.get("primary"):
+        ctx._lead_episode = {**episode, "primary": copy.deepcopy(fact["primary"])}
+    fact.update(since=episode["since"], cause=episode["cause"])
     return fact
 
 
@@ -187,6 +233,12 @@ def publish_lead(ctx: Any, **route: Any) -> None:
 
 
 _NO_HELD_OVERRIDE = object()
+
+
+def _waiter(ctx: Any) -> Any:
+    from ouroboros.model_wait import current_model_wait
+
+    return current_model_wait() or getattr(ctx, "model_wait_context", None)
 
 
 def wait_card_switched(waiter: Any, role: str, held: Any) -> bool:
@@ -216,24 +268,82 @@ def apply_wait_card_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: 
         ctx.route_choice = route_choice.explicit("wait_card")
         if route_choice.primary_wait_holds(ctx, role):
             ctx.route_wait_on_primary = False
+        if getattr(ctx, "_lead_return_from", None):
+            publish_lead(ctx)  # the retry target changed even if preparation now meets Retry-After
+
+
+def walk_choice(ctx: Any, waiter: Any, role: str, is_primary: bool | None, held: Any) -> dict:
+    """A Switch chooses this attempt. A standing override still chooses the primary, while a later
+    automatic selection of a fallback is the host's. An acting route's Retry keeps its choice."""
+    if held is not _NO_HELD_OVERRIDE and wait_card_switched(waiter, role, held):
+        return route_choice.explicit("wait_card")
+    if is_primary is None:
+        return getattr(ctx, "route_choice", None) or {}
+    choice = route_choice.after_fallback(ctx, is_primary)
+    if is_primary and _card_chose(waiter, role):
+        # A follower must still see a later Settings move.
+        choice["attempt_source" if route_choice.follows(choice) else "source"] = "wait_card"
+    return choice
 
 
 def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict:
-    """One route-choice resolution for a provisional fallback trial (checkpoint write and adoption).
+    """One choice for a trial's request, checkpoint and adoption.
 
     ``TaskModelWait.wait`` stores a fresh dict in ``overrides[role]`` on every Switch (even to the
     same binding) and leaves it untouched on Retry, so identity against ``fallback_held_override``
     separates this trial's Switch from Retry and earlier overrides.
     """
-    if waiter is None:
-        from ouroboros.model_wait import current_model_wait
-
-        waiter = current_model_wait() or getattr(ctx, "model_wait_context", None)
+    waiter = _waiter(ctx) if waiter is None else waiter
     role = str(getattr(model_call, "model_role", "") or "")
     held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
-    if held is not _NO_HELD_OVERRIDE and wait_card_switched(waiter, role, held):
+    return walk_choice(ctx, waiter, role, getattr(model_call, "fallback_is_primary", None), held)
+
+
+def note_attempt(ctx: Any, role: str, choice: Mapping | None) -> None:
+    """Adopt a prepared or explicitly held attempt; leave the routing policy in place."""
+    if not choice:
+        return
+    prior = getattr(ctx, "route_choice", None) or {}
+    source = attempt_source(choice)
+    if source != attempt_source(prior):
+        ctx.route_choice = {**prior, "attempt_source": source}
+    ctx._lead_role = role
+
+
+def prepared_attempt(call: Any, choice: Mapping | None = None) -> None:
+    """The acting call has rebound. Trials publish at adoption and a held return still shows its fallback."""
+    if getattr(call, "fallback_is_primary", None) is not None:
+        return
+    slot, role = call.tools._ctx, call.model_role
+    note_attempt(slot, role, choice)
+    if attempt_source(getattr(slot, "route_choice", None)) == "wait_card":
+        publish_lead(slot, model=call.active_model, use_local=call.active_use_local, role=role)
+
+
+def standing_switch_choice(call: Any, role: str, waiter: Any, held: Any, target: tuple) -> dict | None:
+    """A standing card can replace an acting call at preparation without a new press.
+
+    A trial already has its own chooser. An account refresh or a Retry on the same model
+    leaves the acting chooser alone. Only a fresh Switch renews permissions.
+    """
+    if (held and getattr(call, "fallback_is_primary", None) is None
+            and (getattr(waiter, "overrides", None) or {}).get(role) is held
+            and target != (call.active_model, call.active_use_local)
+            and target == (held.get("model"), bool(held.get("use_local")))):
         return route_choice.explicit("wait_card")
-    return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
+    return None
+
+
+def hand_over_held(ctx: Any, role: str, binding: tuple, choice: Mapping | None) -> None:
+    """Carry the delayed send's chooser through the interruption and any cold continuation.
+
+    It has not answered. Keep the policy that controls Settings moves, inheritance and switch rights.
+    """
+    ctx.active_model_override, ctx.active_use_local_override = binding[:2]
+    ctx._switch_role, ctx._pending_handover_reason = role, "model_wait"
+    note_attempt(ctx, role, choice)
+    if getattr(ctx, "_lead_return_from", None):
+        publish_lead(ctx)  # a deferred card can hit the timer before apply_wait_card_switch
 
 
 def fallback_cause(failure: Mapping) -> str:
@@ -252,27 +362,33 @@ def fallback_cause(failure: Mapping) -> str:
 
 def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
     """Publish after adoption, never while the chain is merely trying a row; an owner's ``choice`` stays the owner's."""
-    ctx.route_choice = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
+    ctx.route_choice = dict(choice) if choice else walk_choice(ctx, _waiter(ctx), role, is_primary, _NO_HELD_OVERRIDE)
     ctx._lead_return_from = None
     ctx._lead_role = role
     ctx._lead_cause = fallback_cause(failure)
     publish_lead(ctx, role=role)
 
 
-def requested_return(ctx: Any) -> None:
+def requested_return(ctx: Any, *, replacing: bool = False) -> None:
     # A cold worker has no publication cache, but its saved route dates the departure.
-    previous = getattr(ctx, "_lead_last_sent", None) or lead_fact(ctx)
+    previous = (getattr(ctx, "_lead_return_from", None) or getattr(ctx, "_lead_last_sent", None)
+                or lead_fact(ctx, replacing=replacing))
     if isinstance(previous, dict) and previous.get("basis") == "fallback":
-        ctx._lead_return_from = copy.deepcopy(previous)
+        ctx._lead_return_from = _with_retry(ctx, copy.deepcopy(previous))
 
 
 def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: tuple) -> None:
-    primary = getattr(ctx, "primary_route", None) or {}
-    overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
-    if (getattr(ctx, "_lead_return_from", None) and primary.get("model")
-            and same_route_binding(binding, role, named_route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides, tool_ctx=ctx), primary["role"])):
+    """A requested return awaits the primary. A Switch on the acting call can answer on the final step."""
+    if getattr(ctx, "_lead_return_from", None):
+        primary = getattr(ctx, "primary_route", None) or {}
+        overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
+        if not primary.get("model") or not same_route_binding(binding, role, named_route_binding(
+                primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides, tool_ctx=ctx), primary["role"]):
+            return
         ctx._lead_return_from = None
-        publish_lead(ctx, model=model, use_local=use_local, role=role)
+    elif attempt_source(getattr(ctx, "route_choice", None)) != "wait_card":
+        return
+    publish_lead(ctx, model=model, use_local=use_local, role=role)
 
 
 def _opening_lead(task: Mapping, *, queued: bool) -> dict:
@@ -307,40 +423,56 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
     result.pop("pending", None)
     basis = result.get("basis")
     control = task.get("owner_model") or {}
-    pending_basis = None
+    pending = {}
     binding_changed = False
     if control.get("request_id") and control["request_id"] != task.get("_lead_request_id"):
-        from ouroboros.owner_model import recorded_primary
+        from ouroboros.owner_model import recorded_primary, replaces_primary
 
         primary = recorded_primary(task)
         model, local = primary["model"], primary["use_local"]
         carrier = route_choice.lead_snapshot((task.get("metadata") or {}).get("lead"))
         action = control.get("action")
-        # Set/follow/keep replace the primary and clear its wait override at handover. Return/wait only
-        # retry it: an active override is not in this projection, so don't assert that account policy.
-        if action in {"set", "keep", "follow"} and carrier:
+        replacing = replaces_primary(control, task.get("_lead_request_id"))
+        if replacing and carrier:
+            # A Wait can carry an as-yet unapplied Set. The same name on the same
+            # lead role may still change its chooser. A media extension keeps the act id.
             pending_basis = carrier["source"]
-            acting_on_lead = (basis in route_choice.LEAD_SOURCES and (basis != "mind" or result.get("own") is True)
+            pending = {"basis": pending_basis, **cited_fields(carrier)}
+            if pending_basis == "mind":
+                pending["own"] = True
+            binding_changed = (basis != pending_basis or result.get("cause") == "wait_card"
+                               or (basis == "mind" and not result.get("own")))
+            previous = result.pop("retry_target", None)
+            if basis == "fallback":
+                _retry_target(result, model, local, pending_basis)
+                if action in {"return", "wait"}:
+                    # Repeating the same return on another account changes no visible choice.
+                    binding_changed = (result.get("retry_target") != previous
+                                       or pending.get("cited") != (result.get("primary") or {}).get("cited"))
+        elif action in {"return", "wait"}:
+            target = result.get("retry_target")
+            followed = (target or result.get("primary") or {}).get("basis")
+            if followed in MODEL_ROLE_SETTINGS:
+                _retry_target(result, model, local, followed)
+            elif target:  # A standing card choice, including an older one with no basis, is fixed.
+                model, local = target["model"], target["use_local"]
+        if not result.get("primary") and basis != "fallback" and (citation := cited_fields(carrier)):
+            acting_on_lead = (basis in route_choice.LEAD_SOURCES and (basis != "mind" or result.get("own"))
                               and result.get("cause") != "wait_card")
-            binding_changed = basis != "main" if pending_basis == "main" else not acting_on_lead
-        moved = binding_changed or (model, local) != (result["model"], result["use_local"])
-        if citation := cited_fields(carrier):
-            result.pop("cited", None)
-            # A fallback may be the primary's own model on another account: only an accepted reply ends it.
-            if basis != "fallback" and not moved:
-                result = {key: value for key, value in result.items() if key not in ("primary", "own")}
-                result.update(basis=carrier["source"], **citation)
-            else:
-                result["primary"] = {"model": model, "use_local": local, "basis": carrier["source"], **citation}
+            if (acting_on_lead or not action) and (model, local) == (result["model"], result["use_local"]):
+                return {"model": model, "use_local": local, "basis": carrier["source"], **citation}
+    elif basis == "fallback":
+        retry = result.get("retry_target") or result.get("primary") or {}
+        if (followed := retry.get("basis")) in MODEL_ROLE_SETTINGS:
+            _retry_target(result, *route_choice.following_route(followed), followed)
+        return result
     elif basis in MODEL_ROLE_SETTINGS and basis != "fallback":
         model, local = route_choice.following_route(basis)
-        pending_basis = basis
+        pending = {"basis": basis}
     else:
         return result
     if model and (binding_changed or (model, local) != (result["model"], result["use_local"])):
-        result["pending"] = {"model": model, "use_local": local}
-        if pending_basis:
-            result["pending"].update(basis=pending_basis, **({"own": True} if pending_basis == "mind" else {}))
+        result["pending"] = {"model": model, "use_local": local, **pending}
     return result
 
 
@@ -431,10 +563,13 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
     # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
     # act hands over to at the next step. Read only for a tier confirmed for one destination.
     shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
-    primary_role = _lead_primary_role(shown, task) if changing else _lead_primary_role(lead, task)
-    if changing and not primary_role:
-        # Return/Wait omit pending.basis; keep the known primary's role (or admitted metadata on early POST).
-        primary_role = _lead_primary_role(lead, task)
+    primary_role = _lead_primary_role(shown, task)
+    if changing and control.get("action") in {"return", "wait"}:
+        # The retry belongs to the current primary, even when it has the name of the departed one.
+        if route_choice.lead_snapshot((task.get("metadata") or {}).get("lead")):
+            primary_role = task_model_role(task)
+        elif not primary_role:
+            primary_role = _lead_primary_role(lead, task)
     if lead.get("basis") == "fallback" and not changing:
         role = str(lead.get("role") or "")
     else:
@@ -455,22 +590,46 @@ def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, que
     return {**lead, **processing_fields(task, lead["lead"])} if lead else {}
 
 
+#: Acts that put a request on a route of its own; the primary's citation and marks never describe them.
+_ATTEMPT_SOURCES = ("switch_model", "wait_card", "fallback")
+#: What I cited for a choice I made on my human's word (``route_choice.CITED_LEAD_SOURCES``).
+CITING = {"owner_words": "citing my human's words", "owner_press": "citing my human's press"}
+
+
 def chooser_words(basis: str, carrier: Any = None) -> str:
-    words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
-            "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
-            "circle": "inherited from this circle", "mind": "chosen by me in Cyber Pro" if copied_fields(carrier) else "chosen by me", "rules": "chosen by my human's routing rules",
-            "fallback": "fallback from Settings"}.get(basis, "")
+    """Who chose a model, saying no more than its source proves: a room's saved model names nobody, and a choice made
+    on my human's words or press is mine, with what I cited. A primary's basis, or an ``_ATTEMPT_SOURCES`` act."""
+    if basis in CITING:
+        cited = cited_fields(carrier).get("cited")
+        return f"chosen by me, {CITING[basis]}" + (f": «{cited['text']}»" + (" [quote clipped]" if cited["clipped"] else "") if cited else "")
     if basis == "room" and copied_fields(carrier):
-        words = "the initial model of this room; my human did not choose it here"
-    cited = cited_fields(carrier).get("cited") if basis in route_choice.CITED_LEAD_SOURCES else None
-    return words + (f": «{cited['text']}»" + (" [quote clipped]" if cited["clipped"] else "") if cited else "")
+        return "the initial model of this room; my human did not choose it here"
+    return {"room": "this chat's model when the work started", "owner": "chosen by my human on this work's card",
+            "place": "set for this place", "circle": "inherited from this circle", "rules": "chosen by my human's routing rules",
+            "mind": "chosen by me in Cyber Pro" if copied_fields(carrier) else "chosen by me", "switch_model": "chosen by me",
+            "wait_card": "chosen by my human on the wait card", "fallback": "automatic fallback"}.get(basis, "")
 
 
-def model_fact_words(ctx: Any, model: str) -> str:
+def _card_chose(waiter: Any, role: Any) -> bool:
+    """A wait card's Switch stands for ``role``: only an accepted one writes its entry, and Retry leaves it as it was."""
+    return bool((getattr(waiter, "overrides", None) or {}).get(role))
+
+
+def primary_words(ctx: Any, waiter: Any) -> str:
+    """Who chose the primary as a request binds it: a wait card's standing choice for its role, else its own basis."""
+    if _card_chose(waiter, (getattr(ctx, "primary_route", None) or {}).get("role")):
+        return chooser_words("wait_card")
+    return chooser_words(primary_basis(ctx), (getattr(ctx, "task_metadata", None) or {}).get("lead"))
+
+
+def model_fact_words(ctx: Any, model: str, call: Any = None) -> str:
+    """The model of the request being prepared and who chose it. ``call`` is that request's frame: a fallback's trial
+    answers by the choice its checkpoint keeps and its adoption will publish (``fallback_trial_choice``), while the slot
+    still tells the route it left. Nothing here publishes a trial or moves a route."""
     from ouroboros.provider_models import parse_model_route
     from ouroboros.route_health import connection_display_for_route
 
-    local = bool(getattr(ctx, "active_use_local", False)) if ctx is not None else False
+    local = bool(getattr(call, "active_use_local", getattr(ctx, "active_use_local", False)))
     conn_suffix = ""
     if not local and parse_model_route(str(model or ""), use_local=False).connection:
         conn_disp = connection_display_for_route(str(model or ""), use_local=False)
@@ -478,7 +637,9 @@ def model_fact_words(ctx: Any, model: str) -> str:
             conn_suffix = f" ({conn_disp})"
     if ctx is None or not is_integrating_focus(ctx):
         return f"model {model}{conn_suffix}"
-    source = (getattr(ctx, "route_choice", None) or {}).get("source")
-    basis = {"switch_model": "mind", "fallback": "fallback"}.get(source, primary_basis(ctx))
-    words = chooser_words(basis, (getattr(ctx, "task_metadata", None) or {}).get("lead"))
+    waiter = _waiter(ctx)
+    choice = (fallback_trial_choice(ctx, call, waiter) if getattr(call, "fallback_is_primary", None) is not None
+              else getattr(ctx, "route_choice", None))
+    source = attempt_source(choice)
+    words = chooser_words(source) if source in _ATTEMPT_SOURCES else primary_words(ctx, waiter)
     return f"model {model}{conn_suffix}" + (f" — {words}" if words else "")

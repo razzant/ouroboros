@@ -791,7 +791,7 @@ def test_prior_generation_pid_must_be_proven_dead(tmp_path, monkeypatch):
     assert attempt.triad_raw_results[0]["operation_state"] == "in_flight"
 
 
-def test_confirmed_death_targets_only_the_exact_owner_pid(tmp_path):
+def test_confirmed_death_targets_only_the_exact_owner_pid(tmp_path, monkeypatch):
     from ouroboros.review_owner_custody import (
         reconcile_review_custody_after_confirmed_process_death,
     )
@@ -821,6 +821,7 @@ def test_confirmed_death_targets_only_the_exact_owner_pid(tmp_path):
         )
 
     save_state(tmp_path, AdvisoryReviewState(attempts=[attempt(101), attempt(202)]))
+    monkeypatch.setattr("ouroboros.platform_layer.pid_provably_gone", lambda pid: pid == 101)
     outcome = reconcile_review_custody_after_confirmed_process_death(
         tmp_path,
         101,

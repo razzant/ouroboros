@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 
 from ouroboros.gateway.task_model import api_task_model
 from ouroboros.model_slots import task_model_binding
+from ouroboros.model_wait import TaskModelWait
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros import lead_fact, loop, owner_wait, route_choice
 from ouroboros.tools.registry import ToolRegistry
@@ -294,17 +295,11 @@ def test_resume_after_ack_uses_the_durable_primary_with_or_without_a_new_checkpo
 
 @pytest.mark.parametrize("newer_primary", [False, True])
 def test_resume_orders_primary_acts_after_saved_wait_card_choices(host, monkeypatch, newer_primary):
-    from ouroboros.agent import _restore_saved_clocks
-    from ouroboros.loop_routes import bind_round_route
-    from ouroboros.model_slots import task_model_binding
-    from ouroboros.model_wait import TaskModelWait
-
     task = running(host)
     tools, ctx = turn(host, monkeypatch)
     assert act(host, model=B).status_code == 200
     drain_and_apply(host, tools, ctx)
-    ctx.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=queue.Queue(),
-                                              worker_slot_held=True)
+    ctx.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=queue.Queue(), worker_slot_held=True)
     chosen = {"model": C, "use_local": False, "model_account_override": "chosen-account"}
     ctx.model_wait_context.overrides["lead"] = chosen
     ctx.active_model, ctx.route_choice = C, route_choice.explicit("wait_card")
@@ -312,9 +307,20 @@ def test_resume_orders_primary_acts_after_saved_wait_card_choices(host, monkeypa
     if newer_primary:
         assert act(host, model=A, request_id="later").status_code == 200
 
+    fresh = _resume_with_wait_card(host, monkeypatch, task, saved)
+    assert fresh.active_model == (A if newer_primary else C)
+    assert fresh.model_wait_context.overrides == ({} if newer_primary else {"lead": chosen})
+    assert task_model_binding({"task_metadata": fresh.task_metadata},
+                              overrides=fresh.model_wait_context.overrides) == (
+                                  "lead", "" if newer_primary else "chosen-account")
+
+
+def _resume_with_wait_card(host, monkeypatch, task, saved):
+    from ouroboros.agent import _restore_saved_clocks
+    from ouroboros.loop_routes import bind_round_route
+
     fresh_tools, fresh = turn(host, monkeypatch, task["metadata"])
-    fresh.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=queue.Queue(),
-                                              worker_slot_held=True)
+    fresh.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=queue.Queue(), worker_slot_held=True)
     fresh.task_started_at = None
     _restore_saved_clocks(fresh, task, saved)
     # The agent restores wait choices before the loop opens and restores its transcript.
@@ -323,11 +329,241 @@ def test_resume_orders_primary_acts_after_saved_wait_card_choices(host, monkeypa
     owner_wait.restore_continuation_state(fresh_tools, saved, [], {}, {}, set())
     bind_round_route(fresh_tools, [], (fresh.active_model, fresh.active_use_local, "medium"),
                      None, "max", "max", [])
-    assert fresh.active_model == (A if newer_primary else C)
-    assert fresh.model_wait_context.overrides == ({} if newer_primary else {"lead": chosen})
-    assert task_model_binding({"task_metadata": fresh.task_metadata},
-                              overrides=fresh.model_wait_context.overrides) == (
-                                  "lead", "" if newer_primary else "chosen-account")
+    return fresh
+
+
+@pytest.mark.parametrize("case", ["repeat-wait", "legacy-wait", "set-then-wait"])
+def test_wait_retries_the_card_unless_it_carries_a_new_primary(host, monkeypatch, case):
+    from ouroboros.task_store import patch_document
+
+    replace = case == "set-then-wait"
+    task = running(host)
+    tools, ctx = turn(host, monkeypatch)
+    assert act(host, model=A).status_code == 200
+    drain_and_apply(host, tools, ctx)
+    ctx.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=queue.Queue(), worker_slot_held=True)
+    ctx.model_wait_context.overrides["lead"] = {"model": B, "use_local": False}
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    live = host[2].RUNNING["work"]
+    live.update(lead=ctx._lead_last_sent, _lead_request_id=ctx._owner_model_applied_id)
+    if not replace:
+        assert act(host, "wait", request_id="first").json()["lead"]["pending"]["model"] == B
+        drain_and_apply(host, tools, ctx)
+        live.update(lead=ctx._lead_last_sent, _lead_request_id=ctx._owner_model_applied_id)
+        assert ctx.active_model == B and live["lead"]["model"] == C
+    saved = json.loads(json.dumps(owner_wait.continuation_state(ctx, [], {}, {}, 3, [], set())))
+    target = "openai::d" if replace else B
+    if replace:
+        picked = act(host, model=target, request_id="new").json()["lead"]
+        assert picked["retry_target"]["model"] == picked["pending"]["model"] == target
+    elif case == "legacy-wait":
+        old = copy.deepcopy(task["owner_model"])
+        old["receipts"]["first"].pop("_primary_request_id")
+        patch_document(host[0], "work", lambda row: {**row, "owner_model": old})
+    receipt = act(host, "wait", request_id="again").json()["lead"]
+    assert receipt == lead_fact.project_lead(live["lead"], {**task, "_lead_request_id": live["_lead_request_id"]})
+    assert receipt["retry_target"]["model"] == receipt["pending"]["model"] == target
+    drain_and_apply(host, tools, ctx)
+    for worker in (ctx, _resume_with_wait_card(host, monkeypatch, task, saved)):
+        assert worker.active_model == target and worker.route_wait_on_primary
+        assert ("lead" in worker.model_wait_context.overrides) is not replace
+        assert worker._lead_last_sent["retry_target"]["model"] == target
+        assert worker._lead_last_sent["basis"] == "fallback" and worker._lead_last_sent["primary"]["model"] == A
+
+
+@pytest.mark.parametrize("action", ["wait", "return"])
+def test_second_exit_retries_a_switch_on_the_held_primary_before_its_answer(host, monkeypatch, action):
+    from ouroboros import owner_model
+    from ouroboros.loop_routes import owner_switch
+    from supervisor.events import _handle_work_lead
+
+    task = running(host)
+    tools, ctx = turn(host, monkeypatch)
+    ctx.model_wait_context = TaskModelWait(task=task, drive_root=host[0], event_queue=ctx.event_queue, worker_slot_held=True)
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    live = host[2].RUNNING["work"]
+
+    def deliver():
+        for event in list(ctx.event_queue.queue):
+            if event.get("type") == "work_lead":
+                _handle_work_lead(event, host[2])
+
+    deliver()
+    departure = live["lead"]
+    first = act(host, "wait", request_id="first").json()
+    assert first["lead"]["pending"]["model"] == A
+    drain_and_apply(host, tools, ctx)
+    assert ctx.active_model == A and ctx.route_wait_on_primary
+    ctx.model_wait_context.overrides["main"] = {"model": B, "use_local": False, "model_account_override": ""}
+    owner_switch(ctx, {}, "main", ctx.model_wait_context, None)
+    deliver()
+    retry = {"model": B, "use_local": False, "basis": "wait_card"}
+    assert live["lead"] == {**departure, "retry_target": retry}
+    assert owner_model.primary_target(ctx) == (B, False, "main")
+    assert act(host, action, request_id="again").json()["lead"] == {
+        **live["lead"], "pending": {"model": B, "use_local": False}}
+    assert act(host, "wait", request_id="first").json() == first
+    drain_and_apply(host, tools, ctx)
+    assert ctx.active_model == B and ctx.route_wait_on_primary is (action == "wait")
+    assert ctx._lead_last_sent == live["lead"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cold_set_then_wait_keeps_the_departed_chooser_or_an_honest_gap(host, monkeypatch, legacy):
+    span = "Choose A. " * 110
+    task = running(host, metadata={"lead": {"source": "owner_words", "model": A, "use_local": False, "cited": span}})
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    route_choice.initial_round_route(ctx, None, "medium")
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    departure = host[2].RUNNING["work"]["lead"] = ctx._lead_last_sent
+    assert departure["primary"] == {"model": A, "use_local": False, "basis": "owner_words",
+                                    "cited": {"text": span[:lead_fact.MAX_CITED_CHARS], "clipped": True}}
+    saved = json.loads(json.dumps(owner_wait.continuation_state(ctx, [], {}, {}, 3, [], set())))
+    if legacy:
+        saved["route"]["_lead_episode"].pop("primary")
+    target = {"model": "openai::d", "use_local": False, "basis": "owner"}
+    for receipt in (act(host, model=target["model"]), act(host, "wait", request_id="wait")):
+        assert receipt.json()["lead"] == {**departure, "pending": target, "retry_target": target}
+    drain_and_apply(host, tools, ctx)
+    assert ctx._lead_last_sent == {**departure, "retry_target": target}
+    cold = _resume_with_wait_card(host, monkeypatch, task, saved)
+    assert cold.active_model == ctx.active_model == target["model"] and cold.route_wait_on_primary
+    old = {"model": A, "use_local": False, "basis": "unknown"} if legacy else departure["primary"]
+    assert cold._lead_last_sent == {**ctx._lead_last_sent, "primary": old}
+    live = host[2].RUNNING["work"]
+    live.update(lead=cold._lead_last_sent, _lead_request_id=cold._owner_model_applied_id)
+    again = act(host, "return", request_id="repeat").json()["lead"]
+    assert again["primary"] == old and again["retry_target"] == target
+
+
+def _set_before_bind(host, monkeypatch, model, *, own=False):
+    from ouroboros.tools.control_runtime import _switch_model
+
+    old = {"source": "owner_words", "model": A, "use_local": False, "cited": "First choice."}
+    task = running(host, metadata={"lead": {"source": "main"} if own else old})
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    route_choice.initial_round_route(ctx, None, "medium")
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    host[2].RUNNING["work"]["lead"] = ctx._lead_last_sent
+    span = ("Another choice 🙂 " * 70).strip()
+    ctx._owner_directives = [{"source": "owner_mailbox", "content": span}]
+    with monkeypatch.context() as mp:
+        if own:
+            mp.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        bus = ctx.event_queue
+        _supervised(host, ctx)
+        result = _switch_model(ctx, model, **({"primary": "set"} if own else {"owner_words": span}))
+        ctx.event_queue = bus
+    receipt = json.loads(result.splitlines()[0])
+    assert receipt["ok"] and ctx.active_model == C and ctx.active_model_override == model
+    return task, tools, ctx, receipt, span
+
+
+@pytest.mark.parametrize("model", [A, B])
+def test_wait_after_tool_batch_keeps_the_departure_until_the_requested_primary_answers(host, monkeypatch, model):
+    from ouroboros import owner_model
+    from ouroboros.loop_routes import bind_round_route
+    from ouroboros.primary_route_observation import record_round_route_result
+
+    task, tools, ctx, _, span = _set_before_bind(host, monkeypatch, model)
+    departure = ctx._lead_last_sent
+    saved = json.loads(json.dumps(owner_wait.continuation_state(ctx, [], {}, {}, 3, [], set())))
+    assert act(host, "wait", request_id="hold").status_code == 200
+    assert owner_model.apply_current(ctx)
+    bind_round_route(tools, [], (C, False, "medium"), None, "max", "max", [])
+    cold = _resume_with_wait_card(host, monkeypatch, task, saved)
+    for worker in (ctx, cold):
+        assert worker.active_model == model and worker.route_wait_on_primary
+        held = worker._lead_last_sent
+        assert held.get("retry_target", held.get("primary", {})).get("model") == model
+        assert {k: v for k, v in held.items() if k != "retry_target"} == departure
+        call = SimpleNamespace(tools=SimpleNamespace(_ctx=worker), active_model=model,
+                               active_use_local=False, accumulated_usage={})
+        record_round_route_result(call, "lead", accepted=False)
+        assert lead_fact.lead_fact(worker) == held
+        record_round_route_result(call, "lead", accepted=True)
+        assert worker._lead_last_sent == {"model": model, "use_local": False, "basis": "owner_words",
+                                          "cited": {"text": span[:lead_fact.MAX_CITED_CHARS], "clipped": True}}
+
+
+def test_reselecting_the_departed_primary_keeps_both_citations_on_receipt_replay(host, monkeypatch):
+    task, _, ctx, receipt, span = _set_before_bind(host, monkeypatch, A)
+    request_id = task["owner_model"]["request_id"]
+    pending = {"model": A, "use_local": False, "basis": "owner_words",
+               "cited": {"text": span[:lead_fact.MAX_CITED_CHARS], "clipped": True}}
+    wait = act(host, "wait", request_id="hold").json()
+    assert act(host, model=B, request_id="later").status_code == 200
+    assert act(host, model=A, request_id=request_id).json()["lead"] == receipt["lead"]
+    assert act(host, "wait", request_id="hold").json() == wait
+    for result in (receipt, wait):
+        assert result["lead"]["primary"] == ctx._lead_last_sent["primary"]
+        assert result["lead"]["pending"] == pending
+        assert "_primary_request_id" not in result
+    assert task["metadata"]["lead"]["model"] == B
+
+
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_exit_carries_an_unbound_own_primary_without_turning_it_into_an_owner_choice(host, monkeypatch, action):
+    from ouroboros import owner_model
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+    from ouroboros.gateway.work_projection import works_snapshot
+
+    task, _, ctx, _, _ = _set_before_bind(host, monkeypatch, B, own=True)
+    response = act(host, action, request_id="retry").json()
+    raw, owners = {}, []
+    _chat_activities_snapshot_safe(host[0], work_facts=raw, decision_owners=owners)
+    [work] = works_snapshot(host[0], owners, raw)["works"]
+    assert response["lead"] == work["lead"]
+    assert response["lead"]["retry_target"] == {"model": B, "use_local": False, "basis": "mind"}
+    assert response["lead"]["pending"]["own"] is True
+    assert not owner_model.primary_choice_id(task["owner_model"])
+    assert owner_model.apply_current(ctx) and ctx.active_model_override == B
+
+
+def test_same_name_set_binds_the_work_before_main_moves_even_through_wait(host, monkeypatch):
+    from ouroboros.owner_model import primary_target
+
+    task = running(host)
+    tools, ctx = turn(host, monkeypatch)
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    live = host[2].RUNNING["work"]
+    departure = live["lead"] = ctx._lead_last_sent
+    own = {"model": A, "use_local": False, "basis": "owner"}
+    before = act(host, model=A).json()["lead"]
+    assert before == {**departure, "retry_target": own, "pending": own}
+    save_owner({"OUROBOROS_MODEL": B, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}})
+    assert lead_fact.project_lead(departure, task) == act(host, "wait", request_id="hold").json()["lead"] == before
+    assert act(host, "processing", processing="", request_id="default").json()["processing"]["resolved"] == ""
+    drain_and_apply(host, tools, ctx)
+    assert primary_target(ctx) == (A, False, "lead") and ctx.active_model == A
+    assert ctx._lead_last_sent == {**departure, "retry_target": own}
+    live.update(lead=ctx._lead_last_sent, _lead_request_id=ctx._owner_model_applied_id)
+    again = act(host, "return", request_id="again").json()["lead"]
+    assert again["retry_target"] == own and again["pending"]["model"] == A
+    assert act(host, "processing", processing="", request_id="again-default").json()["processing"]["resolved"] == ""
+
+
+@pytest.mark.parametrize("source", ["owner_words", "mind", "wait_card"])
+def test_same_model_set_projects_the_new_work_chooser(host, monkeypatch, source):
+    opening = {"source": "main"} if source == "wait_card" else {
+        "source": source, "model": A, "use_local": False, "cited": "Choose A."}
+    task = running(host, metadata={"lead": opening})
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    route_choice.initial_round_route(ctx, None, "medium")
+    if source == "wait_card":
+        ctx.route_choice = route_choice.explicit("wait_card")
+    current = host[2].RUNNING["work"]["lead"] = lead_fact.lead_fact(ctx)
+    if source == "wait_card":
+        assert current == {"model": A, "use_local": False, "basis": "owner", "cause": "wait_card"}
+    new = {"model": A, "use_local": False, "basis": "owner"}
+    assert act(host, model=A).json()["lead"] == {**current, "pending": new}
+    drain_and_apply(host, tools, ctx)
+    assert ctx._lead_last_sent == new
 
 
 def test_stale_worker_results_keep_the_host_primary_and_follow_choice(host):
@@ -409,6 +645,22 @@ def test_keep_changes_the_primary_and_follow_rejoins_main(host, monkeypatch):
     assert route_choice.round_route(ctx, None, (B, False)) == (A, False)
 
 
+@pytest.mark.parametrize("action, told", [
+    ("set", f"set this work's primary: {B}"), ("keep", f"set this work's primary: {C}"), ("follow", f"set this work to follow Main: {A}"),
+    ("return", f"requested a return to this work's primary: {B}"), ("wait", f"requested waiting for this work's primary: {B}")])
+def test_my_humans_own_press_is_told_as_theirs_over_a_primary_i_chose_on_their_words(host, monkeypatch, action, told):
+    """The carrier may still cite the words of that earlier choice, so the act itself says whose it is."""
+    lead = {"lead": {"source": "owner_words", "model": B, "use_local": False, "cited": "Use B."}}
+    running(host, metadata=lead)
+    tools, ctx = turn(host, monkeypatch, lead)
+    ctx.active_model = C
+    lead_fact.adopt_fallback(ctx, False, {"failure_code": "quota"}, "fallback:0")
+    host[2].RUNNING["work"]["lead"] = lead_fact.lead_fact(ctx)
+    assert act(host, action, **({"model": B} if action == "set" else {})).status_code == 200
+    drain_and_apply(host, tools, ctx)
+    assert ctx._route_facts_pending == f"[ROUTE FACTS] My human {told}."
+
+
 @pytest.mark.parametrize("action", ["return", "wait"])
 def test_owner_fallback_exits_use_the_same_return_and_wait_as_the_tool(host, monkeypatch, action):
     from ouroboros.tools.control_runtime import _switch_model
@@ -435,7 +687,8 @@ def test_owner_fallback_exits_use_the_same_return_and_wait_as_the_tool(host, mon
     assert lead_fact.lead_fact(ctx)["basis"] == "main"
 
 
-def test_return_preserves_the_role_of_a_carrierless_primary(host, monkeypatch):
+@pytest.mark.parametrize("target", [B, A])
+def test_return_preserves_the_role_of_a_carrierless_primary(host, monkeypatch, target):
     task = running(host)
     task["metadata"] = {"model_role": "consciousness"}
     from ouroboros.task_store import patch_document
@@ -446,11 +699,14 @@ def test_return_preserves_the_role_of_a_carrierless_primary(host, monkeypatch):
     ctx.active_model = C
     lead_fact.adopt_fallback(ctx, False, {}, "fallback:0")
     host[2].RUNNING["work"]["lead"] = lead_fact.lead_fact(ctx)
+    save_owner({"OUROBOROS_MODEL": A, "OUROBOROS_MODEL_CONSCIOUSNESS": target})
+    before = lead_fact.project_lead(ctx._lead_last_sent, task)
     response = act(host, "return")
     assert response.status_code == 200
-    assert response.json()["lead"]["pending"]["model"] == B
+    assert response.json()["lead"] == {**before, "pending": {"model": target, "use_local": False}}
+    assert lead_fact.project_lead(ctx._lead_last_sent, task) == response.json()["lead"]
     drain_and_apply(host, tools, ctx)
-    assert ctx.active_model == B and ctx.primary_route["role"] == "consciousness"
+    assert ctx.active_model == target and ctx.primary_route["role"] == "consciousness"
     assert ctx.route_choice == route_choice.following("consciousness")
 
 
@@ -684,7 +940,6 @@ def test_non_round_wait_keeps_its_call_and_leaves_the_model_act_for_the_loop(hos
 
 def test_model_wait_wake_memoizes_only_complete_reads_and_retries_store_contention(host, monkeypatch):
     from ouroboros import owner_mailbox, owner_model
-    from ouroboros.model_wait import TaskModelWait
     from ouroboros.store import StoreBusy
 
     task = running(host)
@@ -853,7 +1108,7 @@ def test_cited_work_switch_keeps_its_words_through_receipt_resume_fallback_and_c
     class Bus:
         def put_nowait(self, event):
             assert event["type"] == "mind_task_control"
-            assert event["cited"] == span
+            assert event["cited"] == span and event["reason"] == "I chose this work's primary, citing my human's words."
             handle_mind_task_control(event, SimpleNamespace(DRIVE_ROOT=host[0], bridge=SimpleNamespace(push_log=lambda row: None)))
     ctx.event_queue = Bus()
     result = _switch_model(ctx, B, owner_words=span)
@@ -862,11 +1117,12 @@ def test_cited_work_switch_keeps_its_words_through_receipt_resume_fallback_and_c
     assert task["metadata"]["lead"] == load_task_result(host[0], "work")["metadata"]["lead"] == carrier
     assert "owner_corpus" not in task["metadata"]
     receipt = json.loads(result.splitlines()[0])["lead"]
-    primary = receipt["primary"] if live else receipt
+    primary = receipt["pending"] if live else receipt
     assert primary == {"model": B, "use_local": False, "basis": "owner_words", "cited": {
         "text": span[:lead_fact.MAX_CITED_CHARS], "clipped": long_span}}
     assert ctx.primary_route == {"model": B, "use_local": False, "role": "lead"}
-    assert ctx._lead_return_from is None
+    assert lead_fact.lead_fact(ctx)["model"] == C  # the tool's receipt precedes the rebind
+    assert ctx._route_facts_pending == f"[ROUTE FACTS] I set this work's primary, citing my human's words: {B}."
     restored = turn(host, monkeypatch)[1]
     restore_current(restored)
     assert restored.primary_route == ctx.primary_route and restored.task_metadata["lead"] == carrier
@@ -877,6 +1133,7 @@ def test_cited_work_switch_keeps_its_words_through_receipt_resume_fallback_and_c
             (fresh.active_model, fresh.active_use_local, "medium"), None, "max", "max", [])
         assert (model, local) == (B, False) and fresh.task_metadata["lead"] == carrier
         assert fresh._lead_return_from is None
+    _apply_round_route_overrides(ctx, tools, [], (C, False, "medium"), None, "max", "max", [])
     ctx.active_model, ctx.route_choice = C, route_choice.explicit("fallback")
     assert lead_fact.lead_fact(ctx, role="fallback:0")["primary"] == primary
     _switch_model(ctx, primary="return")
@@ -1056,7 +1313,8 @@ def test_a_model_selected_on_a_card_retains_the_press_as_its_basis(host, monkeyp
     assert carrier["source"] == "owner_press" and carrier["cited"] == label
     assert load_task_result(host[0], "work")["metadata"]["lead"] == carrier
     assert lead_fact.project_lead(task=task, queued=True)["cited"] == {"text": label, "clipped": False}
-    assert f"«{label}»" in lead_fact.chooser_words(carrier["source"], carrier)
+    assert lead_fact.chooser_words(carrier["source"], carrier) == f"chosen by me, citing my human's press: «{label}»"
+    assert ctx._route_facts_pending == f"[ROUTE FACTS] I set this work's primary, citing my human's press: {B}."
 
 
 def test_presence_text_turn_supports_card_acts_mirrors_narrowly_and_blocks_wait(host, monkeypatch):
@@ -1412,7 +1670,7 @@ def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card
     assert '"ok": true' in _switch_model(ctx, B, primary="set", effort="high")
     assert load_task_result(host[0], "work")["metadata"]["lead"] == {"source": "mind", "model": B, "use_local": False}
     assert ctx.primary_route == {"model": B, "use_local": False, "role": "lead"} and ctx.active_model_override == B
-    assert "[ROUTE FACTS] I set this work's primary" in ctx._route_facts_pending
+    assert ctx._route_facts_pending == f"[ROUTE FACTS] I set this work's primary: {B}."
     ctx.active_model, ctx.active_use_local, ctx.active_role_override = B, False, "lead"
     shown = lead_fact.lead_fact(ctx)
     assert (shown["basis"], shown["own"]) == ("mind", True) and "primary" not in shown
@@ -1456,7 +1714,7 @@ def test_their_return_or_wait_after_a_fallback_chooses_no_model_for_the_work(hos
         assert '"ok": true' in _switch_model(ctx, B, primary="set"), action
 
 
-@pytest.mark.parametrize("theirs", ["follow", "wait card", "wait card of the fallback"])
+@pytest.mark.parametrize("theirs", ["follow", "wait card", "wait card of the fallback", "held switch"])
 def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice_too(host, monkeypatch, theirs):
     """A Follow is told apart from Main inherited; a pick stands beside the lead, for the role that waited."""
     from ouroboros.tools.control_runtime import _switch_model
@@ -1483,7 +1741,14 @@ def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice
         ctx.model_wait_context = SimpleNamespace(overrides={ctx.primary_route["role"]: {"model": A, "use_local": False}})
     else:
         ctx.model_wait_context, ctx.route_choice = SimpleNamespace(overrides={"fallback:0": {"model": A}}), {"source": "wait_card"}
+        if theirs == "held switch":
+            ctx.route_choice = route_choice.explicit("fallback")
+            lead_fact.hand_over_held(ctx, "fallback:0", (A, False, ""), route_choice.explicit("wait_card"))
     assert "model choice for this work binds" in _switch_model(ctx, B, primary="set")
+    if theirs == "held switch":
+        ctx.active_model = A
+        lead_fact.adopt_fallback(ctx, False, {}, "fallback:0", route_choice.explicit("wait_card"))
+        assert "model choice for this work binds" in _switch_model(ctx, B, primary="set")
     ctx.model_wait_context.overrides.clear()
     ctx.route_choice = {"source": "room"}
     assert '"ok": true' in _switch_model(ctx, B, primary="set")  # a room's model alone never holds a work it opened

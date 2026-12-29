@@ -248,7 +248,7 @@ def test_reset_request_and_successor_receipt_are_shown_separately(subscription_u
         "Earlier Project notes are set aside. Code and working folders stay.")
     reset = about.locator("[data-reset-all]")
     reset.click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Some diagnostic logs may remain.")
     # What happens to earlier Project notes is said before anything is deleted, in plain words.
     expect(dialog).to_contain_text("Earlier Project notes (knowledge, workpads and journals) are set aside in a separate "

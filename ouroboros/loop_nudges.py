@@ -459,7 +459,9 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         if running:
             listed = ", ".join(running[:10]) + (f" (+{len(running) - 10} more)" if len(running) > 10 else "")
             lines.append(f"Still running: direct children {listed}; after this task ends they keep running and "
-                         "spending, and it reads nothing more from them (wait for them, cancel them, or leave them).")
+                         "spending, and it reads nothing more from them (wait for them, cancel them, or leave them). An API "
+                         "helper whose model answer is lost starts no new request once nothing waits for it; a result recorded "
+                         "as deferred keeps it trying.")
         try:
             open_runs = _open_delegated_runs(tools._ctx, task_id)
         except Exception:
@@ -881,7 +883,7 @@ def _authoring_handover_step(ctx: Any, llm_trace: Dict[str, Any], content: Optio
             handover["recovery_prompted"] = True
             from_model = str(handover.get("from_model") or "the previous model")
             to_model = str(handover.get("to_model") or "the current model")
-            return (f"A host-driven model handover occurred ({from_model} → {to_model}). The previous model's "
+            return (f"A model handover occurred ({from_model} → {to_model}). The previous model's "
                     "tool results remain in the transcript. Your response above is retained and interim prose "
                     "stays held. Continue the work, or select the answer to deliver using its complete text "
                     "or an answer_sha256 offered below.")

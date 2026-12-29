@@ -433,10 +433,9 @@ test('both first-party documents load the controller before CSS', () => {
         assert.ok(html.indexOf('/static/theme.js') < html.indexOf('/static/ui.css'));
     }
     const index = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-    // The sidebar button moved to Settings -> Appearance; onboarding keeps a
-    // control because it runs before Settings exists.
-    assert.doesNotMatch(index, /data-theme-toggle|data-theme-control/);
-    assert.match(fs.readFileSync(new URL('../onboarding_template.html', import.meta.url), 'utf8'), /data-theme-control/);
+    // Settings -> Appearance has the one control; setup follows the device until then.
+    const setup = fs.readFileSync(new URL('../onboarding_template.html', import.meta.url), 'utf8');
+    for (const html of [index, setup]) assert.doesNotMatch(html, /data-theme-toggle|data-theme-control/);
     assert.match(fs.readFileSync(new URL('../modules/settings_ui.js', import.meta.url), 'utf8'), /data-theme-control/);
 });
 

@@ -1077,7 +1077,7 @@
     "id": "test_inflight_keyed_final_scoped_conclusion",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "if (finished?.clientMessageId) {"
+    "value": "if (finished?.clientMessageId) pendingSubmissions.delete(finished.clientMessageId);"
   },
   {
     "id": "test_inflight_history_annotation_retires_pending",

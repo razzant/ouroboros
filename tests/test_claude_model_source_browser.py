@@ -28,7 +28,7 @@ from tests._subscription_browser_shared import (
     role_ui as role_ui,
     subscription_ui as subscription_ui,
 )
-from tests.test_onboarding_layout_browser import ABSENT_AGY, OLD_PROGRAM
+from tests.test_onboarding_signin_browser import ABSENT_AGY, OLD_PROGRAM
 from tests.settings_browser_helpers import open_entry, open_settings, press_editor_save, settings_page
 
 pytestmark = [pytest.mark.ui_browser]
@@ -243,7 +243,7 @@ def restart_claudexor(ui, name: str, width: int, *, says: str, lists: str, outco
 
     page = ui["page"]
     page.locator("#btn-claudexor-restart").click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Restart Claudexor?")
     expect(dialog).to_contain_text(says)
     dialog.locator("details > summary").click()
@@ -284,7 +284,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
 
     # A declined question saves nothing.
     flip(switch)
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Offer Claude Code as a model source?")
     expect(dialog).to_contain_text("Ouroboros has no confirmation that they do")
     expect(dialog).to_contain_text("Usage credits (formerly Extra usage)")
@@ -299,7 +299,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
 
     # Accepted: saved, and the engine that is running does not have it yet.
     flip(switch)
-    page.get_by_role("dialog").locator("[data-confirm-ok]").click()
+    page.locator('[role="dialog"]:not(#place-window):visible').locator("[data-confirm-ok]").click()
     result = row.locator("[data-setting-result]")
     expect(result).to_contain_text(SWITCH_EFFECT)
     expect(switch).to_be_checked()
@@ -428,7 +428,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
     expect(switch).to_be_checked()
     flip(switch)
     expect(row.locator("[data-setting-result]")).to_contain_text("Saved")
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
     for words in ("still offers Claude Code", "The Main model", "another source", "Models", "restart Claudexor", UNCOUNTED):
         expect(line).to_contain_text(words)
     fits(card)
@@ -722,39 +722,35 @@ def test_a_recovery_is_said_once_and_a_real_fault_keeps_its_own_words(role_ui, w
 
 
 @pytest.mark.parametrize("width,height", SIZES)
-def test_the_first_run_step_waits_for_a_recovering_engine(subscription_ui, width, height):
-    """Setup opened during a recovery says so once, keeps the draft, and reads the accounts by itself afterwards."""
+def test_setups_helpers_wait_for_a_recovering_engine(subscription_ui, width, height):
+    """Setup opened during a recovery goes on by a key; the helpers under it say once what they wait for and read the
+    accounts by themselves afterwards."""
     from playwright.sync_api import expect
 
     ui = subscription_ui
     page = ui["page"]
     page.set_viewport_size({"width": width, "height": height})
+    page.route("**/api/providers/test", lambda route: route.fulfill(json={"ok": True}))
     engine = Engine(ui)
     profiles, ui["fixture"]["status"]["profiles"]["profiles"] = ui["fixture"]["status"]["profiles"]["profiles"], []
     engine.recovering = True
     engine.publish()
     page.goto(ui["url"] + "/onboarding")
-    note, outcome = page.locator("#agents-status-note"), page.locator("#agents-outcome")
+    page.click('[data-turn="key"]')
+    page.fill("[data-first]", "sk-or-v1-fixture")
+    page.click('[data-use="key"]')
+    note, rows = page.locator("#agents-status-note"), page.locator("#agents-family-list")
     expect(note).to_contain_text("Claudexor is recovering after its start")
     expect(note).to_have_attribute("data-tone", "muted")
-    expect(outcome).to_have_text("Your draft is kept.")
-    # Continue stays blocked until an access is confirmed, and says so in the words and the tone of the wait above it.
-    reason, onward = page.locator(".wizard-error"), page.locator("#next-btn")
-    expect(reason).to_have_text("Wait until Claudexor is ready, enter an API key, or choose a local model before continuing.")
-    assert reason.evaluate("(el, other) => getComputedStyle(el).color === getComputedStyle(other).color", outcome.element_handle())
-    expect(onward).to_be_disabled()
-    expect(page.locator("#agents-accounts")).not_to_contain_text("could not be")
-    expect(page.locator("#agents-family-list")).not_to_contain_text("once Claudexor is ready")  # said by the note
+    expect(rows).not_to_contain_text("once Claudexor is ready")  # said by the note
+    expect(page.locator("#next-btn")).to_be_enabled()
     shot(page, "first-run-recovering", width, note, themes=("light", "dark"))
-    shot(page, "first-run-recovering-draft", width, outcome, themes=("light", "dark"))
     engine.recovering = False
     engine.status["profiles"]["profiles"] = profiles
     engine.publish()
-    expect(outcome).to_contain_text("Signed in to", timeout=20_000)
-    expect(note).not_to_contain_text("is recovering")
-    expect(reason).to_have_text("")
-    expect(onward).to_be_enabled()
-    shot(page, "first-run-ready", width, outcome, themes=("light", "dark"))
+    expect(rows.locator('[data-agent-family="codex"]')).to_contain_text("Signed in", timeout=20_000)
+    expect(note).to_be_hidden()
+    shot(page, "first-run-ready", width, rows, themes=("light", "dark"))
 
 
 def test_saved_off_is_not_a_report_from_the_running_engine(role_ui):

@@ -1,10 +1,11 @@
 import { tr } from './i18n.js';
 import { bindTabStrip, markPageControls, renderPageHeader } from './page_header.js';
 import { sectionHoldsTwoPanes } from './layout.js';
-import { LIVE_PAGES, landLivePages, livePageShown, sayLivePage, watchLivePage } from './live_pages.js';
+import { LIVE_LEVEL, LIVE_PAGES, doorLivePage, landLivePages, livePageShown, livePart, sayLivePage, watchLivePage } from './live_pages.js';
 import { fluentIcon } from './page_icons.js';
+import { placeMount } from './place_window.js';
 import { bindScrollFade } from './scroll_fade.js';
-import { writeTextInPlace } from './selection_lifecycle.js';
+import { focusWaits, writeTextInPlace } from './selection_lifecycle.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
 import { homeAnswers, homeFactsSeen } from './settings_home.js';
 import { rowsOf } from './settings_rows.js';
@@ -139,15 +140,16 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
     };
 }
 
-/** Bring a row of the panel into view and its control under the focus: a row behind a fold opens it first. */
-export function focusSettingRow(panel, id) {
+/** Bring a row of the panel into view and its control under the focus, while that is `free` to go there: a row behind a
+ *  fold opens it first. */
+export function focusSettingRow(panel, id, free = focusWaits()) {
     const node = Array.from(panel.querySelectorAll('[data-setting-row]')).find((row) => row.dataset.settingRow === id);
     if (!node) return false;
     const fold = node.closest('details');
     if (fold) fold.open = true;
     node.scrollIntoView?.({ block: 'center' });
     const control = node.matches('[data-setting-door]') ? node : node.querySelector('[data-setting-control], [data-setting-value]') || node.querySelector('button');
-    control?.focus?.({ preventScroll: true });
+    if (free()) control?.focus?.({ preventScroll: true });
     return true;
 }
 
@@ -189,7 +191,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             </div>
         </div>
     `;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
 
     const shell = page.querySelector('.dashboard-shell');
     const rail = page.querySelector('.dashboard-rail');
@@ -199,11 +201,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     const rows = Array.from(list.querySelectorAll('[data-dashboard-tab]'));
     const leadName = page.querySelector('[data-dashboard-lead-name]');
     const header = page.querySelector('.app-page-header');
-    const tabStrip = bindTabStrip(list, { dataAttr: 'data-dashboard-tab', onChange: (name) => showTab(name, { asLevel: panes() }) });
+    const tabStrip = bindTabStrip(list, { dataAttr: 'data-dashboard-tab', onChange: (name) => { doorLivePage(name); showTab(name, { asLevel: panes() }); } });
     const disposeFade = bindScrollFade(rail);
     // Two panes from a 40rem box where the engine draws them (ui.css @container sectionplace), as Settings.
     const panes = () => sectionHoldsTwoPanes(page);
-    let level = false;   // an explicit choice stays open when two panes narrow to one
+    let level = false;   // a page is open, chosen or read beside the list; one column then shows it in the list's place
     let layered = false;
     let paneShown = false;   // the open page has a box: one column's list hides it
     const tabAnswers = new Map();
@@ -248,31 +250,36 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
 
     function syncLayer() {
         if (!layers) return;
-        const wanted = level && !panes() && state.activePage === 'dashboard' && !layers.returnPage?.();
+        const wanted = level && state.activePage === 'dashboard' && !panes() && !layers.returnPage?.();
         if (wanted === layered) return;
         layered = wanted;
-        if (wanted) layers.push({ id: LEVEL_LAYER, el: panelsEl, page: true, modal: false, focus: false, opener: null, back: { label: 'Dashboard' }, onClose: () => closeLevel() });
+        if (wanted) layers.push({ id: LEVEL_LAYER, el: panelsEl, page: true, modal: false, focus: false, opener: null, back: { label: 'Dashboard' }, before: LIVE_LEVEL, onClose: () => closeLevel() });
         else layers.remove(LEVEL_LAYER);
     }
 
     function paint() {
+        // A page read beside its list is the page open: it stays when a narrower box leaves room for one of the two.
+        if (state.activePage === 'dashboard' && panes()) level = true;
         // The container query shows the automatic page beside its list. Keeping that intent independent of width
         // leaves the rail rendered even before a layout event or ResizeObserver can report a narrower box.
         const view = level ? 'page' : 'auto';
         page.dataset.sectionView = view;
         shell.dataset.sectionView = view;
         const controls = header.querySelectorAll('[data-dashboard-controls]');
-        controls.forEach((node) => { node.hidden = node.dataset.dashboardControls !== state.dashboardActiveSubtab; });
+        const part = livePart(state.dashboardActiveSubtab);
+        controls.forEach((node) => { node.hidden = node.dataset.dashboardControls !== state.dashboardActiveSubtab || part?.bare() === true; });
         // The one fact the band's layout reads; whether the band is empty in two panes is the sheets' (style.css).
         markPageControls(header);
         const tab = DASHBOARD_TABS.find((each) => each.value === state.dashboardActiveSubtab);
-        if (leadName) leadName.textContent = tab?.label || '';
+        const inner = part?.title() || '';  // a page's own level names itself: the chosen row names only the page
+        if (leadName) leadName.textContent = inner || tab?.label || '';
+        page.toggleAttribute('data-level-named', Boolean(inner));
         const wasShown = paneShown;
-        paneShown = panelsEl.getClientRects().length > 0;
+        paneShown = state.activePage === 'dashboard' && panelsEl.getClientRects().length > 0;  // measured for its own opening alone
         if (wasShown !== paneShown) paintAnswers();
         syncLayer();
-        // The open page lost its box while the Dashboard stays (one column's Back, the Dashboard pressed again, a
-        // window narrowed to one column): no tab or page event says it. Leaving the Dashboard is `ouro:page-shown`'s.
+        // The open page lost its box while the Dashboard stays (one column's Back): no tab or page event says it.
+        // Leaving the Dashboard is `ouro:page-shown`'s.
         if (wasShown && !paneShown && state.activePage === 'dashboard') {
             window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: state.dashboardActiveSubtab } }));
         }
@@ -331,18 +338,14 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     // Pressing even the already selected row chooses its page, so it stays open if the list later gives way.
     list.addEventListener('click', (event) => {
         const row = event.target.closest?.('[data-dashboard-tab]');
-        if (row && rows.includes(row)) openLevel();
+        if (!row || !rows.includes(row)) return;
+        doorLivePage(row.dataset.dashboardTab);
+        openLevel();
     });
 
     const onPageShown = (event) => {
-        if (event.detail?.page !== 'dashboard') {
-            paint();
-            return;
-        }
-        // The Dashboard comes into view: in one column as its list (a deep link opens its page right after).
-        level = false;
         paint();
-        paintAnswers();
+        if (event.detail?.page === 'dashboard') paintAnswers();
     };
     const onShownTab = () => paintAnswers();
     window.addEventListener('ouro:page-shown', onPageShown);
@@ -351,6 +354,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     // Repaint only the short words from the accepted facts; this is not a fresh observation from either reader.
     const onLanguage = () => { tabAnswers.forEach((answer) => answer?.repaint?.()); paintAnswers(); };
     window.addEventListener('ouro:language-changed', onLanguage);
+    const offTurned = LIVE_PAGES.map((name) => watchLivePage(name, null, { turned: () => paint() }));
     // A reconnect reads the settings again for the page on screen, under either list (live_pages.js); Costs reads its own
     // limits then, as its page is drawn (costs.js).
     const offReconnect = ws?.on?.('open', (event) => {
@@ -403,12 +407,14 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         if (layers?.batch) layers.batch(steps); else steps();
         // A row of a page still on its way to this panel (live_pages.js) is revealed when the page has arrived; a door
         // that names no row withdraws the row an earlier door asked of that page.
-        if (!row || !focusSettingRow(panel, row)) landLivePages(panel, row ? () => focusSettingRow(panel, row) : null);
+        const free = focusWaits();
+        if (!row || !focusSettingRow(panel, row, free)) landLivePages(panel, row ? () => focusSettingRow(panel, row, free) : null);
         return true;
     }
 
     /** From outside the list (a deep link, a Settings row): the page is shown, as a level in one column. */
     function activateTab(tabName, options = {}) {
+        doorLivePage(tabName || FIRST_TAB, options.row);
         showTab(tabName, { ...options, asLevel: true });
     }
 
@@ -441,20 +447,16 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             header.querySelector('.section-lead-page').appendChild(node);
             paint();
         },
-        pressedAgain() {
-            if (level) places?.take();  // the same-page sidebar press can hide the pane before its scroll's frame
-            level = false;
-            paint();
-        },
         capture() {
-            const tab = state.dashboardActiveSubtab, opened = level;
+            const tab = state.dashboardActiveSubtab, opened = level, inner = livePart(tab)?.capture();
             const label = DASHBOARD_TABS.find((item) => item.value === tab)?.label;
             // Named as Settings names its levels: the section, then the page (a return reads "Back to Dashboard › Costs").
             return { label: label || 'Dashboard', title: label ? `Dashboard › ${label}` : 'Dashboard',
-                restore() { level = opened; showTab(tab); paint(); } };
+                restore() { level = opened; inner?.(); showTab(tab); paint(); } };
         },
         destroy() {
             offReconnect?.();
+            offTurned.forEach((off) => off());
             tabStrip.destroy();
             disposeFade();
             resize?.disconnect();

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 from tests.settings_browser_helpers import open_settings, commit_row, press_editor_save
 
@@ -285,7 +286,7 @@ def test_settings_paints_and_saves_while_the_installed_skill_list_is_held(direct
             assert saves[-1] == {"GITHUB_TOKEN": "synthetic-held-proof"}
             assert json.loads((server["data_dir"] / "settings.json").read_text(encoding="utf-8"))["GITHUB_TOKEN"] == "synthetic-held-proof"
             behavior["hold"] = False
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             expect(page.locator("#page-chat")).to_be_visible()
         finally:
             for route in held:

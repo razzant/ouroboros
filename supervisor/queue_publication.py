@@ -8,13 +8,14 @@ under the lock. A large value that appears in more than one place is published o
 (``$shared``); ``queue_observation.load_queue_document`` expands it, so every reader still sees whole rows.
 
 Two documents. The snapshot is certified by ``queue.alive``: the old certificate is revoked, the snapshot
-lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` also carries the
-heartbeats and the pool's counts and is rewritten only when one of them or the snapshot's generation changed,
-or its stamp aged past ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection (``queue_dispatch.json``, the
-money paths' fence) certifies itself: an atomic replacement under its own generation, so admission to a paid
-call never waits for the snapshot. A tightening may land before the snapshot; a relaxation lands only after
-the durable snapshot and its stamp; a mixed change first publishes the intersection of old and new
-permissions. A failed replacement leaves the preceding fence readable and forces the next capture to rewrite.
+lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` also carries each
+row's pulse (``row_pulse``: heartbeat, model call, waits) and the pool's counts, rewritten only when one of them
+or the generation changed, or its stamp aged past ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection
+(``queue_dispatch.json``, the money paths' fence) certifies itself: an atomic replacement under its own
+generation, so admission to a paid call never waits for the snapshot. A tightening may land before the snapshot;
+a relaxation lands only after the durable snapshot and its stamp; a mixed change first publishes the
+intersection of old and new permissions. A failed replacement leaves the preceding fence readable and forces
+the next capture to rewrite.
 
 Durability before an effect is an explicit barrier (``publish_queue_snapshot``), used only where a caller acts
 on the publication, outside Q. The tick's own writes leave the supervisor thread: one publisher thread
@@ -53,6 +54,7 @@ from supervisor.queue_snapshot import (QUEUE_SNAPSHOT_SCHEMA_VERSION, RESTORE_PU
                                        _keeps_saved_queue, retry_pausing_envelopes)
 from supervisor.restart_returns import spend_queue_return
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+from supervisor.task_model_wait import row_pulse
 from supervisor.work_stop_migration import FORMAT_KEY, FORMAT_VERSION
 
 
@@ -109,7 +111,7 @@ _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": N
                           "park_activity": {}, "park_activity_captured": set(),
                           "process_export": False, "capture_seq": 0, "published_seq": 0, "write_failed": False,
                           "failed_writes": 0, "failures_answered": 0, "failed_streak": 0,
-                          "alive_heartbeats": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
+                          "alive_pulse": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
 #: Consecutive failed writes after which the tick answers False on every tick until a write lands: the supervisor
 #: loop's own ending rule (``server._run_supervisor`` dies after three consecutive crashes), so a disk that fails
 #: every write slowly ends the loop as one that fails fast does, instead of resetting the loop's count on each tick
@@ -229,7 +231,7 @@ def reset() -> None:
     _STATE.update(revision=0, published=0, reason="", kept=None, census=None, park_confirmations=(0, []),
                   admission_holds=(), admission_gaps=set(), park_activity={}, park_activity_captured=set(),
                   capture_seq=0, published_seq=0, write_failed=False, failed_writes=0, failures_answered=0, failed_streak=0,
-                  process_export=False, alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
+                  process_export=False, alive_pulse=None, alive_pool=None, alive_written_at=0.0, waits={})
     _PUBLISHER = None
     ended, _WRITER = _WRITER, _TickWriter()  # rebound first: a capture of the ended generation is refused by identity
     ended.stop()
@@ -508,14 +510,13 @@ def _frozen(value: Any) -> Any:
 def _row_facts(meta: Dict[str, Any]) -> Dict[str, Any]:
     """The published facts of one RUNNING row besides its task, as the capture writes them.
 
-    A dated silence episode rides the row as a fact for its readers; ordinary progress
-    rotates nothing.
+    A dated silence episode rides the row as a fact for its readers; ordinary progress and a model
+    call (``row_pulse``) rotate nothing.
     """
     facts = {key: meta.get(key) for key in _ROW_FACTS}
     facts.update(started_at=float(meta.get("started_at") or 0.0),
                  budget_paused_sec=float(meta.get("budget_paused_sec") or 0.0), soft_sent=bool(meta.get("soft_sent")))
-    silence = meta.get("silence_attention")
-    if silence:
+    if silence := meta.get("silence_attention"):
         facts["silence_attention"] = silence
     return facts
 
@@ -638,7 +639,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
-        "heartbeats": {tid: meta.get("last_heartbeat_at") for tid, meta in running_items},
+        "pulse": row_pulse(_queue().RUNNING),
     }
 
 
@@ -896,8 +897,8 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
             if capture["receiver_revoked"] != receiver_revoked():
                 raise OSError("Restore revoked the captured returns before queue certification")
             pool = _certified_pool(capture["pool"])
-            if changed or _alive_due(capture["heartbeats"], pool):
-                _certify(state, snapshot_generation, capture["heartbeats"], pool)
+            if changed or _alive_due(capture["pulse"], pool):
+                _certify(state, snapshot_generation, capture["pulse"], pool)
             if _DISPATCH_NAME in stale and early is not dispatch:
                 write(_DISPATCH_NAME, dispatch, encoded[_DISPATCH_NAME])
             _complete_restore_publication(_queue(), capture.get("restore_publication"))
@@ -941,8 +942,8 @@ def _complete_restore_publication(q, handover) -> None:
 
 
 def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
-    """A tick with nothing to publish: keep the certificate fresh for its readers (the heartbeats, and the counts of
-    the pool that tick measured after capture ``measured_after``), never a new generation. A capture taken after that
+    """A tick with nothing to publish: keep the certificate fresh for its readers (the pulse, and the counts of the
+    pool that tick measured after capture ``measured_after``), never a new generation. A capture taken after that
     measurement, once written, certified newer counts of its own: the refresh leaves them."""
     published = _queue().QUEUE_PUBLICATION
     if published is None:
@@ -950,10 +951,9 @@ def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
     if _STATE["write_failed"]:
         return False  # the document on disk is older than the facts: no certificate until a write lands
     with _queue()._queue_lock:
-        heartbeats = {tid: (meta.get("last_heartbeat_at") if isinstance(meta, dict) else None)
-                      for tid, meta in _queue().RUNNING.items()}
+        pulse = row_pulse(_queue().RUNNING)
     pool = _certified_pool(pool)
-    if not _alive_due(heartbeats, pool):
+    if not _alive_due(pulse, pool):
         return True
     with _PUBLISH_LOCK:
         if _STATE["write_failed"]:
@@ -961,15 +961,15 @@ def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
         if _queue().QUEUE_PUBLICATION is not published or _STATE["published_seq"] > measured_after:
             return True  # a publication landed meanwhile and certified itself, or a later capture's counts stand
         try:
-            _certify(_queue().QUEUE_SNAPSHOT_PATH.parent, published[2], heartbeats, pool)
+            _certify(_queue().QUEUE_SNAPSHOT_PATH.parent, published[2], pulse, pool)
         except Exception:
             log.warning("Failed to refresh queue liveness", exc_info=True)
             return False
     return True
 
 
-def _alive_due(heartbeats: Dict[str, Any], pool: Optional[Dict[str, Any]]) -> bool:
-    return (heartbeats != _STATE["alive_heartbeats"] or pool != _STATE["alive_pool"]
+def _alive_due(pulse: Dict[str, Any], pool: Optional[Dict[str, Any]]) -> bool:
+    return (pulse != _STATE["alive_pulse"] or pool != _STATE["alive_pool"]
             or time.monotonic() - _STATE["alive_written_at"] >= QUEUE_ALIVE_REFRESH_SEC)
 
 
@@ -984,13 +984,13 @@ def _revoke_alive(state) -> None:
             time.sleep(0.01)  # Windows readers briefly deny delete sharing.
 
 
-def _certify(state, generation: str, heartbeats: Dict[str, Any], pool: Optional[Dict[str, Any]]) -> None:
+def _certify(state, generation: str, pulse: Dict[str, Any], pool: Optional[Dict[str, Any]]) -> None:
     """Only the snapshot's pulse. A crash can lose freshness."""
-    alive = {"generation": generation, "ts": utc_now_iso(), "heartbeats": heartbeats,
+    alive = {"generation": generation, "ts": utc_now_iso(), **pulse,
              **({"pool": pool} if pool is not None else {})}
     if _write_alive(state / _ALIVE_NAME, json.dumps(alive, separators=(",", ":"))) is False:
         raise OSError("queue liveness publication failed")
-    _STATE["alive_heartbeats"] = dict(heartbeats)
+    _STATE["alive_pulse"] = pulse
     _STATE["alive_pool"] = pool
     _STATE["alive_written_at"] = time.monotonic()
 

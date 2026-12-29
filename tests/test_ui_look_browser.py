@@ -144,7 +144,10 @@ stand = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stand)
 row = json.loads(sys.argv[2])
 html = '''<nav><button data-nav-page="alpha">Alpha</button><button data-nav-page="beta">Beta</button></nav>
-<main class="page active" id="page-alpha"><div class="section-shell"><nav class="section-rail">
+<main class="page" id="page-room" inert><div role="tablist"><button role="tab">A tab of the room</button></div><div id="feed"
+style="height: 500px; overflow-y: auto"><p style="height: 2000px">Words of the room that an open window covers.</p></div></main>
+<main class="page active" id="page-alpha"><div id="body" style="height: 60px; overflow-y: auto"><p style="height: 400px">Words of
+the place that lies in that window.</p></div><div class="section-shell"><nav class="section-rail">
 <button class="section-row" data-settings-open="models"><span class="section-row-title">Models</span></button></nav>
 <div class="section-pane" hidden style="min-height: 40px">Models page</div></div><div role="tablist">
 <button role="tab" aria-selected="true" aria-controls="panel-gone">Gone</button>
@@ -158,7 +161,9 @@ with stand.Stand(engine=row["engine"], executable_path=row.get("executable_path"
     views = s.tabs()
     seen = {"views": views, "landing": s.landing(),
             "shown": [s.page.evaluate("(i) => window.__look.shown(i)", view["i"]) for view in views],
-            "places": [s.page.evaluate("(id) => window.__look.placeShown(id)", id) for id in ("alpha", "beta", "gamma")]}
+            "places": [s.page.evaluate("(id) => window.__look.placeShown(id)", id) for id in ("alpha", "beta", "gamma", "room")],
+            "scroller": s.page.evaluate("() => window.__look.scroller().id"),
+            "texts": [text["text"][:18] for text in s.page.evaluate("() => window.__look.texts(30)")]}
     s.page.evaluate("() => { document.querySelector('.section-pane').hidden = false; }")
     seen["landing_beside_its_page"] = s.landing()
 print(json.dumps(seen))
@@ -188,7 +193,9 @@ def test_the_stand_tells_what_a_press_shows(tmp_path, monkeypatch, engine):
     assert [(view["name"], view["target"]) for view in seen["views"]] == [
         ("Models", "models"), ("Gone", "panel-gone"), ("Here", "panel-here")], seen["views"]
     assert seen["shown"] == ["its page is not shown", "its panel panel-gone does not exist", ""], seen["shown"]
-    assert seen["places"] == ["", "did not open", "did not open"], seen["places"]
+    assert seen["places"] == ["", "did not open", "did not open", "did not open"], seen["places"]
+    # The room an open window covers stays drawn (web/modules/place_window.js): nothing of it is on the screen looked at.
+    assert (seen["scroller"], seen["texts"]) == ("body", ["Words of the place"]), seen
     assert seen["landing"] is True and seen["landing_beside_its_page"] is False, seen
 
 

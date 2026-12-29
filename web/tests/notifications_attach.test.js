@@ -188,7 +188,7 @@ test('the same numeric address routed as a Project resolves its full registry en
         await Promise.resolve(); await Promise.resolve();
         assert.deepEqual(lookups, [994321]);
         assert.deepEqual(opened, missing ? ['unavailable'] : [{ row: project,
-            options: { openOnly: true, taskId: 'project-task', quizId: '' } }]);
+            options: { openOnly: true, taskId: 'project-task', quizId: '', origin: null } }]);
         fx.notifier.destroy();
     }
 });

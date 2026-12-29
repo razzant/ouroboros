@@ -21,6 +21,7 @@ import time
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
 direct_server_with_data = _direct_server_with_data
@@ -575,6 +576,11 @@ def test_a_scrollbar_that_takes_width_settles_inside_a_bounded_frame(direct_serv
             shown = child(page, "scrollbar")
             assert shown["overflow"] == "hidden" and shown["innerWidth"] == shown["clientWidth"], shown
             assert shown["scrollHeight"] <= shown["innerHeight"] + 1, shown
+            # Escape pressed inside the widget, which leaves it unused, closes the window over the room as anywhere else in it.
+            page.frame_locator(f"{card('scrollbar')} iframe").locator("body").click(position={"x": 20, "y": 20})
+            assert page.evaluate("document.activeElement?.matches('iframe.widgets-frame')"), "the frame has the keyboard"
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')", timeout=5_000)
             assert errors == [], errors
         finally:
             context.close()
@@ -711,7 +717,7 @@ def test_board_carry_keys_menu_and_returning_keep_every_frame(direct_server_with
             choose(page, "long", "data-widget-height", "360")
             wait_saved(page, "long", {"w": 0, "h": 360})
             wait_frame_height(page, "long", 360)
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             wait_until(page, f"async () => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:dispose'] || 0) >= 1",
                                    timeout=10_000)
             page.evaluate(
@@ -963,7 +969,7 @@ def test_a_held_lease_holds_back_only_its_card_and_the_ledger_waits_for_the_fram
             assert child(page, "long")["field"] == "usable"
 
             # Leaving abandons the held start; returning starts it once.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             page.wait_for_timeout(300)
             gate["hold"] = False
             for route in held:
@@ -1069,7 +1075,7 @@ def test_a_widget_in_a_message_is_still_cut_until_expand_and_hears_nothing_from_
             assert page.evaluate("(key) => { const b = document.querySelector(`[data-widget-key=\"${key}\"] [data-widget-mount]`); return b.scrollHeight > b.clientHeight; }",
                                  kept_key)
 
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             frame = page.locator(f'.chat-card[data-card-id="{record["card_id"]}"] iframe')
             frame.wait_for(state="attached", timeout=30_000)
             inline = frame.element_handle().content_frame()
@@ -1699,8 +1705,9 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
 
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
-    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was.
-    sources = {**{f"pillar{i}": _PILLAR for i in range(3)}, "status": _CHANGES_LATER}
+    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was. A
+    # pillar for each of the four columns the board's window has room for here.
+    sources = {**{f"pillar{i}": _PILLAR for i in range(4)}, "status": _CHANGES_LATER}
     probe = _write_modules(data_dir, "board_fold_probe", sources, dict.fromkeys(sources, "retain"))
     status = f'[data-widget-key="{probe}:status"]'
     shots = evidence_dir(data_dir)
@@ -1737,7 +1744,7 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: true}),
             })).status""", probe) == 200
             page.click('[data-nav-page="widgets"]')
-            for tab in ("pillar0", "pillar1", "pillar2", "status"):
+            for tab in sources:
                 page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
                                        arg=f'[data-widget-key="{probe}:{tab}"]', timeout=30_000)
             inner = page.locator(f"{status} iframe").element_handle().content_frame()
@@ -2271,7 +2278,7 @@ def test_reset_size_on_a_stopped_card_forgets_the_growth_it_was_left_in(direct_s
                                "kept": page.evaluate("() => window.__reportGate.kept")}
             assert report["first"]["wide"] is True and abs(report["first"]["frame"] - 352) <= 1.5, report
             # Widgets left: a Manual card's frame stops; the stop it said is never heard.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             page.wait_for_function("(s) => !document.querySelector(`${s} iframe`)", arg=selector, timeout=15_000)
             page.evaluate("() => { window.__reportGate.pass = Infinity; window.__reportGate.kept = []; }")
             page.click('[data-nav-page="widgets"]')
@@ -2488,7 +2495,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             wait_saved(page, "long", {"w": 0, "h": 944})
             wait_frame_height(page, "long", 944)
             before = counts(page)
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             wait_until(page, f"async (n) => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:dispose'] || 0) > n",
                        arg=before.get("long:dispose", 0), timeout=10_000)
             page.click('[data-nav-page="widgets"]')
@@ -2590,7 +2597,7 @@ def test_returning_to_the_board_leaves_every_height_where_it_was(direct_server_w
             # Leave and return, three times: the same heights, and the kept card keeps its document.
             report["returns"] = []
             for _ in range(3):
-                page.click('[data-nav-page="chat"]')
+                close_place(page)
                 page.wait_for_timeout(400)
                 page.click('[data-nav-page="widgets"]')
                 back = come_back()

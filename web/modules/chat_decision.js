@@ -22,7 +22,7 @@ import { isRoutingAck, routedAt, routingAckBubble } from './chat_history_replay.
 import { reconcilePortalNotes } from './work_portal.js';
 import { apiClient } from './api_client.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
-import { takesTyping } from './selection_lifecycle.js';
+import { onceUncovered, takesTyping } from './selection_lifecycle.js';
 
 // A question head's mark: its lifecycle's dot (question_presentation.questionMark), neutral while an answer is in
 // flight (Sending…, checking it, Not confirmed: the owner has moved). The one painter of it, whoever changed the card.
@@ -319,10 +319,12 @@ export function createChatDecision({
         if (under > 0 || (atHead && under < 0)) feed.scrollTop -= under / feedScale(feed);
         // The focus comes along from where the jump began, from nowhere or from this room. One the person took outside it,
         // or into another field, while the question was read stays there: what is typed must not turn into an answer.
-        const at = document.activeElement;
-        if (at === from || !at || at === document.body || roomRoot?.contains(at) && !takesTyping(at))
-            ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
-                || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
+        onceUncovered(card, () => {
+            const at = document.activeElement;
+            if (current() && (at === from || !at || at === document.body || roomRoot?.contains(at) && !takesTyping(at)))
+                ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
+                    || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
+        });
         didReveal();
         return true;
     }

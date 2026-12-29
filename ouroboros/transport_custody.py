@@ -744,7 +744,7 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
     """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
     the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
     spent and saved before the seam releases its reservation, and the refusal hands the round over
-    (``changed_repeat_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
+    (``helper_recovery.retry_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
     may not show now (``held_note_relay.revalidate_acting``); any granted repeat is refused so. ``then``, the
     caller's own admission, follows it; with no such grant it is returned as the whole admission, unchanged."""
     if not isinstance(record, dict) or not (record.get("max_ask") or withheld):
@@ -771,15 +771,6 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
             then(request, candidate, reservation)
 
     return admit
-
-
-def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
-    """Where a send rail ends its call: re-raised (a money or ledger rail is no provider failure), except the refusal
-    of ``exact_repeat_admission``. Nothing more is sent for it: once ``blocked()``, the record owner's terminal facts,
-    holds, the call returns no answer, ``(None, None)``, and its round hands its parent the timeout."""
-    if getattr(error, "timeout_repeat_changed", False) and blocked():
-        return None, None
-    raise error
 
 
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None,

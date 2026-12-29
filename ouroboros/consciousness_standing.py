@@ -77,7 +77,7 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
     fallback form too; a press on the recorded label and its detail, ``answer_facts.option_answer``), a named
     question preview and no verdict on what the answer meant. A secret request's answer is the
     host's typed outcome: its event, plugin and field ids, never a value."""
-    from ouroboros.answer_facts import answered_card_reply, option_answer, pressed_index
+    from ouroboros.answer_facts import answered_card_reply, option_answer, pressed_index, quoted_part
     from ouroboros.owner_quiz import secret_outcome_block, secret_outcome_summary
 
     parts = []
@@ -102,6 +102,7 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
         answer = f"answered in own words: {comment}"
     else:
         answer = "answer text unavailable"
+    answer += f" {part}" if (part := quoted_part(block)) else ""
     return _question_line(f"{prefix}{answer}; question: ", block.get("question"), for_safety=for_safety)
 
 

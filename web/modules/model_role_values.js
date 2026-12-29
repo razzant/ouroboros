@@ -6,25 +6,6 @@ import { searchChoiceFits } from './web_search_choice.js';
 import { CONNECTION_CONDITION, revisionIn } from './model_catalog_store.js';
 import { tierWord } from './processing_choice.js';
 
-/** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted.
- *  `retained`: the old tier its reader still fills (retainedTierOf), `chosen` naming the roles whose tier was picked. */
-export function resolveModelRoleAssignments(settings, slots, localSlot, retained = null) {
-    const rows = markChosenTiers(modelRoleRows(settings, slots), retained);
-    return rows.map((row) => {
-        const target = modelRoleTarget(row, rows);
-        const { source = DEFAULT_API_PROVIDER, model = '' } = target || {};
-        const local = modelRoleLocal(row, rows, localSlot, target);
-        const { window: context, window_from: contextFrom = '' } = modelWindowDraft(row, rows, localSlot);
-        // Safety's own label names its lane, never its model (route_choice.following_route).
-        return { slot: row.slot.slot, source, model: row.slot.slot === 'safety' && local ? model.replace(/ \(local\)$/, '') : model,
-            local, inherits: row.source === 'inherit' ? inheritTargetOf(row.slot) : '',
-            account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account', localSlot) : '',
-            context, contextFrom, processing: row.processing_preference,
-            // The kept old tier (`retained`, its `chosen` roles excepted) reads as the Models-wide tier it was.
-            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference', localSlot, retained) || '' };
-    });
-}
-
 export const MODEL_CONTEXT_KEY = 'OUROBOROS_MODEL_CONTEXT_WINDOWS';
 
 export function modelRoleMap(value) {

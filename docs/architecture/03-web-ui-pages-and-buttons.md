@@ -28,7 +28,7 @@ Works, questions and cards (§3.1)
   chat_decision.js, question_presentation.js, main_waiting.js — questions and what waits
   secret_hitl.js, panic_recovery.js, task_phase_chip.js — a secret's form; works held by a Panic; the phase
   work_portal.js, task_episodes.js, project_handoff.js, project_answer.js — a Project's work in Main
-  task_map*.js, child_lineage.js, helper_words.js — the map of a tree, its teams and what each helper said last
+  task_map*.js, child_lineage.js, helper_words.js, tool_steps.js, helper_facts.js — the map of a tree, its teams, what each helper said and did last, its time, tokens and price
   chat_cards.js, card_components.js, card_frames.js — living cards and their apps
   project_reference.js, task_reference.js — links to a Project or a task
   project_activity.js, work_status.js, status_mark.js, room_work.js — marks and lists of works
@@ -40,7 +40,7 @@ Works, questions and cards (§3.1)
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
-  costs*.js, cost_project_days.js — Costs
+  costs*.js, cost_month.js, cost_levels.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions
   mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers
@@ -54,12 +54,13 @@ Settings and accounts (§3.2)
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js, setup_restart.js — steps of setup, a typed key tried, the connection card, the frame, its restart
+  onboarding_sheet.js, onboarding_way.js, onboarding_language_chip.js, onboarding_overlay.js, setup_restart.js — the sheet of setup, who thinks, the frame, its restart
+  onboarding_signin.js, onboarding_agents_step.js, onboarding_key_check.js, onboarding_local_model.js, onboarding_starter_skills.js, onboarding_connection_card.js, qr_svg.js, onboarding_limits.js, onboarding_summary.js — its steps
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
   layout.js, layers.js, keyboard_viewport.js, drawer_drag.js, host_telegram.js, telegram_reopen.js — wide or narrow; layers; keyboard; drawer; Telegram
-  shell_motion.js, motion.js, room_retire.js, page_places.js — moving between places
+  place_window.js, shell_motion.js, motion.js, room_retire.js, page_places.js — the window a page opens in over the room; moving between places
   page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js, toast_geometry.js, api_client.js — icons, hints, notices; calls to my server
 ```
 
@@ -163,13 +164,13 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the first card shows this month's money and when it starts over. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
+**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the page opens on that month: its money and when it starts over. Everything else stands a level further, in Full breakdown, where a door or a search row that names one of its settings lands. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
 
 **Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named, and only what already lay in the trash is tried again. Stop asks the removal to end and brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically.
 
 **Evolution.** Stop campaign cancels the cycles and, once none is alive, closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
-Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
+Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `cost_levels.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 
 #### Updates
 

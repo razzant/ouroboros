@@ -29,11 +29,11 @@ Code: `scripts/safe_test.py`, `tests/candidate_checkout.py`, `tests/browser_lane
 
 The folder printed as `SAFE_TEST_EVIDENCE` keeps the output, your changes against `HEAD`, the result and what a test declared with `diagnostic_directory`; never declare a whole data folder or checkout. `--evidence-dir` chooses its place.
 
-After the command, green or red, the launcher ends the processes it left behind and as a rule removes what was declared temporary, so save nothing in the temporary folder; `--keep` keeps it. The launcher exits with the command's own status even if it could not end every process, so look for `containment_error` before you call a run clean. `--timeout SECONDS` ends the command with every process it started and exits with 124, while killing only the test runner would leave its children running.
+After the command, green or red, the launcher ends the processes it left behind and as a rule removes what was declared temporary, so save nothing in the temporary folder; `--keep` keeps it. If the launcher itself is killed, a commit gate removes a folder in its default place a day after an earlier gate found it abandoned. The folder of a plain `pytest` ends the same way. The launcher exits with the command's own status even if it could not end every process, so look for `containment_error` before you call a run clean. `--timeout SECONDS` ends the command with every process it started and exits with 124, while killing only the test runner would leave its children running.
 
 `--temp-parent DIR` chooses the place of the temporary folder. A DIR inside a Git tree is refused, because a `git` started there would find that tree. Keep the path short, because a socket's path holds only about 100 bytes. `OUROBOROS_TEST_MIN_FREE_BYTES` makes the launcher refuse a run when the temporary folder or the evidence has less free space.
 
-Code: `scripts/safe_test.py`, `test_evidence.py`.
+Code: `scripts/safe_test.py`, `test_evidence.py`, `test_scratch_custody.py`.
 
 #### What a test inherits
 
@@ -51,7 +51,9 @@ The launcher and the commit gate drop the settings, keys and test switches that 
 
 `--evidence-dir DIR` puts the results of each pass into `DIR/<pass>`. Never pass the pytest option behind it, `--ci-evidence-dir`, through `PYTEST_ADDOPTS`, because a pytest that a test starts could inherit it and overwrite the outer results.
 
-**Checks for context changes.** A pull request that touches a listed file of context, memory, prompts, the books, tools or provider code starts `.github/workflows/context-gate.yml`. Run its checks yourself first: `python scripts/context_gate.py` for the tests chosen for such changes, and `python scripts/nano_reference_capacity.py --cache DIR --fetch`, which measures the request of the smallest context mode, Nano, with real tokenizers (install the packages its docstring names). The workflow has the commands of the other tests, for the first message of a voice call and the memory meter of Main.
+**Checks for context changes.** For paths listed in `.github/workflows/context-gate.yml`, first run `python scripts/context_gate.py` for the context suite and `python scripts/nano_reference_capacity.py --cache DIR --fetch` to measure Nano's first request with real tokenizers (install the packages its docstring names). The workflow also checks voice call openings and Main's memory meter.
+
+Closing a PR can cancel its context run, and `post-merge.yml` can miss tests that depend on the change indirectly. After a merge, look for `capacity` and `context` on the matching push to the official `ouroboros` branch. Check the commit SHA because another push can replace a pending run (ARCHITECTURE §8).
 
 Code: `scripts/run_tests.py`, `test_parallelism.py` (worker slots), `test_bytecode.py` (the compile step).
 

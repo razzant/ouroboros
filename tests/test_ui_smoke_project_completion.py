@@ -6,6 +6,7 @@ from functools import partial
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 
 
@@ -218,8 +219,8 @@ def test_ui_project_completion_mirror_is_an_ordinary_folded_message(direct_serve
 
 @pytest.mark.ui_browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ui_project_completion_mirror_folds_after_mounting_on_a_hidden_page(direct_server_with_data, engine):  # noqa: F811
-    """Main stays quiet behind another place; its saved answer is read and folded when Main is shown."""
+def test_ui_project_completion_mirror_folds_when_main_was_first_drawn_under_a_place(direct_server_with_data, engine):  # noqa: F811
+    """Main goes on living under a window; its saved answer stands folded, once, when the window has gone."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
@@ -245,11 +246,7 @@ def test_ui_project_completion_mirror_folds_after_mounting_on_a_hidden_page(dire
                 page.wait_for_function("() => window.__ouroWs?.isConnected()", timeout=30_000)
                 page.locator('#page-dashboard').wait_for(state='visible')
                 row = page.locator("#chat-messages .chat-bubble.project-answer")
-                assert not page.locator("#page-chat").evaluate("n => n.classList.contains('active')")
-                # DESIGN: a room away stays quiet. It has no live status or eager history paint to await.
-                assert row.count() == 0
-
-                page.locator('[data-nav-page="chat"]').first.click()
+                close_place(page)
                 _wait_status(page, "Online", timeout=30_000)
                 row.wait_for(state="visible", timeout=30_000)
                 assert row.count() == 1

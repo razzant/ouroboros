@@ -23,6 +23,7 @@ import pytest
 
 from tests._card_model_stand import _launch
 from tests._real_chat_browser import _evidence_dir, _open_chat
+from tests._shell_navigation import open_nav
 from tests.test_ui_smoke_playwright import (
     _write_phase3_widget_smoke_extension,
     direct_server_with_data as direct_server_with_data,
@@ -350,7 +351,7 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     # Keep on Widgets: the card lands on the Widgets page; Remove takes it off.
                     card.locator("[data-card-pin]").click()
                     card.locator("[data-card-actions]", has_text="Kept on Widgets").wait_for(timeout=10_000)
-                    page.click('[data-nav-page="widgets"]')
+                    open_nav(page, "widgets")
                     kept = page.locator(f'[data-widget-key="_cards:{ids["components"]}"]')
                     kept.wait_for(state="visible", timeout=30_000)
                     assert "Basic" in kept.inner_text() and kept.locator(".widgets-card-source").inner_text() == "kept from the chat"

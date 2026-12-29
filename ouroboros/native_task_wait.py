@@ -10,7 +10,7 @@ roster, status and silence readers all see the dependency), ``any_mail`` (addres
 as it ends an in-slot wait early) and this plain-JSON descriptor (``task_wait``). Its mode replaces
 the per-task terminal wake (``model_sleep.terminal_readiness``): ``all_terminal`` wakes once every
 selected task settled, ``any_terminal`` at the first. A selected child's attention beacon this
-actor was not shown wakes it too (``unseen_beacon``); another child's ordinary terminal never does,
+actor was not shown wakes it too (``child_attention``); another child's ordinary terminal never does,
 a question of the author's own executor still does. ``wake_after_sec``/``wake_at`` add an optional
 inspection time. An unnamed wait takes ``timeout_sec`` as its wake time; a named warm or cold sleep has no window to time out, so an explicit ``timeout_sec`` is refused there.
 
@@ -264,30 +264,140 @@ def cursors_json(store: Any) -> Dict[str, Dict[str, Any]]:
             for key, cursor in (store.items() if isinstance(store, dict) else ()) if isinstance(cursor, dict)}
 
 
-def unseen_attention(tree: str, task_ids: Any, cursors: Mapping[str, Any]) -> List[Tuple[Dict[str, Any], str]]:
-    """``(row, row_id)`` attention beacons of ``task_ids`` past their shown cursor (keyed
-    ``{tree}:{task_id}``, ``control_task_results._wait_attention_poll``), in ledger order; reads only."""
-    from ouroboros.task_tree_ledger import tree_ledger_attention_after, tree_ledger_row_id
-
-    rows = []
-    for row in tree_ledger_attention_after(tree, "", task_ids={str(item) for item in task_ids}):
-        cursor = cursors.get(f"{tree}:{row.get('task_id') or ''}") or {}
-        ts, after, row_id = str(row.get("ts") or ""), str(cursor.get("after_ts") or ""), tree_ledger_row_id(row)
-        if ts > after or (ts == after and row_id not in set(cursor.get("seen_ids") or ())):
-            rows.append((row, row_id))
-    return rows
+def _shown(ctx, saved=None):
+    """What this actor's waits showed; a cold probe has no actor and reads what its sleep armed with."""
+    cursors = getattr(ctx, "_wait_attention_cursors", None)
+    return cursors if isinstance(cursors, dict) else cursors_json(saved)
 
 
-def unseen_beacon(ctx: Any, task_wait: Mapping[str, Any]) -> str:
-    """``beacon:<child>`` for a selected child's attention beacon this actor was not shown; reads only.
-    The cursors are the live actor's, else the snapshot the sleep was armed with (the supervisor's cold
-    sleep-wake pass has no live actor)."""
-    tree, ids = str(task_wait.get("tree_root_id") or ""), list(task_wait.get("task_ids") or ())
-    if not tree or not ids:
-        return ""
-    live = getattr(ctx, "_wait_attention_cursors", None)
-    pending = unseen_attention(tree, ids, live if isinstance(live, dict) else task_wait.get("beacon_cursors") or {})
-    return f"beacon:{pending[0][0].get('task_id') or 'unknown'}" if pending else ""
+def _show(ctx, rows, saved=None):
+    """Move the cursors past each delivered ``(key, identity, time)``. A new map: a refused Resume restores the old one."""
+    cursors = _shown(ctx, saved).copy()
+    for key, identity, ts in rows:
+        cursor = cursors.get(key) or {}
+        after = cursor.get("after_ts") or ""
+        seen = set(cursor.get("seen_ids") or ()) if ts <= after else set()
+        cursors[key] = {"after_ts": max(ts, after), "seen_ids": seen | {identity}}
+    ctx._wait_attention_cursors = cursors
+
+
+def _own_loss(ctx, row):
+    """``(cursor key, loss id, no time)`` of a lost answer in this actor's own tree, as ``child_attention`` keys it."""
+    from ouroboros.task_tree_ledger import model_reply_loss_id
+    from ouroboros.tools.task_tree import tree_root_id
+
+    loss = model_reply_loss_id(row)
+    return (f"{tree_root_id(ctx)}:{row['task_id']}:loss", loss, "") if loss else ()
+
+
+def unshown_beacons(ctx, rows, saved=None):
+    """``delegate_wait``'s beacons without the lost answers another wait of this actor already told."""
+    cursors = _shown(ctx, saved)
+    return [row for row in rows if not (loss := _own_loss(ctx, row))
+            or loss[1] not in ((cursors.get(loss[0]) or {}).get("seen_ids") or ())]
+
+
+def show_losses(ctx, wake_events):
+    """A delivered ``delegate_wait`` wake: the lost answers it held whole are news to no later wait of this actor."""
+    beacons = [event.get("beacon") for event in wake_events or () if isinstance(event, dict)]
+    if losses := [loss for row in beacons if isinstance(row, dict) and (loss := _own_loss(ctx, row))]:
+        _show(ctx, losses)
+
+
+def _loss_emitters(ctx, root, ids, rows):
+    """Group only selected helpers and their effective retries by the tree that owns the host note."""
+    from ouroboros.owner_continue import recorded_continuation
+    from ouroboros.task_results import load_task_result, resolve_ctx_lineage
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.task_store import task_facts
+
+    lineage, groups, verified = resolve_ctx_lineage(ctx), {}, {}
+    actor = lineage["task_id"]
+
+    def admitted(tid):
+        row = load_task_result(root, tid, strict=True, body_only=True) or {}
+        return row if (row.get("continued_by") or {}).get("state") == "admitted" else {}
+
+    # A message sleep checks live ids by indexed columns. Native waits already read their effective rows.
+    if rows is None:
+        rows = task_facts(root, where="task_id IN (SELECT value FROM json_each(?)) AND parent_task_id IS NOT NULL",
+                          params=(json.dumps(list(ids)),))
+    for selected in ids:
+        row = rows.get(selected) or {}
+        if row.get("pre_first_result") or not (parent := row.get("parent_task_id")) or not (rid := row.get("root_task_id")):
+            continue
+        if parent == actor:
+            if rid != lineage["root_task_id"]:
+                continue
+        else:
+            if parent != rid or not lineage["is_root_task"]:
+                continue
+            if rid not in verified:
+                verified[rid] = recorded_continuation(root, rid, actor, load=admitted)
+            if not verified[rid]:
+                continue
+        if row.get("superseded_by") or row.get("retry_task_id"):
+            row = load_effective_task_result(root, selected, materialize_artifacts=False)
+        emitter = row.get("task_id")
+        if emitter and emitter != selected:
+            original = load_task_result(root, selected, strict=True, body_only=True) or {}
+            if any(r.get("parent_task_id") != parent or r.get("root_task_id") != rid for r in (original, row)):
+                continue
+        if emitter:
+            groups.setdefault(rid, {}).update(dict.fromkeys((selected, emitter), parent))
+    return groups
+
+
+def child_attention(ctx, ids, *, tree="", rows=None, saved=None, consume=False, after_ts=""):
+    """Peek for a wake, or deliver one page. Only native waits read ordinary beacons, in their own tree.
+    A host loss has its own episode identity: a late append can predate the last ordinary beacon and
+    showing it through await_messages must not skip any ordinary row. Cold probes use the armed cursors."""
+    from pathlib import Path
+    from ouroboros.task_results import admitted_results
+    from ouroboros.task_tree_ledger import DATA_DIR, model_reply_loss_id, tree_ledger_attention_after, tree_ledger_row_id
+    from ouroboros.tool_access_paths import optional_canonical_data_root
+
+    ids = dict.fromkeys(ids)
+    root = optional_canonical_data_root(ctx)
+    groups = _loss_emitters(ctx, root, ids, rows) if ids and root else {}
+    own = (Path(DATA_DIR).resolve(), tree) if tree else None
+    sources = {own: set(ids)} if tree else {}
+    for rid, helpers in groups.items():
+        sources.setdefault((root, rid), set()).update(helpers)
+    cursors = _shown(ctx, saved)
+    pending, losses = [], set()
+    for (drive, rid), children in sources.items():
+        for row in tree_ledger_attention_after(rid, "", task_ids=children, data_root=drive):
+            child = row["task_id"]
+            key = f"{rid}:{child}"
+            if loss := model_reply_loss_id(row):
+                if drive != root or child not in groups.get(rid, ()):
+                    continue
+                key, ts, identity = key + ":loss", "", loss
+            elif (drive, rid) == own and child in ids:
+                ts, identity = str(row.get("ts") or ""), tree_ledger_row_id(row)
+            else:
+                continue
+            cursor = cursors.get(key) or {}
+            after = str(cursor.get("after_ts") or ("" if loss else after_ts))
+            if ts < after or (ts == after and identity in (cursor.get("seen_ids") or ())):
+                continue
+            if loss:
+                if (key, loss) in losses:
+                    continue
+                losses.add((key, loss))
+                # Verify the canonical body only for an unseen fact. A queue or drive replica can't grant access.
+                current = admitted_results(root, [child]).get(child) or {}
+                if current.get("parent_task_id") != groups[rid][child] or current.get("root_task_id") != rid:
+                    continue
+            pending.append((key, identity, ts, row))
+    if not pending:
+        return None
+    page = pending[:5]
+    if consume:
+        _show(ctx, [shown[:3] for shown in page], saved)
+    return {"reason": "child_attention_beacon", "beacons": [row for _, _, _, row in page],
+            "beacons_remaining": len(pending) - len(page)}
 
 
 def request(ctx: Any, *, tool: str, task_ids: List[str], mode: str, sleep_mode: str, view: str = "",

@@ -11,7 +11,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
 import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { chipHtml, skillIconHtml } from './skill_presentation.js';
-import { tr, tx, fmt } from './i18n.js';
+import { tr, tx, fmt, listWords } from './i18n.js';
 import { fetchJson } from './api_client.js';
 import { catalogPrograms } from './model_program.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
@@ -20,7 +20,7 @@ import { modelCatalog } from './model_catalog_store.js';
 import { disconnectPlace, failureText, normalizePlace, normalizePlaceStatus, PLACES_CHANGED_EVENT, isOwnerBotPair, readPlaceConnector, readPlaceRooms, readPlaces, updatePlace } from './consciousness_api.js';
 import { mountPlaceHistory, placeRoomsHtml } from './place_history.js';
 import {
-    ACTIVE_UNCHECKED_NOTE, PLACE_STATES, SILENT_CARD, WAKE_FACT_WORDS, accountIdText, authorWord, capitalized, inheritedModel, listWords, noKindChecked,
+    ACTIVE_UNCHECKED_NOTE, PLACE_STATES, SILENT_CARD, WAKE_FACT_WORDS, accountIdText, authorWord, capitalized, inheritedModel, noKindChecked,
     placeService, placeStateOf, placeStateWord, placeTitle, placedByWord, sameWords, signalLabels, wakeFactWord, writtenByWord,
 } from './consciousness_words.js';
 
@@ -91,7 +91,7 @@ function circleHtml(place, ui) {
     const choice = circles ? `<select class="ui-control" data-place-circle aria-label="${escapeHtml(tr('places.circle', 'Circle'))}">${options.map((option) =>
         `<option value="${escapeHtml(option.value)}"${option.value === (circle?.id || '') ? ' selected' : ''}${option.authored ? ' data-i18n-authored' : ''}>${escapeHtml(option.label)}</option>`).join('')}</select>`
         : ui.circlesFailed ? '' : `<span class="place-sheet-note" role="status">${tr('circles.reading', 'Reading circles…')}</span>`;
-    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}</button>` : '';
+    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml()}</button>` : '';
     // A failed read of the circles says so beside the way to read them again (any circles read before stay chosen).
     const failed = ui.circlesFailed ? `${statusLine({ text: tr('circles.unavailable', 'Circles could not be read.'), tone: 'warn' })}
         <div class="place-sheet-actions"><button type="button" class="btn btn-default btn-sm" data-place-act="read-circles">${escapeHtml(tr('places.retry', 'Try again'))}</button></div>` : '';
@@ -133,7 +133,7 @@ function stateHtml(place, ui) {
     const note = quiet ? tx(quiet.note, quiet.note)
         : place.state === 'active' && noKindChecked(place) ? tr('places.state.active.unchecked', ACTIVE_UNCHECKED_NOTE)
             : state?.note || 'Its state could not be read.';
-    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml(true)}</button>` : '';
+    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml()}</button>` : '';
     return `<div class="settings-effort-card place-state">
             <label id="place-state-label">What it does here</label>
             ${group}

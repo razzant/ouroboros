@@ -375,6 +375,16 @@ function ouroWidgetFrameBridge(config) {
         event.preventDefault();
         openExternal(target, true).catch((error) => fault('error', error.message, '', 0));
     };
+    // Escape and ⌘[ (Ctrl+[) pressed in this document do not reach the app: one the widget leaves unused, asked after
+    // all its own listeners, is said to the app, which goes one step back as for its own key.
+    window.addEventListener('keydown', (event) => {
+        const bracket = event.key === '[' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+        if (event.key === 'Escape' || bracket) window.addEventListener('keydown', (heard) => {
+            if (heard !== event || event.defaultPrevented || event.isComposing || window.document.querySelector('dialog[open]')) return;
+            event.preventDefault();
+            post({ type: 'ouro-widget-back', reason: bracket ? 'shortcut' : 'escape' });
+        }, { once: true });
+    }, true);
     if (!route) {
         window.open = (url) => {
             openExternal(url).catch((error) => fault('error', error.message, '', 0));

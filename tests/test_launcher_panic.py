@@ -17,8 +17,11 @@ def no_native_process_effects(monkeypatch):
     import signal
     import subprocess
     import sys
-    from ouroboros import platform_layer
+    from ouroboros import platform_layer, launcher_server_reaper
 
+    # These tests spy on the captured walk. The Linux walk has its own descriptor tests.
+    monkeypatch.setattr(launcher_server_reaper, "stop_linux_server",
+                        lambda proc, spared, notes: platform_layer.kill_process_tree(proc))
     calls = []
 
     def refused(*args, **kwargs):
@@ -38,6 +41,7 @@ def no_native_process_effects(monkeypatch):
         monkeypatch.setattr(signal, "pidfd_send_signal", refused)
     monkeypatch.setattr(subprocess.Popen, "__init__", refused)
     monkeypatch.setattr(platform_layer, "terminate_job", refused)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", refused)
     winapi = ModuleType("_winapi")
     winapi.TerminateProcess = refused
     monkeypatch.setitem(sys.modules, "_winapi", winapi)

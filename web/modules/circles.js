@@ -15,6 +15,7 @@
 import { bindPageHeader, renderPageHeader } from './page_header.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { tr, tx, fmt } from './i18n.js';
+import { focusWaits } from './selection_lifecycle.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
 import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
@@ -27,6 +28,7 @@ import { openConnectPlace, ownerWordsFieldHtml } from './place_connect.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { circlePlaces, createOwnOuroboroses, ownFocusKey, wroteRoom } from './own_ouroboroses.js';
 import { openCodeCheck, openIntroduction } from './peer_intro.js';
+import { placeMount } from './place_window.js';
 
 const SEP = ' · ';
 const UNASSIGNED = 'none';
@@ -266,7 +268,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             <div class="dashboard-body scroll-fade-y circles-body" data-circles-body></div>
         </div>
     `;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
     const disposeBar = bindPageHeader(page.querySelector('.app-page-header'));
     const body = page.querySelector('[data-circles-body]');
     // While a circle is being made its form is the one place to finish or cancel: New circle gives up its place in the
@@ -498,7 +500,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     }
 
     const onClick = async (event) => {
-        const row = event.target.closest?.('[data-place-open]');
+        const row = event.target.closest?.('button[data-place-open]');
         if (row && body.contains(row)) {
             const place = (view?.places || []).find((entry) => entry.id === row.dataset.placeOpen);
             if (place) openSheet(place, { returnFocus: current(`[data-place-open="${CSS.escape(place.id)}"]`), circles: view.circles,
@@ -633,11 +635,12 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         if (!circle) return;
         ui.open = circle; ui.opened = true;
         if (edit) { ui.editing = circle; void readSuggestions(); }
+        const free = focusWaits();  // a circle read late does not take the focus from a field gone to since
         const land = () => {
             const fold = body.querySelector(`[data-circle="${CSS.escape(circle)}"]`);
             if (!fold) return false;
             fold.scrollIntoView({ block: 'start' });
-            if (edit) fold.querySelector('[data-circles-draft$=":text"]')?.focus({ preventScroll: true });
+            if (edit && free()) fold.querySelector(`[data-circles-draft="${CSS.escape(circle)}:text"]`)?.focus({ preventScroll: true });
             return true;
         };
         paint();
@@ -699,7 +702,7 @@ function focusKeyOf(node) {
     if (draft) return `[data-circles-draft="${CSS.escape(draft.dataset.circlesDraft)}"]`;
     const act = node.closest?.('[data-circles-act]');
     if (act) return `[data-circles-act="${act.dataset.circlesAct}"]${act.dataset.circle ? `[data-circle="${CSS.escape(act.dataset.circle)}"]` : ''}`;
-    const row = node.closest?.('[data-place-open]');
+    const row = node.closest?.('button[data-place-open]');  // not the page: it says by the same word which place is open
     if (row) return `[data-place-open="${CSS.escape(row.dataset.placeOpen)}"]`;
     const head = node.closest?.('.circle-fold > summary');
     return head ? `[data-circle="${CSS.escape(head.parentElement.dataset.circle)}"] > summary` : ownFocusKey(node);

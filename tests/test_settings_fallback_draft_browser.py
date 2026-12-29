@@ -4,6 +4,7 @@ entry of the window map alone."""
 from __future__ import annotations
 
 import pytest
+from tests._shell_navigation import close_place
 from tests import test_subscription_role_routes_browser as roles
 from tests.settings_browser_helpers import open_settings, press_editor_save
 
@@ -35,7 +36,7 @@ def test_saved_fallback_context_keeps_incomplete_number_through_stay_and_auto(ro
     assert field.evaluate('input => input.validity.badInput && input.value === ""')
     expect(level.locator("[data-editor-discard]")).to_be_visible()  # the page says it holds unsaved text
     field.evaluate('input => { window.__fallbackDraftNode = input; }')
-    page.locator('[data-nav-page="chat"]').click()
+    close_place(page)
     # Leaving keeps the typed text for the return (owner 2026-11-03): no discard question, the same node.
     expect(page.locator('#page-chat')).to_be_visible()
     expect(page.get_by_role('button', name='Stay', exact=True)).to_have_count(0)

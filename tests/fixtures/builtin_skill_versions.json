@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "afa337b5c3ace77eb029bbafdc8c38ea8cc65bbce612ef2e7f4f256d25dc0267",
-  "version": "1.1.6"
+  "content_hash": "84dafa0137daa3e12fe6dee295cd2f0e317fb90baf1566736b2b3275db23f049",
+  "version": "1.1.8"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
@@ -28,24 +28,24 @@
   "version": "0.1.26"
  },
  "live_conversation": {
-  "content_hash": "2e736dddfca3efa0b7013a836b51cee4f16358b2db5a89e40daa9313933adad9",
-  "version": "0.1.67"
+  "content_hash": "821499296602f439e6c438d35b4de073e57f50b956de9868baf28fcdb9538d5e",
+  "version": "0.1.68"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "e173c9f1f4745b3a726e7483caeac15b61ec042c72143628575939a4e011c591",
-  "version": "1.6.28"
+  "content_hash": "41c51fcd8e547e5d5e160ceaf76afed3a20187d4c054f14e0cc2bdade16bf53b",
+  "version": "1.6.29"
  },
  "templates": {
   "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
   "version": "1.1.0"
  },
  "ui_design": {
-  "content_hash": "14f37725619d3eeaa0bd664c6f94a29b2b2027b9ed099d6f7d1dc933f69d9998",
-  "version": "2.0.14"
+  "content_hash": "494b3230dc12a901260e801d934fc408228eae232036f1115513b64707941151",
+  "version": "2.0.15"
  },
  "ui_look": {
   "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",

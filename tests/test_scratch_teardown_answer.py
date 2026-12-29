@@ -892,6 +892,14 @@ SYNTHETIC = f"{UNCONFIRMED}\nhermetic preflight: {UNCONFIRMED}\n".encode()
 
 def test_a_synthetic_gate_hold_is_retired_with_its_worktree(tmp_path):
     repo, temp_root = _held_gate(tmp_path, SYNTHETIC)
+    for nested in (temp_root / "repo" / "tests", temp_root / "logs"):
+        nested.mkdir(exist_ok=True)
+        assert test_environment.retain_tree(nested, "nested hold")
+        assert not retire_synthetic_gate_hold(repo, temp_root, UNCONFIRMED)
+        assert (temp_root / RETENTION_MARKER).read_bytes() == SYNTHETIC
+        assert (nested / RETENTION_MARKER).read_text(encoding="utf-8") == "nested hold\n"
+        assert (temp_root / "repo").is_dir() and _registered(repo, temp_root)
+        assert retire_synthetic_retention(nested, "nested hold")
     assert retire_synthetic_gate_hold(repo, temp_root, UNCONFIRMED) is True
     assert not (temp_root / RETENTION_MARKER).exists() and not (temp_root / "repo").exists()
     assert not _registered(repo, temp_root)
