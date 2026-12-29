@@ -145,7 +145,7 @@ def _at_home(root: pathlib.Path, *folders: str) -> bool:
     is an ``OSError``."""
     home = root / "observability"
     for place in (home, home / "call_containers", home / "calls", *(home / "calls" / name for name in folders)):
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        with contextlib.suppress(FileNotFoundError):
             facts = place.lstat()
             if stat.S_ISLNK(facts.st_mode) or getattr(facts, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 return False
@@ -443,8 +443,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     root, done, left, unread = args.data_root.resolve(), 0, 0, set()
     with contextlib.ExitStack() as held:
         if not args.tasks:
-            if not _at_home(root):
-                print(f"The records lie behind a link. Put their folder itself back into {root} first.")
+            try:
+                refusal = "" if _at_home(root) else f"They lie behind a link: put their folder itself back into {root} first."
+            except OSError as exc:
+                refusal = f"They cannot be looked at now: {exc}"
+            if refusal:
+                print(f"The records stay as they are. {refusal}")
                 return 1
             try:
                 held.enter_context(store.name_lock(root, LOCK_NAME, timeout_sec=_WAIT_SEC))
