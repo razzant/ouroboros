@@ -842,9 +842,23 @@ class RetentionWalk:
         except (OSError, sqlite3.Error, ValueError):
             pass
 
-    def _manifest(self, node, data):
+    def _displaced(self, task, target):
+        """The card that lies at TARGET in the parent now and its file's facts, ``None`` for none. Through no link: what lies
+        behind one is not the parent's."""
         from ouroboros import observability as obs
         from ouroboros.confined_files import open_regular_file
+
+        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
+            raise InvalidRetainedSource("linked call inventory destination", target.parent)
+        try:
+            handle, info = open_regular_file(target.parent, target.name)
+        except FileNotFoundError:
+            return None, None
+        with handle:
+            return handle.read(), info
+
+    def _manifest(self, node, data):
+        from ouroboros import observability as obs
 
         raw, manifest = data
         ref, task = node["ref"], node["task_id"]
@@ -854,16 +868,9 @@ class RetentionWalk:
         if same_store:
             _check_open()
             return {**ref, "path": str(target.resolve())}
-        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
-            raise InvalidRetainedSource("linked call inventory destination", target.parent)
         _check_open()
-        try:
-            handle, info = open_regular_file(target.parent, target.name)
-        except FileNotFoundError:
-            previous = None
-        else:
-            with handle:
-                previous = handle.read()
+        previous, info = self._displaced(task, target)
+        if previous is not None:
             try:
                 previous_manifest = json.loads(previous)
             except (ValueError, RecursionError) as exc:
@@ -1039,8 +1046,9 @@ class RetentionWalk:
             if ref is not None:
                 self.reference(ref, task_id)
                 cards.append(raw)
-                with suppress(OSError):  # the card this one displaces
-                    cards.append(obs.call_manifest_path(self.parent, task_id, ref["call_id"]).read_bytes())
+                with suppress(OSError, ValueError):  # the card this one displaces; what refuses here is judged at its turn
+                    previous, _ = self._displaced(task_id, obs.call_manifest_path(self.parent, task_id, ref["call_id"]))
+                    cards += [previous] if previous is not None else []
                 if len(cards) >= _VERSION_BATCH or sum(map(len, cards)) >= _VERSION_BATCH_BYTES:
                     self._prime_versions(task_id, cards)
                     cards = []
