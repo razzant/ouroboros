@@ -603,9 +603,10 @@ def read_call_manifest_ref(
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             raise ValueError("observability call manifest ref failed sha256 verification")
     except (OSError, ValueError) as original_error:
+        raw, failure, absent = None, original_error, isinstance(original_error, FileNotFoundError)
         def moved() -> bytes:  # the card at this very address, in its finished task's container
             own = call_manifest_path(drive_root, str(task_id), call_id)
-            found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted, again=isinstance(original_error, FileNotFoundError))
+            found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted, again=absent)
             if found is None or hashlib.sha256(found).hexdigest() != expected_sha:
                 raise FileNotFoundError(own)
             admitted(own)
@@ -619,7 +620,6 @@ def read_call_manifest_ref(
             return blob_bytes(drive_root, kept, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
                               admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
 
-        raw, failure = None, original_error
         for place in () if admission_refused or loose_only else (version, moved) if prefer_loose else (moved, version):
             try:
                 if raw is None and not admission_refused:
