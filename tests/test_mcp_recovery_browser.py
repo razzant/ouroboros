@@ -18,6 +18,7 @@ from tests._subscription_browser_shared import (
     capture_window_themes,
     subscription_ui as subscription_ui,
 )
+from tests._shell_navigation import close_place
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.settings_section_helpers import header_back, show_card, show_page
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -258,10 +259,10 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
             press(door(server_id))
 
     def back():
-        control = header_back(page)
-        expect(control).to_have_attribute("aria-label", "Back to Main")
-        press(control)
-        expect(main).to_be_visible()
+        """To the message whose button led here, by the window's ×; ‹ leads one level up, to the servers."""
+        expect(header_back(page)).to_have_attribute("aria-label", "Back to MCP servers")
+        close_place(page)
+        expect(main.locator(".chat-links-title").last).to_be_visible()
 
     expect(main.locator(".chat-links-title")).to_have_text([row["title"] for row in messages])
     capture(page, f"mcp-recovery-{engine}-main")

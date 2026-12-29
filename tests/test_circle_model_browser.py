@@ -544,11 +544,10 @@ _TELEGRAM = """() => ({ back: Telegram.WebApp.BackButton.isVisible, host: docume
 
 
 def test_telegram_shows_back_over_a_place_sheet_opened_from_circles_and_each_press_closes_one_thing(spa_ui):
-    """In Telegram's fullscreen (owner decision 27.11.2026, #4373 item 2; review A1) the ordinary entry, Circles from the
-    navigation and then a place's row, leaves the stack empty: Telegram shows Close. The open sheet is a layer, so Telegram
-    shows its Back; asking Disconnect adds the question over it. A press on Telegram's own Back (the adapter's control, not
-    the app's Back called directly) closes the question alone and writes nothing, the next one the sheet, and Telegram
-    shows Close again."""
+    """In Telegram's fullscreen (owner decision 27.11.2026, #4373 item 2; review A1) Circles from the navigation lies over
+    the room, so Telegram shows its Back; the open sheet of a place's row is a layer over Circles, and asking Disconnect
+    adds the question over it. A press on Telegram's own Back (the adapter's control, not the app's Back called directly)
+    closes the question alone and writes nothing, the next one the sheet, the last one Circles, and Telegram shows Close."""
     raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
     page = _open_circles(spa_ui, [_circle("team", "Team", "", 3)], {"width": 390, "height": 844}, places=[raw], telegram=True)
     writes = []
@@ -564,7 +563,7 @@ def test_telegram_shows_back_over_a_place_sheet_opened_from_circles_and_each_pre
         page.click(f"{fold} > summary")
     page.wait_for_selector(f'{fold}[open] [data-place-open="design"]', timeout=10_000)
     entry = page.evaluate(_TELEGRAM)
-    assert entry["back"] is False and entry["host"] == "close", ("direct entry: nothing to go Back from, Telegram shows Close", entry)
+    assert entry["back"] is True and entry["host"] == "back", ("Circles lies over the room: Telegram's Back closes it", entry)
     page.click(f'{fold} [data-place-open="design"]')
     page.wait_for_selector("dialog[open].place-sheet", timeout=10_000)
     page.click('dialog[open] [data-place-act="disconnect"]')
@@ -581,10 +580,14 @@ def test_telegram_shows_back_over_a_place_sheet_opened_from_circles_and_each_pre
     assert first["focus"] == "disconnect" and writes == [], (first, writes)
     page.evaluate("() => Telegram.WebApp.BackButton.callback()")
     page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
+    second = page.evaluate(_TELEGRAM)
+    assert second["back"] is True and page.locator(f"#page-circles.active {fold}[open]").is_visible(), (
+        "the next press closes the sheet alone, over Circles as they stood", second)
+    page.evaluate("() => Telegram.WebApp.BackButton.callback()")
     page.wait_for_function("() => !Telegram.WebApp.BackButton.isVisible", timeout=10_000)
     last = page.evaluate(_TELEGRAM)
-    assert not last["sheet"] and last["back"] is False and last["host"] == "close" and writes == [], (
-        "the next press closes the sheet; Telegram shows Close again", last, writes)
+    assert last["host"] == "close" and not page.locator("html").get_attribute("data-place-open") and writes == [], (
+        "the last press closes Circles; Telegram shows Close", last, writes)
 
 
 # What a long name leaves the question under it: the body's height against its words, the sentence's own height, and

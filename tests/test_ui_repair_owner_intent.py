@@ -91,7 +91,7 @@ def test_repair_button_records_owner_intent_and_runs_the_installed_skill(tmp_pat
                     card.get_by_role("button", name="Ask Ouroboros to fix", exact=True).wait_for()
                     page.screenshot(path=str(evidence / "repair-and-run-card.png"))
                     card.get_by_role("button", name="Ask Ouroboros to fix", exact=True).click()
-                    dialog = page.get_by_role("dialog")
+                    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                     assert "turns it on when it is ready" in dialog.inner_text()
                     page.screenshot(path=str(evidence / "repair-and-run-confirmation.png"))
                     with page.expect_request("**/api/command") as command:
