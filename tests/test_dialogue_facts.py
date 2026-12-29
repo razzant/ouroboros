@@ -15,6 +15,8 @@ from typing import Any, Dict, List, NamedTuple, Optional
 import pytest
 
 from ouroboros import chat_chain, dialogue_import as di, dialogue_positions as dp, dialogue_store as ds, store
+from ouroboros.gateway.state_publication import _dialogue_revision
+from ouroboros.store_access import published_dialogue_reads
 from ouroboros.utils import jsonl_generation_signature
 from tests._dialogue import seed
 from tests._cases import chosen_rows
@@ -391,7 +393,7 @@ def test_rows_whose_only_task_identifier_is_subagent_task_id_are_found_by_the_ta
 
 # ---- fact 5: room revision continuity ------------------------------------------------------------
 
-def test_room_revision_continues_from_the_projects_visible_revision_at_every_planning_cutover(tmp_path):
+def test_room_revision_continues_from_the_projects_visible_revision_at_every_planning_cutover(tmp_path, monkeypatch):
     from ouroboros.projects_registry import create_project
 
     project = create_project(tmp_path, "unread-proof", name="Unread proof")
@@ -421,6 +423,186 @@ def test_room_revision_continues_from_the_projects_visible_revision_at_every_pla
     seed(tmp_path, live={"chat": [owner("and again", chat_id=quiet["chat_id"])]})
     assert di.cutover(tmp_path)["rooms"] == {chat_id: 5} and ds.room(tmp_path, chat_id)["revision"] == 6, "never backwards"
     assert ds.room(tmp_path, chat_id)["read_revision"] == 4
+    # Replanning alone is invisible. Inheritance without a new segment still moves state.
+    monkeypatch.setattr(di, "legacy_replan_owed", lambda *a, **kw: True)
+    before = _dialogue_revision(tmp_path)
+    di.cutover(tmp_path)
+    assert before and _dialogue_revision(tmp_path) == before
+    legacy_revision(7)
+    di.cutover(tmp_path)
+    after = _dialogue_revision(tmp_path)
+    assert after and after != before and ds.room(tmp_path, chat_id)["revision"] == 7
+
+
+# ---- the dialogue revision of GET /api/state ----------------------------------------------------
+
+@pytest.mark.parametrize("name", ["state/dialog.sqlite", "state", "logs/chat.jsonl", "logs/progress.jsonl", "logs", "archive"])
+def test_passive_dialogue_reads_distinguish_empty_from_a_dangling_link(tmp_path, name):
+    with published_dialogue_reads():
+        assert _dialogue_revision(tmp_path) == () and ds.rooms(tmp_path) == []
+    link, target = tmp_path / name, tmp_path / "missing"
+    link.parent.mkdir(exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=not link.suffix)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires a privilege on this Windows host")
+        raise
+    assert _dialogue_revision(tmp_path) is None
+    with published_dialogue_reads(), pytest.raises(OSError):
+        ds.rooms(tmp_path)
+    assert not ds.present(tmp_path) and link.is_symlink() and not target.exists()
+
+
+def test_passive_dialogue_reads_propagate_a_failed_legacy_stat(tmp_path, monkeypatch):
+    stat = pathlib.Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if path == tmp_path / ds.LIVE_REL["progress"]:
+            raise PermissionError(path)
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", unavailable)
+    assert _dialogue_revision(tmp_path) is None
+    with published_dialogue_reads(), pytest.raises(PermissionError):
+        ds.rooms(tmp_path)
+    assert ds.rooms(tmp_path) == [] and not ds.present(tmp_path)
+
+
+def test_passive_dialogue_reads_leave_the_first_import_to_ordinary_access(tmp_path):
+    name = "chat_20261001T000000.jsonl"
+    seed(tmp_path, archives={name: [owner("older")]})
+    assert _dialogue_revision(tmp_path) is None
+    with published_dialogue_reads(), pytest.raises(ds.StoreMigrating):
+        ds.accepted_row(tmp_path, 1, "older")
+    assert not ds.present(tmp_path)
+    assert ds.accepted_row(tmp_path, 1, "older").row == owner("older")
+    assert [segment["name"] for segment in di.pending_segments(tmp_path)] == [name]
+
+
+def test_passive_dialogue_reads_never_open_a_writer(tmp_path):
+    ds.create(tmp_path)
+    with published_dialogue_reads():
+        assert _dialogue_revision(tmp_path) is None
+    assert ds.meta(tmp_path, ds.STATE_REVISION) is None
+    di.cutover(tmp_path)
+    assert ds.meta(tmp_path, ds.STATE_REVISION) == 1
+    with published_dialogue_reads():
+        key = _dialogue_revision(tmp_path)
+        with pytest.raises(ds.StoreError):
+            ds.mark_room_read(tmp_path, 1, 2)
+    assert key and _dialogue_revision(tmp_path) == key and ds.room(tmp_path, 1) is None
+
+
+def test_dialogue_revision_cost_is_independent_of_rooms_and_import_debt(tmp_path, monkeypatch):
+    ds.ensure(tmp_path)
+    with published_dialogue_reads(), traced(monkeypatch) as small:
+        key = _dialogue_revision(tmp_path)
+    assert key
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.executemany("INSERT INTO rooms(chat_id) VALUES (?)", [(i,) for i in range(1, 501)])
+        conn.executemany("INSERT INTO import_ledger(stream,name,base,size,state) VALUES('chat',?,0,1,'pending')",
+                         [(str(i),) for i in range(500)])
+    with published_dialogue_reads(), traced(monkeypatch) as large:
+        assert _dialogue_revision(tmp_path) == key
+    assert 0 < small["steps"] == large["steps"]
+    assert all("SEARCH" in detail for detail in plans(tmp_path, large["statements"]))
+
+
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_dialogue_revision_reads_pre_marker_stores_without_charging_appends(tmp_path, monkeypatch, version):
+    ds.ensure(tmp_path)
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute("DELETE FROM meta WHERE key=?", (ds.STATE_REVISION,))
+        conn.execute(f"PRAGMA user_version={version}")
+    store.close_connections()
+    key = _dialogue_revision(tmp_path)
+    assert key and _dialogue_revision(tmp_path) == key
+    assert ds.meta(tmp_path, ds.STATE_REVISION) is None
+    for stream, row in (("chat", owner("new")), ("progress", progress("t", chat_id=1))):
+        with traced(monkeypatch) as writes:
+            receipt = ds.append(tmp_path, stream, row, emit_live=False)
+        assert ds.STATE_REVISION not in " ".join(writes["statements"])
+        current = _dialogue_revision(tmp_path)
+        assert current and current != key
+        if stream == "chat":
+            assert ds.append(tmp_path, stream, row).duplicate and _dialogue_revision(tmp_path) == current
+        ds.revise_text(tmp_path, stream, receipt.seq, "changed")
+        key = _dialogue_revision(tmp_path)
+        assert key and key != current
+        ds.revise_text(tmp_path, stream, receipt.seq, "changed")
+        assert _dialogue_revision(tmp_path) == key
+    ds.mark_room_read(tmp_path, 1, 2)
+    read = _dialogue_revision(tmp_path)
+    assert read and read != key
+    for revision in (2, 1):
+        ds.mark_room_read(tmp_path, 1, revision)
+        assert _dialogue_revision(tmp_path) == read
+
+
+def test_dialogue_revision_qualifies_the_snapshot_by_file(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    monkeypatch.setattr(ds, "utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+    ds.ensure(tmp_path)
+    ds.ensure(other)
+    key = _dialogue_revision(tmp_path)
+    transaction = ds.transaction
+
+    @contextlib.contextmanager
+    def replace_after_read(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            yield conn
+        store.close_connections()
+        ds.path(other).replace(ds.path(tmp_path))
+
+    with monkeypatch.context() as changed:
+        changed.setattr(ds, "transaction", replace_after_read)
+        assert _dialogue_revision(tmp_path) is None
+    replacement = _dialogue_revision(tmp_path)
+    assert replacement and replacement != key and replacement[1:] == key[1:]
+
+
+def test_dialogue_revision_tracks_committed_imports_even_without_a_room(tmp_path, monkeypatch):
+    name = "progress_old.jsonl"
+    seed(tmp_path, archives={name: [progress("task")]})
+    di.cutover(tmp_path)
+    pending = _dialogue_revision(tmp_path)
+    assert pending
+    advance = ds.advance_revision
+
+    def interrupted(conn):
+        advance(conn)
+        raise RuntimeError("rollback")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(ds, "advance_revision", interrupted)
+        with pytest.raises(RuntimeError, match="rollback"):
+            di.import_segment(tmp_path, "progress", name)
+    assert _dialogue_revision(tmp_path) == pending and ds.counts(tmp_path) == {}
+    di.import_segment(tmp_path, "progress", name)
+    done = _dialogue_revision(tmp_path)
+    assert done and done != pending and ds.counts(tmp_path) == {"progress": 1} and not ds.rooms(tmp_path)
+    di.import_segment(tmp_path, "progress", name)
+    assert _dialogue_revision(tmp_path) == done
+
+
+@pytest.mark.parametrize("via_plan", [True, False])
+def test_dialogue_revision_tracks_new_segments_and_first_mismatch(tmp_path, via_plan):
+    ds.ensure(tmp_path)
+    key = _dialogue_revision(tmp_path)
+    name = "progress_empty.jsonl"
+    seed(tmp_path, archives={name: []})
+    di._plan(tmp_path, "progress", di.segment_plan(tmp_path, "progress"))
+    pending = _dialogue_revision(tmp_path)
+    assert pending and pending != key and ds.stream_end(tmp_path, "progress") == 0
+    revision = ds.meta(tmp_path, ds.STATE_REVISION)
+    seed(tmp_path, archives={name: [progress("late")]})
+    for _ in range(2):
+        if via_plan:
+            di._plan(tmp_path, "progress", di.segment_plan(tmp_path, "progress"))
+        else:
+            di.import_segment(tmp_path, "progress", name)
+        assert ds.meta(tmp_path, ds.STATE_REVISION) == revision + 1
 
 
 # ---- the schema gate and the probes' plans -------------------------------------------------------

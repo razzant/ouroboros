@@ -155,6 +155,7 @@ def advance_room_revision(root: Any, *, project_id: str = "", chat_id: int = 0):
     with dialogue_store.transaction(root, write=True) as conn:
         conn.execute("INSERT INTO rooms (chat_id, revision) VALUES (?, 1) ON CONFLICT(chat_id) "
                      "DO UPDATE SET revision = rooms.revision + 1", (project["chat_id"],))
+        dialogue_store.advance_revision(conn)
     return get_project(root, project["id"])
 
 

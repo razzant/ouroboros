@@ -610,7 +610,7 @@ def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set)
                 shown = row_rooms(written, row, reserved, rule)
             except ds.StoreError as exc:  # importing or failed (``require_imported``) in a stream the rule reads
                 held = [c for c in (ds.range_coverage(root, stream) for stream in ds.STREAMS) if not c["imported"]]
-                if not held or type(exc) not in (ds.StoreError, ds.StoreMigrating):
+                if not held or type(exc) not in (ds.StoreError, ds.HistoryGap, ds.StoreMigrating):
                     raise
                 gaps.update("a segment could not be imported" if c["mismatch"] else "history is still importing"
                             for c in held)

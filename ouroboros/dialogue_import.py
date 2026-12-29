@@ -201,7 +201,10 @@ def cutover(root: Any, *, initialize_journal: bool = False) -> Dict[str, Any]:
                 else:
                     report[stream].setdefault("joined", []).append({"name": segment, **outcome})
         with ds.transaction(root, write=True) as conn:
+            before = conn.total_changes
             report["rooms"] = _inherit_revisions(root, conn)
+            if first or conn.total_changes != before:  # the first plan proves absence even for an empty chain
+                ds.advance_revision(conn)
             marks = {record["stream"]: dict(record) for record in conn.execute("SELECT * FROM streams")}
             facts = {"at": utc_now_iso(), **{stream: marks[stream] for stream in ds.STREAMS}}
             ds._set_meta(conn, "cutover" if first else "reconciled", facts)
@@ -313,7 +316,7 @@ def _inherit_revisions(root: pathlib.Path, conn: Any) -> Dict[int, int]:
             continue
         if chat_id > 0 and revision > 0:
             conn.execute("INSERT INTO rooms (chat_id, revision) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET "
-                         "revision = max(rooms.revision, excluded.revision)", (chat_id, revision))
+                         "revision=excluded.revision WHERE excluded.revision>rooms.revision", (chat_id, revision))
             inherited[chat_id] = revision
     return inherited
 
@@ -399,6 +402,8 @@ def _plan(root: pathlib.Path, stream: str, plan: List[Dict[str, Any]]) -> Dict[s
                      "cutover_seq=coalesce(cutover_seq, ?) WHERE stream=?",
                      (end, total if not shifted else files_seq, total, stream))
         _settle(conn, stream)  # a chain without archive segments settles its counts here
+        if added or mismatched:
+            ds.advance_revision(conn)
     return {"segments": len(plan), "added": added, "mismatched": mismatched, "shifted": shifted, "chain_bytes": total}
 
 
@@ -476,7 +481,9 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
     data = (root / "archive" / name).read_bytes()
     if len(data) != ledger["size"]:
         with ds.transaction(root, write=True) as conn:
-            conn.execute("UPDATE import_ledger SET state='mismatch' WHERE stream=? AND name=? AND state='pending'", (stream, name))
+            if conn.execute("UPDATE import_ledger SET state='mismatch' WHERE stream=? AND name=? AND state='pending'",
+                            (stream, name)).rowcount:
+                ds.advance_revision(conn)
         return {"status": "mismatch", "size": len(data), "expected": ledger["size"]}
     # An archive segment (below the cutover coordinate) is its own counting unit; one that joined
     # later counts in the live unit, after every row stored so far.
@@ -560,6 +567,7 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
             _settle(conn, stream)
         else:
             _segment_bases(conn, stream, int(ledger["id"]), int(ledger["base"]), int(ledger["size"]))
+        ds.advance_revision(conn)  # coverage changes even if the segment supplied no room facts
     return {"status": "done", "rows": objects, "bad": len(skipped)}
 
 

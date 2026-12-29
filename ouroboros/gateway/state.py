@@ -387,6 +387,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "active_chat_activities_complete": census_complete,
         # A failed Evolution read does not become reusable just because the independent census succeeded.
         "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
+                            and project_listable_count is not None and main_visible_revision is not None
                             and not close_unconfirmed and accounting_available and not evolution_pause_unconfirmed
                             and evolution_state.get("cost_accounting_status") != "unavailable"),
         "park_clock_range": (max((limit for limit in park_limits if limit <= observed_at), default=None),
