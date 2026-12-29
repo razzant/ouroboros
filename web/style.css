@@ -10131,10 +10131,16 @@ dialog .confirm-dialog.is-simple {
 }
 
 /* A host-drawn card under an owner height scrolls in its body (the one scroller the host gives it); a frame scrolls
-   its own document, and the line under the card says how much an owner height keeps out of view. */
+   its own document, and the line under the card says how much an owner height keeps out of view. The bar's room is kept as
+   the board keeps its own (.widgets-scroll): a bar that came with an opened disclosure left WebKit's content at its old
+   width, and the second bar that made hid 6 px, which that line went on counting after the disclosure was closed. */
 .widgets-card-body[data-widget-bounded] {
     height: var(--widget-body-height);
     overflow-y: auto;
+    scrollbar-gutter: stable;
+}
+@supports selector(::-webkit-scrollbar) {
+    .widgets-card-body[data-widget-bounded] { overflow-y: scroll; }
 }
 
 .widgets-card-more {
