@@ -74,13 +74,11 @@ def test_heavy_card_is_gone_but_provider_test_contract_and_controls_remain() -> 
     # hand-maintained card table in Settings: a role's page draws the shared editor.
     assert "modelRolesHost(hostId)" in _read(MODULES / "settings_models.js")
     assert "slot.note" in _read(MODULES / "model_roles.js")
-    # Every API key row carries its Test; the probe runs against that row's draft only.
+    # Every API key page carries its Test; the probe runs against that key's draft only.
     connections = _read(MODULES / "settings_connections.js")
-    # Button presence belongs to the rendered page, regardless of which module
-    # owns its markup: web/tests/provider_test.test.js exercises every key row.
     assert "apiClient.providerTest(body)" in connections
-    assert "{ provider_id: card.kind, connection: names(card.kind).get(row), overrides }" in connections
-    assert "providerTestResultIsCurrent" in connections
+    assert "{ provider_id: kind, connection: key.name || newName(" in connections
+    assert "const current = sent === generation" in connections
 
 
 def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
