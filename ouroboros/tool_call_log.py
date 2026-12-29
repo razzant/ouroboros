@@ -139,15 +139,14 @@ def dispatch_times(root: pathlib.Path, task_id: str, tool_prefix: str) -> Iterat
     """When this work called a tool so named, by its own dispatch records (``persist_dispatch_source``), which no log
     rotation removes: the host's proof of who called. A caller may stop early. What cannot be read now raises; a broken
     record, or one of another work whose id gives the same folder, is passed over."""
-    from ouroboros.call_cards import CallFolder
     from ouroboros.observability import call_manifest_directory
 
-    with CallFolder(call_manifest_directory(root, task_id)) as cards:
-        for name in cards.names("tool_dispatch_*.json"):
-            raw = cards.read(name)
+    folder = call_manifest_directory(root, task_id)
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.name.startswith("tool_dispatch_") and path.suffix == ".json":
             with suppress(ValueError, AttributeError):  # broken, or no object
-                record = json.loads(raw)
-                ours = [record.get(key) for key in ("call_type", "task_id", "call_id")] == ["tool_dispatch", task_id, name[:-5]]
+                record = json.loads(path.read_bytes())
+                ours = [record.get(key) for key in ("call_type", "task_id", "call_id")] == ["tool_dispatch", task_id, path.stem]
                 if ours and str(record.get("tool")).startswith(tool_prefix):
                     yield str(record.get("created_at"))
 

@@ -265,6 +265,10 @@ def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str 
 
     local = pathlib.Path(os.path.realpath(root)) / "observability"
 
+    def look():
+        with open_regular_file(folder, name)[0] as handle:
+            return handle.read(_CALL_MANIFEST_LIMIT + 1)
+
     def admit(path):
         _check_stop(should_stop)
         if not pathlib.Path(os.path.realpath(path)).is_relative_to(local):
@@ -284,11 +288,7 @@ def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str 
         for name in filter(_REQUEST_MANIFEST.fullmatch, names):
             _check_stop(should_stop)
             try:
-                try:
-                    with open_regular_file(folder, name)[0] as handle:
-                        raw = handle.read(_CALL_MANIFEST_LIMIT + 1)
-                except FileNotFoundError:
-                    raw = cards.moved(name, max_bytes=_CALL_MANIFEST_LIMIT) or b""
+                raw = cards.read(name, max_bytes=_CALL_MANIFEST_LIMIT, look=look)
                 if len(raw) > _CALL_MANIFEST_LIMIT:
                     continue
                 manifest = json.loads(raw)

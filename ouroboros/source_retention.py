@@ -842,9 +842,33 @@ class RetentionWalk:
         except (OSError, sqlite3.Error, ValueError):
             pass
 
-    def _manifest(self, node, data):
+    def _displaced(self, task, target):
+        """The card that lies at TARGET in the parent now, a file or moved (its task was folded before this history came),
+        and its file's facts; ``None`` for none. Through no link: what lies behind one is not the parent's."""
         from ouroboros import observability as obs, task_source_store as tss
         from ouroboros.confined_files import open_regular_file
+
+        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
+            raise InvalidRetainedSource("linked call inventory destination", target.parent)
+        info = None
+
+        def look():
+            nonlocal info
+            handle, info = open_regular_file(target.parent, target.name)
+            with handle:
+                return handle.read()
+
+        try:
+            return call_cards.read(target, look=look), info
+        except FileNotFoundError:
+            return None, None
+        except packs.EvidenceCorrupt:
+            if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
+                raise  # the card this one displaces can lie there still: owed, as while the container is busy
+            return None, None
+
+    def _manifest(self, node, data):
+        from ouroboros import observability as obs
 
         raw, manifest = data
         ref, task = node["ref"], node["task_id"]
@@ -854,21 +878,8 @@ class RetentionWalk:
         if same_store:
             _check_open()
             return {**ref, "path": str(target.resolve())}
-        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
-            raise InvalidRetainedSource("linked call inventory destination", target.parent)
         _check_open()
-        try:
-            handle, info = open_regular_file(target.parent, target.name)
-        except FileNotFoundError:
-            previous = info = None
-            try:
-                previous = call_cards.moved(target)  # its task was folded before this history came
-            except packs.EvidenceCorrupt:
-                if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
-                    raise  # the card this one displaces can lie there still: owed, as while the container is busy
-        else:
-            with handle:
-                previous = handle.read()
+        previous, info = self._displaced(task, target)
         if previous is not None:
             try:
                 previous_manifest = json.loads(previous)
@@ -1045,8 +1056,9 @@ class RetentionWalk:
             if ref is not None:
                 self.reference(ref, task_id)
                 cards.append(raw)
-                with suppress(OSError, ValueError):  # the card this one displaces
-                    cards.append(call_cards.read(obs.call_manifest_path(self.parent, task_id, ref["call_id"])))
+                with suppress(OSError, ValueError):  # the card this one displaces; what refuses here is judged at its turn
+                    previous, _ = self._displaced(task_id, obs.call_manifest_path(self.parent, task_id, ref["call_id"]))
+                    cards += [previous] if previous is not None else []
                 if len(cards) >= _VERSION_BATCH or sum(map(len, cards)) >= _VERSION_BATCH_BYTES:
                     self._prime_versions(task_id, cards)
                     cards = []

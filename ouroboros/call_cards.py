@@ -4,21 +4,20 @@ A call's card (its manifest) is written as ``observability/calls/<task>/<call>.j
 maintenance job ``call_records`` moves the task's evidence cards into its call container (``task_source_dense``) and
 removes the files. The address stays good: whoever opens, lists or searches cards by it asks here. A file at the address
 is newer than the container's copy and wins. What cannot be read now is ``EvidenceUnavailable`` or ``EvidenceCorrupt``,
-never an absence.
+never an absence. Whoever finds no file asks the container and then for the file once more, for the way back may just have
+put it there: each time as the first, by the same check of where its address leads.
 """
 from __future__ import annotations
 
 import contextlib
-import errno
 import fnmatch
 import os
 import pathlib
 import sqlite3
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import task_source_dense as dense
-
-_CALLS = ("observability", "calls")
 
 
 def _too_large() -> ValueError:
@@ -36,6 +35,23 @@ def file_bytes(path: pathlib.Path, max_bytes: Optional[int] = None) -> bytes:
     if len(raw) > max_bytes:
         raise _too_large()
     return raw
+
+
+def first_of(places: Iterable[Callable[[], bytes]], refused: Callable[[], bool]) -> bytes:
+    """What the first of PLACES that has the bytes gives; one that has none raises ``FileNotFoundError``, and only such a
+    one, named twice, is asked again. Once a place was REFUSED nobody else is asked. Else the failure told is the first
+    that is no absence after the first place's own, or that one."""
+    failures: List[Tuple[Callable[[], bytes], Exception]] = []
+    for place in places:
+        if any(asked is place and not isinstance(exc, FileNotFoundError) for asked, exc in failures):
+            continue
+        try:
+            return place()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if refused():
+                raise
+            failures.append((place, exc))
+    raise next((exc for _, exc in failures[1:] if not isinstance(exc, FileNotFoundError)), failures[0][1])
 
 
 class CallFolder:
@@ -61,11 +77,11 @@ class CallFolder:
         from ouroboros.task_source_views import _translate_container_error
 
         place, label = self.folder.parent.parent / "call_containers" / f"{self.folder.name}.sqlite", f"cards of {self.folder.name}"
-        if self._conn is None and self.folder.parts[-3:-1] == _CALLS:
+        if self._conn is None and self.folder.parts[-3:-1] == ("observability", "calls"):
             try:
                 ask = dense.may_hold_cards(_read_header(place))
             except FileNotFoundError:
-                ask = False
+                ask = place.is_symlink()  # one that leads nowhere is refused as any other
             except OSError as exc:
                 raise _translate_container_error(exc, label) from exc
             if ask and self._admit is not None:
@@ -88,16 +104,26 @@ class CallFolder:
 
     def names(self, pattern: str = "*.json") -> Dict[str, int]:
         """``{file name: mtime_ns}`` of the cards whose names match PATTERN, in either place. The container is asked before
-        and after the folder: a card that moves one way or the other meanwhile is in one of the answers. What stands at the
-        folder's place and is no folder raises: nobody knows what it hides."""
-        moved, files = self.moved_names(), {}
-        with contextlib.suppress(FileNotFoundError), os.scandir(self.folder) as listing:
-            for entry in listing:
+        and after the folder: a card that moves one way or the other meanwhile is in one of the answers. A name that stands
+        in the folder and leads to no card in either place raises, as does what stands at the folder's place and is none."""
+        moved, files, lost = self.moved_names(), {}, None
+        try:
+            listing = os.scandir(self.folder)
+        except FileNotFoundError:
+            listing = contextlib.nullcontext(())
+        with listing as entries:
+            for entry in entries:
                 if fnmatch.fnmatchcase(entry.name, pattern):
-                    with contextlib.suppress(FileNotFoundError):
+                    try:
                         files[entry.name] = entry.stat().st_mtime_ns
+                    except FileNotFoundError as exc:  # it moved just now
+                        files[entry.name], lost = None, exc
         moved.update(self.moved_names())
-        return {**{name: at for name, (at, _) in moved.items() if fnmatch.fnmatchcase(name, pattern)}, **files}
+        found = {name: at for name, (at, _) in moved.items() if fnmatch.fnmatchcase(name, pattern)}
+        found.update((name, at) for name, at in files.items() if at is not None)
+        if files.keys() - found.keys():
+            raise lost
+        return found
 
     def moved_names(self) -> Dict[str, Tuple[int, int]]:
         """``{file name: (mtime_ns, size)}`` of the cards that moved."""
@@ -114,38 +140,25 @@ class CallFolder:
                     return fact[1]
         return None
 
-    def moved(self, name: str, *, max_bytes: Optional[int] = None, again: bool = True) -> Optional[bytes]:
-        """The exact bytes of a card whose file was not there: the container's or, when the way back put the file there just
-        now, the file's. ``None`` when neither holds it, ``SourceSizeExceeded`` past MAX_BYTES. The file is asked AGAIN for
-        whoever found none, never for one whose own look at it was refused, and through no link."""
-        from ouroboros.confined_files import open_regular_file
-
+    def moved(self, name: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
+        """The exact bytes of a card that moved, ``None`` when the container holds none of that name, ``SourceSizeExceeded``
+        past MAX_BYTES."""
         with self._container() as conn:
             fact = dense.card_fact(conn, name) if conn is not None else None
             raw = dense.card(conn, name) if fact and (max_bytes is None or fact[1] <= max_bytes) else None
         if fact and raw is None:
             raise _too_large()
-        if fact or not again or self.folder.parts[-3:-1] != _CALLS:
-            return raw
-        try:
-            with open_regular_file(self.folder, name)[0] as handle:
-                raw = handle.read(-1 if max_bytes is None else max_bytes + 1)
-        except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EINVAL):  # no file of that name lies there itself
-                return None
-            raise
-        if max_bytes is not None and len(raw) > max_bytes:
-            raise _too_large()
         return raw
 
-    def read(self, name: str, *, max_bytes: Optional[int] = None) -> bytes:
-        """The card's exact bytes; ``FileNotFoundError`` when neither place holds it, ``SourceSizeExceeded`` past MAX_BYTES."""
+    def read(self, name: str, *, max_bytes: Optional[int] = None, look: Optional[Callable[[], bytes]] = None) -> bytes:
+        """The card's exact bytes; ``FileNotFoundError`` when neither place holds it, ``SourceSizeExceeded`` past MAX_BYTES.
+        LOOK is the caller's own way to open the file."""
+        look = look or partial(file_bytes, self.folder / name, max_bytes)
         try:
-            return file_bytes(self.folder / name, max_bytes)
+            return look()
         except FileNotFoundError:
-            if (found := self.moved(name, max_bytes=max_bytes)) is None:
-                raise
-            return found
+            found = self.moved(name, max_bytes=max_bytes)
+        return look() if found is None else found
 
 
 def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
@@ -153,7 +166,7 @@ def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
     container on the drive when PATH is its ``observability/calls``, a folder around that or the drive itself. UNREAD gains
     a folder of containers that refuses its listing."""
     for folder in (path, path.parent):
-        if folder.parts[-3:-1] == _CALLS:
+        if folder.parts[-3:-1] == ("observability", "calls"):
             yield folder
             return
     for drive in (path, path.parent, path.parent.parent):
@@ -161,10 +174,9 @@ def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
         if calls.is_relative_to(path):
             try:
                 names = sorted(os.listdir(containers))
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            except OSError:
-                unread.add(containers)
+            except OSError as exc:
+                if os.path.lexists(containers) or not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                    unread.add(containers)
                 continue
             yield from (calls / name[:-len(".sqlite")] for name in names if name.endswith(".sqlite"))
 

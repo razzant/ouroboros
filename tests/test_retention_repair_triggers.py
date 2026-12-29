@@ -2,6 +2,7 @@
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -368,6 +369,29 @@ def test_a_card_is_not_displaced_while_its_version_does_not_read_back(tmp_path):
     _, state = observability.promote_child_task_refs(parent, child, task, {})
     assert state["status"] == "incomplete" and state["pending_refs"], state
     assert projection.read_bytes() == standing, "its only good copy stays where it is"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+@pytest.mark.parametrize("linked", [".", "..", "../.."])
+def test_what_a_link_at_the_destination_leads_to_is_never_kept_as_a_version(tmp_path, linked):
+    """In the parent the card's file, its task's folder or every task's leads elsewhere."""
+    from ouroboros.evidence_packs import blob_bytes
+    from ouroboros.source_retention import manifest_version_ref
+
+    parent, task, bytes_there = tmp_path / "canonical", "linked-destination", b"another place's bytes"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call", payload={"result": "exact"})
+    place = observability.call_manifest_path(parent, task, "call")
+    there = tmp_path / "elsewhere" / place.relative_to(parent)
+    there.parent.mkdir(parents=True)
+    there.write_bytes(bytes_there)
+    link, target = (Path(os.path.normpath(path / linked)) for path in (place, there))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    assert observability.promote_child_task_refs(parent, child, task, {})[1]["status"] != "complete"
+    with pytest.raises(FileNotFoundError):
+        blob_bytes(parent, manifest_version_ref(parent, hashlib.sha256(bytes_there).hexdigest()), expected_kind="txt", task_id=task)
+    assert there.read_bytes() == bytes_there
 
 
 @pytest.mark.parametrize("backing", ["container", "loose", "pack", "unindexed-pack"])
