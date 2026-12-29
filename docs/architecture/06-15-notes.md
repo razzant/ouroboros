@@ -6,27 +6,27 @@ Projects (`start_task`, `move_to_project`), my notes (`knowledge_write`), agenda
 
 ### Project registry and lease
 
-A Project is one room with its own chat, journal, workpad, knowledge and usually a folder. The registry keeps its name, room, folder and state (`active`, `deleting` or `tombstoned`). I can close and reopen it. New work reopens it too. Closing bars late skill results addressed earlier. Only the app can delete a Project (`POST /api/projects/{project_id}/delete`). CLIENT_CONTRACT §6 covers name matching.
+A Project has one room with its own chat, journal, workpad, knowledge and usually a folder. The registry keeps its name, room, folder and lifecycle (`active`, `deleting` or `tombstoned`). I can close and reopen it. New work reopens it too. Closing stops delivery of late skill results addressed before the close.
 
 Strict batches and addressed summaries need valid, unique ids and chats throughout but check only matched routes. Display skips bad rows. Read marks need the registry and unique pairs for the rooms in question, not launch routes.
 
-**Folders.** If nobody has chosen a folder, the first `start_task` there that names neither a folder nor `workspace="none"` creates one with an empty Git repository, and it becomes the folder of the Project. If the choice No folder is recorded, each task gets a temporary area of its own, unless it works on my own repository. A single work can name a folder (`workspace_root`) or do without one (`workspace="none"`); a `source` becomes the Project's folder and ends No folder. Where nothing was chosen yet, a named folder becomes the Project's too, unless it is a temporary copy. `manage_project_folder` shows what is wrong with a folder and can attach another existing one or record No folder. It creates and moves nothing, and it refuses to replace a usable folder. A new clone never takes a folder that any Project has on record, even a deleted one.
+**Choosing a folder.** A work can specify `workspace_root` or opt out with `workspace="none"`. Until the Project has a choice, it adopts a named folder unless temporary, or the first `start_task` with neither option creates one with an empty Git repository. A recorded No folder gives each task its own temporary area unless it works on my repository. A `source` sets the Project folder even after No folder. `manage_project_folder` diagnoses problems, attaches an existing folder or records No folder. It creates and moves nothing and never replaces a usable folder. Clones avoid all registered folders, even those of deleted Projects.
 
-**Background trees take turns in a folder.** Two trees that work in the same real folder run one after the other, whichever rooms they belong to. The later root waits in the queue, and `lane_wait` names what it waits for. Everything else runs side by side, even if one tree depends on another. A helper that only reads waits for no folder; one that writes may wait in the queue, and nothing names what for.
+**By folder.** `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; a first folder note lands in Main on ties or misses. A saved key or explicit room bypasses lookup. Expand service links up to a mapping, then use pinned reads. Unknown identity stops lookup. `project_admission.py` checks ordered exact claims, closed too, at preparation and enqueue.
 
-This orders the start of background work and locks no files, so writers can still meet:
+**Background trees take turns in the same real folder** across rooms. The later root queues with its reason in `lane_wait`. Read-only helpers never wait for a folder. A helper that writes can queue without a stated reason. Other trees run together even across dependencies. This orders starts without locking files.
 
-- A turn of a conversation neither waits for the folder nor holds it. Once I took it to the background, trees that start later wait while it works.
-- A folder inside another one counts as a different folder.
-- A root is not counted if it turns to the checkout I run from after it has started (`in_place` in Cyber Pro).
+- A conversation turn neither waits for nor holds the folder. Once it goes to the background, later trees wait for it.
+- Nested folders count separately.
+- A root switching to my serving checkout after it starts is exempt (`in_place` in Cyber Pro).
 
-**Sleep and Pause.** A root that sleeps warm keeps its process and its folder, but a sleeping turn that I took to the background holds none. A cold sleep, or a Pause or money limit that ended the process, gives the folder up: another tree may write there before I am back, so I commit first or sleep warm. Through a cold sleep only two things keep it: a run of the engine for a root of a Project, and a helper that may write and already runs or was chosen to start. A sleep is refused if the task it waits for is itself queued for the folder that the sleeper would keep. The check misses a folder kept only by a helper, so two sleeping trees can wait for each other until one wakes or stops. If a task is stopped while it sleeps, its last text and the changes in its folder, some of which another work may have made, are as a rule saved with its result, or the result says why not.
+**Sleep and Pause.** A root sleeping warm keeps its process and folder. A sleeping background turn holds no folder. Cold sleep releases the folder, as does a Pause or money limit that ends the process. Another tree may write before I return, so I commit first or sleep warm. Only an engine run for a Project root or a write-capable helper running or selected to start keeps it through cold sleep. Sleep is refused when the awaited task queues for the folder the sleeper would keep. This misses a folder held only by a helper, so two trees can wait for each other until one wakes or stops. A Stop during sleep usually saves the task's last text and folder changes (possibly another work's) with its result or says why it couldn't.
 
-**Deleting** closes the Project to new work, ends the work there, also what waits or sleeps, and leaves a tombstone. If some work cannot be ended, the Project stays `deleting` with the reason in `delete_error`, and the host tries again. The history, the folder and the memory stay, but a new Project of the same name does not get the old notes.
+**Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
 **Bindings** in `state/current.sqlite` place tasks in Projects. Unbound tasks follow their parents. The host reads with `strict=True` so a failed read cannot send an answer to Main. The answer stays owed, deletion waits and new starts are refused. Each task keeps its Project row from admission through every retry because the folder can change.
 
-Code: `projects_registry.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `project_admission.py`.
+Code: `projects_registry.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`.
 
 ### Work of a Project after a restart
 

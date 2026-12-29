@@ -537,11 +537,11 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
                           "fold with compact_context(working_note=...).")
     # Normally consumed by process_tool_results before any owner-wait park. This
     # also covers a typed producer notification published outside a tool batch.
-    if getattr(ctx.tools._ctx, "_pending_review_context", None):
-        from ouroboros.review_history_view import review_context_updates
-        updates = review_context_updates(ctx.tools._ctx, messages=messages)
+    if notices := getattr(ctx.tools._ctx, "_pending_review_context", None):
+        from ouroboros.review_history_view import acknowledge_review_context, review_context_updates
+        updates = review_context_updates(ctx.tools._ctx, families=notices, messages=messages)
         messages = [*messages, *updates]
-        ctx.tools._ctx._pending_review_context = {}
+        acknowledge_review_context(ctx.tools._ctx, notices)
     if not authored:  # an authored view retires host rows in its own checkpointed fold
         messages = _retire_superseded_host_state(messages, ctx)
     receipt = (getattr(ctx.tools._ctx, "_context_view_receipt", None) or {}) if authored else {}

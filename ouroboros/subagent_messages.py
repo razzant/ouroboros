@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping
 
 # One delegated-activity record on the progress carrier, serialized. The producer's own
@@ -244,6 +246,59 @@ def stamp_progress_observations(
     progress_meta["narration"] = bool(narration)
     if reasoning and narration:
         progress_meta["reasoning"] = True
+
+
+@dataclass(frozen=True)
+class TaskProgress:
+    """A progress destination belongs to one attempt, even after its worker takes another task."""
+
+    queue: Any
+    task_id: str
+    chat_id: int | None
+    metadata: dict
+    attempt: int | None = None
+    record_only: bool = False
+
+    def __call__(self, text: str, *, incident=None, executor_observation=None, delegated_activity=None,
+                 narration=False, reasoning=False, card_row="", card_row_id="", _progress_meta_override=None,
+                 observation_attempt=None) -> bool | None:
+        from ouroboros.utils import utc_now_iso
+        from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
+
+        if self.record_only and narration:
+            return None
+        if self.queue is None or self.chat_id is None:
+            return False
+        try:
+            event = {
+                "type": "send_message", "chat_id": self.chat_id, "task_id": self.task_id or "",
+                "text": f"💬 {text}", "format": "markdown", "is_progress": True, "ts": utc_now_iso(),
+                "role": "assistant" if narration else "system",
+                "system_type": "model_narration" if narration else "host_progress",
+            }
+            if type(self.attempt) is int:
+                event["task_attempt"] = self.attempt
+            meta = dict(incident or {})
+            if card_row:
+                meta["card_row"] = card_row
+                if card_row_id:
+                    meta["card_row_id"] = card_row_id
+            meta.update(_progress_meta_override or {})
+            meta.update(self.metadata)
+            stamp_progress_observations(
+                meta, task_id=event["task_id"], expected_task_attempt=(
+                    self.attempt if observation_attempt is None else observation_attempt),
+                executor_observation=executor_observation, delegated_activity=delegated_activity,
+                narration=narration, reasoning=reasoning,
+            )
+            if ancestors := meta.pop(PROGRESS_ANCESTORS_FIELD, None):
+                event[PROGRESS_ANCESTORS_FIELD] = ancestors
+            event["progress_meta"] = meta
+            self.queue.put(event)
+            return True
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to emit progress event", exc_info=True)
+            return False
 
 
 def initiator_meta(record: Mapping[str, Any] | None) -> Dict[str, Any]:

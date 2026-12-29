@@ -1,5 +1,4 @@
-/** Extensions › MCP servers (docs/DESIGN.md "Settings"; a page of the registry Extensions opens, extensions.js). The
- *  list (`tools`, its old Settings address kept): the tool client's switch, one head per tool
+/** Settings › Extensions › MCP servers (docs/DESIGN.md "Settings"). The list (`tools`): the tool client's switch, one head per tool
  *  server with its state (one that does not work says why, with the one button that mends it: mcp_recovery.js mcpMove)
  *  and its switch, Add, and the fold. A server's page (`tools/<id>`; Add's form is `tools/+new`): that state and button
  *  first, its form with Test, its own Save and Remove, and its sign-in. A head's switch and a form's Save each write one
@@ -51,8 +50,8 @@ const unpaired = () => typeof statusList === 'string' && Boolean(listToken) && s
 const STATUS_UNAVAILABLE = 'MCP status unavailable';
 // A read that did not answer is read afresh on its Retry (a new request, never the one still waiting).
 const retryHtml = (hidden = false) => `<button type="button" class="btn btn-default btn-sm" data-mcp-status-retry${hidden ? ' hidden' : ''}>Retry</button>`;
-// A page reached from a room returns there on Back; this is its way to every server.
-const TO_LIST_HTML = '<div class="ui-action-row"><button type="button" class="btn btn-default" data-mcp-to-list>Show all MCP servers</button></div>';
+// Back leads to the server's service, or where a jump came from; this is the way to every server.
+const TO_LIST = '<button type="button" class="btn btn-default" data-mcp-to-list>Show all MCP servers</button>', TO_LIST_HTML = `<div class="ui-action-row">${TO_LIST}</div>`;
 let settingsUnread = false; // even a warm read can fail; keep the form, retire its sign-in controls
 const UNREAD = 'The MCP server settings could not be read.';
 const readIssue = () => settingsUnread ? UNREAD : mcpStatusEnvelope === null || unpaired() ? STATUS_UNAVAILABLE : '';
@@ -556,7 +555,7 @@ function editorHtml(server) {
                 <dl class="mcp-server-facts" data-mcp-facts>${factItems}</dl>
                 ${toolsListHtml(toolItems)}
             </section>
-            <div class="ui-action-row settings-foot"><button type="button" class="btn btn-danger" data-mcp-remove data-editor-remove>Remove</button></div>`
+            <div class="ui-action-row settings-foot"><button type="button" class="btn btn-danger" data-mcp-remove data-editor-remove>Remove</button>${TO_LIST}</div>`
                 : '<div class="ui-action-row settings-foot"><button type="button" class="btn btn-default" data-editor-remove>Discard</button></div>'}
         </article>`;
 }
@@ -819,14 +818,21 @@ function openSavedEditor(view) {
     const focus = editorFocus(view.host);
     view.savedAs = '';
     view.server = null;  // the saved page now owns its draft; a retained Add form can start again
-    view.ctx.openSettings?.(`tools/${id}`);
+    view.ctx.openSettings?.(`tools/${id}`, { instead: true });
     if (editorView?.server === server && editorView.entry === id) focus?.(editorView.host);
 }
 
-// Back to the list with one sentence in its result line (a server added or removed has no page of its own to say
-// it); an added server's head is shown and takes the caret (DESIGN "List editors").
+// A form opened from the list goes back to it. Any other lies over the sheet of services: that says `words` there, and a server
+// just added shows its own page (extensions_sheet.js, service_page.js).
+function leaveForm({ ctx }, words = '', added = '') {
+    if (!ctx.pageHandle || ctx.pageHandle('tools')) { ctx.openSettings?.('tools'); return; }
+    ctx.openSettings(added ? `extensions/server/${added}` : 'extensions', { instead: Boolean(added) });
+    globalThis.window?.dispatchEvent(new CustomEvent('ouro:connection-told', { detail: { words } }));
+}
+
+// The list says what was done in its result line; an added server's head is shown and takes the caret (DESIGN "List editors").
 function showList(view, result, added = '', removedAt = -1) {
-    view.ctx.openSettings?.('tools');
+    leaveForm(view, result.text, added);
     if (!listView || !listShown(listView.ctx, 'tools')) return;
     setSaid(listView, 'list', { ...pressFor(), ...result });
     if (added) {
@@ -947,7 +953,7 @@ function bindCardEvents(card, rowServer) {
             dirty.delete(rowServer);
             staleDrafts.delete(rowServer);
             draftServer = null;
-            view.ctx.openSettings?.('tools');
+            leaveForm(view);
             return;
         }
         const name = serverName(rowServer), index = mcpServers.indexOf(rowServer);
@@ -1485,17 +1491,14 @@ export function applyMcpSettings(settings, afterEdit) {
     const previousServers = mcpServers;
     const uniqueIncoming = id => incoming.filter(row => isServer(row) && canonicalServerId(serverIdentity(row)) === id).length === 1;
     const uniquePrevious = id => previousServers.filter(row => isServer(row) && pageId(row) === id).length === 1;
-    for (const [id, server] of heldDrafts) {
-        if (!dirty.has(server)) heldDrafts.delete(id);
-    }
+    for (const [id, server] of heldDrafts) if (!dirty.has(server)) heldDrafts.delete(id);
     // A held form is never adopted again by a read that merely looks like its old entry.
     const held = new Set(heldDrafts.values());
     const drafts = mcpServers.filter(server => isServer(server) && (dirty.has(server) || saving.get(server) === 'writing') && !held.has(server)
         && !savedMcpSecrets.get(server)?.submitted);
     const typed = new Map(drafts.map(server => [savedMcpSecrets.get(server).read, server]));
     NAMES.clear();
-    // auth_configured belongs to Settings response metadata, not user config;
-    // the legacy pair's masked token itself becomes a header row.
+    // auth_configured is Settings response metadata, not user config; the legacy pair's masked token becomes a header row.
     mcpServers = incoming.map((entry, index) => {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
         const { auth_configured: _authConfigured, ...s } = entry;
@@ -1581,9 +1584,7 @@ export function applyMcpSettings(settings, afterEdit) {
     paintList();
 }
 
-function isServer(server) {
-    return Boolean(server) && typeof server === 'object' && !Array.isArray(server);
-}
+const isServer = (server) => Boolean(server) && typeof server === 'object' && !Array.isArray(server);
 
 /** Every field an import Apply could overwrite or match on, raw header rows and order included. */
 function draftFreshness() {
@@ -1595,6 +1596,4 @@ function draftFreshness() {
 }
 
 /** The list as every form would save it now: a form's Save sends its one entry of this. */
-export function collectMcpSettings() {
-    return { MCP_SERVERS: mcpServers.map((s) => isServer(s) ? collectServer(s) : s) };
-}
+export const collectMcpSettings = () => ({ MCP_SERVERS: mcpServers.map((s) => isServer(s) ? collectServer(s) : s) });

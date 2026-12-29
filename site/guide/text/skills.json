@@ -99,43 +99,43 @@
     {
       "t": ["Откройте `Settings` → `Extensions` → `Skills`", "Open `Settings` → `Extensions` → `Skills`"],
       "p": [
-        "Откройте `Settings` → `Extensions` и вкладку `Skills`. Здесь видны установленные навыки и те, что ждут проверки или обновлений.",
-        "Open `Settings` → `Extensions` and select `Skills`. Here you see installed skills and ones waiting for review or updates."
+        "Откройте `Settings` → `Extensions` и в разделе `Skills` нажмите на число включённых навыков. Установленные навыки стоят в двух колонках, включённые и выключенные; первыми идут те, что ждут вас.",
+        "Open `Settings` → `Extensions` and, under `Skills`, click the number of skills that are on. The installed skills stand in two columns, on and switched off; the ones that wait for you come first."
       ]
     },
     {
       "t": ["Найдите и установите навык в `Browse`", "Find and install a skill in `Browse`"],
       "p": [
-        "Во вкладке `Browse` найдите нужное умение и нажмите `Install`. При первом открытии выберите: проверять каждый навык или ставить из каталога без проверки.",
-        "Open `Browse`, search for a capability, and click `Install`. On first use, choose whether to review each skill or install from the catalog without review."
+        "На странице `Extensions` нажмите `Browse more`, найдите нужное умение и нажмите `Install`. При первом открытии выберите: проверять каждый навык или ставить из каталога без проверки.",
+        "On `Extensions`, click `Browse more`, search for a capability, and click `Install`. On first use, choose whether to review each skill or install from the catalog without review."
       ]
     },
     {
       "t": ["Выдайте нужные ключи и права", "Allow the access it asks for"],
       "p": [
-        "Во вкладке `Skills` завершите проверку, если она нужна, и нажмите `Grant access`, если навык просит ключи к сервису или право писать в чат и слать уведомления. Затем включите его кнопкой `Turn on`.",
-        "Back in `Skills`, finish review if needed and click `Grant access` when a skill asks for service keys or permissions like posting to chat or sending notifications. Then switch it on with `Turn on`."
+        "В `Skills` нажмите на имя навыка: откроется его карточка. Завершите проверку, если она нужна, и нажмите `Grant access`, если навык просит ключи к сервису или право писать в чат и слать уведомления. Затем включите его кнопкой `Turn on`.",
+        "Back in `Skills`, click the skill’s name to open its card. Finish review if needed and click `Grant access` when it asks for service keys or permissions like posting to chat or sending notifications. Then switch it on with `Turn on`."
       ]
     },
     {
       "t": ["Выключите, обновите или удалите навык", "Disable, update, or remove a skill"],
       "p": [
-        "Навык можно выключить переключателем на карточке. Обновление ставится кнопкой `Update`, а удалить навык можно через меню `⋯`.",
-        "Use the card switch to turn a skill off. Install newer releases with `Update`, or remove a skill from its `⋯` menu."
+        "Выключает навык переключатель в его строке. На карточке кнопка `Update` ставит обновление, а меню `⋯` удаляет навык; если передумали, нажмите `Undo` в уведомлении.",
+        "The switch in its row turns a skill off. On its card, `Update` installs a newer release and the `⋯` menu removes the skill; click `Undo` in the notice if you change your mind."
       ]
     },
     {
       "t": ["Попросите Ouroboros создать навык", "Ask Ouroboros to write a skill"],
       "p": [
-        "Необязательно: опишите навык в чате или нажмите `Make it a skill` под карточкой мини-программы. Новый навык появится в `Made here` и перед включением пройдёт проверку.",
-        "Optional: describe a skill in chat or click `Make it a skill` below an app card. It appears under `Made here` and still needs review before turning on."
+        "Необязательно: опишите навык в чате или нажмите `Make it a skill` под карточкой мини-программы. Новый навык появится в `Skills` среди выключенных и перед включением пройдёт проверку. Всё, что сделано у вас, покажет поиск `Find a skill` по словам `Made here`.",
+        "Optional: describe a skill in chat or click `Make it a skill` below an app card. It appears in `Skills`, among those switched off, and still needs review before turning on. To see everything made here, type `Made here` in `Find a skill`."
       ],
       "extra": true
     }
   ],
   "know": [
     [
-      "Значок `Official` означает, что за эту версию ручается сопровождающий Ouroboros. Нужна ли проверка при установке, решает правило источника во вкладке `Sources`.",
+      "Значок `Official` означает, что за эту версию ручается сопровождающий Ouroboros. Нужна ли проверка при установке, решает правило источника на странице `Sources`.",
       "The `Official` badge shows the Ouroboros maintainer vouches for that version. Source rules in `Sources` decide whether review runs on install."
     ],
     [
@@ -155,8 +155,8 @@
       "A reviewed version of a skill gets its keys and permissions right away. To be asked about each one, turn off `Give a reviewed skill its keys` in `Settings` → `Permissions and checks`."
     ],
     [
-      "Свой навык можно выложить в каталог через `⋯` → `Publish…`, для этого нужен токен GitHub. Ещё один каталог добавляет кнопка `Add source` на вкладке `Sources`.",
-      "You can publish your own skill to a catalog with `⋯` → `Publish…`. This needs a GitHub token. Use `Add source` on the `Sources` tab to add another catalog."
+      "Свой навык можно выложить в каталог через `⋯` → `Publish…`, для этого нужен токен GitHub. Ещё один каталог добавляет кнопка `Add source` на странице `Sources`, куда ведёт `Browse`.",
+      "You can publish your own skill to a catalog with `⋯` → `Publish…`. This needs a GitHub token. To add another catalog, use `Add source` on the `Sources` page, which `Browse` leads to."
     ]
   ],
   "fix": [

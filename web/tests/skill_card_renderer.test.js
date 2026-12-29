@@ -419,11 +419,11 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
-test('the head\'s first line holds the name, the chip and then the switch and ⋯; purpose and who run under it', () => {
+test('the head\'s first line holds the name, the chip, then ⋯ and the switch at the very end; purpose and who run under it, Show less beside Details', () => {
     const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
     const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose" data-i18n-authored>/s.exec(html)?.[1] || '';
     assert.ok(row, 'the purpose follows the first line, outside it');
-    const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
+    const order = ['skills-head-title', 'skills-card-status', 'skills-card-menu-trigger', 'ui-switch'].map((name) => row.indexOf(name));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
     // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
     const card = drawn(html);
@@ -435,6 +435,31 @@ test('the head\'s first line holds the name, the chip and then the switch and �
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
     assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value" data-i18n-authored><\/span><\/div>/);
     assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
+});
+
+test('folded to a row, a card says one fact beside its name: its chip, else that it needs you, else tools, an update or why its switch is locked, else where it came from', () => {
+    const said = (extra) => {
+        const html = renderInstalledSkillCard(skill({ enabled: true, ...extra }));
+        return html.match(/<span class="skills-card-row">(.*?)<\/span><span class="skills-card-status">(.*?)<\/span><\/div><div class="skills-card-toggle">/s)
+            .slice(1).map((part) => part.replace(/<[^>]+>/g, ''));
+    };
+    const install = { source: { id: 'hub', name: 'Hub Skills', kind: 'hub' }, release: { version: '1.0.0' } };
+    const update = { ...install, update_available: { version: '2.0.0', digest: 'd' } };
+    assert.deepEqual(said({}), ['Made here', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install }), ['Hub Skills', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update }), ['Update available', '']);
+    // A chip says it already, and stays the only word of it; what needs the owner without a chip of its own says that much.
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update, enabled: false, review_status: 'pending', review_gate: null, executable_review: false }), ['', 'Not reviewed yet']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: { ...update, withdrawn: { reason: 'broken' } } }), ['Needs you', '']);
+    const server = (facts) => ({ mcp_servers: [{ id: 'mail', configured: true, listed: true, ...facts }] });
+    assert.deepEqual([{}, { configured: false }, { configured: false, bound: true }, { error: 'refused' }].map((facts) => said(server(facts))[0]),
+        ['Made here', 'Tools not connected', 'Tools off', 'Tools unavailable']);
+    assert.deepEqual(said({ deployment: { state: 'met' } }), ['Required by your organization', ''], 'why its switch is locked on');
+    // A record of the queue is never a row.
+    assert.deepEqual(said({ lifecycle_virtual: true, lifecycle_status: 'running', lifecycle_kind: 'install', lifecycle_pending: true }), ['', 'Installing…']);
+    // The control that folds the card stands after Details, a fold that is open now; a record of the queue has none.
+    assert.match(renderInstalledSkillCard(skill()), /<\/details><button type="button" class="btn btn-ghost btn-sm skills-card-fold" data-skill-fold aria-expanded="true">Show less<\/button>/);
+    assert.doesNotMatch(renderInstalledSkillCard(skill({ lifecycle_virtual: true })), /data-skill-fold/);
 });
 
 test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
@@ -482,7 +507,7 @@ test('a locked Publish says why under itself; Open Settings stands only where th
     const legacy = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: false });
     assert.match(legacy, /data-submit-note>Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\.<\/p><button[^>]*data-keys="GITHUB_TOKEN" data-submit-remedy/);
     const unknown = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: null });
-    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Refresh to retry\.<\/p>/);
+    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Try again at the top of the page\.<\/p>/);
     assert.doesNotMatch(unknown, /data-submit-remedy/);
     // Each card's reason has its own id: two skills' menus never point at one note.
     const ids = [skill({ submit_hub: missing }), skill({ name: 'other', submit_hub: missing })]

@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from functools import cached_property
 from typing import Any, Mapping
 
+from ouroboros import temp_sweep  # noqa: F401 — atomic_write_json needs it even after a checkout change
+from ouroboros.installation_stop import confirm_absent
 from ouroboros.utils import atomic_write_json, utc_now_iso, write_bytes_atomic
 
 RESTART_IDENTITY = ("transaction_id", "supervisor_pid", "prepared_at")
@@ -65,11 +67,13 @@ def acknowledged(row: dict) -> bool:
 
 def record_launcher_exit(root: Any, row: dict, *, bind_successor: bool) -> None:
     # The old reader must not see a consumable ACK before the selected child has taken it.
+    offer = LAUNCHER_OFFER_PREFIX + row["transaction_id"] if bind_successor else ""
     row.update(status="prepared" if bind_successor else EXIT_ACK, exit_code=42,
                exit_acknowledged_at=utc_now_iso(), ack_source=LAUNCHER_ACK)
-    write(root, row)
-    if bind_successor:
-        os.environ[TRANSFER_ENV] = LAUNCHER_OFFER_PREFIX + row["transaction_id"]
+    # Updating the active receipt creates no new artifact. Keep retirement out of the handoff.
+    _write_receipt(root, row)
+    if offer:
+        os.environ[TRANSFER_ENV] = offer
 
 
 def read(root: Any, transaction_id: str, *, strict: bool = False) -> dict:
@@ -92,8 +96,6 @@ def read(root: Any, transaction_id: str, *, strict: bool = False) -> dict:
             if strict and not attempt:
                 continue
             if strict:
-                from ouroboros.installation_stop import confirm_absent
-
                 confirm_absent(path)
         except ValueError as exc:
             if strict and not attempt:
@@ -356,11 +358,13 @@ def independent_names(row: dict, spent: dict) -> dict:
     return {**row, **fresh} if any(fresh.values()) else {}
 
 
-def write(root: Any, row: dict) -> None:
-    path = transaction_path(root, row["transaction_id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write_receipt(root: Any, row: dict) -> None:
     row["updated_at"] = utc_now_iso()
-    atomic_write_json(path, row, fsync=True)
+    atomic_write_json(transaction_path(root, row["transaction_id"]), row, fsync=True)
+
+
+def write(root: Any, row: dict) -> None:
+    _write_receipt(root, row)
     from ouroboros.maintenance_retirement import artifact_changed
 
     artifact_changed(root)

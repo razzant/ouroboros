@@ -40,7 +40,7 @@ export function createPageNavigation({ layers, page = () => 'chat', capture, can
     };
     // The sidebar clears returns, and a place opened from a room owes none. Don't measure the entire outgoing page for a
     // bookmark it will never use.
-    async function go(key, commit, { map = false, row = '', opener, origin, current = () => true, resume = false, continues = null } = {}) {
+    async function go(key, commit, { map = false, row = '', opener, origin, current = () => true, continues = null } = {}) {
         const owes = map !== true && !(isRoom(page()) && !isRoom(key));
         origin = owes ? origin || currentPlace(opener) : null;
         const fromKey = pressed?.eventPhase ? pressed.detail === 0 : false;  // a key's click (Enter, Space) counts none
@@ -92,7 +92,7 @@ export function createPageNavigation({ layers, page = () => 'chat', capture, can
             commit(turn);
             turn();
             // A room stands as it was left, its draft and a wide block's sideways place with it; who jumps there places what it needs.
-            if (!map && (left || !owes) && !row && !resume && !isRoom(key)) land();
+            if (!map && (left || !owes) && !row && !isRoom(key)) land();
         });
         skipped?.release?.();
         if (through && !id) origin.release?.();  // it came back where the first was pressed: nothing to return to
@@ -110,28 +110,26 @@ export function createPageNavigation({ layers, page = () => 'chat', capture, can
 
 /** Capture what is on top, an open place or the room, from the existing page, level and reading owners; each return holds
  * its own retained snapshot. A place comes back over the room it lay over. */
-export function capturePagePlace({ state, navState, settingsControls, dashboardControls, skillsControls,
+export function capturePagePlace({ state, navState, settingsControls, dashboardControls,
     projectInstances, projectPanelTitle, rooms, mainChat, logsControls, restorePlaces, commitPage, doc = document }, opener) {
     const page = state.activePage, projectId = navState.activeProjectId, inRoom = page === 'chat';
     const settings = page === 'settings' ? settingsControls?.capture(opener) : null;
     const dashboard = page === 'dashboard' ? dashboardControls?.capture() : null;
-    const skills = page === 'skills' ? skillsControls?.capture(opener) : null;
     const project = projectId ? { id: projectId, name: projectPanelTitle.textContent } : null;
     const root = inRoom && project ? projectInstances.get(projectId)?.page : doc.getElementById(`page-${page}`);
     const reading = restorePlaces.capture(root, opener);
     const feed = inRoom ? (project ? projectInstances.get(projectId) : mainChat)?.captureReading()
         : state.dashboardActiveSubtab === 'logs' && page === 'dashboard' ? logsControls?.captureReading() : null;
-    const label = (inRoom && project?.name) || settings?.label || dashboard?.label || skills?.label || (inRoom ? 'Main' : pageLabel(page));
+    const label = (inRoom && project?.name) || settings?.label || dashboard?.label || (inRoom ? 'Main' : pageLabel(page));
     return { key: inRoom && project ? `project:${projectId}` : settings ? `settings:${state.settingsPath}`
-        : dashboard ? `dashboard:${state.dashboardActiveSubtab}` : skills?.key || page, label, title: settings?.title || dashboard?.title || skills?.title || label,
-        retains: settings?.retains || skills?.retains, release: settings?.release || skills?.release,
+        : dashboard ? `dashboard:${state.dashboardActiveSubtab}` : page, label, title: settings?.title || dashboard?.title || label,
+        retains: settings?.retains, release: settings?.release,
         restore(turn) {
             // The room itself, or the one the place lay over where another is on screen now: that one goes first.
             const room = inRoom || navState.activeProjectId !== projectId;
             commitPage(page, { reveal: true, closeProject: room, enter: () => {
                 settings?.restore();
                 dashboard?.restore();
-                skills?.restore();
                 if (!inRoom) rooms.settle(projectId, undefined, false);  // still on its way out: the same room stays
                 if (room && project && projectInstances.has(projectId)) {
                     navState.activeProjectId = projectId;
@@ -144,10 +142,11 @@ export function capturePagePlace({ state, navState, settingsControls, dashboardC
         } };
 }
 
-/** The boot fragment names an injected page, once; navigation never writes a route back into the address. */
-export function openInitialPage(showPage, current, win = window, doc = document) {
+/** The boot fragment names a page, once (one the shell does not know changes nothing); navigation never writes a route back
+ * into the address. */
+export function openInitialPage(showPage, current, win = window) {
     const name = String(win.location.hash || '').replace(/^#/, '').trim();
-    if (name && name !== current && doc.getElementById(`page-${name}`)) showPage(name, { map: true });
+    if (name && name !== current) showPage(name, { map: true });
 }
 
 /** Section levels stay with their owner; crossing pages asks each registered leave guard in order. */

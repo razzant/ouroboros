@@ -178,6 +178,76 @@ def test_blocking_review_lifecycle_uses_single_progress_card(tmp_path, monkeypat
     assert not any(kwargs.get("task_id") in {"skill_lifecycle_review", "api_skill_review"} for _args, kwargs in sent)
 
 
+@pytest.mark.parametrize("control", ["open", "pause", "end"])
+def test_skill_review_setup_keeps_the_callers_launch_gate(tmp_path, monkeypatch, control):
+    """A fresh catalog after package setup belongs to the tool, even on a reused verdict."""
+    from contextlib import nullcontext
+    from ouroboros import extension_process_runner as child, owner_pause, tool_custody
+    from ouroboros.skill_loader import save_enabled
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.tool_context import ToolContext
+
+    _reset_queue()
+    skill = _build_extension(tmp_path / "checkout", "alpha")
+    digest = compute_content_hash(skill, manifest_entry="plugin.py")
+    save_enabled(tmp_path, "alpha", True)
+    save_review_state(tmp_path, "alpha", SkillReviewState(status="clean", content_hash=digest))
+    write_task_result(tmp_path, "root", "running")
+    write_task_result(tmp_path, "member", "running", root_task_id="root")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "local", task_id="member", task_lifecycle_bound=True,
+                      task_metadata={"budget_drive_root": str(tmp_path), "root_task_id": "root"})
+    started, ended = [], None
+
+    def claims():
+        return load_task_result(tmp_path, "member", strict=True).get("launch_handoffs", {})
+
+    def review(_ctx, name):
+        assert not tool_custody.invocation_binding()
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=digest, reused=True)
+
+    def dependencies(*args, **kwargs):
+        nonlocal ended
+        if control == "pause":
+            owner_pause.install_fence(tmp_path, "root", request_id="during-deps")
+        elif control == "end":
+            ended = "owner_end"
+        return "installed", ""
+
+    def reconcile(name, drive, *_args, **kwargs):
+        with child._child_process({"mode": "catalog", "skill_name": name}, skill_dir=skill,
+                                  drive_root=drive, repo_dir=tmp_path, env={}):
+            started.append((tool_custody.invocation_binding(), claims()))
+        return {"action": "extension_loaded"}
+
+    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda *a, **kw: None)
+    monkeypatch.setattr("ouroboros.skill_dependencies.ensure_skill_dependencies", dependencies)
+    monkeypatch.setattr("ouroboros.extension_loader.reconcile_extension", reconcile)
+    monkeypatch.setattr(child, "tracked_start", lambda: nullcontext(lambda proc: None))
+    monkeypatch.setattr(child, "contained_popen", lambda *a, **kw: SimpleNamespace(
+        poll=lambda: 0, stdin=None, stdout=None, stderr=None))
+    monkeypatch.setattr(child, "retire_tracked", lambda *a, **kw: None)
+    monkeypatch.setattr(child, "_kill_process_group", lambda *a, **kw: pytest.fail("unexpected process cleanup"))
+
+    call = owner_pause.call_end_reader(ctx, lambda: ended) if control == "end" else nullcontext()
+    with call, owner_pause.tool_handoff(ctx, "skill_review"):
+        binding = tool_custody.invocation_binding()
+        result = owner_pause.run_tool_handler(ctx, run_skill_review_lifecycle_blocking, ctx, "alpha",
+                                              review_impl=review, repo_path=str(skill.parent))
+        assert result["deps_status"] == "installed" and result["status"] == "clean"
+        assert not claims()[binding["launch_operation_id"]].get("external_pending")
+    assert not claims()
+    if control == "open":
+        [(owner, live)] = started
+        assert owner == binding and result["extension_action"] == "extension_loaded"
+        assert list(live[binding["launch_operation_id"]]["external_pending"].values()) == ["extension_process"]
+    else:
+        assert not started
+        if control == "pause":
+            assert result["extension_load_error"] == "OwnerPauseRefused: owner_pause"
+        else:
+            assert "owner_end" in result["extension_load_error"]
+
+
 def test_review_lifecycle_installs_deps_after_warnings(tmp_path, monkeypatch):
     _reset_queue()
     deps_calls = []

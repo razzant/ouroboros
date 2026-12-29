@@ -1,35 +1,21 @@
-"""A paid review operation its author leaves: owner Pause, or a wait-only exit.
+"""How the author leaves a review, and how its late answers reach the work or its room.
 
-Pause (owner 2026-10-08, full variant): the author is truly paused while reviewers
-it ALREADY launched
-finish the same check separately and visibly; Resume does not wait for them and
-later collects their result without another purchase; nothing new starts and
-the author commits, applies or publishes nothing. A wait-only exit
-(``left_wait_only``: addressed mail, a selected helper or reviewer outcome, the
-wake time, a departed author) is not Pause: the author bound by ``receptive_author``
-leaves only its own wait (it can answer at once instead of waiting deaf), every
-launched or still-unsent reviewer continues over the frozen subject, the same
-unchanged request rejoins (saved results at $0, though it may first send a start
-its seats carried, re-submit one under its original key or pay a Light reading:
-``reference_terms``), and ``watch_left_review`` keeps the wait intention and one
-settlement notice (none for a departed author, nor for a wait its record could
-not keep). This module is that seam between the review custody
-(``review_custody``/``review_operation``) and the author (``owner_pause``):
+On Pause (owner decision 2026-10-08), the author stops: no commit, apply or publication.
+An unsent seat latches a refusal under its first launch lock, even if Resume comes first.
+An armed reviewer finishes. Its process stays warm until publication and closure
+(ReviewOperation.maybe_close); Resume need not wait to rejoin.
 
-- the author's synchronous drain detaches on Pause, including while a slot
-  prepares to launch. Under the physical handoff's same root launch lock, an
-  unarmed slot latches a first-launch refusal; its still-live preparation may
-  unwind later but cannot send, even if Resume came first. An armed reviewer
-  (``owner_pause.review_episode``) finishes its already-started episode;
-- the row the author takes with it is PENDING (``in_flight`` for a launched
-  episode, ``pending_dispatch`` for a retained unsent preparation,
-  ``late_result_pending``), never a verdict; the physical operation stays live
-  and settles late into this process's custody, so the same unchanged request
-  after Resume relays or replays it;
-- the operation is listed as detached until it CLOSES (its workers settled and
-  published, ``ReviewOperation.maybe_close``), which keeps the author's process
-  parked warm; its state is what this process knows — running, closed here, or
-  unknown — never "settled" from absence.
+late_result_pending means an outcome is still owed. detached_actor writes pending_dispatch for a seat
+left before its first launch, which after a wait-only exit may still send, and in_flight for any
+other, even one whose earlier start is only being checked. Elsewhere pending_dispatch may follow
+a send (a released wait in review_custody), so the state alone never proves a seat unsent. A
+pending row is no verdict, and absence proves no settlement.
+
+Mail, a selected outcome, a wake time or a departed author ends only the wait. Even unsent
+reviewers continue over the frozen subject. A reissue collects existing answers for free
+but can send an outstanding start or pay for a Light reading (see reference_terms).
+watch_left_review keeps a saved listener and one notice for a present author. Unattended
+collection settles late reviews after their task ends.
 """
 
 from __future__ import annotations
@@ -79,6 +65,12 @@ _RECEPTIVE: contextvars.ContextVar = contextvars.ContextVar("ouroboros_receptive
 def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None, report_running: bool = False) -> Optional[Dict[str, Any]]:
     """An author with a continuation owner hears mail while it waits; a script or a
     caller without that owner keeps its synchronous wait (``None``)."""
+    if state is not None and (binding := _RECEPTIVE.get()) and binding.get("task_id") == getattr(ctx, "task_id", None):
+        # A skill's collector inherits its launch fence and mail cursor, not the outer tool's early progress return.
+        inherited = {**binding, **copy.deepcopy(state)}
+        if not report_running:
+            inherited.pop("report_running_after", None)
+        return inherited
     if not (report_running or callable(getattr(ctx, "owner_wait_callback", None)) or callable(getattr(ctx, "review_wait_callback", None))):
         return None
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
@@ -475,18 +467,23 @@ def author_drain(parent: Any, operation: Any):
     """The author's synchronous drain of ``operation``: its own call holds the slot
     waiting on this panel (``model_sleep.declare_in_slot_wait``), so while it lasts
     the reply it prepares is the panel's work (``panel_activity``, DESIGN §9 typing)."""
-    ctx = getattr(parent, "tool_context", None)
-    if ctx is None or operation is None:
+    ctx = getattr(parent, "tool_context", None) if operation is not None else None
+    if ctx is None:
         yield
         return
     from ouroboros import model_sleep
 
     key = f"review:{operation.owner_id}:{uuid.uuid4().hex}"
     model_sleep.declare_in_slot_wait(ctx, key, time.time() + IDLE_LEASE_MAX_SEC)
+    # A collector can outlive both the calling tool and its task. Keep only the lease's return address.
+    address = SimpleNamespace(event_queue=getattr(ctx, "event_queue", None), task_id=getattr(ctx, "task_id", ""),
+                              task_attempt=getattr(ctx, "task_attempt", None), current_chat_id=getattr(ctx, "current_chat_id", None),
+                              _in_slot_waits=getattr(ctx, "_in_slot_waits", None))
+    del ctx
     try:
         yield
     finally:
-        model_sleep.end_in_slot_wait(ctx, key)
+        model_sleep.end_in_slot_wait(address, key)
 
 
 def local_panel_seats(task_id: str) -> Tuple[set, set]:
@@ -1367,7 +1364,7 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
         work_seats = [by_slot.pop(str(s.get("slot_id") or ""), s) for s in seats] + list(by_slot.values())
     live_ops = settlement.get("live_operations") or ()
     open_slots = None if prior is None else {s["seat_id"] for s in prior.get("rows") or [] if ledger.seat_open(s)}
-    results, row_parts, typed = [], {}, {}
+    results, row_parts, typed, observations = [], {}, {}, []
     for seat in work_seats:
         slot, unknown = str(seat.get("slot_id") or ""), _seat_unknown(seat)
         if open_slots is not None and slot not in open_slots:
@@ -1376,6 +1373,8 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
         seat_final = final and str(seat.get("operation_id") or "") not in live_ops
         if unknown and (not lost or seat.get("failure_code") == UNREAD_OUTCOME
                         or (not seat_final and (seat.get("usage") or {}).get("custody_state") == START_UNBOUND)):
+            if seat.get("operation_state") == "in_flight":
+                observations.append(seat)  # a run can have a bill before its words can be read
             continue  # its answer may still arrive, its saved bytes read on a later pass (final too), or its live author's collection binds its start
         row_parts[slot] = tuple(seat.get("parts") or ("change",))
         result = {key: seat[key] for key in _SEAT_FACTS if seat.get(key) is not None and key != "cost_usd"}
@@ -1423,7 +1422,7 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
                 raise _LeftGenerationMoved
             return True
 
-        settled = ledger.settle_from_collected(drive, record_id, actors, accept=settlement.get("accept"), writer=writer,
+        settled = ledger.settle_from_collected(drive, record_id, actors + observations, accept=settlement.get("accept"), writer=writer,
                                                **({"matches": matches} if prior is not None else {}))
         if prior is not None:
             if settled is None:

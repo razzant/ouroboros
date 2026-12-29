@@ -685,6 +685,18 @@ def _contribution_text(value: Any, field: str, limit: int, *, empty: bool = Fals
     return value
 
 
+def destination_problem(value: Any) -> str:
+    """What is wrong with a declared ``destination``, '' for a good one: ``device``, ``host`` or ``vendor:<Name>``. A provider's
+    contribution, the top of a skill's manifest and a saved MCP server say it alike."""
+    try:
+        destination = _contribution_text(value, "destination", 120)
+    except ValueError as exc:
+        return str(exc)
+    if destination in CONTRIBUTION_DESTINATIONS or (destination.startswith("vendor:") and destination[7:].strip()):
+        return ""
+    return "destination must be device, host or vendor:<Name>"
+
+
 def _contribution_path(value: Any, field: str, *, host: bool = False) -> str:
     path = _contribution_text(value, field, 200)
     if (any(c in path for c in "\\\0?#%:") or any(c.isspace() for c in path)
@@ -893,9 +905,8 @@ def _validate_contribution(entry: dict, manifest: Any, skill_dir: pathlib.Path |
         raise ValueError(f"provides must be one of {CONTRIBUTION_PROVIDERS}")
     if item.get("runtime") not in CONTRIBUTION_RUNTIMES:
         raise ValueError(f"runtime must be one of {CONTRIBUTION_RUNTIMES}")
-    destination = _contribution_text(item.get("destination"), "destination", 120)
-    if destination not in CONTRIBUTION_DESTINATIONS and not (destination.startswith("vendor:") and destination[7:].strip()):
-        raise ValueError("destination must be device, host or vendor:<Name>")
+    if problem := destination_problem(item.get("destination")):
+        raise ValueError(problem)
     if item["runtime"] == "server":
         item["route"] = _contribution_path(item.get("route"), "route")
     elif render["kind"] != "host" or "route" in item:

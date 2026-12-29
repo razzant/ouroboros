@@ -70,7 +70,7 @@ from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
 from ouroboros.presence_message_facts import with_told_objective
 from ouroboros.project_placement import live_card_origin_meta
-from ouroboros.subagent_messages import stamp_progress_observations, subagent_message_meta
+from ouroboros.subagent_messages import TaskProgress, subagent_message_meta
 from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
@@ -810,9 +810,10 @@ class OuroborosAgent:
         from ouroboros.model_wait import current_model_wait
 
         ctx.model_wait_context = waiter = current_model_wait()
-        if waiter is not None:
-            waiter.tool_context, waiter.reply_wait.emit_progress = ctx, self._bind_task_progress_for_task(task)
         ctx.task_started_at = self._task_started_ts
+        if waiter is not None:
+            waiter.started_wall = ctx.task_started_at
+            waiter.tool_context, waiter.reply_wait.emit_progress = ctx, ctx.emit_progress_fn
         ctx.owner_wait_callback = getattr(self, "owner_wait_callback", None)
         ctx.review_wait_callback = getattr(self, "review_wait_callback", None)  # Presence review park (#1536)
         _restore_saved_clocks(ctx, task, saved_start)
@@ -960,16 +961,7 @@ class OuroborosAgent:
     ) -> Callable[[str], Any]:
         """Keep a task's progress address stable after its worker turn ends. ``record_only`` is the originating
         task's own fact (``schedule_report_run``): an older schedule's held report is its record, never narration."""
-        def emit_task_progress(text: str, **kwargs: Any) -> Optional[bool]:
-            if record_only and kwargs.get("narration"):
-                return None
-            # A producer can attach per-row facts; the callback's frozen task provenance still wins after this worker changes tasks.
-            meta = dict(kwargs.pop("_progress_meta_override", None) or {})
-            meta.update(progress_meta or {})
-            return self._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id,
-                                       _progress_meta_override=meta, _task_attempt_override=task_attempt, **kwargs)
-
-        return emit_task_progress
+        return TaskProgress(self._event_queue, task_id, chat_id, dict(progress_meta or {}), task_attempt, record_only)
 
     @task_timing_scope()
     def handle_task(self, task: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1158,9 +1150,11 @@ class OuroborosAgent:
             # stamped onto the task, never re-derived per surface.
             self._record_executor_facts(task, cap_info)
             # Executor facts are part of the same by-value identity snapshot
-            # used by late custody callbacks.
+            # used by late custody callbacks and by the wait of this work's reply.
             if ctx is not None:
                 ctx.emit_progress_fn = self._bind_task_progress_for_task(task)
+                if (waiter := getattr(ctx, "model_wait_context", None)) is not None:
+                    waiter.reply_wait.emit_progress = ctx.emit_progress_fn
 
             authority_refusal = cap_info.get("authority_source_unavailable")
             if isinstance(authority_refusal, dict) and authority_refusal:
@@ -1403,57 +1397,19 @@ class OuroborosAgent:
         model's display ``reasoning`` (stamped only when true) may claim the card title and
         collapsed line."""
         self._last_progress_ts = time.time()
-        chat_id = (
-            self._current_chat_id if _chat_id_override is _PROGRESS_ID_UNSET else _chat_id_override
-        )
-        task_id = (
-            self._current_task_id if _task_id_override is _PROGRESS_ID_UNSET else _task_id_override
-        )
+        chat_id = self._current_chat_id if _chat_id_override is _PROGRESS_ID_UNSET else _chat_id_override
+        task_id = self._current_task_id if _task_id_override is _PROGRESS_ID_UNSET else _task_id_override
         if self._event_queue is None or chat_id is None:
             return False
-        try:
-            event = {
-                "type": "send_message", "chat_id": chat_id,
-                "text": f"💬 {text}", "format": "markdown", "is_progress": True,
-                "role": "assistant" if narration else "system",
-                "system_type": "model_narration" if narration else "host_progress",
-                "task_id": task_id or "",
-                "ts": utc_now_iso(),
-            }
-            if type(_task_attempt_override) is int:
-                event["task_attempt"] = _task_attempt_override
-            progress_meta: Dict[str, Any] = {}
-            progress_meta.update(incident or {})
-            if card_row:
-                progress_meta["card_row"] = card_row
-                if card_row_id:
-                    progress_meta["card_row_id"] = card_row_id
-            if _progress_meta_override is _PROGRESS_ID_UNSET:
-                progress_meta.update(self._subagent_progress_meta("progress"))
-            else:
-                progress_meta.update(_progress_meta_override or {})
-            observation_attempt = _task_attempt_override
-            if observation_attempt is _PROGRESS_ID_UNSET:
-                # A bound callback's explicit None stays unknown even on a reused worker.
-                observation_attempt = (
-                    getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
-                    if executor_observation is not None else None
-                )
-            stamp_progress_observations(
-                progress_meta, task_id=event["task_id"], expected_task_attempt=observation_attempt,
-                executor_observation=executor_observation, delegated_activity=delegated_activity,
-                narration=narration, reasoning=reasoning,
-            )
-            from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
-
-            if ancestors := progress_meta.pop(PROGRESS_ANCESTORS_FIELD, None):
-                event[PROGRESS_ANCESTORS_FIELD] = ancestors
-            event["progress_meta"] = progress_meta
-            self._event_queue.put(event)
-            return True
-        except Exception:
-            log.warning("Failed to emit progress event", exc_info=True)
-            return False
+        meta = self._subagent_progress_meta("progress") if _progress_meta_override is _PROGRESS_ID_UNSET else _progress_meta_override
+        attempt = None if _task_attempt_override is _PROGRESS_ID_UNSET else _task_attempt_override
+        observation_attempt = (getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
+                               if executor_observation is not None and _task_attempt_override is _PROGRESS_ID_UNSET else attempt)
+        emit_progress = TaskProgress(self._event_queue, task_id, chat_id, meta or {}, attempt)
+        return emit_progress(
+            text, incident=incident, executor_observation=executor_observation, delegated_activity=delegated_activity,
+            narration=narration, reasoning=reasoning, card_row=card_row, card_row_id=card_row_id,
+            observation_attempt=observation_attempt)
 
     def _emit_typing_start(self) -> None:
         if self._event_queue is None or self._current_chat_id is None:

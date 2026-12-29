@@ -145,8 +145,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/browse\"]"],
         ["fill", "#skills-browse-chrome input[type=\"search\"]", "chrome"]
       ]
     },
@@ -154,8 +154,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/browse\"]"],
         ["tap", "button:has-text(\"Messaging\")"]
       ]
     },
@@ -163,8 +163,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/browse\"]"],
         ["fill", "#skills-browse-chrome input[type=\"search\"]", "telegram"]
       ]
     }

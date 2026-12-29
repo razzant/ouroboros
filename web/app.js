@@ -31,6 +31,7 @@ import { createProjectPin } from './modules/project_pin.js';
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
 import { initSettings } from './modules/settings.js';
+import { isDoorId, settingsAddress } from './modules/settings_pages.js';
 import { initCostsPage } from './modules/cost_levels.js';
 import { initSkills } from './modules/skills.js';
 import { initWidgets } from './modules/widgets.js';
@@ -99,7 +100,6 @@ const beforePageLeaveHandlers = [];
 let settingsControls = null;
 let dashboardControls = null;
 let logsControls = null;
-let skillsControls = null;
 const navState = {
     activeProjectId: null,
     mobileDrawerOpen: false,
@@ -114,11 +114,11 @@ window.__ouroLayers = layers;
 syncMarkPhases(document);
 // What the owner scrolled keeps its place while hidden (page_places.js), registered before any page's own show handler.
 const restorePlaces = initPagePlaces();
-// The one window the six places open in, over everything: made before any of them mounts (place_window.js).
+// The one window the five places open in, over everything: made before any of them mounts (place_window.js).
 const placeWindow = createPlaceWindow({ app: document.getElementById('app'), layers, room: () => shownRoom(), leave: leavePlace,
     clearReturns: () => pageNavigation.clear() });
 const pageNavigation = createPageNavigation({ layers, page: () => state.activePage, capture: opener => capturePagePlace({
-    state, navState, settingsControls, dashboardControls, skillsControls, projectInstances, projectPanelTitle,
+    state, navState, settingsControls, dashboardControls, projectInstances, projectPanelTitle,
     rooms, mainChat, logsControls, restorePlaces, commitPage,
 }, opener), canLeave: key => canLeavePage(key, state, beforePageLeaveHandlers), land: () => restorePlaces.land(document.querySelector('.page.active')),
 leave: () => rooms.rememberSelection(shownRoom()), uncovered: () => placeWindow.uncovered() });
@@ -233,7 +233,8 @@ function setMobileDrawerOpen(open, { sync = true } = {}) {
 }
 
 async function showPage(name, options = {}) {
-    const pageName = String(name || '').trim();
+    const pageName = String(name || '').trim(), moved = settingsAddress(`page:${pageName}`);
+    if (!isDoorId(moved)) return openSettings(moved, options);  // a place that is a page of Settings now (`#skills`)
     if (!document.getElementById(`page-${pageName}`)) return false;
     return pageNavigation.go(options.key || pageName, turn => commitPage(pageName, options, turn), options);
 }
@@ -280,7 +281,6 @@ async function leavePlace() {
 async function openSettings(path = '', options = {}) {
     return settingsControls ? settingsControls.open(path, options) : showPage('settings');
 }
-const openExtensions = (path = '', options = {}) => (skillsControls ? skillsControls.open(path, options) : showPage('skills'));
 
 async function openDashboardTab(tabName, options = {}) {
     return showPage('dashboard', { ...options, key: `dashboard:${tabName}`,
@@ -673,7 +673,7 @@ const ctx = {
     showPage,
     isReadExposed,
     onReadingLatest: () => void acknowledgeMainAfterPaint(),
-    openSettings, openExtensions,
+    openSettings,
     openDashboardTab,
     uncovered: () => placeWindow.uncovered(),  // settles once a room a closing window still covers can take the focus
     isProjectOpening: () => projectPanelOpeningSince > 0,
@@ -1545,7 +1545,7 @@ initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity'
 initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness'), onTabAnswer: tabAnswer('consciousness') });
 const costs = initCostsPage({ ...ctx, layers, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
 const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage'), onTabAnswer: tabAnswer('storage') });
-skillsControls = initSkills({ ...ctx, layers });
+initSkills({ ...ctx, hold: settingsControls.hold });
 initWidgets(ctx);
 initCircles(ctx);
 const updateStatus = initUpdateStatus({ ...ctx, onStatus: dashboardControls.noteUpdateStatus });

@@ -41,7 +41,7 @@ function shell(t, { layout = 'docked', pointer = 'fine', draft = '', motion = fa
     const w = createPlaceWindow({ app, layers, room: () => ({ page }), clearReturns: () => cleared.push(layers.ids()),
         leave: async () => { asked.push(layers.ids()); if (!allow) return false; layers.batch(() => w.show('chat'), { inertAfter: Promise.all([w.gone()]).then(() => w.gone()) }); return true; } });
     doc.createElement = create;
-    const places = Object.fromEntries(['settings', 'files', 'skills'].map((id) => {
+    const places = Object.fromEntries(['settings', 'files'].map((id) => {
         const place = el('section', { className: 'page', attrs: { id: `page-${id}` } }, el('input', { attrs: { type: 'text' } }));
         placeMount(doc).append(place);
         return [id, place];
@@ -189,11 +189,10 @@ test('the focus goes back to the very element that had it before the press that 
 });
 
 test('that element gone, the unsent message takes it, never under a finger; else the icon; marked words take neither', async (t) => {
-    for (const [what, options, { gone = true, selected = false, place = 'settings' }, expected] of [
+    for (const [what, options, { gone = true, selected = false }, expected] of [
         ['a draft', { draft: 'half a sentence' }, {}, 'input'],
         ['an empty message', { draft: '  ' }, {}, 'settings'],
         ['a draft under a finger', { draft: 'half a sentence', pointer: 'coarse' }, {}, 'settings'],
-        ['Extensions, whose icon is Settings\'', {}, { place: 'skills' }, 'settings'],
         ['nothing had it', { draft: 'half a sentence' }, { gone: false }, 'input'],
         ['words marked in the room', { draft: 'half a sentence' }, { selected: true }, 'body'],
     ]) {
@@ -201,7 +200,7 @@ test('that element gone, the unsent message takes it, never under a finger; else
         s.content.append(search);
         if (gone) s.doc.activeElement = search;
         s.press(s.icons.settings);
-        s.open(place);
+        s.open('settings');
         search.remove();
         await s.w.close(); s.doc.activeElement = s.doc.body;  // an engine takes it out of what is inert
         await s.released(selected);

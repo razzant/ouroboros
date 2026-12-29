@@ -181,13 +181,13 @@ FILE_CARD = """async () => { const { createChatMedia } = await import('/static/m
 # wake row leads looser than the scale.
 OWN_CONTEXT = {'#chat-status': 'normal', '#leading-file .chat-file-more': '18px', '#leading-file .msg-time': 'normal',
                '#leading-note .sender': 'normal', '#files-list .files-entry-meta': 'normal',
-               '#page-skills .skills-read-more': 'normal', '.skills-starter-bulk button': 'normal',
+               '#page-settings .skills-read-more': 'normal', '.skills-starter-bulk button': 'normal',
                '#page-chat .chat-find-count': 'normal', '#leading-file .chat-file-meta': '18px',
                '.cx-shade .cx-wake-outcome': '18px'}
 # The product root states no leading (static test_the_product_root_states_no_leading): read on every page measured.
 ROOTS = "() => [getComputedStyle(document.documentElement).lineHeight, getComputedStyle(document.body).lineHeight]"
 # Controls with a designed height of their own (the shared control's size token).
-DESIGNED = {'#page-skills .filter-chip', '.btn.btn-sm'}
+DESIGNED = {'#page-settings .filter-chip', '.btn.btn-sm'}
 # Controls whose leading is a stated value, not their context's: the working phase chip at the scale's (its rule says
 # so where it sets the size), and the Kanban card's one-line "Move to" label at the normal leading it had before its
 # card's words took the scale (an `inherit` there would now hand it the card's).
@@ -248,8 +248,8 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
         page.wait_for_selector('#files-list .files-entry-meta')
         facts.update(_controls(page, ['#files-list .files-entry-meta']))
         page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {query: ''}}))")
-        page.wait_for_selector('#page-skills .skills-read-more')
-        facts.update(_controls(page, ['#page-skills .skills-read-more', '#page-skills .filter-chip', '.btn.btn-sm']))
+        page.wait_for_selector('#page-settings .skills-read-more')
+        facts.update(_controls(page, ['#page-settings .skills-read-more', '#page-settings .filter-chip', '.btn.btn-sm']))
         page.close()
         # First-run setup's starter list, in the setup page's own sheets (onboarding_template.html).
         page = leading_ui['new_page'](viewport={'width': 1230, 'height': 838}, has_touch=False)

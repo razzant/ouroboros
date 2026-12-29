@@ -1,8 +1,5 @@
-"""Typed leaf: a Project's working folder as ``/api/projects/{project_id}/folder`` reads and changes it, and the
-folder browser's listing (``GET /api/fs/dirs``) that the folder dialog and the New Project picker share.
-
-Producers: ``ouroboros/project_folder.py``; the listing, ``gateway/projects.py::api_fs_dirs``, which
-``gateway/contracts.py`` re-exports.
+"""Finding Project rooms by folder (``project_folders``), reading and changing one room's folder
+(``project_folder``) and the directory listing both pickers share (``gateway/projects.py::api_fs_dirs``).
 """
 from __future__ import annotations
 
@@ -12,6 +9,37 @@ try:
     from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
 except ImportError:
     from typing_extensions import NotRequired, TypedDict  # type: ignore[assignment]
+
+
+class ProjectFolderResolveRequest(TypedDict):
+    """An absolute path on this computer, in the JSON body only. The lookup grants no file access."""
+
+    path: str
+
+
+class ProjectFolderCandidate(TypedDict):
+    id: str
+    name: str
+    chat_id: int
+    working_dir: str
+    routing_generation: int
+
+
+class ProjectFolderMatch(TypedDict):
+    status: str
+    candidates: List[ProjectFolderCandidate]
+
+
+class ProjectFolderResolveResponse(TypedDict):
+    """One registry read. ``found`` considers open rooms. On ``no_match``, ``closed_match`` gives
+    the same lookup among closed rooms. Otherwise it is null. An exact or ancestor match has
+    one candidate, ambiguous at least two, no_match none. New statuses may appear, and an
+    unknown status cannot establish absence."""
+
+    found: ProjectFolderMatch
+    closed_match: Optional[ProjectFolderMatch]
+    complete: Literal[True]
+    profile_scope: NotRequired[str]  # the same serving generation as GET /api/projects
 
 
 class ProjectFolderWorkItem(TypedDict):
@@ -97,5 +125,7 @@ class FsDirsResponse(TypedDict):
     truncated: bool
 
 
-__all__ = ["FsDirsEntry", "FsDirsResponse", "ProjectFolderReceipt", "ProjectFolderRequest", "ProjectFolderResponse",
-           "ProjectFolderView", "ProjectFolderWork", "ProjectFolderWorkItem"]
+__all__ = ["FsDirsEntry", "FsDirsResponse", "ProjectFolderCandidate", "ProjectFolderMatch",
+           "ProjectFolderResolveRequest", "ProjectFolderResolveResponse", "ProjectFolderReceipt",
+           "ProjectFolderRequest", "ProjectFolderResponse", "ProjectFolderView", "ProjectFolderWork",
+           "ProjectFolderWorkItem"]

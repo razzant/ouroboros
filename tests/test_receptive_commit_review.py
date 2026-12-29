@@ -1704,6 +1704,194 @@ def _payload(text):
     return json.loads(text[text.index("\n{") + 1:] if not text.startswith("{") else text)
 
 
+def test_review_handler_entering_after_timeout_keeps_its_receipt_but_cannot_take_a_new_wait(author, monkeypatch):
+    from concurrent.futures import TimeoutError as FutureTimeout
+    from ouroboros import loop_tool_execution as tools
+    from ouroboros.tools import review_change
+    from ouroboros.tools.registry import ToolRegistry
+
+    a, slot = author, {}
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(a.repo, a.data)
+    registry.set_context(a.ctx)
+    entered, release = threading.Event(), threading.Event()
+    execute = registry.execute_result
+
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert release.wait(60)
+        return execute(*args, **kwargs)
+
+    def timeout(future, _seconds):
+        assert entered.wait(60)
+        raise FutureTimeout
+
+    def review(ctx, **kwargs):
+        if kwargs["subject"] == "index":
+            ctx._left_review_wait = current
+            return {"state": "pending"}
+        return {"review_reference": {"surface": "result"}, "dispatch_refusal": {"kind": "old"}}
+
+    current = {"surface": "change", "retry_key": "new"}
+    monkeypatch.setattr(registry, "execute_result", delayed)
+    monkeypatch.setattr(tools, "future_result", timeout)
+    monkeypatch.setattr(review_change, "run_review_change", review)
+    call = {"id": "old", "function": {"name": "review_change", "arguments": '{"subject":"result","answer":"draft"}'}}
+    with _parent(a):
+        try:
+            first = tools._execute_with_timeout(registry, call, a.data / "logs", 120, TASK, slot=slot)
+            assert first["wait_ended"] and first["tool_result"].code == "TOOL_TIMEOUT"
+            review_change._handle_review_change(a.ctx, subject="index")
+            assert a.ctx._left_review_wait is current
+        finally:
+            release.set()
+            late = slot["invocation"]["_worker_future"].result(60)["tool_result"]
+        assert late.meta["result_review_refusal"] == {"reason": "old"}
+        assert a.ctx._left_review_wait is current
+
+
+@pytest.mark.parametrize("held_at", ["handler", "settlement", "answered"])
+def test_only_an_answered_call_gives_the_turn_its_review_wait(author, monkeypatch, held_at):
+    """The caller stops waiting while the handler still runs, or after it returned but before its worker finished. The
+    call then ends while its timeout is being recorded. The author never heard of the wait it chose, so the turn keeps
+    the one it has. An answered call brings its wait."""
+    from concurrent.futures import TimeoutError as FutureTimeout
+    from ouroboros import loop_tool_execution as tools
+    from ouroboros.review_waiting import take_review_wait
+    from ouroboros.tools import review_change
+    from ouroboros.tools.registry import ToolRegistry
+
+    a, slot = author, {}
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(a.repo, a.data)
+    registry.set_context(a.ctx)
+    reached, release = threading.Event(), threading.Event()
+    publish, record = tools._publish_settlement, tools._make_timeout_result
+
+    def hold(step):
+        if step == held_at:
+            reached.set()
+            assert release.wait(60)
+
+    def review(ctx, **_kwargs):
+        hold("handler")
+        ctx._left_review_wait = chosen
+        return {"state": "pending"}
+
+    def settle(*args):
+        hold("settlement")
+        return publish(*args)
+
+    def timeout(_future, _seconds):
+        assert reached.wait(60)
+        raise FutureTimeout
+
+    def record_after_the_call_ended(*args, **kwargs):
+        release.set()
+        slot["invocation"]["_worker_future"].result(60)
+        return record(*args, **kwargs)
+
+    chosen = {"surface": "change", "retry_key": "chosen"}
+    kept = ({"surface": "change", "retry_key": "kept"}, {"selection": {}}, [{"retry_key": "kept"}])
+    take_review_wait(a.ctx, kept)
+    monkeypatch.setattr(review_change, "run_review_change", review)
+    if held_at != "answered":
+        monkeypatch.setattr(tools, "_publish_settlement", settle)
+        monkeypatch.setattr(tools, "future_result", timeout)
+        monkeypatch.setattr(tools, "_make_timeout_result", record_after_the_call_ended)
+    call = {"id": "asked", "function": {"name": "review_change", "arguments": '{"subject":"result","answer":"draft"}'}}
+    with _parent(a):
+        try:
+            row = tools._execute_with_timeout(registry, call, a.data / "logs", 120, TASK, slot=slot)
+        finally:
+            release.set()
+    now = (a.ctx._left_review_wait, a.ctx._review_wait_selection, a.ctx._review_detached_operations)
+    if held_at == "answered":
+        assert not row.get("wait_ended") and now[0] is chosen and now[1] is not kept[1] and now[2] == []
+    else:
+        assert row["wait_ended"] and row["tool_result"].code == "TOOL_TIMEOUT"
+        assert all(value is same for value, same in zip(now, kept))
+
+
+@pytest.mark.parametrize("next_tool", ["review_change", "commit_reviewed"])
+def test_timed_out_handler_returns_inside_the_next_reservation(author, monkeypatch, next_tool):
+    """A's outer wait ends. B reserves the same two seats before A returns its partial panel."""
+    from concurrent.futures import TimeoutError as FutureTimeout
+
+    from ouroboros import loop_tool_execution as tools
+    from ouroboros.review_ledger import load_record
+    from ouroboros.tools import parallel_review
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._usage_store_testing import ledger_rows
+
+    a, slot, observed = author, {}, {}
+    _native_pool(monkeypatch)
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    registry = ToolRegistry(a.repo, a.data)
+    registry.set_context(a.ctx)
+    _git(a.repo, "add", "change.py")
+
+    def invoke(name, args, key):
+        call = {"id": key, "function": {"name": name, "arguments": json.dumps(args)}}
+        return tools._execute_with_timeout(registry, call, a.data / "logs", 120, TASK, slot=slot if key == "a" else None)
+
+    def timeout(future, _seconds):
+        until(lambda: future.done() or a.reviewer.sent["m1"].is_set() and a.reviewer.preparing_m2.is_set())
+        assert not future.done(), future.result()
+        raise FutureTimeout  # only the outer wait expires, with both real drains still running
+
+    reserve = parallel_review._reserve_parallel_review_roster
+
+    def interleave(ctx, *args, **kwargs):
+        reserve(ctx, *args, **kwargs)
+        observed["b"] = dict(ctx._review_reserved_operations["multi_model_review"])
+        a.reviewer.gates["m1"].set()  # A leaves for its selected answer. Its second seat continues.
+        observed["a"] = slot["invocation"]["_worker_future"].result(60)
+        observed["left"] = getattr(a.ctx, "_left_review_wait", None)
+        observed["roster"] = ctx._review_reserved_operations
+
+    review = {"root": "system_repo", "subject": "index"}
+    with _parent(a) as owner:
+        owner.tool_context = a.ctx
+        a.ctx.model_wait_context = owner
+        try:
+            with monkeypatch.context() as clock:
+                clock.setattr(tools, "future_result", timeout)
+                first = invoke("review_change", {**review, "wake_on": {"reviewers": ["first"]}}, "a")
+            assert first["wait_ended"] and first["tool_result"].code == "TOOL_TIMEOUT"
+            (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+            _git(a.repo, "add", "change.py")
+            monkeypatch.setattr(parallel_review, "_reserve_parallel_review_roster", interleave)
+            second = invoke(next_tool, review if next_tool == "review_change" else {
+                "commit_message": "Review B", "paths": ["change.py"], "skip_advisory_review": True}, "b")
+            assert observed["left"] is None and observed["roster"] == {"multi_model_review": observed["b"]}
+            late = observed["a"]["tool_result"]
+            assert late.text.startswith("A selected outcome or wake time was ready"), late.text
+            pending = json.JSONDecoder().raw_decode(late.text, late.text.index("\n{") + 1)[0]
+            old = late.meta["review_delivery"]["record_id"]
+            new = second["tool_result"].meta["review_delivery"]["record_id"]
+            assert pending["state"] == "pending" and pending["record_id"] == old != new
+            assert a.ctx._left_review_wait is None and not a.ctx._review_detached_operations
+            assert not a.reviewer.launch_m2.is_set()
+        finally:
+            a.reviewer.release()
+            if future := slot.get("invocation", {}).get("_worker_future"):
+                future.result(60)
+        [notice] = until(lambda: _notices(a, "change"))
+        assert notice["review_feedback"]["record_id"] == old
+    records = [load_record(a.data, key) for key in (old, new)]
+    assert all(row["verdict"]["aggregate"] == "PASS" for row in records)
+    seats = [{row["seat_id"]: row["operation_id"] for row in record["rows"]} for record in records]
+    assert seats[1] == observed["b"] and set(seats[0]) == set(seats[1]) == {"first", "second"}
+    assert set(seats[0].values()).isdisjoint(seats[1].values())
+    assert sorted((r["review_wave_id"], r["review_slot_id"], r["state"]) for r in ledger_rows(a.data)) == sorted(
+        (record["review_wave_id"], seat, "settled") for record in records for seat in ("first", "second"))
+    assert sorted(a.reviewer.rounds) == ["m1", "m1", "m2", "m2"] and _commit_count(a) == 1
+
+
 def test_review_change_hears_mail_and_the_same_unchanged_call_collects_its_wave(author, monkeypatch):
     """The second interactive surface: review_change leaves the same wait on an addressed
     message, its seats keep reading the frozen index while the author restages, one

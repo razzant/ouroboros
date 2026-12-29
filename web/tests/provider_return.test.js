@@ -269,7 +269,7 @@ test('an MCP sign-in whose tool list was not confirmed says so, with Refresh as 
         // A sign-in that stands but needs more access says so and how to give it; one the server refused is told apart.
         [{ ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'insufficient_scope', signed_in: true, error: 'HTTP 403 insufficient_scope' },
             'Signed in · more access needed', 'The server needs more access before it lists its tools.',
-            /sign in again on this server’s page in Extensions › MCP servers to give it that access\.$/, 'HTTP 403 insufficient_scope'],
+            /sign in again on this server’s page in Settings › Extensions to give it that access\.$/, 'HTTP 403 insufficient_scope'],
         [{ ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected', signed_in: false, error: 'HTTP 401 from the server' },
             'Sign-in not accepted · the server refused it', 'The server did not accept the sign-in, so it listed no tools.',
             /sign in again on this server’s page/, 'HTTP 401 from the server'],
@@ -280,7 +280,7 @@ test('an MCP sign-in whose tool list was not confirmed says so, with Refresh as 
         [{ ok: false, not_started: true }, 'Signed in · tool list not confirmed', 'Listing did not start.', /Check the current connection/, ''],
         // Switched off meanwhile: the sign-in finished (so nothing here says one could still finish), and nothing lists it.
         [{ ok: false, not_started: true, code: 'MCP_DISABLED' }, 'Signed in · tool list not confirmed',
-            'Listing did not start: this server or all MCP servers are off.', /^Check the current connection in Extensions › MCP servers\.$/, ''],
+            'Listing did not start: this server or all MCP servers are off.', /^Check the current connection in Settings › Extensions\.$/, ''],
     ];
     for (const [listing, status, words, step, details] of unsettled) {
         const { root, nodes } = page();
@@ -315,7 +315,7 @@ test('an MCP return the host refused as its connection changed (409) points to t
     assert.deepEqual([nodes.status.textContent, nodes.status.dataset.tone, nodes.detail.textContent], ['Sign-in not confirmed · the connection changed',
         'warn', 'The connection or its access changed while this sign-in finished, so it is not confirmed.']);
     assert.deepEqual([nodes.next.hidden, nodes.next.textContent], [false,
-        'Return to Ouroboros and check its current settings on this server’s page in Extensions › MCP servers, and sign in again there if it asks.']);
+        'Return to Ouroboros and check its current settings on this server’s page in Settings › Extensions, and sign in again there if it asks.']);
     assert.deepEqual([nodes.again.hidden, nodes.technical.hidden, nodes.detail['data-i18n-authored']], [true, true, undefined], 'its code is spent');
     assert.doesNotMatch(`${nodes.detail.textContent} ${nodes.next.textContent}`, /Reload/);
     assert.deepEqual([nodes.home.href, nodes.home.target], ['https://example.test/instance/', undefined]);

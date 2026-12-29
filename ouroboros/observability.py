@@ -605,7 +605,7 @@ def read_call_manifest_ref(
     except (OSError, ValueError) as original_error:
         def moved() -> bytes:  # the card at this very address, in its finished task's container
             own = call_manifest_path(drive_root, str(task_id), call_id)
-            found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted if admit is not None else None)
+            found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted, again=isinstance(original_error, FileNotFoundError))
             if found is None or hashlib.sha256(found).hexdigest() != expected_sha:
                 raise FileNotFoundError(own)
             admitted(own)

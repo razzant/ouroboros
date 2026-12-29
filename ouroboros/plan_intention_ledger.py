@@ -255,6 +255,16 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
             if (status == "pending" or facts.get("continuation_return_lost")) and seat.get("status") != "pending":
                 raise ledger.RecordUnchanged()  # a same-operation terminal can win while the caller loses its return
             cash = plan_seat_cash(facts, route=seat["requested"]["route"], model=seat["requested"]["model"], prior=seat)
+            if facts.get("delivery_only"):
+                run, ref = facts.get("delegated_run_id"), seat.get("usage_ref") or {}
+                if (not producer_assignment or not operation or participant.get("operation_id") != operation
+                        or participant.get("status") != "pending" or not run
+                        or any(r.get("delegated_run_id") not in (None, "", run) for r in (participant, ref))):
+                    raise ledger.RecordUnchanged()
+                seat.update(operation_id=operation, usage_ref={**ref, "delegated_run_id": run}, usd=cash["cost_usd"], **cash)
+                if seat == before:
+                    raise ledger.RecordUnchanged()
+                return {**payload, "rows": rows, "cost": ledger.record_cost(rows)}
             seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""),
                         usd=cash["cost_usd"], **cash)
             # The operation, its typed stop facts and its run: what an explicit continuation is offered from.

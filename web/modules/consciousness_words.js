@@ -174,14 +174,8 @@ export function accountIdText(provider) {
     return ACCOUNT_ID_WORDS[key] || 'the account ID this service uses';
 }
 
-/** How much of the service a place covers, from its record (a connector's own scope word wins). */
-export function placeScopeText(place) {
-    if (place?.scope === 'conversation' || place?.conversationId) {
-        return place?.conversationId ? `one conversation · ${place.conversationId}` : 'one conversation';
-    }
-    if (place?.accountId) return `whole account · ${place.accountId}`;
-    return 'everything this connector serves';
-}
+/** Whether a place is every conversation of an account, from its record: no one chat, whatever its label says. */
+export const wholeAccount = (place) => place.scope !== 'conversation' && !place.conversationId && Boolean(place.accountId);
 
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;

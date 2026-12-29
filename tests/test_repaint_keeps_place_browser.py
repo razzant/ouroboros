@@ -6,9 +6,8 @@ Files, Widgets, the Skills cards) is held to what remains while a part with an <
 top, or part of the way under what stands above the part, so Settings "teleported up" every few seconds while the
 owner read it (owner, 2026-11-13).
 
-For every place in the registry (pages.js), every Dashboard tab and Extensions page, and every Settings view a module
-registered (those that moved to Extensions by their old addresses), each box that scrolls is moved most of the way down and then its content is drawn again in place, the way a
-page's repaint does (the part that holds most of it gets fresh, identical children). The box must not end above where
+For every place in the registry (pages.js), every Dashboard tab and every view of Settings, each box that scrolls is
+moved most of the way down and then its content is drawn again in place, the way a page's repaint does (the part that holds most of it gets fresh, identical children). The box must not end above where
 it was, or above its new end. A new place, tab or Settings page is walked with no edit here. A room's feed and the Logs
 list keep their own reading place (page_places.js OWN_PLACE) and are left to their own tests. The second test drives a
 real repaint: an account provider's page, which the shared status store redraws on its poll. The third is Files, which
@@ -117,20 +116,12 @@ def test_a_repaint_keeps_every_scrolled_box_where_the_owner_left_it(gate_ui, tmp
         for name in nav_pages(page):
             open_nav(page, name)
             if name == 'settings':
-                walk_settings(page, lambda view: check(page, f'settings/{view}', facts, failures),
-                              skill='gate_skill', settle=lambda: rest(page))
-                continue
-            if name == 'skills':
-                # Extensions' pages are its list's rows (one column: opened from the list, which Back returns to).
-                for row in page.locator('#page-skills [data-extensions-open]').all():
-                    if not row.is_visible():
-                        page.locator('#page-skills [data-shell-back]').click()
-                        rest(page)
-                    row.click()
-                    if row.get_attribute('data-extensions-open') == 'installed':
+                def look(view):
+                    if view == 'extensions/skills':
                         page.wait_for_selector('.skills-card')
-                    rest(page)
-                    check(page, f"skills/{row.get_attribute('data-extensions-open')}", facts, failures)
+                        rest(page)
+                    check(page, f'settings/{view}', facts, failures)
+                assert 'extensions/browse' in walk_settings(page, look, skill='gate_skill', settle=lambda: rest(page))
                 continue
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')

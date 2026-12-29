@@ -568,6 +568,8 @@ def test_stdio_flush_error_cannot_claim_taken(mailbox):
 
 
 def test_no_hook_expiration_and_no_replay(channel):
+    from desktop_agents.lib import reports
+
     sent = _offer(channel)
     ref = sent["correlation_id"]
     # The original watch horizon closes while still on that turn; no handoff or resubmission is inferred.
@@ -584,7 +586,7 @@ def test_no_hook_expiration_and_no_replay(channel):
     facts = channel.sender.read(correlation_id=ref, ctx=channel.ctx)["correlation"]
     assert (sent["letter_fate"], facts["letter_fate"]) == ("offered", "not_delivered") and "letter_taken" not in facts
     # While it was still open it was no take either: the sender already learned whom to tell if work hung on it.
-    assert "An offer is not a take" in sent["guidance"] and "tell your human in Main now" in sent["guidance"]
+    assert reports._NEXT["offered"] in sent["guidance"] and reports._ESCALATE in sent["guidance"]
 
 
 def test_take_after_inline_wait_is_a_fact_in_the_origin_room_not_a_shared_answer(channel):
@@ -641,6 +643,61 @@ def test_early_take_survives_loss_before_sender_collects_receipt(channel, monkey
     watcher.watch_once()
     assert [note[1] for note in channel.notes] == ([f"peer-placement:{ref}"] if lost else [])
     assert not channel.late and receiver.notice(channel.root, _hook()) is None
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_armed_inline_offer_keeps_placement_if_result_is_lost_before_serialization(channel, bridge, monkeypatch, claimed):
+    from desktop_agents.lib import reports
+
+    sender, receiver, root = bridge
+    worker, watcher = channel.sender, channel.watcher
+    room = {"project_id": channel.ctx.project_id, "incarnation": "original"}
+    monkeypatch.setattr(worker, "room", lambda _: dict(room))
+    monkeypatch.setattr(watcher, "room", worker.room)
+    get, armed = worker._get, []
+
+    def settle_inline(ref):
+        armed.append(get(ref))
+        if claimed:
+            assert receiver.notice(root, _hook())
+            end = time.monotonic() + receiver.READ_SECONDS
+            with receiver._connect(root, (THREAD, TURN), "read", end) as peer:
+                assert receiver.receive(peer, end, receiver.MAX_LETTER_BYTES)["text"] == SIGNED  # close without ACK
+        else:
+            channel.append("task_complete")
+            assert receiver.notice(root, _hook()) is None
+        assert _Outcome(channel, ref).result() == ("unknown" if claimed else "not_taken")
+        return get(ref)
+
+    def lose_result(out, program):  # after codex_inbox.send collected the receipt, before plugin._answer
+        assert out["late_answer"] is None and "watched_until" not in out and "letter_taken" not in out
+        assert (out["letter_fate"], out["detail"], out.get("missed_now", False)) == (
+            ("watch_ended", sender._UNKNOWN_DETAIL, False) if claimed else ("not_delivered", sender._MISS_DETAIL, True))
+        raise RuntimeError("sender lost its result")
+
+    monkeypatch.setattr(watcher.outbox, "flag_mtime", lambda: 0)  # drive notice passes explicitly
+    monkeypatch.setattr(worker, "_get", settle_inline)
+    monkeypatch.setattr(reports, "guide", lose_result)
+    with pytest.raises(RuntimeError, match="sender lost its result"):
+        _offer(channel, wait_sec=20)
+    [offer] = armed
+    ref, lease = offer["corr_id"], offer["lease"]
+    record, due = get(ref), watcher.outbox.due_notices
+    assert record["carrier"] == "inline" and record["authority_epoch"] == watcher.epoch
+    assert not due(now=lease - 1) and not watcher.outbox.active()
+    [owed] = due(now=lease + 1)
+    assert owed["key"] == f"peer-placement:{ref}" and owed["return_to"] == room
+    assert owed["call_ref"] == channel.ctx.call_ref and SIGNED not in owed["text"]
+    monkeypatch.setattr(watcher.outbox, "due_notices", lambda: due(now=time.time() + 60))
+    channel.controls.origin = "held"
+    watcher.watch_once()
+    assert not channel.notes and watcher.outbox.due_notices() == [owed]
+    channel.controls.origin = ""
+    watcher.watch_once()
+    watcher.watch_once()
+    assert channel.notes == [(room["project_id"], owed["key"], owed["text"], room["incarnation"])]
+    assert not channel.late and not watcher.outbox.due_notices() and get(ref) == record
+    assert receiver.notice(root, _hook()) is None
 
 
 @pytest.mark.parametrize("watch_first", [False, True])

@@ -446,17 +446,18 @@ def test_managed_in_attempt_subject_mismatch_still_blocks(tmp_path, monkeypatch)
 # C4 — append-only per-wave dispatch markers (concurrency + legacy migration)
 
 
-def test_fail_closed_paid_stamp_replays_one_failure_to_every_dispatcher():
+@pytest.mark.parametrize("error", [RuntimeError, InterruptedError, BaseException])
+def test_fail_closed_paid_stamp_replays_one_failure_to_every_dispatcher(error):
     from ouroboros.review_dispatch import ReviewPaidStamp, invoke_review_paid_stamp
 
     writes = []
 
     def refuse():
         writes.append("attempted")
-        raise RuntimeError("wallet unavailable")
+        raise error("wallet unavailable")
 
     stamp = ReviewPaidStamp(refuse, fail_closed=True)
-    with pytest.raises(RuntimeError, match="wallet unavailable"):
+    with pytest.raises(error, match="wallet unavailable"):
         invoke_review_paid_stamp(stamp)
     with pytest.raises(RuntimeError, match="wallet unavailable"):
         invoke_review_paid_stamp(stamp)

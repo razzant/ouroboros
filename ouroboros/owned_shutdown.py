@@ -320,7 +320,9 @@ def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec:
     lock_path = jsonl_append_lock_path(ledger_path(root))
     lock_fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec, stale_sec=10.0, owner_aware_stale=True)
     if lock_fd is None:
-        log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable", root)
+        from ouroboros.platform_lock_stamp import stamped_pid
+        log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable (stamp_pid=%s)",
+                    root, stamped_pid(lock_path))
         return False
     try:
         unread: set = set()

@@ -231,9 +231,10 @@ export async function openConnectorSettings(connector, openSettings) {
     (form || section)?.scrollIntoView({ block: 'start' });
 }
 
-/** `circle` = {id, name}: Add a place to that circle; null adds it to no circle. */
+/** `circle` = {id, name}: Add a place to that circle; null adds it to no circle. `connector`: the one it was pressed for (a
+ *  service of Settings › Extensions): the words are followed by where on it, and Back from there leads to the others. */
 export function openConnectPlace({ returnFocus = document.activeElement, read = readPlaces, connect = connectPlace, update = updatePlace,
-    readStatus = readPlaceConnector, openPlace = openPlaceSheet, openSettings = null, circle = null, telegram = undefined,
+    readStatus = readPlaceConnector, openPlace = openPlaceSheet, openSettings = null, circle = null, connector: wanted = null, telegram = undefined,
     resumeTelegram = null, onTelegramSetup = null } = {}) {
     const dialog = sheetShell(escapeHtml(tr('places.add', 'Add a place')),
         circle ? fmt('To {circle}', { circle: circle.name }) : tr('circles.none', 'Not in a circle'), 'place-connect');
@@ -430,10 +431,15 @@ export function openConnectPlace({ returnFocus = document.activeElement, read = 
                 const bot = telegramFacts(view).tgBotConnector;
                 if (bot && !offline(bot)) view.selected = bot;
                 else view.tgOther = false;
+            } else if (wanted) {
+                const here = view.connectors.find((each) => connectorKey(each) === connectorKey(wanted) && !offline(each));
+                if (here && here === telegramFacts(view).tgBotConnector) view.tgOpen = true;  // its groups have a door of their own
+                else if (here) view.selected = here;
+                wanted = null;
             }
             paint();
             void tgController.readPassive(view.connectors, { isCurrent: () => currentLoad === loadSeq });
-            if (view.tgOpen && view.tgOther && view.selected) await loadChoices();
+            if (view.selected) await loadChoices();
             else if (view.tgOpen && !view.tgOther) await tgController.refresh();
         } catch (error) {
             if (sheet.closed || abort.signal.aborted || currentLoad !== loadSeq) return;

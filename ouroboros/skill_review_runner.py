@@ -1,16 +1,11 @@
-"""Skill review lifecycle: the job file, the Skills-page projection, events and the post-review
-reconciliation.
+"""Skill review jobs and their setup.
 
-Writes ``review_job.json`` and the ``skill_review_*`` events. The review itself is one wave of the
-shared review mechanism (``skill_review.review_skill`` → ``review_change``); its durable record is the
-review ledger (``surface="skill"``), and the card's history is read from it beside the rows an earlier
-version appended to ``review_history.jsonl`` (``skill_review_history``, a reader). The result payload
-keeps the review verdict, ``deps_*`` and ``extension_*`` outcomes as separate fields, so a failed
-dependency install or extension load never rewrites the verdict. A reused (unchanged) verdict
-dispatches no reviewer panel but still resumes dependency installation when it is executable. Review
-auto-enable only fires while no ``enabled.json`` exists, so it never overrides an owner disable. The
-originating job keeps its lane reservation until settlement, lending the mutation lock while the
-author reads the running reference. Setup runs once if the job still owns the same bytes.
+One job holds its reservation through settlement, lending the lifecycle lane during
+review. A pending reference returns early. The job resumes setup only for the same
+bytes, including on a reused verdict. The review ledger owns the verdict, review_job.json
+and skill_review_* events report progress. Dependency, grant and extension outcomes
+are separate. Review enables a skill only while no enabled.json exists.
+The card also reads legacy review_history.jsonl rows through skill_review_history.
 """
 
 from __future__ import annotations
@@ -54,12 +49,7 @@ from ouroboros.skill_loader import (
     skill_state_dir,
     skill_state_dir_path,
 )
-from ouroboros.skill_review import (
-    SkillReviewOutcome, unsent_review_outcome,
-)
-from ouroboros.skill_review import (
-    review_skill as _default_review_skill,
-)
+from ouroboros.skill_review import SkillReviewOutcome, review_skill as _default_review_skill, unsent_review_outcome
 from ouroboros.skill_review_status import (
     STATUS_BLOCKERS,
     STATUS_PENDING,
@@ -1400,6 +1390,13 @@ def run_skill_review_lifecycle_blocking(
     except ValueError:
         panel = None  # the review collects its paid wave or returns its typed configuration refusal
 
+    # The lane may keep preparing, collecting or setting up after the tool returns.
+    from ouroboros.review_wave import copy_review_context, review_task_context
+    caller, ctx = ctx, review_task_context(ctx)
+    ctx.task_constraint = copy.deepcopy(getattr(caller, "task_constraint", None))
+    ctx._review_wait_selection = copy.deepcopy(getattr(caller, "_review_wait_selection", None) or {})
+    ctx._left_review_wait = None
+
     def duplicate(job: dict) -> dict:
         return _running_payload(skill_name, job, selected.review.gate_for(content_hash), ctx, content_hash,
                                 requested_reference=requested_reference, expected_update=expected_update)
@@ -1429,19 +1426,18 @@ def run_skill_review_lifecycle_blocking(
 
         with _review_job_heartbeat(drive_root, skill_name, skill_review_usage_root(ctx, drive_root)):
             progress.set("Running skill review…")
+            # The panel and its collector own their dispatch. Setup keeps the initiating tool's claim.
             with composed_review_pool(panel.seats) if panel is not None else contextlib.nullcontext():
-                outcome = _call_review_with_lifecycle_guard(review_impl, ctx, skill_name, drive_root, binding, panel,
-                                                            panel_request=panel_request, source=source)
+                outcome = copy_review_context().run(
+                    _call_review_with_lifecycle_guard, review_impl, ctx, skill_name, drive_root, binding, panel,
+                    panel_request=panel_request, source=source)
             if not outcome.panel and panel is not None:
                 outcome.panel = dict(panel.facts)
-            setup_ctx = ctx
             if outcome.pending:
                 from ouroboros.skill_review import await_skill_review_record, project_settled_skill_review
                 from ouroboros.skill_lifecycle_queue import lend_lifecycle_lane
 
                 job_id = owned_job["job_id"]
-                setup_ctx = copy.copy(ctx)  # the foreground task can use its carrier again after handoff
-                setup_ctx.task_constraint = copy.deepcopy(getattr(ctx, "task_constraint", None))
                 _patch_review_job(drive_root, skill_name, expected_job_id=job_id, wave_pending=True,
                                   record_id=outcome.record_id, review_status=STATUS_PENDING, error=outcome.error)
                 progress.set("Review still running. Its result can be read for free when it finishes.")
@@ -1452,14 +1448,14 @@ def run_skill_review_lifecycle_blocking(
                     return job.get("job_id") == job_id and job.get("status") == "running"
 
                 with lend_lifecycle_lane():
-                    record = await_skill_review_record(setup_ctx, outcome, still_owned)
+                    record = copy_review_context().run(await_skill_review_record, ctx, outcome, still_owned)
                 if record is None:
                     return outcome
                 reviewed = _current_skill(drive_root, skill_name, repo_path, binding)
                 if (not still_owned() or bound_content_hash["value"] != outcome.content_hash or not reviewed
                         or reviewed.load_error or reviewed.content_hash != outcome.content_hash):
                     raise RuntimeError("The skill or review job changed. Its recorded verdict applies only to the reviewed files.")
-                outcome = project_settled_skill_review(setup_ctx, reviewed, drive_root, record, outcome, job_id)
+                outcome = project_settled_skill_review(ctx, reviewed, drive_root, record, outcome, job_id)
             if activation_blocks_setup(drive_root, skill_name):  # the panel lent the lane
                 outcome.error = ACTIVATION_UNSETTLED
                 return outcome
@@ -1469,7 +1465,7 @@ def run_skill_review_lifecycle_blocking(
                 skill_review_history.retain_job_receipt(drive_root, {
                     "source": source, "task_id": provenance["task_id"], "skill": skill_name, "job_id": owned_job["job_id"],
                     "content_hash": outcome.content_hash, "record_id": outcome.record_id}, issued_reuse=True)
-            _finish_review_setup(setup_ctx, skill_name, drive_root, repo_path, binding, progress, outcome)
+            _finish_review_setup(ctx, skill_name, drive_root, repo_path, binding, progress, outcome)
         return outcome
 
     reply: Future = Future()
@@ -1585,14 +1581,18 @@ def run_skill_review_lifecycle_blocking(
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return reply.result()
-    from ouroboros.skill_lifecycle_queue import _lifecycle_deadline_sec
-
+        timeout = None
+    else:
+        from ouroboros.skill_lifecycle_queue import _lifecycle_deadline_sec
+        timeout = _lifecycle_deadline_sec()
     try:
-        return reply.result(timeout=_lifecycle_deadline_sec())
+        result = reply.result(timeout=timeout)
     except (TimeoutError, futures.TimeoutError):
         if not reply.done():
             _mark_review_job_timeout(drive_root, skill_name, content_hash,
                                      reason="The skill review exceeded its lifecycle deadline.",
                                      job_id=owned_job.get("job_id", ""))
         raise
+    if ctx._left_review_wait is not None:
+        caller._left_review_wait, caller._review_wait_selection = ctx._left_review_wait, ctx._review_wait_selection
+    return result

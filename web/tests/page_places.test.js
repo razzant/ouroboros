@@ -152,7 +152,7 @@ test('a kept room\'s inner box returns with the room; its feed and the Logs list
 });
 
 test('a forward landing resets visible ordinary scrollers, and a captured return still restores its own position', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     const list = w.box(root), hidden = w.box(root), feed = w.box(root, { owned: true });
     Object.assign(root, { matches: () => false, querySelectorAll: () => [list, hidden, feed], getClientRects: () => [1] });
     for (const box of [list, hidden, feed]) Object.assign(box, { getClientRects: () => [1],
@@ -228,7 +228,7 @@ test('disposal releases a room\'s places even before another page restore', () =
 });
 
 test('each return restores its own nested scrolls and pressed row, falling back when that row is removed', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     const box = w.box(root);
     Object.assign(root, { matches: () => false, querySelectorAll: () => [box] });
     Object.assign(box, { scrollHeight: 1000, clientHeight: 100, scrollWidth: 700, clientWidth: 100 });
@@ -249,7 +249,7 @@ test('each return restores its own nested scrolls and pressed row, falling back 
 });
 
 test('a returned row takes focus for either input, but only a keyboard return paints its ring', () => {
-    const w = world(), root = w.page('page-skills');
+    const w = world(), root = w.page('page-files');
     Object.assign(root, { matches: () => false, querySelectorAll: () => [] });
     const handlers = new Map(), attrs = new Map();
     let focused = 0;

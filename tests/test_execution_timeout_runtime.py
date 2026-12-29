@@ -21,7 +21,7 @@ from starlette.testclient import TestClient
 
 from ouroboros.gateway.tasks import api_tasks_create
 from ouroboros.model_wait import TaskModelWait, execution_elapsed_seconds
-from tests._execution_clock_seams import agent_start as _agent_start
+from tests._execution_clock_seams import agent_start as _agent_start, capture_start
 from tests.test_owner_wait_pool import pool  # noqa: F401 -- the real pool fixture
 from tests.test_swarm_host_admission import host  # noqa: F401 -- the real admission host
 
@@ -107,16 +107,17 @@ def test_remote_execution_bound_uses_dispatch_even_when_worker_initialization_is
     workers.assign_tasks()
     [packet] = sent
     wall[0] = dispatched + 120  # suspend before the wait owner is constructed
-    waiter = _agent_start(packet, host.root, monkeypatch)
+    captured = capture_start(packet, host.root, monkeypatch)
+    waiter = captured.waiter
     wall[0] += 30
     monotonic[0] += 30
     with operation_wait_scope(waiter):
-        bound = bounded_max_seconds(waiter.tool_context, requested=None)
+        bound = bounded_max_seconds(captured.ctx, requested=None)
 
     assert bound.until is not None and bound.until - dispatched == pytest.approx(600)
     assert bound.seconds == 570  # the live relative execution window still uses the local clock
     meta = workers.RUNNING[task_id]
-    assert waiter.tool_context.task_started_at == meta["started_at"] == dispatched
+    assert captured.ctx.task_started_at == waiter.started_wall == meta["started_at"] == dispatched
     assert meta["last_heartbeat_at"] == meta["last_progress_at"] == dispatched + 2
     assert execution_elapsed_seconds(meta, wall[0]) == pytest.approx(150)
 

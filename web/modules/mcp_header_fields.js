@@ -365,8 +365,9 @@ const LIFETIME_FLAGS = ['task_session', 'browser_policy'];
 // `skill`: written by a skill's Connect tools and kept as saved; such a stdio row runs that skill's declared server,
 // whose command, arguments and folder the host derives each time it starts (no fields of their own here), so its
 // transport is locked; on any other transport the loader refuses the row, and Save does too.
-const SERVER_FIELDS = new Set(['id', 'slug', 'name', 'label', 'enabled', 'transport', 'url', 'command', 'args', 'auth_header',
-    'auth_token', 'headers', 'allowed_tools', 'cwd', 'env', 'env_from_settings', 'schemas_at_start', 'skill', ...LIFETIME_FLAGS]);
+// `destination`: the service the server belongs to, as a skill's place says it; kept as saved, read by connections.js.
+const SERVER_FIELDS = new Set(['id', 'slug', 'name', 'label', 'enabled', 'transport', 'url', 'command', 'args', 'auth_header', 'auth_token',
+    'headers', 'allowed_tools', 'cwd', 'env', 'env_from_settings', 'schemas_at_start', 'skill', 'destination', ...LIFETIME_FLAGS]);
 
 /** A saved flag (a server's switch, its pin or a call-lifetime flag) as the loader applies it (``normalize_server_config``'s
  *  ``setting_flag``): false or absent is off, and so is any text but ``1``/``true``/``yes``/``on`` and any list or object,

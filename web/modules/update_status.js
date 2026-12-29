@@ -1,16 +1,8 @@
-// Main-screen Update affordance (P2): one compact pill. While an update attempt runs it names the
-// real stage; afterwards a failed or unconfirmed outcome stays on it until the owner hides it with its
-// close button (owner 3A, #1818); a confirmed success never wears it (owner 1B): that record
-// lives in Dashboard -> Updates alone and cannot mask a newer version. Otherwise the pill appears when a
-// managed update is available (status is populated by the boot-time check-on-restart). The pill is a
-// pointer, not a second apply surface: clicking it opens Dashboard -> Updates, where the ONE apply flow
-// (with its verified preflight and typed outcomes) lives. The former pill-local staged dialog was removed
-// (owner decision 2026-08-31) so two hand-rolled apply controllers cannot drift apart again.
-// With no capsule to show, the sidebar's version itself is the check for updates (owner 21.11: no Check button):
-// a press runs the panel's own check (apiClient.updateCheck, one in flight for every surface on the same channel
-// selection) and its answer stands in the capsule's place; it never starts an update.
-// Until a status read says this install offers that check, the version is the plain text it is: never a control
-// that would do nothing.
+// The sidebar pill opens Dashboard → Updates, the one place that verifies and applies a plan (owner 2026-08-31).
+// It shows the running stage, then a failed or unconfirmed attempt until dismissed (3A, #1818), else the offer
+// from the last check, including boot's. Confirmed success lives only in Updates so a new offer shows (1B).
+// Without a pill, once status confirms the check is available, pressing the version runs the panel's own check
+// (owner 21.11, apiClient.updateCheck, one in flight per channel selection). The reply takes the pill's place.
 
 import { apiClient, updateStrategyForPlan } from './api_client.js';
 import { SHELL_ICONS, fluentIcon } from './page_icons.js';
@@ -270,8 +262,9 @@ export function progressVerdict(data, base) {
             action: { id: 'restart', label: 'Restart now' } };
     }
     if (progress.result === 'failed' && progress.restart_required) {
-        return { ...base, state: 'restart_needed', tone: 'error',
-            headline: 'The update did not complete.', hint: progress.error || 'Restart Ouroboros before trying again.', reported: Boolean(progress.error),
+        const busy = progress.outcome === 'not_applied' ? writerRefusal(progress) : '';
+        return { ...base, state: 'restart_needed', tone: 'error', headline: 'The update did not complete.',
+            hint: busy || progress.error || 'Restart Ouroboros before trying again.', reported: Boolean(busy || progress.error), composed: Boolean(busy),
             action: { id: 'restart', label: 'Restart now' } };
     }
     return null; // Retained conclusions do not hide the next explicitly requested action.
@@ -369,20 +362,47 @@ const REFUSALS = {
     replace_not_applied: 'Git refused the first checkout step.',
 };
 
+const heldHere = (progress) => Boolean(progress.restart_required && progress.current_generation !== false);
+
+// Both the refusal and its retained record use this timeout snapshot. Old servers gave ids alone
+// and could suggest pausing Presence. Never infer the kind of turn from the spelling of its id.
+// The words name kinds of work, the Details under them keep the ids. `brief`: a notice beside those Details.
+export function writerRefusal(progress, { brief = false } = {}) {
+    const blockers = Array.isArray(progress.blockers) ? progress.blockers.map(String) : [];
+    if ((progress.reason && progress.reason !== 'update_writer_fence_blocked') || !blockers.length
+            || !blockers.every((item) => item.startsWith('active:'))) return '';
+    const ids = blockers.map((item) => item.slice('active:'.length));
+    const rows = ids.map((id) => progress.active_writers?.[id]);
+    const typed = rows.every(Boolean);
+    const held = heldHere(progress);
+    if (held && !typed && !brief) return '';  // only the server's own sentence tells what an older hold left
+    const labels = rows.map((row, i) => (!row ? ids[i] : hostSentence(row.executor === 'inline_call' ? 'Live call'
+        : row.kind === 'presence' ? 'Presence' : row.kind === 'direct_chat' ? 'Chat' : 'Work')));
+    const counts = new Map();
+    for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1);
+    const work = [...counts].map(([label, n]) => n > 1 ? `${label} ×${n}` : label).join(', ');
+    const parts = [brief && !typed ? hostSentence('Work was still finishing.')
+        : fmt(progress.active_writers ? 'Work was still active: {work}.' : 'Work was still finishing: {work}.', { work })];
+    if (!brief && progress.work_stop === 'none' && progress.concluded_by === 'executor') {  // the executor's own proof
+        parts.push(hostSentence('This attempt stopped no running work.'));
+    }
+    // The snapshot names the turn, never whether it waits for an answer or Resume. A live call asks aloud.
+    const turns = rows.filter((row) => row && row.executor !== 'inline_call');
+    if (!held && turns.some((row) => row.kind === 'direct_chat')) parts.push(hostSentence('If you paused the chat, resume it.'));
+    parts.push(hostSentence(held ? 'New work is held. Restart Ouroboros to continue.'
+        : turns.length ? 'Answer any open question, then try again when the work finishes.' : 'Try again when it finishes.'));
+    return parts.join(' ');
+}
+
+// Only turns awaiting their start refused the stop: the server's sentence already says why and what to do.
+export const awaitsStart = ({ reason, blockers }) => reason === 'update_writer_fence_blocked' && Array.isArray(blockers)
+    && blockers.length > 0 && blockers.every((item) => String(item).startsWith('conversation_handoff:'));
+
 // Its sentences share a line with the record's names, branches and errors: each is said here, and the line keeps the overlay out.
 function attemptText(progress, recovery = false, saidAbove = '') {
-    const blockers = Array.isArray(progress.blockers) ? progress.blockers.map(String) : [];
-    // Only the drain refusal names active writers, and it returns before any handoff or teardown.
-    const busy = blockers.length > 0 && blockers.every((item) => item.startsWith('active:'));
-    const parts = [];
+    const parts = [], refusal = progress.outcome === 'not_applied' ? writerRefusal(progress) : '';
     if (progress.outcome === 'not_applied') {
-        parts.push(busy ? fmt('Work was still finishing: {work}.', { work: blockers.map((item) => item.slice('active:'.length)).join(', ') })
-            : REFUSALS[progress.reason] ? hostSentence(REFUSALS[progress.reason]) : progress.error);
-        // Owner 4A: only when that attempt's own executor proved it reached no teardown.
-        if (busy && progress.work_stop === 'none' && progress.concluded_by === 'executor') {
-            parts.push(hostSentence('This attempt stopped no running work.'));
-        }
-        if (busy) parts.push(hostSentence('Try again when it finishes.'));
+        parts.push(refusal || (REFUSALS[progress.reason] ? hostSentence(REFUSALS[progress.reason]) : progress.error));
     } else if (progress.outcome === 'unknown') {
         parts.push(hostSentence(UNKNOWN_REASONS[progress.reason]
             || 'No completion record arrived; the running version alone does not establish the outcome.'));
@@ -394,7 +414,7 @@ function attemptText(progress, recovery = false, saidAbove = '') {
     // A refused stop's own sentence, once shown, already says what became of the work and whether to restart.
     const told = progress.reason === 'update_writer_fence_blocked' && progress.error && parts.includes(progress.error);
     if (progress.work_stop === 'invoked' && !told) parts.push(hostSentence('Running work may have been interrupted.'));
-    if (progress.restart_required && progress.current_generation !== false && !told) parts.push(hostSentence('Ouroboros needs a restart before updates can continue.'));
+    if (heldHere(progress) && !told && !refusal) parts.push(hostSentence('Ouroboros needs a restart before updates can continue.'));
     if (progress.keep_branch) parts.push(fmt('Your local commits are kept on branch {branch}.', { branch: progress.keep_branch }));
     if (progress.stash_note && !recovery) parts.push(progress.stash_note);
     return parts.filter((part) => part && part !== saidAbove).join(' ');
@@ -411,12 +431,43 @@ function attemptDetails(progress, outcome) {
     add('Stage', progress.stage ? (UPDATE_STAGE_LABELS[progress.stage] || progress.stage).replace(/…$/, '') : (outcome ? 'not started' : ''));
     add('Outcome', outcome);
     add('Reason', progress.reason);
-    add('Blocked by', (Array.isArray(progress.blockers) ? progress.blockers : []).join(', '), true);
-    add('Error', progress.error, true);
+    add('Blocked by', (Array.isArray(progress.blockers) ? progress.blockers : []).map((item) => {
+        const row = progress.active_writers?.[String(item).replace(/^active:/, '')];
+        return row ? `${item} (${Object.entries(row).map(([key, value]) => `${key === 'chat_id' ? 'source chat_id' : key}: ${value}`).join(', ')})` : item;
+    }).join(', '), true);
+    // The reading above replaces this refusal's sentence: an earlier server's advised a pause Presence does not have,
+    // and a held gate's restart is over once another server runs. Its codes and ids stay in the rows here.
+    if (outcome !== 'not_applied' || heldHere(progress) || !writerRefusal(progress)) add('Error', progress.error, true);
     if (outcome === 'failed' && FAILED_REASONS[progress.reason]) add('Recovery note', progress.stash_note, true);
     add('Saved local work', progress.keep_branch, true);
     add('Concluded by', { executor: 'this update', boot: 'the restarted server' }[progress.concluded_by]);
     return rows;
+}
+
+/** Restore has no retained attempt. Keep the refusal here until cleared, repainting only its advice on a dictionary change. */
+export function mountRestoreRefusal(section, rowHtml) {
+    let body;
+    return (next = body, reveal = false) => {
+        const fresh = body !== next;
+        body = next?.reason === 'update_writer_fence_blocked' ? next : null;
+        section.hidden = !body;
+        if (!body) {
+            if (fresh) section.textContent = '';
+            return '';
+        }
+        const message = writerRefusal(body, { brief: true }) || body.error;
+        const text = [message, body.stash_note].filter(Boolean).join(' ');
+        if (fresh) {
+            const rows = attemptDetails(message === body.error ? { ...body, error: '' } : body, '');
+            section.innerHTML = `<details class="ui-disclosure updates-attempt-details"><summary><span class="updates-attempt-line"><time>Last restore · ${attemptTime(Date.now())}</time>`
+                + `<span class="ui-status" data-tone="error">No version was restored.</span></span></summary><dl class="dashboard-facts">${rows.map(rowHtml).join('')}</dl></details>`
+                + '<p class="updates-hint" data-i18n-skip></p>';
+            if (reveal) section.closest('details').open = true;
+        }
+        const hint = section.querySelector('p');
+        if (hint.textContent !== text) hint.textContent = text;
+        return text;
+    };
 }
 
 /**

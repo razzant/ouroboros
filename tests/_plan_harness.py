@@ -39,6 +39,7 @@ class _Substrate:
         self.calls: list = []
 
     def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None, reserved_operations=None):
+        self.usage_ctx = usage_ctx
         self.calls.append({"request": request, "slots": list(slots), "checkpoint": bind_pending_invocation})
         actors = []
         for slot in slots:

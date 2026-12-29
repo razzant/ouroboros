@@ -34,8 +34,8 @@
     {
       "t": ["Проверьте навык `Computer control`", "Check that `Computer control` is on"],
       "p": [
-        "Откройте `Settings` → `Extensions` и во вкладке `Skills` найдите `Computer control`. По умолчанию этот встроенный навык уже включён для macOS, Linux и Windows.",
-        "Open `Settings` → `Extensions` and check `Computer control` under `Skills`. It is built in and switched on by default for macOS, Linux, and Windows."
+        "Откройте `Settings` → `Extensions` → `Skills` и найдите `Computer control`. По умолчанию этот встроенный навык уже включён для macOS, Linux и Windows.",
+        "Open `Settings` → `Extensions` → `Skills` and check `Computer control`. It is built in and switched on by default for macOS, Linux, and Windows."
       ]
     },
     {
