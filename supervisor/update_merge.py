@@ -1561,7 +1561,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         from ouroboros.store_switch import read_switch_intent, refused_switch
         try:
             refused = refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id"), tx.get("target_sha"))
-            if not refused and phase == "pending_boot_smoke" and read_switch_intent(_g.DRIVE_ROOT, strict=True) is not None:
+            if not refused and read_switch_intent(_g.DRIVE_ROOT, strict=True) is not None:
                 return {"finalized": False, "reason": "replacement switch still pending"}
         except (OSError, RecursionError) as exc:
             return {"finalized": False, "reason": "could not verify replacement refusal or intent", "msg": str(exc)}

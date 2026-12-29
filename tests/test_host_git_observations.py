@@ -719,7 +719,13 @@ def test_promised_blob_stays_missing_even_with_a_reachable_local_source(target, 
 
 
 def test_unreliable_git_output_never_proves_absence(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros.tools import shell_process
+    from tests._tracked_process_fixtures import fake_tree_read
+
     (tmp_path / ".git").mkdir()
+    bounded = git_ops._run_git_process_bounded
     sha, oid = "a" * 40, b"b" * 40
     entry = b"100644 blob " + oid + b"\tfile\0"
     batch = oid + b" blob 1\nx\n"
@@ -760,6 +766,19 @@ def test_unreliable_git_output_never_proves_absence(tmp_path, monkeypatch):
         read_target_files(tmp_path, sha, ["file"])
     tree = b""
     assert read_target_files(tmp_path, sha, ["file"]) == {"file": None}
+    # A child reaped elsewhere can report the same zero and empty streams without a known exit.
+    with monkeypatch.context() as mp:
+        mp.setattr(git_ops, "_run_git_process_bounded",
+                   lambda argv, **kw: (bounded if "ls-tree" in argv else run)(argv, **kw))
+        child = Mock(returncode=0, stdin=None, stdout=None, stderr=None)
+        child.poll.return_value = 0
+        child.communicate.return_value = (b"", b"")
+        mp.setattr(shell_process, "_active_subprocesses", set())
+        mp.setattr(shell_process, "contained_popen", Mock(return_value=child))
+        fake_tree_read(mp, child, remains=None)
+        with pytest.raises(TargetReadError) as refused:
+            read_target_files(tmp_path, sha, ["file"])
+        assert refused.value.__cause__.tree_ended is False
     for code, err, reason in [
         (0, startup, "unsupported setting"),  # even a repeated line is extra
         (128, b"", "exit 128"),

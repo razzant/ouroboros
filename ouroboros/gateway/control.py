@@ -111,11 +111,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
 
 def _acquire_repo_mutation_lock() -> tuple[Any, JSONResponse | None]:
     """Serialize owner-triggered repo/reset mutations with managed updates."""
-    from supervisor.update_merge import (
-        acquire_update_lock,
-        active_update_tx,
-        release_update_lock,
-    )
+    from supervisor.update_merge import acquire_update_lock, active_update_tx
 
     try:
         lock_fh = acquire_update_lock()
@@ -125,17 +121,12 @@ def _acquire_repo_mutation_lock() -> tuple[Any, JSONResponse | None]:
             409,
         )
     try:
-        active = active_update_tx()
-    except BaseException:
-        release_update_lock(lock_fh)
-        raise
-    if active:
-        release_update_lock(lock_fh)
-        return None, json_error(
-            "A managed update transaction is still active; finish or recover it first.",
-            409,
-        )
-    return lock_fh, None
+        if active_update_tx():
+            return None, json_error("A managed update transaction is still active; finish or recover it first.", 409)
+        acquired, lock_fh = lock_fh, None
+        return acquired, None
+    finally:
+        _release_repo_mutation_lock(lock_fh)
 
 
 def _release_repo_mutation_lock(lock_fh: Any) -> None:
@@ -327,15 +318,17 @@ def _unreadable_target(reason: str, detail: str, status: dict | None = None) -> 
 
 def _switch_precondition(root: Any, repo: Any, sha: str, *, restore: bool) -> tuple[_TargetReaders | None, dict | None]:
     """Restore and Replace qualify the pinned commit before stopping work."""
-    from ouroboros.store_switch import target_readers
+    from ouroboros.store_switch import ResetRecordError, target_readers
     from supervisor.git_ops_rescue import ignored_transition_refusal
 
     try:
         readers = target_readers(root, repo, sha, restore=restore, replace=not restore)
-        if readers.constitution is False:
-            return None, _unreadable_target("target_unreadable", f"Missing or empty BIBLE.md at {sha[:12]}")
+    except ResetRecordError as exc:
+        return None, {"error": str(exc), "reason": "reset_record_unreadable", "outcome": "not_applied"}
     except TargetReadError as exc:
         return None, _unreadable_target("restore_not_applied" if restore else "target_unreadable", str(exc))
+    if readers.constitution is False:
+        return None, {"error": "Choose a version with a nonempty BIBLE.md.", "reason": "replace_checkout_refused", "outcome": "not_applied"}
     if readers.reset_refusal:
         return None, {"error": readers.reset_refusal, "reason": "reset_profile_unavailable_in_target",
                       "outcome": "not_applied"}
@@ -1437,6 +1430,7 @@ def _apply_replace_recovery_fenced(
     if lock_error is not None:
         return lock_error
     handoff = HistoryHandoff()
+    deferred = False
     try:
         readers, refusal = _switch_precondition(DRIVE_ROOT, REPO_DIR, expected_target_sha, restore=False)
         if refusal is not None:
@@ -1513,6 +1507,9 @@ def _apply_replace_recovery_fenced(
                                  keep_branch=str(payload.get("keep_branch") or ""), handoff=handoff)
     except Exception as exc:
         log.error("managed replace recovery failed after writer fence", exc_info=True)
+        if deferred:  # The recorded switch still needs both Git markers, even in applying_replace.
+            return json_error("Replace is pending. Quit and reopen the app or restart the server process to recover.",
+                              rolled_back=False, restart_required=True)
         if active_update_tx():
             return _rollback_fenced_update(
                 "replace_update_exception", f"managed recovery failed: {type(exc).__name__}: {exc}", handoff=handoff,

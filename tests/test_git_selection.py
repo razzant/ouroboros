@@ -822,7 +822,8 @@ def test_update_store_compatibility_uses_selected_git(tmp_path, monkeypatch, upd
                for path, oid in ids.items()}
     listings, batches = [], []
 
-    def run(argv, *, cwd, env, timeout, text, input_data):
+    def run(argv, *, cwd, env, timeout, text, input_data, require_settled):
+        assert require_settled is True
         assert argv[0] == update_git_executable
         assert cwd == repo and text is False and 0 < timeout <= 30
         assert env["LC_ALL"] == env["LANG"] == env["LANGUAGE"] == "C"

@@ -167,7 +167,7 @@ def test_deferred_replace_requires_the_constitution_before_any_export(switch_roo
     intent(switch_root, sha, door="update_replace")
     monkeypatch.setattr(store_switch, "_preflight", lambda *_: pytest.fail("reached exporter preflight"))
     outcome = store_switch.run_switch_seam(switch_root, repo_dir=switch_root, owner=lambda _: pytest.fail("checkout"))
-    assert (outcome["status"], outcome["reason"]) == ("refused", "target_unreadable")
+    assert (outcome["status"], outcome["reason"]) == ("refused", "missing_constitution")
     assert "BIBLE.md" in outcome["message"] and state(switch_root) == before
     [(_, _, paths)] = reads
     assert {"BIBLE.md", "ouroboros/store.py", "ouroboros/store_bindings.py"} <= set(paths)
@@ -192,11 +192,38 @@ def test_only_a_new_reset_needs_another_target_read_after_the_stop(monkeypatch, 
     assert store_switch.target_readers(tmp_path, tmp_path, sha, checked) == checked
     for state in ("unreadable", "invalid"):
         monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (state, {}))
-        with pytest.raises(store_switch.TargetReadError, match="pending Reset"):
+        with pytest.raises(store_switch.ResetRecordError, match="pending Reset"):
             store_switch.target_readers(tmp_path, tmp_path, sha, checked)
     monkeypatch.setattr(launch_roots, "read_witness", lambda *_: ("ok", {}))
     assert store_switch.target_readers(tmp_path, tmp_path, sha, checked) == initial
     assert reads == [(tmp_path, sha, first), (tmp_path, sha, (reset,))]
+
+
+def test_reset_record_lost_after_qualification_refuses_before_export(switch_root, monkeypatch):
+    from ouroboros import launch_roots
+    from supervisor import message_bus
+
+    sha = "a" * 40
+    stub_switch_target(monkeypatch, {"ouroboros/store.py": None})
+    before = state(switch_root)
+    initial = store_switch.target_readers(switch_root, switch_root, sha)
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: ("unreadable", {}))
+    refused = store_switch.switch_or_reset(switch_root, switch_root, target_sha=sha, target_ref="old",
+                                          reason="test", door="ui_rollback", readers=initial,
+                                          reset=lambda: pytest.fail("unexpected checkout"))
+    assert not refused.ok and "pending Reset" in refused.message and "switch target" not in refused.message
+    assert state(switch_root) == before
+
+    intent(switch_root, sha)
+    monkeypatch.setattr(store_switch, "_preflight", lambda *a, **kw: pytest.fail("reached exporter preflight"))
+    report = store_switch.run_switch_seam(switch_root, repo_dir=switch_root, owner=lambda _: pytest.fail("checkout"))
+    assert (report["status"], report["reason"]) == ("refused", "reset_record_unreadable")
+    assert state(switch_root) == before and not receipt(switch_root)["steps"]
+    sent = []
+    monkeypatch.setattr(message_bus, "send_with_budget", lambda chat, text, **kw: sent.append((text, kw)))
+    store_switch.report_outcomes(switch_root, 7)
+    [(text, kw)] = sent
+    assert "Reset" in text and "step" not in kw["progress_meta"]["notice"]
 
 
 def test_a_door_writes_the_wake_transitions_back_only_for_a_target_without_their_reader(target_repo, tmp_path,

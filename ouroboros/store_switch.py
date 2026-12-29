@@ -95,6 +95,10 @@ class UnreadableSwitch(UnappliedSwitch):
     """The message carries Git diagnostics for recovery and the caller's Details."""
 
 
+class ResetRecordError(TargetReadError):
+    """The current profile cannot say whether the target must finish a Reset."""
+
+
 def _progress(root: pathlib.Path, phase: str, **facts: Any) -> None:
     outcomes = (read_json_dict(root / PROGRESS_REL) or {}).get("outcomes", [])
     current = {"phase": phase, "at": utc_now_iso(), **facts}
@@ -150,9 +154,11 @@ def report_outcomes(root: pathlib.Path, owner_chat_id: int) -> None:
         raw = message if reason in VERSION_SWITCH_CAUSES else "; ".join(part for part in (reason, message) if part)
         if len(lines := raw.splitlines()) > 1:  # Git's whole output stays in this outcome's own record, never overwritten
             raw = f"{' '.join(lines[0].split())} (whole message: {PROGRESS_REL}, outcome at {outcome.get('at') or 'unknown'})"
+        retry = (intent.get("door") in ("ui_rollback", "update_replace")
+                 and reason not in ("missing_constitution", "reset_record_unreadable"))
         send_with_budget(owner_chat_id, version_switch_copy(door, cause), role="system", system_type="storage_switch_notice", require_write=True,
                          progress_meta=fields("version_switch_refused", details=f"{door} to {target}" + (f": {raw}" if raw else ""),
-                                              step="press_again" if intent.get("door") in ("ui_rollback", "update_replace") else ""))
+                                              step="press_again" if retry else ""))
         outcome["reported"] = utc_now_iso()
         atomic_write_json(root / PROGRESS_REL, progress, fsync=True)
 
@@ -377,7 +383,7 @@ def target_readers(root: Any, repo_dir: Any, target_sha: str, observed: _TargetR
         raise TargetReadError("The inspected commit differs from the switch target")
     state, _ = read_witness(root)
     if state in ("unreadable", "invalid"):
-        raise TargetReadError(f"Cannot verify pending Reset: initialization record is {state}")
+        raise ResetRecordError(f"Cannot verify pending Reset: the local initialization record is {state}. Check it before retrying.")
     resetting = state == RESETTING
     paths = [*_STORE_FILES, _BINDINGS_READER] if observed is None else []
     if resetting and (observed is None or observed.reset_refusal is None):
@@ -464,6 +470,8 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
             wakes_out = lacks_wake_chain_reader(repo_dir, target_sha)
             bindings_out = readers.bindings_out
             kind = _target_kind(repo_dir, target_sha)
+    except ResetRecordError as exc:
+        return UnappliedSwitch(False, str(exc), False)
     except TargetReadError as exc:
         return UnreadableSwitch(False, f"Could not read the switch target {target_sha[:12]}: {exc}", False)
     except Exception as exc:
@@ -824,10 +832,12 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     replace = intent["door"] == "update_replace"
     try:
         readers = target_readers(root, repo_dir, intent["target_sha"], readers, replace=replace)
-        if replace and not readers.constitution:
-            raise TargetReadError(f"Missing or empty BIBLE.md at {readers.sha[:12]}")
+    except ResetRecordError as exc:
+        return _refuse(root, intent, receipt, "reset_record_unreadable", message=str(exc))
     except TargetReadError as exc:
         return _refuse(root, intent, receipt, "target_unreadable", message=str(exc))
+    if replace and not readers.constitution:
+        return _refuse(root, intent, receipt, "missing_constitution", message=f"Missing or empty BIBLE.md at {readers.sha[:12]}")
     if readers.reset_refusal:
         return _refuse(root, intent, receipt, readers.reset_refusal)
     needs, wake = readers.needs, lacks_wake_chain_reader(repo_dir, intent["target_sha"])

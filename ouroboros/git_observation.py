@@ -297,6 +297,7 @@ def read_target_files(repo_dir: str | Path, target_sha: str, paths: Iterable[str
             code, out, err = _run_git_process_bounded(
                 [executable, "--git-dir=.git", "-c", "core.precomposeunicode=false", *args],
                 cwd=repo, env=env, text=False, input_data=stdin or subprocess.DEVNULL, timeout=remaining,
+                require_settled=True,  # A lost POSIX wait status can look like exit 0 with an empty listing.
             )
             if not isinstance(out, bytes) or not isinstance(err, bytes):
                 raise TargetReadError(f"Git {args[0]} did not return byte streams")

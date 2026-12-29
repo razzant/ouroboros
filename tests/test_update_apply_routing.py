@@ -213,6 +213,20 @@ def test_pending_reset_is_in_the_same_local_read_and_git_details_stay_out_of_the
     assert "selected version" in body["error"] and "Try again" in body["error"]
 
 
+def test_no_retry_of_a_proven_missing_constitution_or_git_advice_for_a_broken_reset(tmp_path, monkeypatch):
+    from ouroboros import launch_roots
+    from tests._workspace_git import stub_switch_target
+
+    reads = stub_switch_target(monkeypatch, {"BIBLE.md": None})
+    _, missing = control._switch_precondition(tmp_path, tmp_path, TARGET, restore=False)
+    assert missing["reason"] == "replace_checkout_refused" and "BIBLE.md" in missing["error"]
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: ("invalid", {}))
+    for restore in (True, False):
+        _, broken = control._switch_precondition(tmp_path, tmp_path, TARGET, restore=restore)
+        assert broken["reason"] == "reset_record_unreadable" and "initialization record" in broken["error"]
+    assert len(reads) == 1
+
+
 def test_repo_mutation_lock_contention_is_a_clear_409(monkeypatch):
     import supervisor.update_merge as update_merge
 
@@ -1127,15 +1141,33 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
     assert checked == [TARGET]  # the late check clears the exact merge commit before applying
 
 
-def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
-    import supervisor.git_ops as git_ops
-    import supervisor.update_merge as update_merge
+@pytest.mark.parametrize("failure", [None, "phase_write", "after_write"])
+def test_replace_apply_publishes_smoke_proof_only_after_pass(tmp_path, monkeypatch, failure):
+    from ouroboros import store_switch
+    from supervisor import git_ops, update_merge, update_quiz_turn
+    from tests._workspace_git import stub_switch_target
 
     writes = []
     plans = iter([_plan(), _plan()])
     checked = _no_ignored_at_risk(monkeypatch)
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path / "repo")
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "_write_update_intent", lambda _intent: None)
+    write_tx = update_merge.write_update_tx
+
+    def record(tx):
+        if failure == "phase_write" and tx["phase"] == "pending_boot_smoke":
+            raise OSError("phase write failed")
+        write_tx(tx)
+        writes.append(dict(tx))
+
+    if failure:
+        stub_switch_target(monkeypatch, {"ouroboros/store.py": None})
+        monkeypatch.setattr(control, "_rollback_fenced_update", lambda *a, **kw: pytest.fail("switch owns checkout"))
+        monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: pytest.fail("writers must wait"))
+    if failure == "after_write":
+        monkeypatch.setattr(update_quiz_turn, "bind_apply_quiz_reader", lambda _: (_ for _ in ()).throw(OSError()))
     monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_k: (True, "ok"))
     monkeypatch.setattr(
         git_ops,
@@ -1145,8 +1177,7 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_k: next(plans))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _lock: None)
-    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
-    monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: writes.append(dict(tx)))
+    monkeypatch.setattr(update_merge, "write_update_tx", record)
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
 
@@ -1156,9 +1187,19 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
         expected_target_sha=TARGET,
     )
 
-    assert response.status_code == 200
-    assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "pending", "passed"]
     assert checked == [TARGET]
+    if failure:
+        body = _body(response)
+        assert response.status_code == 500 and body["restart_required"] and body["rolled_back"] is False
+        assert "reopen" in body["error"] and "outcome" not in body
+        tx = update_merge.active_update_tx()
+        assert tx["phase"] == ("applying_replace" if failure == "phase_write" else "pending_boot_smoke")
+        assert tx["pre_restart_smoke"] == "pending" and git_ops._read_update_intent()["target_sha"] == TARGET
+        intent = store_switch.read_switch_intent(tmp_path, strict=True)
+        assert intent["attempt_id"] == tx["attempt_id"] and intent["target_sha"] == TARGET
+    else:
+        assert response.status_code == 200
+        assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "pending", "passed"]
 
 
 @pytest.mark.parametrize("service, blocked", [
