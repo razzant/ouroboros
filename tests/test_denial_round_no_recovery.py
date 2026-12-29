@@ -4,25 +4,20 @@ on ``provider_outcome_unknown_no_resend``; a quota card still opens for a model 
 loop runs over the scripted engine of ``tests/_native_model_testing``."""
 from datetime import datetime, timedelta, timezone
 import json
-import time
-from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import loop_routes, loop_transport, route_choice
+from ouroboros import loop_routes, route_choice
 from ouroboros.failure_classification import RecoveryRoutes
 from ouroboros.loop_routes import UNSENT_DECLINE_KEY, declined_send
 from ouroboros.primary_route_observation import recorded_denial
+from tests._native_model_testing import fixed_redial_clock as fixed_redial_clock
 from tests._native_model_testing import A, live_wait as live_wait, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
 from tests._native_model_testing import B, C, MODEL, SIBLING, THIRD, _BAD, _DENIED, _FILTERED, _LOST, _QUOTA, _WORDS, _refusal_rows, _says, _scripted_round, main_call as main_call, result  # noqa: F401 -- the shared scripted engine and its fixtures
 
+pytestmark = pytest.mark.usefixtures("fixed_redial_clock")
+
 UNKNOWN = "provider_outcome_unknown_no_resend"
-
-
-@pytest.fixture(autouse=True)
-def fixed_redial_clock(monkeypatch):
-    # The scripted waiter observes the full sleep without advancing wall time.
-    monkeypatch.setattr(loop_transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
 
 
 def _network_waits(main_call):

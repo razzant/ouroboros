@@ -101,11 +101,16 @@ def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
         assert all(state in {"exited", "reused"} for state in states.values()), f"{states}\n{logs}"
     finally:
         # Includes forkserver/resource-tracker and failures before work.json.
+        body_error = sys.exc_info()[1]
         problem = "launcher teardown did not finish"
         try:
             reap_error = container.reap()
             if launcher is not None:
-                launcher.wait(timeout=5)
+                problem = reap_error or problem
+                try:
+                    launcher.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    reap_error = "; ".join(filter(None, [reap_error, str(exc)]))
             problem = reap_error
         finally:
             if problem:
@@ -113,7 +118,10 @@ def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
                 if process_temp is not None:
                     retain_tree(process_temp, problem)
         _write(root, "cleanup", {"problem": problem})
-        assert not problem, problem
+        if problem and body_error is not None:
+            print(problem, file=sys.stderr)
+        else:
+            assert not problem, problem
 
 
 def _worker(wid, in_q, out_q, repo_dir, drive_root, custody_session_id="", stop_socket=None, transport_no_proxy=None,

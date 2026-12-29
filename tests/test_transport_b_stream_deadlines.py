@@ -1509,17 +1509,20 @@ def test_a_paused_native_call_leaves_its_worker_until_the_physical_terminal(isol
     async def paused():
         with receiver_abandonable():
             pending = asyncio.create_task(asyncio.to_thread(client.chat, MESSAGES, "anthropic::fixture", stream=True))
+        sender = None
         try:
             assert await asyncio.to_thread(entered.wait, guard)
             owner_pause.install_fence(isolated, "stream-task", request_id="pause")
             with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
                 await asyncio.wait_for(pending, guard)
-            assert not caught.value.model_sender_future.done()  # the call is back, its request still out
+            sender = caught.value.model_sender_future
+            assert not sender.done()  # the call is back, its request still out
             assert_unsettled(isolated)
             assert not response.closed
         finally:
             release.set()
-        await asyncio.wait_for(asyncio.wrap_future(caught.value.model_sender_future), guard)
+            if sender is not None:
+                await asyncio.wait_for(asyncio.wrap_future(sender), guard)
     write_task_result(isolated, "stream-task", "running", root_task_id="stream-task")
     asyncio.run(paused())
     assert response.closed and rows(isolated)[-1]["state"] == "settled"

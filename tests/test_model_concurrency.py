@@ -2061,15 +2061,15 @@ def test_an_awaited_ticket_whose_process_ended_cuts_no_one(start_held, monkeypat
     assert not errors
 
 
-def _awaited_worker(root, entered, release):
+def _awaited_worker(root, entered, release, holder_release):
     from ouroboros import config
     config.SETTINGS_PATH = root / "settings.json"
     os.environ["OUROBOROS_DATA_DIR"] = str(root)
     os.environ["OUROBOROS_MODEL_MAX_CONCURRENCY"] = ""
     mc._owner_awaits = lambda: True  # a call of a turn the owner awaits, in its own process
     with mc.model_call_slot("local-model", True, route=ENGINE):
-        entered.put("owner")
-        assert release.wait(60), "parent did not release owned child"
+        entered.put(("owner", holder_release.is_set()))
+        assert release.wait(HANG_GUARD_SEC), "parent did not release owned child"
 
 
 def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_background_holder(start_held, isolated_queue,
@@ -2079,12 +2079,12 @@ def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_backgr
     names it), the holder is cut, and the owner's call takes the slot once the holder lets go."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
     ctx, _start = processes
-    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), ctx.Event(), []
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
     start_held(holder, release)
     assert entered.get(timeout=30) == "background"
     child_entered, child_release = ctx.Queue(), ctx.Event()
-    child = ctx.Process(target=_awaited_worker, args=(isolated_queue, child_entered, child_release))
+    child = ctx.Process(target=_awaited_worker, args=(isolated_queue, child_entered, child_release, release))
     child.start()
     try:
         assert cut.done.wait(30), "the background holder was not cut"
@@ -2093,7 +2093,7 @@ def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_backgr
         release.set()
         holder.join(30)
         assert not holder.is_alive()
-        assert child_entered.get(timeout=30) == "owner"
+        assert child_entered.get(timeout=30) == ("owner", True)
     finally:
         release.set()
         child_release.set()

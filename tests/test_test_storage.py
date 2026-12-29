@@ -374,15 +374,19 @@ def test_native_ctxless_green_red_keep_full_source_and_logs(tmp_path, capsys, re
 
 def test_native_debug_keep_holds_the_root_before_any_test_runs(tmp_path, monkeypatch, capsys):
     from ouroboros.preflight_runner import run_hermetic_pytest
-    from tests._shared import retire_synthetic_gate_hold
+    from tests._shared import _retain_gate_source, retire_synthetic_gate_hold
     repo = _repo(tmp_path / "repo", "import os, pathlib\ndef test_probe():\n    assert (pathlib.Path("
                  "os.environ['OUROBOROS_TEST_TEMP_ROOT']) / 'OUROBOROS_RETAINED.txt').is_file()\n")
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_KEEP", "1")
-    assert run_hermetic_pytest(repo, pytest_args=["tests", "-q"], timeout=60) is None
+    verdict = run_hermetic_pytest(repo, pytest_args=["tests", "-q"], timeout=60)
     evidence = Path(next(line.split(" ", 1)[1] for line in capsys.readouterr().err.splitlines()
                          if line.startswith("PREFLIGHT_EVIDENCE ")))
     root = Path(json.loads((evidence / "result.json").read_text())["scratch"])
-    assert retire_synthetic_gate_hold(repo, root, "explicit preflight debug retention")
+    try:
+        assert verdict is None, verdict
+        assert retire_synthetic_gate_hold(repo, root, "explicit preflight debug retention")
+    finally:
+        _retain_gate_source(tmp_path, root)
     import shutil
     shutil.rmtree(root)  # this test's own new ended root
 

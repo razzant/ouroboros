@@ -1138,8 +1138,14 @@ def test_a_handler_that_runs_after_the_next_landing_does_not_settle_it(release, 
     assert b["pending_update"] == read_install_record(drive, "demo")["pending_update"] != a["pending_update"]
     before, starters, start = installed(), [], installer.start_review
     real = runner.run_skill_review_lifecycle_blocking
+
+    def record_start(*args, **kwargs):
+        thread = start(*args, **kwargs)
+        starters.append(thread)
+        return thread
+
     monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", review)
-    monkeypatch.setattr(installer, "start_review", lambda *args, **kwargs: starters.append(start(*args, **kwargs)))
+    monkeypatch.setattr(installer, "start_review", record_start)
     _after_install(drive, drive.parent)(a)
     [starter] = starters
     starter.join(HANG_GUARD_SEC)

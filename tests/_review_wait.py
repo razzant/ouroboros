@@ -22,5 +22,7 @@ def until(predicate, timeout=60.0):
 def join_author(thread, timeout=60):
     """Wait for completion, failing at the hang bound before reading the result; the failure shows where it stands."""
     thread.join(timeout)
-    assert not thread.is_alive(), f"author call {thread.name} did not finish; it stands at\n" + "".join(
-        traceback.format_stack(sys._current_frames().get(thread.ident)))
+    if thread.is_alive():
+        frame = sys._current_frames().get(thread.ident)
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "author stack unavailable"
+        raise AssertionError(f"author call {thread.name} did not finish\n{stack}")

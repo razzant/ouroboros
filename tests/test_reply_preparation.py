@@ -406,6 +406,7 @@ def test_a_held_delegated_run_prepares_while_observed_running_and_not_while_it_w
         body.engine.waiting = True
         assert _observed(world, "run-1", waiting_on_user=True) and _chats(world) == [], \
             "a run paused on its question prepares nothing"
+        _wait_for_next_observation(body, "run-1")
         assert supervisor.typing_starts() == first
         body.engine.waiting = False
         assert _observed(world, "run-1", waiting_on_user=False) and _chats(world) == [6]
@@ -413,6 +414,7 @@ def test_a_held_delegated_run_prepares_while_observed_running_and_not_while_it_w
         body.engine.state = "queued"
         assert _observed(world, "run-1", run_state="queued") and _chats(world) == [], \
             "a run queued for capacity is an access wait"
+        _wait_for_next_observation(body, "run-1")
         assert supervisor.typing_starts() == first * 2
     finally:
         body.engine.state = "succeeded"
@@ -668,6 +670,12 @@ def _observed(world, run_id, **expect):
                               for key, value in expect.items()))
 
 
+def _wait_for_next_observation(body, run_id):
+    # Reads of one run are serial. The previous read has finished its announcement step by the next one.
+    seen = body.runtime.observation(run_id)["at"]
+    assert _until(lambda: body.runtime.observation(run_id)["at"] > seen), run_id
+
+
 def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, body, monkeypatch):
     """await_messages(mode=warm, runs=[own run]) through request_sleep, wait_after_tools and the
     pool's real park: the selected run counts while the body currently observes it working."""
@@ -719,13 +727,14 @@ def test_a_warm_sleep_on_its_own_run_types_while_the_body_sees_it_work(world, bo
         body.engine.state = "queued"
         assert _observed(world, "run-ws", run_state="queued")
         assert _chats(world) == [], "a run queued for capacity is an access wait"
-        announced = supervisor.kinds().count("typing_start")
+        _wait_for_next_observation(body, "run-ws")
+        assert supervisor.typing_starts() == [("root-ws", 6)]
         body.engine.state = "running"
         assert _observed(world, "run-ws", run_state="running") and _chats(world) == [6]
-        assert _until(lambda: supervisor.kinds().count("typing_start") > announced), "working again is announced"
+        assert _until(lambda: supervisor.typing_starts() == [("root-ws", 6)] * 2), "working again is announced"
         seen = body.runtime.observation("run-ws")["at"]
         assert _until(lambda: body.runtime.observation("run-ws")["at"] > seen + 0.25)
-        assert supervisor.kinds().count("typing_start") == announced + 1, "once per transition, not per read"
+        assert supervisor.typing_starts() == [("root-ws", 6)] * 2, "once per transition, not per read"
         body.engine.fail = True
         assert _observed(world, "run-ws", answered=False)
         state = reply_preparation(world.root)
@@ -826,6 +835,7 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     assert _chats(world) == [6], "a cold sleeper's body-held run works for the reply"
     body.engine.state = "queued"
     assert _observed(world, "run-one", run_state="queued") and _chats(world) == []
+    _wait_for_next_observation(body, "run-one")
     assert supervisor.typing_starts() == first
     body.engine.state = "running"
     assert _observed(world, "run-one", run_state="running") and _chats(world) == [6]

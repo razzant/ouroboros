@@ -9,7 +9,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import queue
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -24,17 +23,12 @@ from tests._usage_store_testing import attempt_rows_in_start_order
 from tests._cases import case_folders, chosen_rows
 from tests._native_model_testing import (  # noqa: F401 -- the shared scripted engine, its refusals and the fixtures
     MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply,
+    fixed_redial_clock as fixed_redial_clock,
     _BAD_REQUEST, _run_denial_loop, _refusal_rows, live_wait as live_wait, main_call as main_call, result, setup as setup,
     _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent, substituted,
 )
 from tests.test_llm_claudexor import ledger
 from tests.test_nano_local_exact import _local_lane
-
-
-@pytest.fixture
-def fixed_redial_clock(monkeypatch):
-    # Scripted sleeps consume whole intervals. Give the redial timer an exact origin and keep real deadlines.
-    monkeypatch.setattr(loop_transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
 
 
 def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(main_call, monkeypatch):
@@ -49,17 +43,14 @@ def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(mai
 
 @pytest.mark.usefixtures("fixed_redial_clock")
 def test_no_wait_is_kept_when_the_declined_model_is_the_rounds_only_route_left(main_call, monkeypatch):
-    """: an unknown outcome on one account, a denial on the next and no other model: the one wait came before the
-    refusal; no backoff waits for a redial that may not go, whatever the connectivity probes say; the unknown
-    operation's custody stays reported."""
-    def steps(_tools):  # the probes of the unknown operation fail four times, then report the provider reachable
-        probes = iter([{"kind": "upstream_http", "status_code": 503}] * 4)
-        monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
-                           lambda *_a, **_k: next(probes, {"kind": "upstream_http", "status_code": 200}))
-        return {A: [_LOST, _LOST, _DENIED, _says("never")]}
-
-    run = _scripted_round(main_call, monkeypatch, [MODEL], steps)
-    assert run.waits == [4.0] and run.text != "never"  # the one wait came before any refusal was recorded
+    """The probe reports a reachable provider. After two lost replies, the model declines.
+    The only wait precedes the denial and the unknown outcome stays on record."""
+    before_wait = []
+    run = _scripted_round(main_call, monkeypatch, [MODEL], {A: [_LOST, _LOST, _DENIED, _says("never")]},
+                          on_wait=lambda _: before_wait.append(len(main_call[1].creates)))
+    assert before_wait == [1], run.sent
+    assert run.sent == [(A, "account-a"), (A, "account-a"), (A, "account-b")]
+    assert run.waits == [4.0] and run.text != "never"
     assert run.usage.get("_pending_transport_outcome") and run.source == "provider_outcome_unknown_no_resend"
 
 

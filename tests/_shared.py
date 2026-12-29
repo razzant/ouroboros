@@ -233,17 +233,42 @@ def retire_injected_export_fault(result, error):
                                        f"retention marker or unreadable subtree: {root / 'OUROBOROS_RETAINED.txt'}")
 
 
+def _retain_gate_source(source, gate):
+    """Keep the source registration and its separately owned checkout together."""
+    from ouroboros.test_environment import RETENTION_MARKER, retain_tree
+    from ouroboros.work_domain import present
+
+    marked = present(gate / RETENTION_MARKER)
+    if marked is False and present(gate / "repo") is False:
+        return
+    source_kept = retain_tree(source, f"Git source for gate at {gate}")
+    gate_kept = marked is True or retain_tree(gate, f"Checkout release unconfirmed for {source}")
+    assert source_kept and gate_kept, (source, gate)
+
+
 def retire_synthetic_gate_hold(repo, temp_root, reason) -> bool:
     """Undo a hermetic gate's hold over a lane this test stubbed or faulted, by its exact reason.
 
     Only a marker saying nothing but that reason (the gate's line and its release owner's)
     lets the worktree and its registration go, and the marker goes only after they did.
-    Any other line, an unreadable marker or a failed removal keeps all three.
+    A nested hold, an unreadable subtree or a failed removal keeps all three.
     """
     import subprocess
 
+    from ouroboros.test_environment import RETENTION_MARKER, retention_markers
+    from ouroboros.work_domain import present
+
+    root = pathlib.Path(temp_root)
+    if present(root) is False:
+        return True
+    markers = retention_markers(root)
+    if not markers:
+        return present(root / "repo") is False
+    if markers != [root / RETENTION_MARKER]:
+        return False
+
     def remove_worktree() -> bool:
-        return subprocess.run(["git", "worktree", "remove", "--force", str(pathlib.Path(temp_root) / "repo")],
+        return subprocess.run(["git", "worktree", "remove", "--force", str(root / "repo")],
                               cwd=str(repo), capture_output=True).returncode == 0
 
     return retire_synthetic_retention(temp_root, reason, "hermetic preflight: " + reason, release=remove_worktree)

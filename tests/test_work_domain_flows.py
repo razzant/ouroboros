@@ -24,7 +24,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -32,6 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import work_domain
+from tests._docker_group import held_docker_member
 from tests.test_execution_domain import _registry, attached, posix_host, section
 from tests.test_execution_domain import env as env  # fixture
 from tests.test_work_domain import _git, _managed, _work_repo, service_effects_on
@@ -502,11 +502,10 @@ def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ende
 
     _managed(env, monkeypatch)
     registry, later = _registry(env, env.work), env.work / "helper-ran-after-return"
-    helper = f"(sleep 3; touch {later}) </dev/null >/dev/null 2>&1 & exit 0"
-    text = registry.execute("run_command", {"cmd": ["sh", "-c", helper]})
+    with held_docker_member(later) as (cmd, _):
+        text = registry.execute("run_command", {"cmd": cmd})
     assert "⚠️" not in text, text
     assert not _records(env)  # retired only after the whole group ended
-    time.sleep(3.5)
     assert not later.exists()  # stopped at settlement, never left running outside custody
     observer = workspace_executor._docker_proc_observer_function
     monkeypatch.setattr(workspace_executor, "_docker_proc_observer_function",

@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 import json
 import queue
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -228,6 +229,12 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
         yield root, gateway, LLMClient()
+
+
+@pytest.fixture
+def fixed_redial_clock(monkeypatch):
+    # Scripted sleeps consume whole intervals. Give the redial timer an exact origin and keep real deadlines.
+    monkeypatch.setattr(loop_transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
 
 
 @pytest.fixture
