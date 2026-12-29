@@ -238,11 +238,15 @@ class SkillCopies:
         ids = {ref["delegated_run_id"] for ref in (outcome.get("usage_ref"), seat.get("usage_ref"))
                if ref and "delegated_run_id" in ref}
         code = seat.get("failure_code")
-        if state == "custody_lost":
+        details = seat.get("failure_details") or {}
+        claim = details.get("engine_claim")
+        # Final collection can close the seat before its accepted start binds.
+        late_bound = (ran and state == "custody_lost" and status == "error"
+                      and code == "accepted_start_unbound" and claim == "accepted")
+        if state == "custody_lost" and not late_bound:
             return (ran and status == "error" and code in {"review_custody_lost", "review_custody_legacy_gap"}
                     and ids <= {"", target.run_id})
-        details = seat.get("failure_details") or {}
-        if pending and ran and details.get("engine_claim") in {"unknown", "accepted"}:
+        if late_bound or (pending and ran and claim in {"unknown", "accepted"}):
             ids.discard("")  # An observation before binding has no run id yet.
         if code == UNREAD_OUTCOME or seat.get("late_result_pending") or ids - {target.run_id if ran else ""}:
             return False
@@ -256,10 +260,10 @@ class SkillCopies:
 
         stop = details.get("resumable", {})
         released = target.registration_outcome in continuation.RELEASED_REGISTRATIONS
-        if pending:
+        if pending or late_bound:
             # Only an unrun choice can still send after its predecessor's registration was released.
             self.hold_reason = "continuation_pending" if choice else "seat_open"
-            if status != "pending" or state not in ledger._OPEN_SEAT_STATES or stop != {}:
+            if stop != {} or (pending and (status != "pending" or state not in ledger._OPEN_SEAT_STATES)):
                 return False
             if not ran:
                 return not code and window_spent()

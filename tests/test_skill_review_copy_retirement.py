@@ -36,7 +36,8 @@ def _stop(root, source, wave="wave", *, capture=True, terminal="failed", task=TA
     area = _seat(root, {**source, "content_hash": "payload"}, op, task=task)
     request = dict(task_id=task, surface="multi_model_review", slot_id=SLOT, review_skill="weather",
                    review_wave_id=wave, review_slot_id=SLOT, execution_root=str(area))
-    _run(root, request, op, f"token-{wave}", wave, terminal, **facts)
+    if terminal is not None:
+        _run(root, request, op, f"token-{wave}", wave, terminal, **facts)
     if capture:
         assert copies.capture_seat_evidence(root, task, op, hold=True)["status"] == "retained"
     seat = dict(seat_id=SLOT, operation_id=op, requested={"route": "agent_session"}, parts=["skill"],
@@ -255,6 +256,52 @@ def test_expired_accepted_start_ignores_only_the_empty_run_id(tmp_path):
     path.write_text(json.dumps(dict(record, state="pending", rows=[conflict])))
     assert not _pass(root)["released"] and area.exists()
     path.write_text(json.dumps(dict(record, state="pending", rows=[seat])))
+    assert _pass(root)["released"] == 1 and not area.exists()
+
+
+@pytest.mark.parametrize("wave_state", ["settled", "pending"], ids=["buyer-ended", "other-seat-pending"])
+def test_accepted_start_bound_after_the_buyer_dies(tmp_path, monkeypatch, wave_state):
+    from ouroboros import deadline_utils, review_pause, review_state_custody
+
+    root, source = _frozen(tmp_path)
+    area, request, record = _stop(root, source, capture=False, terminal=None)
+    start = dict(request, operation_id="first-wave", invocation_id="token-wave", max_seconds=60)
+    assert custody.record_start_requested(root, **start, request={"prompt": "read"})
+    rows = [_published_seat("pending", "")]
+    if wave_state == "pending":
+        rows.append(dict(seat_id="other", status="pending", operation_state="in_flight"))
+    path = ledger.record_path(root, "wave")
+    path.write_text(json.dumps(dict(record, state="pending", rows=rows)))
+
+    monkeypatch.setattr(review_state_custody, "_attach_in_pass", _boom)  # read the saved acceptance offline
+    claim = {**start, "state": "pending", delegate_invocation.MODE: True,
+             delegate_invocation.RECEIPT: {"status": "accepted_unavailable", "reason": "generation_unavailable",
+                                           "accepted_as": {"kind": "job", "id": "job"}}}
+    slot = ReviewSlot(SLOT, "model", route=ReviewRouteKind.AGENT_SESSION)
+    actor, _ = review_state_custody.pending_claim_observation(
+        root, None, slot, {}, "first-wave", claim, decide=False, usage_ctx=None)
+    review_pause._settle_left_record(dict(drive_root=root, task_id=TASK, record_id="wave"),
+                                     [dict(asdict(actor), parts=["skill"])], final=True)
+    saved = ledger.load_record(root, "wave")
+    seat = saved["rows"][0]
+    assert saved["state"] == wave_state and (seat["status"], seat["operation_state"]) == ("error", "custody_lost")
+    assert seat["failure_code"] == "accepted_start_unbound" and seat["failure_details"]["engine_claim"] == "accepted"
+
+    assert not _pass(root)["released"] and area.exists()
+    run = dict(start, run_id="wave")
+    assert custody.emit(root, custody.STARTED, run)
+    assert not _pass(root)["released"] and area.exists()
+    assert custody.emit(root, custody.SETTLED, dict(run, state="failed"))
+    opened, cap = custody.run_timing(root, "wave", window=True)
+    end = deadline_utils.parse_deadline_ts(opened) + timedelta(seconds=cap)
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: end - timedelta(seconds=1))
+    assert not _pass(root)["released"] and area.exists()
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: end)
+    original = path.read_bytes()
+    seat["usage_ref"] = {"delegated_run_id": "other"}
+    path.write_text(json.dumps(saved))
+    assert not _pass(root)["released"] and area.exists()
+    path.write_bytes(original)
     assert _pass(root)["released"] == 1 and not area.exists()
 
 
