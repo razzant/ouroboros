@@ -1,8 +1,7 @@
-"""Projects gateway handlers (multi-project, v6.32.0).
+"""Project rooms, folder browsing and conversion from a task.
 
-Thin transport over ``ouroboros.projects_registry`` — list/create plus the
-per-project chat id the UI needs to open a project thread. No business logic
-here (Gateway Boundary rule).
+The gateway gathers the task's opening and title evidence for conversion.
+``project_folders`` finds rooms by folder and ``project_sources`` owns the picker boundary.
 """
 
 from __future__ import annotations
@@ -197,6 +196,75 @@ async def api_projects_list(request: Request) -> JSONResponse:
         return JSONResponse({"projects": projects, **({"complete": complete} if every else {}), **named})
     except Exception as exc:
         return json_exception(exc)
+
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+async def api_projects_resolve_folder(request: Request) -> JSONResponse:
+    """Look up a local folder without sending its path in a URL or returning the whole registry."""
+    from ouroboros.server_auth import RECALL_PEER, recall_peer_admitted
+    from ouroboros.server_web import TELEGRAM_MINIAPP_HEADER
+
+    scope = request.scope
+    # The Mini App proxy strips forwarding headers and sets its own mark.
+    if (scope.get(RECALL_PEER) is not True or not recall_peer_admitted(scope) or "ouroboros_caller" in scope
+            or TELEGRAM_MINIAPP_HEADER in request.headers or "via" in request.headers):
+        return JSONResponse({"error": "Use a direct connection from this computer."}, 403, headers=_NO_STORE)
+    types = request.headers.getlist("content-type")
+    if (scope.get("query_string") or len(types) != 1
+            or types[0].partition(";")[0].strip().lower() != "application/json"):
+        return JSONResponse({"error": "Send the path in an application/json body only."}, 400, headers=_NO_STORE)
+    root, profile = request_drive_root(request), request_profile_scope(request)
+    return await run_in_threadpool(_resolve_project_folder, root, profile, await request.body())
+
+
+def _folder_lookup_path(raw: bytes) -> str:
+    """One unambiguous path. Do not trim or resolve it on the way to the folder reader."""
+    import json
+    import pathlib
+
+    from ouroboros.gateway.project_folder_contracts import ProjectFolderResolveRequest
+    from ouroboros.gateway.schema import validate_ingress
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate request field")
+        return fields
+
+    def invalid_constant(_value):
+        raise ValueError("invalid JSON number")
+
+    body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    if validate_ingress(body, ProjectFolderResolveRequest):
+        raise ValueError("missing or invalid path")
+    path = body["path"]
+    if b"\0" in path.encode("utf-8") or not pathlib.PurePath(path).is_absolute():
+        raise ValueError("invalid absolute path")
+    return path
+
+
+def _resolve_project_folder(root, profile: str, raw: bytes) -> JSONResponse:
+    """Keep policy, parsing, file identity checks and even a large tie's JSON off the HTTP loop."""
+    from ouroboros import project_folders, work_domain
+
+    try:
+        path = _folder_lookup_path(raw)
+    except (ValueError, RecursionError):
+        return JSONResponse({"error": "Send one absolute path as a JSON string in the path field."},
+                            400, headers=_NO_STORE)
+    try:
+        result = project_folders.resolve_folder(root, path)
+        return UTF8JSONResponse({**result, **({"profile_scope": profile} if profile else {})}, headers=_NO_STORE)
+    except project_folders.NotAFolder as exc:
+        return JSONResponse({"error": str(exc)}, 400, headers=_NO_STORE)
+    except work_domain.WorkDomainRefused:
+        return JSONResponse({"error": "Use a direct path within the deployment's allowed Project folders."},
+                            403, headers=_NO_STORE)
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        return JSONResponse({"error": "Could not complete the Project folder lookup.",
+                             "reason_code": "projects_unreadable"}, 503, headers=_NO_STORE)
 
 
 async def _new_room_settings() -> dict | JSONResponse:
@@ -784,4 +852,5 @@ __all__ = [
     "api_project_update",
     "api_projects_create",
     "api_projects_list",
+    "api_projects_resolve_folder",
 ]

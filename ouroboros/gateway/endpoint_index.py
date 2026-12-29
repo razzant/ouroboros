@@ -151,6 +151,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/evolution-data",
     "GET /api/projects",
     "POST /api/projects",
+    "POST /api/projects/resolve-folder",
     "POST /api/projects/from-task",
     "POST /api/projects/{project_id}/update",
     "POST /api/projects/{project_id}/delete",
@@ -643,6 +644,10 @@ HTTP_SHAPES: dict[str, Shape] = {
                                 note="401 error_code auth_required: the git clone needs credentials (not the network gate); "
                                      "503 error_code project_folder_unsettled: no project registered; "
                                      "with init_git inspect the folder before retrying"),
+    "POST /api/projects/resolve-folder": Shape(
+        "200:ProjectFolderResolveResponse 400,403,503:ErrorResponse", "ProjectFolderResolveRequest",
+        headers="Content-Type!", note="Read-only, direct loopback only. Managed execution requires a permitted mapped path. "
+                                     "Send application/json. A miss is 200. An incomplete lookup is 503."),
     "POST /api/projects/from-task": Shape("200:ProjectFromTaskResponse 400,409,500:ErrorResponse", "ProjectFromTaskRequest",
                                           note="409 reason_code: a naming refusal that leaves the work in Main (error is its one "
                                                "sentence), stale routing, or the task belongs to another project"),

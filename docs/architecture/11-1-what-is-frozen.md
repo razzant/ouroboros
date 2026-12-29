@@ -2,7 +2,7 @@
 
 I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises.
 
-`query_code` compares changed paths with the last two columns, so a new contract file is named there by full path, and the table stays one table. The text above the table names no file path, or `query_code` would count that file as an owner.
+`query_code` matches changed paths in the last two columns. Keep one table with full paths. A path above it would count as an owner too.
 
 | Contract | File | Anchored by |
 |---|---|---|
@@ -29,6 +29,7 @@ I read this before I change a shape that others rely on: which files own it, whi
 | `project_completion_summary`: Main's line on a Project work's end | `ouroboros/project_completion_facts.py`, `ouroboros/project_dialogue.py`, `ouroboros/terminal_projection.py`, `supervisor/message_bus.py`, `ouroboros/gateway/history.py`, `ouroboros/gateway/completion_gist.py` | `tests/test_project_completion_mirror.py`, `tests/test_telegram_reply_references.py` |
 | `ChatOutbound.initiator`: `"consciousness"` on a wake, what it starts unasked and work I began as my own (`mine: true`) | `ouroboros/gateway/contracts.py`, `ouroboros/consciousness_authority.py`, `supervisor/log_addressing.py`, `ouroboros/subagent_messages.py`, `supervisor/message_ingress.py`, `ouroboros/gateway/history.py` | `tests/test_consciousness_initiator_label.py`, `tests/test_consciousness_wake_lane.py`, `web/tests/consciousness_label.test.js` |
 | `project_thread`: a Project's frame, kept out of Main | `supervisor/message_bus.py`, `supervisor/log_addressing.py`, `supervisor/card_delivery.py`, `ouroboros/projects_registry.py`, `web/modules/chat_activity.js` | `tests/test_message_bus.py`, `web/tests/chat_thread_routing.test.js` |
+| `ProjectFolderResolveRequest`, `ProjectFolderResolveResponse` (local lookup, CLIENT_CONTRACT §6) | `ouroboros/gateway/project_folder_contracts.py`, `ouroboros/gateway/projects.py`, `ouroboros/project_folders.py` | `tests/test_client_contract_bindings.py` |
 | `LinkAction` (`links`, `chat.links`, 1 to 12 links), media (`task_id`, `download_url`, a document's `size_bytes`), `WS_MESSAGE_TYPES` | `ouroboros/gateway/contracts.py`, `ouroboros/link_actions.py`, `ouroboros/tools/core_artifacts.py`, `ouroboros/tools/core.py`, `ouroboros/event_bus.py`, `supervisor/message_bus.py` | `tests/test_contracts.py`, `tests/test_gateway_parity.py` |
 | `attachment_access`: an answer’s optional file receipt, live and in history, without paths, digests or keys; without it delivery is unknown (§6.14) | `ouroboros/gateway/attachment_contracts.py`, `ouroboros/attachment_access_rows.py` | `tests/test_gateway_client_contract.py`, `tests/test_attachment_access.py` |
 | `QuizOption` `{label, detail?, recommended?}`, `QuizOutbound`, `QuizStateOutbound`, `DecisionRequest`: a question to my human | `ouroboros/gateway/contracts.py`, `ouroboros/gateway/decision_contracts.py`, `ouroboros/gateway/task_decision.py`, `ouroboros/gateway/secret_decision.py`, `ouroboros/owner_quiz.py`, `ouroboros/question_answers.py`, `ouroboros/tools/core_artifacts.py`, `ouroboros/tools/secret_hitl.py` | `tests/test_quiz_display.py`, `tests/test_quiz_answer.py`, `tests/test_question_answer_routing.py`, `tests/test_secret_hitl.py`, `web/tests/chat_decision.test.js` |

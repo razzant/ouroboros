@@ -13,7 +13,7 @@ from typing import Any
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import clip, one
-from ouroboros.cli_rooms import Room
+from ouroboros.cli_rooms import Room, check_project
 
 
 NOT_ATTACHED = "Not attached to the task: "
@@ -119,6 +119,14 @@ def disconnected(view: Any) -> None:
         if item.awaiting:
             item.unconfirmed()
             _track(view, item)
+
+
+def reconnected(view: Any) -> bool:
+    """Resume receipt checks for saved rows and report whether any send still lacks a save receipt."""
+    for cmid, item in view.recoveries.items():
+        if item.state == "pending":
+            view.probes.setdefault(cmid, 2)
+    return any(item.state == "unknown" for item in view.recoveries.values())
 
 
 def probe(session: Any, view: Any, ws: Any) -> None:
@@ -269,10 +277,11 @@ def transmit(session: Any, view: Any, item: Send) -> None:
                 if not session.same(view, ws):
                     raise wire.WireError("The room connection changed.")
                 if selected.project_id:
-                    _, profile = await session.check_project(selected)
-                    if profile != session.profile:
-                        raise wire.WrongProfile("The Project could not be confirmed on this connection.")
+                    await check_project(session.gateway, selected, profile_scope=session.profile)
             except (ValueError, wire.WireError) as exc:
+                if session.profile_lost(exc, view, ws):
+                    unsent("The Project could not be confirmed on this connection.")
+                    return
                 why = one(exc)
                 if session.same(view, ws) and selected == item.room:
                     session.ready, session.outage = False, "Room not ready"
