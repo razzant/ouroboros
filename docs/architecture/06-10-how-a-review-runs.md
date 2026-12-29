@@ -94,7 +94,7 @@ Code: `review_continuation.py`, `review_waiting.py`, `owner_wait.py`.
 
 ### Paid stamp and owner custody
 
-**One round counts as one paid review.** The host writes a paid stamp on the row of the round in `state/advisory_review.json`, once for the whole panel, right before the first request that can reach a reviewer. If it cannot be written, no reviewer is asked, because after a crash no record would know of the money and the round could be bought again. A round refused before the stamp does not count, one that crashes after it does. The stamp proves neither that a request arrived nor what it cost. Questions about a plan and `/review` get no stamp. A commit writes its review record only when its call stops waiting, so a missing record does not prove that nobody was paid.
+**One paid stamp per round.** Before the first physical send the host must mark the panel's row in `state/advisory_review.json`, or a crash could buy it twice. A refusal before the stamp costs no round. A crash after it costs one, even if no request arrived. The stamp says nothing about the bill. Plan questions and `/review` have none. A commit records its review only when it stops waiting, so a missing review record can still mean a paid round.
 
 **For a hosted seat** the exact request is saved first, then the stamp, then the request goes out. Right before the engine creates the run the host looks once more at Stop, Pause, Restart, the time and, where credits are used, the money.
 
@@ -121,7 +121,7 @@ Code: `review_state_custody.py`, `review_price.py`. The ledger: `docs/USAGE_STOR
 
 ### Physical custody
 
-**The request belongs to the review, not to the call that waits for it.** Mail or a wake time ends only my wait; the reviewers stay at work, and a later call finds them without buying them twice.
+**Each round owns its seats from launch.** Mail or a wake time ends only my wait. Reviewers and collectors keep the clock, limits and progress address without my transcript. Late answers settle their own operations and update Settings’ last execution except during final unattended collection. Rereading is free.
 
 **Stop and Pause are read once more right before the send.** A Stop also asks the engine to cancel a reviewer's run (§6.9 "Ending a run"). A seat that had not started when a Pause came is refused, also after Resume, while one that had started finishes its check. Only a reviewer that I continue keeps its unsent start.
 
@@ -167,6 +167,6 @@ While a counted seat is open, too few have answered or Part 2 has no answer, a c
 
 **What a reader sees.** The Reviews pages show the saved words of each answer, with secrets masked.
 
-**One history per task.** All its reviews except plans, with those of the tasks it continues, form one history, and the next code review is shown it. With `compact_context.review_notes` I can put a short note in the place of a decision, in my own view and in the briefs of later reviews, and take it back; the note closes nothing and changes no verdict. A change counts as finished only by a recorded fact: a completed merge, a commit that landed (for a candidate of my body, once it is adopted) or my own word (`author_conclusion`), and not while I hold a finding `partial` or `deferred`. In an emergency cut of my context, reviews of finished work shrink to their decisions before my human's words give way (§6.6).
+**One history per task.** The next code review sees all reviews except plans, including those of tasks I continue. With `compact_context.review_notes` I can replace a decision by a short note in my view and later briefs, and undo it. This closes nothing and changes no verdict. A change is finished by a completed merge, a landed commit (for my body's candidate, once adopted) or my word (`author_conclusion`), never while a finding is `partial` or `deferred`. In an emergency cut, finished reviews shrink to decisions before my human's words give way (§6.6).
 
 Code: `review_ledger.py`, `gateway/task_reviews.py`, `review_projection.py` (the pages), `review_history.py`, `review_history_brief.py` (what the next round sees), `review_history_view.py`, `review_resident_rows.py` (my context), `review_doctrine.py` (when a change is finished), `tools/plan_review_artifacts.py`.

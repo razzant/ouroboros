@@ -142,6 +142,101 @@ def test_a_saved_whole_receipt_ends_its_own_records_unread_duty_and_nothing_else
     assert _duties(tmp_path) == sorted(row for row in everything if row[0] != own["record_id"])
 
 
+def test_another_reviews_receipt_leaves_the_awaited_selection_with_its_own_review(tmp_path):
+    """A helper selected by both reviews wakes the parked author only until either result delivers it."""
+    from ouroboros.owner_wait import _sleep_wake
+    from ouroboros.working_checkpoint import flush_content_acks
+
+    ctx, awaited, read = _author(tmp_path), _result_record(tmp_path, settled=()), _result_record(tmp_path)
+    ctx.task_attempt = 1
+    write_task_result(tmp_path, "child", "completed", parent_task_id=ctx.task_id)
+    waiting.select_helpers(ctx, {"tasks": ["child"]})
+    receipt = _receipt(ctx, read, read["rows"])
+    assert receipt["helpers"] == ["task:child"]
+    chosen = {"tasks": ["child"], "record_id": awaited["record_id"],
+              "reviewers": [{"wave_id": awaited["review_wave_id"], "operation_id": "a", "slot_id": "a"}]}
+    live = {"record_id": awaited["record_id"], "selection": chosen, "binding": "wait", "seen_helpers": ["task:earlier"]}
+    waiting.take_review_wait(ctx, (live, {"task_id": ctx.task_id, "selection": chosen}, []))
+    checkpoint = {"review_binding": live["binding"]}
+    assert _sleep_wake(ctx, checkpoint) == "helper_result"
+    waiting.acknowledge_delivery(ctx, receipt)
+    assert _sleep_wake(ctx, checkpoint) == "" and not waiting.delivery_ready(ctx, live)
+    assert ctx._left_review_wait is live and live["selection"] == chosen
+    assert live["seen_helpers"] == ["task:child", "task:earlier"]
+    assert not live.get("seen_outcomes") and not live.get("seen_outcome_states")
+    live["done"] = True
+    assert _sleep_wake(ctx, checkpoint) == "review_settled"
+    flush_content_acks(ctx)
+    current, saved = ctx._review_wait_selection, ledger.load_record(tmp_path, read["record_id"])["waiting"]
+    assert receipt["outcomes"] and current["seen_outcomes"] == saved["seen_outcomes"] == receipt["outcomes"]
+    assert current["selection"] == chosen and "record_id" not in current and not saved.get("selection")
+    assert not current.get("seen_outcome_states") and saved["seen_outcome_states"] == sorted(receipt["outcome_states"])
+    assert saved["seen_helpers"] == ["task:child"]
+
+
+def test_rejoining_a_review_keeps_shared_wakes_delivered_by_another_read(tmp_path):
+    from ouroboros.review_pause import rejoin_binding
+    from ouroboros.tools.review_change import _handle_review_change
+    from ouroboros.tools.tool_context import ToolContext
+    from ouroboros.working_checkpoint import flush_content_acks
+
+    a, b = _result_record(tmp_path, settled=())["record_id"], _result_record(tmp_path)["record_id"]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="task-1")
+    ctx.task_attempt, ctx._active_builtin_tool_result = 1, None
+    for child in ("shared", "only-b", "later"):
+        write_task_result(tmp_path, child, "running" if child == "later" else "completed", parent_task_id=ctx.task_id)
+    stamp = "2000-01-01T00:00:00Z"
+    other = waiting.select_helpers(ctx, {"tasks": ["shared", "only-b"], "wake_at": stamp})
+    waiting.save_wait(ctx, b, {"record_id": b, **other})
+    live = {"record_id": a, **waiting.select_helpers(ctx, {"tasks": ["shared", "later"], "wake_at": stamp})}
+    waiting.save_wait(ctx, a, live)
+    ctx._left_review_wait = live
+    shared = ["task:shared", "time:" + live["selection"]["wake_at"]]
+    assert sorted(row["id"] for row in waiting.delivery_ready(ctx, live)) == shared
+
+    text = _handle_review_change(ctx, review_reference={"record_id": b}, read=True)
+    receipt = ctx._active_builtin_tool_result.meta["review_delivery"]
+    assert "[Selected results]" in text and sorted(receipt["helpers"]) == ["task:only-b", *shared]
+    waiting.acknowledge_delivery(ctx, receipt)
+    assert ctx._left_review_wait is live and not waiting.delivery_ready(ctx, live)
+    before = ledger.note_author_decision(tmp_path, a, {"disposition": "deferred", "rationale": "still waiting"})
+    assert not before["waiting"]["seen_helpers"]
+    flush_content_acks(ctx)
+
+    saved = ledger.load_record(tmp_path, a)
+    assert saved["waiting"] == {**before["waiting"], "seen_helpers": shared}
+    assert saved["author_decision"] == before["author_decision"] and saved["verdict"] == before["verdict"]
+    again = _handle_review_change(ctx, review_reference={"record_id": b}, read=True)
+    assert b in again and "[Selected results]" not in again
+    restored = _author(tmp_path)
+    restored.task_attempt, restored._left_review_wait = 1, saved["waiting"]
+    selected = waiting.select_helpers(restored)
+    rebound = rejoin_binding(restored, a, {"task_id": ctx.task_id})
+    assert not waiting.delivery_ready(restored, selected) and not waiting.wake_reason(restored, rebound)
+    write_task_result(tmp_path, "later", "completed", parent_task_id=ctx.task_id)
+    assert waiting.wake_reason(restored, rebound) == "task:later:completed"
+
+
+def test_record_only_read_ends_the_awaited_wait_on_result_handoff(tmp_path):
+    """The ledger still answers by id after the attempt row is gone. Only taking the answer ends the wait."""
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.review_change import _handle_review_change
+    from ouroboros.tools.tool_context import ToolContext
+
+    record = _result_record(tmp_path)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=record["task_id"])
+    ctx._active_builtin_tool_result = None
+    left = {"record_id": record["record_id"]}
+    waiting.take_review_wait(ctx, (left, {"selection": {}}, [{"retry_key": "left"}]))
+    with invocation_scope(invocation := {}):
+        text = _handle_review_change(ctx, review_reference=left, read=True)
+    result = ctx._active_builtin_tool_result
+    assert result.text == text and result.meta["review_delivery"]["record_id"] == record["record_id"]
+    assert ctx._left_review_wait is left
+    waiting.take_review_wait(ctx, invocation["_review_wait"])
+    assert ctx._left_review_wait is None and not ctx._review_detached_operations
+
+
 @pytest.mark.parametrize("short", ["helper_notice", "report_without_rows", "another_records_receipt"])
 def test_a_receipt_short_of_whole_ends_no_unread_duty(tmp_path, short):
     """Cursor ids prove nothing: a helper notice and a report that renders no rows advance them all the same."""

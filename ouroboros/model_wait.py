@@ -1247,16 +1247,17 @@ class TaskModelWait:
             _retire_or_owe(self.canonical_root, self.task_id, {old: self.attempt})
 
     def close(self) -> None:
+        from ouroboros.deadline_utils import task_wall_origin
         with self.lock:
-            self.closed = True
-            bound = self.answer_consumer_bound
+            self.closed, bound = True, self.answer_consumer_bound
+            self.started_wall = task_wall_origin(self)
+            self.tool_context = self.reply_wait.emit_progress = None
         from ouroboros.budget_pause import forget_tool_scope
         # Native review scopes may never enter loop cleanup. Use THIS frozen
         # owner even when close is called under a different current context.
         forget_tool_scope(SimpleNamespace(drive_root=self.canonical_root, task_id=self.task_id),
                           attempt=self.attempt)
         from ouroboros import custody_owed
-
         if custody_owed.pending():
             custody_owed.drain()  # scope close: one bounded attempt for what this process owes
         if bound:

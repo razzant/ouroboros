@@ -310,23 +310,6 @@ def unstaged_edits_sentence(ctx: ToolContext, *, settled: bool) -> str:
     return "; ".join(clause for clause in clauses if clause)
 
 
-# The per-call attributes ``git_review_cycle._reset_commit_review_state`` assigns: a ``commit_reviewed`` call
-# resets them itself; ``review_change._wave_context`` saves and restores every one of them around a wave.
-COMMIT_REVIEW_CALL_FIELDS = (
-    "last_push_succeeded", "_review_advisory", "_last_triad_models", "_last_scope_model", "_last_triad_raw_results",
-    "_last_review_critical_findings", "_last_review_block_reason", "_review_override_this_call",
-    "_last_review_advisory_findings", "_last_scope_raw_result", "_last_review_structured", "_review_degraded_reasons",
-    "_current_review_tool_name", "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
-    "_review_resume_pending", "_pending_review_attempt", "_review_open_peers", "_review_cyber_pending", "_review_moved_peer",
-    "_review_frozen_rows", "_last_review_slot_executions", "_review_custody_lost", "_current_review_attempt_number",
-    "_collect_commit_source", "_collect_commit_observed_fingerprint", "_review_collected_peer", "_review_continuation_seats",
-    "_author_commit_source", "_author_commit_scope", "_author_commit_source_root", "_author_commit_decision", "_author_commit_record",
-    "_commit_review_status", "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
-    "_commit_attribution", "_tests_gate_outcome", "_commit_review_frames", "_review_dispute_input", "_review_detached_operations",
-    "_staged_selection", "_staging_left", "_stage_working_files", "_index_drift", "_index_outside", "_index_forced", "_unstaged_edits_held",
-)
-
-
 def _wave_owns_staging(ctx: ToolContext, record_id: str) -> str:
     """The unspent right of this task's wave in this checkout: open custody, exact closed collection, or none."""
     if not record_id:

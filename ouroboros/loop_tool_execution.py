@@ -1016,6 +1016,10 @@ def _execute_with_timeout(
             invocation["_worker_future"] = future
             try:
                 result = future.result() if is_reviewed_mutative else future_result(future, timeout_sec)
+                if wait := invocation.pop("_review_wait", None):  # only an answered call gives the turn its review wait
+                    from ouroboros.review_waiting import take_review_wait
+
+                    take_review_wait(tool_ctx, wait)
                 return _emit_finished(tools, live, result, started_at)
             except (TimeoutError, concurrent.futures.TimeoutError):
                 if fn_name in FOREGROUND_MUTATIVE_TOOLS:
@@ -1455,7 +1459,7 @@ def process_tool_results(
     deliver = project_results or _deliver_tool_results
     if ctx is not None and getattr(ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import fitting_review_updates as updates_for
-        review_pending = dict(ctx._pending_review_context)
+        review_pending = ctx._pending_review_context
         staged, review_updates = updates_for(ctx, review_pending, staged, fit_candidate and (lambda rows, news, trace: deliver(
             ctx, results, rows, tool_schemas, fit_candidate, trace, [*image_messages, *news, *dialogue_updates])))
     beside = [*image_messages, *review_updates, *dialogue_updates]
@@ -1570,11 +1574,9 @@ def process_tool_results(
     messages.extend(dialogue_updates)
     acknowledge_owner_dialogue(ctx, dialogue_updates)
     if ctx is not None:
-        pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
-        for key, value in review_pending.items():
-            if pending.get(key) == value:
-                pending.pop(key)
-        ctx._pending_review_context = pending
+        if review_pending:
+            from ouroboros.review_history_view import acknowledge_review_context
+            acknowledge_review_context(ctx, review_pending)
         if getattr(ctx, "_held_dependencies_pending", None):
             ctx._held_dependencies_pending = []  # the batch reached the transcript: undelivered holds re-read
     # What a tool attached itself while the batch ran (``view_image``, a screenshot) already stands behind the call. The

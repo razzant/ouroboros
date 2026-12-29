@@ -349,12 +349,14 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
     assert "Legacy contributions" not in text and "legacy wave ffffffffffff: owed: old_a; unknown: old_b" in text
     assert owed["pending_asks"] == ["legacy wave " + "f" * 12] and owed["status"] == "awaiting" and owed["allow"] is True
     finished["text"] = "[]\nNO_FINDINGS: the earlier plan read fine."
+    ctx._last_review_slot_executions = {"old_a": {"surface": "commit"}}
     text, result = _call(ctx)
     assert "## Legacy contributions (history; not approval of the current revision)" in text
     assert "### old_a (cursor=grok) — answered the earlier plan review; read back from its retained source" in text
     assert "NO_FINDINGS: the earlier plan read fine." in text and "legacy wave ffffffffffff: unknown: old_b" in text
     assert result.meta["plan_open_objections"] == 0
     decision = oh.plan_gate_decision(ctx, {})
+    assert ctx._last_review_slot_executions == {"old_a": {"surface": "commit"}}
     assert decision["pending_asks"] == [] and decision["open_objections"] == [] and decision["status"] == "clear"
     assert json.dumps(read_result(harness.drive, "task-1")["plan_review_state"], sort_keys=True) == before, "the v2 state is never written"
     assert sub.calls == [], "nothing was sent"

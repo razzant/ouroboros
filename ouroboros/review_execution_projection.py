@@ -124,6 +124,30 @@ def ledger_seat_model(seat: Dict[str, Any]) -> str:
     return model.strip() if isinstance(model, str) and model.strip() != "unknown" else ""
 
 
+def ledger_execution_fields(seat: dict, execution: dict) -> dict:
+    """Project a seat's own execution receipt independently of whether its answer has arrived."""
+    requested = seat["requested"]
+    effective = dict(execution.get("effective") or {})
+    # An explicit empty route proves the send was released. Only a legacy row can omit the key.
+    fields = {"effective": {
+        "route": str(effective.get("route", requested["route"]) or ""),
+        "model": str(effective.get("model") or ""),
+        "effort": str(execution.get("effort") or requested["effort"]),
+        "profile": str(effective.get("profile_id") or requested["profile"]),
+        "delivery": requested["delivery"],
+        "verdict_method": str(effective.get("verdict_method") or ""),
+        "source": "reviewer_slot_last_execution",
+        **({"provider": effective["provider"]} if "provider" in effective else {}),
+    }}
+    if execution.get("capability_delta"):
+        fields["capability_delta"] = list(execution["capability_delta"])
+    if effective.get("physical_dispatch_observed") is True:
+        fields["physical_dispatch_observed"] = True
+    if seat.get("usd") == execution.get("cost_usd") and execution.get("cost_kind") in {"measured", "unknown"}:
+        fields["cost_kind"] = execution["cost_kind"]  # this operation's classified amount, including zero or a gap
+    return fields
+
+
 _PREFLIGHT_WORDS = {"performed": "sent", "not_performed": "not performed", "skipped": "skipped",
                     "dispatch_unknown": "dispatch unconfirmed", "unknown": "not recorded"}
 

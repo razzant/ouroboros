@@ -8,11 +8,39 @@ from pathlib import Path
 import pytest
 
 from ouroboros.tools import git as git_mod
+from ouroboros.tools.registry import ToolContext
+from tests._worlds import clone_repository, world
 from tests import _contributor_packet_shared as shared
 from tests.review_pool_rosters import set_review_pool
 
 GOAL = "Make the installed body's helper return the proposal's constant."
 SCOPE = "ouroboros/helper.py only; the checklist and tests stay as they are."
+
+
+def _lay_project(folder: Path) -> None:
+    shared.git(folder, "init", "-q")
+    # Exact bytes on every OS: a text-mode write is CRLF on Windows, so an LF write of the same text would change them.
+    (folder / "app.py").write_bytes(b"VALUE = 1\n")
+    (folder / "lib.py").write_bytes(b"LIB = 'base'\n")
+    shared.git(folder, "add", "-A")
+    shared.git(folder, "commit", "-q", "-m", "base")
+    shared.git(folder, "remote", "add", "origin", "https://example.com/third-party/project.git")
+
+
+def _foreign_project(tmp_path, monkeypatch) -> tuple:
+    """The production geometry of a project review: the body and its data under one
+    Ouroboros home, the reviewed project elsewhere under the user's files; the project
+    has a remote, so its body fact is a recognized foreign root (the core layer)."""
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    set_review_pool(monkeypatch, shared.golden_pool())
+    system = Path(shared.init_installed_body(tmp_path / "ouroboros")["repo"])
+    project = clone_repository(world("foreign-project", _lay_project), (tmp_path / "work" / "project").resolve())
+    drive = tmp_path / "ouroboros" / "data"
+    for sub in ("logs", "locks", "state"):
+        (drive / sub).mkdir(parents=True)
+    ctx = ToolContext(repo_dir=system, system_repo_dir=system, drive_root=drive, workspace_root=project,
+                      workspace_mode="external", task_id="task-project")
+    return ctx, project
 
 
 def _brief_text(brief: dict) -> str:

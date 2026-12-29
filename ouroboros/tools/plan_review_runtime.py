@@ -206,6 +206,7 @@ async def run_plan_review_slots(
     rest themselves. Returns one raw row per slot, in slot order, carrying the id
     the substrate RAN under, its route, text/error, refs, usage and the
     ``host_file_read_attestation`` fact."""
+    from ouroboros.delegate_registration_policy import current_operator_review_root, operator_review_scope
     from ouroboros.review_substrate import ReviewRequest, run_review_request
     from ouroboros.model_wait import copy_wait_context
     from ouroboros.tools.plan_packet import plan_user_stable_len
@@ -238,13 +239,14 @@ async def run_plan_review_slots(
     )
     loop = asyncio.get_running_loop()
     wait_context = copy_wait_context()
+    operator_root = current_operator_review_root()
     parent_usage = current_usage_scope() or UsageScope()
     operations = dict(reserved_operations or {})
 
     def run():
         # Carry the admitted root wallet and live wait owner, but no parent
         # Main physical capture/context into the reviewer's separate attempts.
-        with usage_scope(parent_usage):
+        with usage_scope(parent_usage), operator_review_scope(operator_root):
             return run_review_request(
                 request, slots=list(slots), drive_root=pathlib.Path(ctx.drive_root),
                 llm=LLMClient(), usage_ctx=ctx, reserved_operations=operations,

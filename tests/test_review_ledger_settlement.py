@@ -52,6 +52,32 @@ def test_stale_writer_cannot_replace_answer_or_provenance(tmp_path):
     assert settled["verdict"]["aggregate"] == "PASS"
 
 
+def test_pending_rejoin_keeps_a_receipt_only_for_the_same_operation(tmp_path):
+    raw = _raw("seat", "asked", "pending", parts=BOTH, operation_id="op", operation_state="in_flight", cost_usd=None)
+    facts = _facts([raw])
+    facts["structured"]["rows"][0]["route"] = "agent_session"
+    opened = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts))
+    observed = ledger.settle_from_collected(tmp_path, opened["record_id"], [{**raw, "usage": {
+        "delegated_run_id": "run", "delegated_route": "engine", "cost": .37, "cost_final": True}}])
+    [paid] = observed["rows"]
+    assert (paid["cost_kind"], paid["usd"]) == ("measured", .37)
+
+    def rejoin(*, wave=opened["review_wave_id"], **changes):
+        [row] = opened["rows"]
+        fresh = {**opened, "review_wave_id": wave, "rows": [{**row, "failure_code": "read_deferred", **changes}]}
+        return ledger.settle_pending_payload(observed, fresh)["rows"][0]
+
+    updated = rejoin()
+    assert (updated["usd"], updated["failure_code"]) == (.37, "read_deferred")
+    assert rejoin(operation_id="another") == paid  # another producer cannot take over the operation
+    for mismatch in ({"operation_id": ""}, {"wave": "other"}, {"outcome": {"operation_id": "other"}},
+                     {"usage_ref": {"delegated_run_id": "other"}}):
+        assert rejoin(**mismatch)["usd"] is None
+    # A real receipt can establish subscription coverage, or replace the price with an exact zero.
+    assert rejoin(effective=paid["effective"])["usd"] is None
+    assert rejoin(effective=paid["effective"], usd=0.0, cost_usd=0.0, cost_kind="measured")["usd"] == 0.0
+
+
 @pytest.mark.parametrize("late_status", ["not_dispatched", "responded"])
 def test_collection_keeps_a_pending_seats_preparation_gap_unless_nothing_was_sent(tmp_path, late_status):
     pending = _raw("a", "a", "timeout", parts=BOTH, operation_id="a", operation_state="in_flight",

@@ -396,11 +396,23 @@ def prompt_page_delivery(recorded: Any) -> Dict[str, Any]:
     return {"turn_sources": {"prompt": dict(prompt)}} if isinstance(prompt, dict) and prompt else {}
 
 
-def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
-    """An old attach-only producer may lack paging evidence. Its own already-verified run can supply it."""
+def recovered_producer_usage(root: Any, payload: dict, invocation: dict | None, token: str) -> dict:
+    """Use the verified run's current bill while either answer is owed, even if the engine is offline.
+    An old attach-only producer may lack paging evidence. Its own already-verified run can supply it."""
     usage = dict(payload.get("usage") or {})
-    if (invocation is not None and invocation.get("surface") == "plan_review"
-            and usage.get("delegated_run_id") and usage["delegated_run_id"] == invocation.get("run_id")):
+    run_id = usage.get("delegated_run_id")
+    if not invocation or not run_id or run_id != invocation.get("run_id"):
+        return usage
+    # Both pending receipts carry the token. Only an earlier-answer gap carries a settlement block.
+    if token and usage.get("pending_invocation_id") == token:
+        from ouroboros.delegate_accepted import bound_custody
+
+        entry = bound_custody(root, token, invocation)
+        if entry and entry.review_owned and entry.ledger_recorded and entry.run_id == run_id:
+            reading = session_usage_chain(run_id, requested_route=entry.route_id, observed_attempt=None, summary={},
+                                          attempt_execution=None, previous=[], ledger_root=root, entry=entry)
+            usage = _with_booked_cash(usage, reading)
+    if invocation.get("surface") == "plan_review":
         delivery = usage.get("review_source_delivery") or {}
         if (isinstance(delivery, dict) and "turn_sources" not in delivery
                 and (page := prompt_page_delivery(invocation.get("work_order_source_request")))):
@@ -416,12 +428,47 @@ def replayed_producer_usage(payload: dict, reading: dict, booked: Any) -> dict:
     the last part alone: its cash is replaced there, and the subtotal is counted again beside the runs before it."""
     kept = {key: value for key, value in payload["usage"].items()
             if key not in ("earlier_answer_read_pending", "pending_invocation_id")}
-    if booked is None:
-        return kept
+    return kept if booked is None else _with_booked_cash(kept, reading)
+
+
+def _with_booked_cash(kept: dict, reading: dict) -> dict:
+    """Replace only the run's cash, leaving answer and retry state to the caller."""
     cash = {key: reading[key] for key in _SESSION_CASH if key in reading}
     if runs := kept.get("session_usage_events"):
         return {**kept, **_chain_cash([*runs[:-1], {**_without_cash(runs[-1]), **cash}])}
     return {**_without_cash(kept), **cash}
+
+
+def observed_run_delivery(invocation: dict, observed: dict, summary: dict) -> dict:
+    """Requested identity comes only from this paid invocation, never live settings
+    or the summary's request echoes. Absent final-attempt facts stay unknown."""
+    facts = {"applied_profile": observed.get("profile_id", ""),
+             "applied_access": str(summary.get("effectiveAccess") or "")}
+    if isinstance(observed.get("effort_resolution"), dict):
+        facts["effort_resolution"] = observed["effort_resolution"]
+    if delivery := recorded_source_delivery(invocation):
+        facts["review_source_delivery"] = delivery
+    return facts
+
+
+def pending_run_usage(actor: Any, reading: dict, booked: Any, invocation: dict, delivery: dict) -> dict | None:
+    """Keep the terminal run's receipt on its pending actor before either answer read can defer.
+
+    Only a producer missing the earlier answer can supply a final for replay. Its full receipt keeps
+    its own bill until the run has a booked row. A wait's bodyless projection has no such bill.
+    """
+    if actor is None:
+        return None
+    earlier = actor.usage.get("earlier_answer_read_pending")
+    controller = actor.usage.get("review_controller")
+    payload = getattr(actor, "_producer_payload", None) if earlier else None
+    current = replayed_producer_usage(payload, reading, booked) if payload and "message" in payload else reading
+    actor.usage = {**delivery, **current, "pending_invocation_id": invocation["invocation_id"]}
+    if controller:
+        actor.usage["review_controller"] = controller
+    if earlier:
+        actor.usage["earlier_answer_read_pending"] = True
+    return payload
 
 
 def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, invocation: dict, detail: dict,
@@ -525,10 +572,61 @@ def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bo
     return join_pending_source_delivery(actor, recorded)
 
 
+def _run_reference(row: dict, run: str | None) -> dict | None:
+    """A late observation may supply a missing binding, never replace the run already recorded."""
+    ref = row.get("usage_ref") or {}
+    outcome_ref = (row.get("outcome") or {}).get("usage_ref") or {}
+    if not run or any(r.get("delegated_run_id") not in (None, "", run) for r in (row, ref, outcome_ref)):
+        return None
+    return {**ref, "delegated_run_id": run}
+
+
+def _same_operation(seat: dict, actor: dict) -> bool:
+    operation = seat.get("operation_id")
+    if not operation or actor.get("operation_id") != operation:
+        return False
+    for binding in (actor.get("outcome"), actor.get("recovery_binding")):
+        if binding and (not isinstance(binding, dict) or binding.get("operation_id", operation) != operation
+                        or binding.get("slot_id", seat["seat_id"]) != seat["seat_id"]):
+            return False
+    return True
+
+
+def pending_run_reference(seat: dict, actor: dict, wave: str) -> dict | None:
+    """Join a terminal usage receipt to the locked, still-open operation. A run id alone is no bill."""
+    usage = actor.get("usage") or {}
+    if (actor.get("operation_state") != "in_flight" or not _same_operation(seat, actor)
+            or (wave and actor.get("review_wave_id") and actor["review_wave_id"] != wave)
+            or not isinstance(usage, dict) or not isinstance(usage.get("cost_final"), bool)):
+        return None
+    return _run_reference(seat, usage.get("delegated_run_id"))
+
+
+def retained_run_fields(seat: dict, fresh: dict) -> dict:
+    """A reference read can observe a run before the same open operation's attempt row does.
+
+    A rejoin with only the requested route has no new receipt. Keep the recorded execution and
+    its price together. An observed execution takes precedence even when its bill is unknown.
+    """
+    if (not _same_operation(seat, fresh)
+            or (seat.get("effective") or {}).get("source") != "reviewer_slot_last_execution"
+            or (fresh.get("effective") or {}).get("source") != "requested"
+            or fresh.get("usd") is not None or fresh.get("cost_usd") is not None or fresh.get("cost_kind") != "subscription"):
+        return {}
+    fields = {key: seat[key] for key in ("effective", "capability_delta", "usd", "cost_usd", "cost_kind") if key in seat}
+    ref = seat.get("usage_ref") or (seat.get("outcome") or {}).get("usage_ref") or {}
+    if run := ref.get("delegated_run_id"):
+        if not (bound := _run_reference(fresh, run)):
+            return {}
+        fields["usage_ref"] = {**ref, **bound}
+    return fields
+
+
 def with_open_gaps(rows: Any, sources: Any) -> list:
     """Project only this read's known run binding and preparation gap onto the same open seat/operation.
 
-    A later or superseded row and every verdict stay as recorded; this is never a settlement or watch input."""
+    Execution and price come from the locked ledger update. A later or superseded row and every verdict stay
+    as recorded; this is never a settlement or watch input."""
     from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.review_ledger import seat_open
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
@@ -550,9 +648,7 @@ def with_open_gaps(rows: Any, sources: Any) -> list:
         if not isinstance(row, dict) or not seat_open(row) or seat_key(row) not in observed:
             return row
         gap, run = observed[seat_key(row)]
-        if run:
-            usage_ref = dict(row.get("usage_ref") or {})
-            usage_ref["delegated_run_id"] = usage_ref.get("delegated_run_id") or run
+        if usage_ref := _run_reference(row, run):
             row = {**row, "usage_ref": usage_ref}
             if row.get("failure_code") == REVIEW_START_LOOKUP_ONLY:
                 for key in ("failure_code", "reported_cause", "raw_text"):
