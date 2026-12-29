@@ -8,7 +8,7 @@ Projects (`start_task`, `move_to_project`), my notes (`knowledge_write`), agenda
 
 A Project has one room with its own chat, journal, workpad, knowledge and usually a folder. The registry keeps its name, room, folder and lifecycle (`active`, `deleting` or `tombstoned`). I can close and reopen it. New work reopens it too. Closing stops delivery of late skill results addressed before the close.
 
-Strict batches and addressed summaries need valid, unique ids and chats throughout but check only matched routes. Display skips bad rows. Read marks need the registry and unique pairs for the rooms in question, not launch routes.
+Strict batches and addressed summaries need valid, unique ids and chats throughout but check only matched routes. Display skips bad rows. Read marks need the registry and unique pairs for the rooms in question, not launch routes. For stable pages, `project_pages.py` reads dates and revisions together, reports registry completeness in `complete`, and rejects keys after registry, order or history-coverage changes (CLIENT_CONTRACT §6).
 
 **Choosing a folder.** A work can specify `workspace_root` or opt out with `workspace="none"`. Until the Project has a choice, it adopts a named folder unless temporary, or the first `start_task` with neither option creates one with an empty Git repository. A recorded No folder gives each task its own temporary area unless it works on my repository. A `source` sets the Project folder even after No folder. `manage_project_folder` diagnoses problems, attaches an existing folder or records No folder. It creates and moves nothing and never replaces a usable folder. Clones avoid all registered folders, even those of deleted Projects.
 
@@ -26,7 +26,7 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Bindings** in `state/current.sqlite` place tasks in Projects. Unbound tasks follow their parents. The host reads with `strict=True` so a failed read cannot send an answer to Main. The answer stays owed, deletion waits and new starts are refused. Each task keeps its Project row from admission through every retry because the folder can change.
 
-Code: `projects_registry.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`.
+Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`.
 
 ### Work of a Project after a restart
 

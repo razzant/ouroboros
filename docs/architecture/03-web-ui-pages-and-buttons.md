@@ -80,7 +80,7 @@ Code: `web/app.js`, `i18n.js`, `i18n_memory.py`, `ui_translation.py`, `launcher.
 
 ### Navigation and shared UI contracts
 
-The sidebar gets a limited number of Projects from `/api/state`, always with pinned rooms and rooms that wait for my human; older ones load on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
+The sidebar gets a limited number of Projects from `/api/state`, always with pinned rooms and rooms that wait for my human; `project_catalog.js` pages older ones on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
 
 **What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page each time a window opens. On macOS the data also belongs to the identity of the app, so newer launcher code must keep that identity (§2).
 
@@ -88,7 +88,7 @@ The sidebar gets a limited number of Projects from `/api/state`, always with pin
 
 The Restart buttons warn, among other things, of an outside conversation that would be cut off; Restart in Updates sends its command without this dialog (§9). An unconnected page never sends such a press later, but a typed `/restart` can wait and be sent.
 
-Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.css`, `web/ui.css` (design tokens); `launcher_window_chrome.py`, `launcher_appearance.py`; `confirm_dialog.js`, `layers.js`, `ui_interactions.js`; `chat_activity.js` (Restart); `api_types.js`, `ui_helpers.js`, `desktop_shell.js`, `chat_markdown.js`.
+Code: `pages.js`, `projects_nav.js`, `project_catalog.js`, `panel_widths.js`, `layout.js`, `web/style.css`, `web/ui.css` (design tokens); `launcher_window_chrome.py`, `launcher_appearance.py`; `confirm_dialog.js`, `layers.js`, `ui_interactions.js`; `chat_activity.js` (Restart); `api_types.js`, `ui_helpers.js`, `desktop_shell.js`, `chat_markdown.js`.
 
 ### Theme, frames and alerts
 

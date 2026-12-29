@@ -133,7 +133,7 @@ deployment_extensions.py — an administrator's required and trusted extensions 
 **Projects, chats, task records and work folders.** `ouroboros/projects_registry.py` is the way in for Projects. Task facts lie in `state/current.sqlite` (`ouroboros/store.py`, written by `task_results.py`), chats in `state/dialog.sqlite` (`dialogue_store.py`).
 
 ```
-projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py — saved Projects and rooms (§6.15)
+projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py, project_pages.py — saved Projects and rooms, paged reads (§6.15)
 project_admission.py, project_lease.py, project_placement.py, project_naming.py — starts, writer order, moves and names (§6.15)
 project_folder.py, project_sources.py, project_volume.py — attach, clone or change a working folder (§3.1)
 project_folders.py — find rooms by folder (§6.15)
