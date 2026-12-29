@@ -91,7 +91,7 @@ _JS = r"""
   if (window.__look) return;
   const vis = (n) => { if (!(n instanceof Element)) return false; const r = n.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return false; const cs = getComputedStyle(n);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0 && !n.closest('[hidden]'); };
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) !== 0 && !n.closest('[hidden], [inert]'); };  // inert: drawn, but an open window covers it
   const label = (n) => { const cls = (typeof n.className === 'string' ? n.className : '').split(/\s+/).filter(Boolean).slice(0, 3).join('.');
     const t = (n.innerText || n.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 32);
     return `${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${cls ? '.' + cls : ''}${t ? ' "' + t + '"' : ''}`; };
