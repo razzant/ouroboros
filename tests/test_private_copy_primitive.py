@@ -345,7 +345,8 @@ def test_a_copy_records_the_files_git_does_not_track_that_it_put_into_the_source
     # rule for a small new source file would hide the work itself from the next helper.
     small = {f"src/{n}.py": 1000 for n in range(20)}
     assert untracked_facts(weigh_untracked(small)) == {"untracked_files": {"count": 20, "bytes": 20000}}
-    many = untracked_facts(weigh_untracked({**small, "v.mov": 5 * 1024 * 1024, **{f"v{n}.mov": SIX_MIB + n for n in range(7)}}))
+    assert "largest" not in weigh_untracked({"at-the-limit.mov": 5 * 1024 * 1024})
+    many = untracked_facts(weigh_untracked({**small, **{f"v{n}.mov": SIX_MIB + n for n in range(7)}}))
     assert [row["path"] for row in many["untracked_files"]["largest"]] == [f"v{n}.mov" for n in (6, 5, 4, 3, 2)]
     note = many["untracked_files_note"]
     assert "stay when it goes" in note and ".gitignore" in note and "neither gets such a file nor returns a new one" in note
