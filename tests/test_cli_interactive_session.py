@@ -276,6 +276,32 @@ def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(
     assert sum("Ouroboros: Heartbeat read witness" in line for line in transcript) == 2
 
 
+def test_terminal_leaves_an_open_socket_when_its_data_profile_changes(transcript):
+    with Gateway() as gateway:
+        gateway.keep = False  # the outcome of the first send stays unknown
+        gateway.older[1] = [[gateway.row(1, "Words of another profile", store=False)]]
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                ready = await shown(" · Main.")
+                send("Sent before the change\r")
+                await asyncio.to_thread(gateway.wait_for, lambda: gateway.frames)
+                gateway.profile = "another-profile"  # other data answers at this address; the socket has not noticed
+                assert gateway.connects == 1 and gateway.disconnects == 0
+                send("/history\r")
+                lost = await shown("The data profile has changed. Reopen the terminal.", after=ready)
+                await asyncio.to_thread(gateway.wait_for, lambda: gateway.disconnects)
+                send("Typed after the change\r")
+                await shown("Nothing sent. The draft is still here.", after=lost)
+
+        asyncio.run(run())
+    assert [frame["content"] for frame in gateway.frames] == ["Sent before the change"] and gateway.connects == 1
+    assert sum("Reopen the terminal" in line for line in transcript) == 1
+    assert any("1 send(s) not confirmed as saved." in line for line in transcript)
+    assert not any("Words of another profile" in line for line in transcript)
+
+
 def test_terminal_keeps_its_draft_when_the_project_folder_changes(transcript):
     with Gateway() as gateway:
         project = {"id": "notes", "name": "Notes", "chat_id": 53,

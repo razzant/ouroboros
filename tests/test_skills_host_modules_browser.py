@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests._skills_page_harness import URL, capture, no_overflow, open_skills, open_view
+from tests._skills_page_harness import URL, capture, needs_you, no_overflow, open_rows, open_skills, open_view
 from tests._skills_page_harness import skills_browser as _skills_browser
 from tests.ui_console_errors import PageErrors
 
@@ -77,6 +77,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
         card = page.locator('.skills-card[data-skill="demo"]')
         state = "Off in this window" if mode == "host_fail" else "Held in this window"
         page.wait_for_function("state => document.querySelector('.skills-card[data-skill=\"demo\"]').textContent.includes(state)", arg=state)
+        open_rows(page)
         browse = page.locator('.marketplace-card[data-item="fixture/demo"]')
         page.wait_for_function("getComputedStyle(document.querySelector('.toast')).opacity === '1'")
         toast = page.locator('.toast').first
@@ -112,10 +113,8 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
         toast.wait_for(state="detached", timeout=20_000)
         assert state in card.inner_text(), "the notice leaving hides the announcement, not the fact"
         assert case.is_visible()
-        needs = page.locator('[data-installed-filter="needs"]')
-        assert needs.locator('.filter-count').inner_text() == "1"
-        needs.click()
-        assert card.is_visible(), "the fault/hold is included in the actual filter"
+        assert needs_you(page).evaluate_all("cards => cards.map(card => card.dataset.skill)") == ["demo"], \
+            "the fault/hold is among what waits for the owner"
         if mode == "panic_hold":
             # Exercise the actual fact event into the mounted controller, not a prebuilt renderer model.
             page.evaluate("window.dispatchEvent(new CustomEvent('ouro:panic'))")
@@ -145,8 +144,8 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
             page.evaluate("async () => (await import('/static/modules/contributions.js')).getContributions().refresh()")
             page.wait_for_function("document.querySelector('#skills-page-modules').hidden")
             home.locator('[data-needs="page-module"]').wait_for(state="detached", timeout=5_000)
-            assert "needs you" not in home.locator('[data-settings-open="page:skills"] [data-settings-answer]').inner_text()
-            assert home.locator('[data-settings-open="page:skills"] .settings-door-mark').get_attribute("data-hue") != "owner"
+            assert "needs you" not in home.locator('[data-settings-open="extensions"] [data-settings-answer]').inner_text()
+            assert home.locator('[data-settings-open="extensions"] .settings-door-mark').get_attribute("data-hue") != "owner"
             page.evaluate("() => { window.homeUnderTest.dispose(); document.getElementById('home-under-test').remove(); }")
         else:
             # Extensions opens Browse and Skills as pages of its list (#3921), at every width.
@@ -157,8 +156,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
             if mode == "host_fail":
                 assert "Its page module stopped in this window" in card.inner_text()
                 assert card.locator('[data-skill-action="start_host_module"]').count() == 0
-                # Outside the filtered list: a search that hides every skill leaves the case, whose Open finds its skill.
-                page.locator('[data-installed-filter="all"]').click()
+                # Outside the columns: a search that hides every skill leaves the case, whose Open finds its skill.
                 page.locator('#skills-installed-search').fill("nothing is called this")
                 assert not card.is_visible()
                 assert case.is_visible()
@@ -168,7 +166,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
                 page.keyboard.press("Enter")
                 page.wait_for_function(f"() => !!document.activeElement?.closest({DEMO_CARD!r})", timeout=5_000)
                 assert card.is_visible()
-                assert page.locator('#skills-installed-search').input_value() == "demo"
+                assert page.locator('#skills-installed-search').input_value() == "", "the search that hid it is over"
                 assert skills.requests[reads:] == [], "the card was on the page: nothing is fetched for it"
             else:
                 start = card.locator('[data-skill-action="start_host_module"]')
@@ -178,10 +176,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
                 page.wait_for_function("document.querySelectorAll('#toast-stack .toast').length === 0")
                 page.wait_for_function("document.querySelector('#skills-page-modules').hidden")
                 assert cases.locator('[data-page-module-case]').count() == 0, "the started case leaves, with no second notice"
-                # The Needs you filter removes the recovered card until the owner selects All.
-                assert not card.is_visible()
-                page.locator('[data-installed-filter="all"]').click()
-                assert card.is_visible()
+                assert needs_you(page).count() == 0 and card.is_visible(), "the recovered card stays where it was opened"
                 assert "Held in this window" not in card.inner_text()
                 assert card.locator('.skills-toggle').is_checked()
                 open_view(page, "browse")
@@ -230,9 +225,9 @@ def test_facts_reach_skills_and_the_settings_home_already_on_screen(skills_brows
         entry = home.locator('[data-needs="page-module"][data-need-id="demo:host@r1"]')
         entry.wait_for()
         assert "Demo module (Demo) stopped working" in entry.inner_text()
-        answer = home.locator('[data-settings-open="page:skills"] [data-settings-answer]')
+        answer = home.locator('[data-settings-open="extensions"] [data-settings-answer]')
         assert answer.inner_text().strip().endswith("1 needs you")
-        assert home.locator('[data-settings-open="page:skills"] .settings-door-mark').get_attribute("data-hue") == "owner"
+        assert home.locator('[data-settings-open="extensions"] .settings-door-mark').get_attribute("data-hue") == "owner"
         assert home.locator('[data-being-count]').inner_text().strip() == "One thing needs you"
 
         # Settings' Open, by keyboard, lands on the affected skill's own card on Skills: the focus is on that card.

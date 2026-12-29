@@ -37,6 +37,7 @@ from ouroboros.store import narrow_busy_timeout
 from ouroboros.usage_origin import payer_root
 from ouroboros.utils import utc_now_iso
 from supervisor.log_addressing import resolve_project_chat
+from supervisor.program_turn import carry_note_binding, recover_note_binding
 from supervisor.queue import _queue_lock
 from supervisor.state import control_is
 
@@ -651,6 +652,7 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
                 # or terminal. Preserve exact source and grant identity even if
                 # neither the result store nor the snapshot is writable.
                 held = dict(task)
+                carry_note_binding(job["meta"], attempt, held, job["meta"]["task"])
                 held.setdefault("_budget_pause", exact_pause_marker(row, default_root=task_id))
                 hold = continuation_refusal(held)
                 if not hold:
@@ -676,6 +678,8 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             if isinstance(running, dict) and isinstance(running.get("task"), dict):
                 running["task"].pop("_budget_pause_resume", None)
             source = "worker_death_before_grant_consumed"
+        # install_exact_budget_pause takes its copy from RUNNING.
+        carry_note_binding(job["meta"], attempt, job["meta"]["task"], task)
     try:
         install_exact_budget_pause(_pool(), task_id, {"pause_id": row.get("pause_id")},
                                    source=source, defer_unknown_owner_fence=True)
@@ -703,6 +707,7 @@ def _settle_later(job: dict, task: dict, task_id: str, attempt: int, pause: dict
     with _parking_lock() as revoked:
         if not _dead_job_is_current(job):
             return False
+        carry_note_binding(job["meta"], attempt, task, job["meta"]["task"])
         fence = queue.ACCEPTANCE_FENCES.get(str(pause.get("root_task_id") or task.get("root_task_id") or task_id))
         settling = settling_row(task, attempt, pause, pause_source="worker_death_during_pausing", observed_at=observed,
                                 external_runs=external_runs, crash=crash,
@@ -913,7 +918,14 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # UNREADABLE pause record, fences the ordinary retry exactly like an
     # owner-wait checkpoint: completed work is never replayed (#1196).
     from supervisor.conversation_lane import conversation_row
+    from ouroboros.terminal_time import captured_task_attempt
+
     pooled = not conversation_row(meta)
+    # The first direct launch records physical attempt 0 for queue attempt 1.
+    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    if not pooled and task.get("admission_author") and current and physical_attempt is not None:
+        task = dict(task)
+        recover_note_binding(task, current, attempt, physical_attempt=physical_attempt)
     parked, budget_pausing = _complete_exact_budget_pause_after_death(job, root, task, task_id, attempt)
     if parked:
         return
@@ -921,11 +933,8 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # never generated again: the dead attempt is finalized from the outbox's bytes
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
-    from ouroboros.terminal_time import captured_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
 
-    # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
-    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
     registry = outbox_read(job, registry_root)
     try:
@@ -1175,6 +1184,10 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
                 placement = pending_placement(queue.DRIVE_ROOT, task)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise TerminalFileRecoveryPending("conversation crash retry placement is unreadable") from exc
+            # A carrier can die after sending its binding but before recording its start.
+            # Its frame may have reached this exact row since the reaper took its copy.
+            if not placement:
+                carry_note_binding(meta, attempt, candidate, meta["task"])
         # #1183: the dead attempt's own active fence must not refuse its retry.
         # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):

@@ -506,7 +506,7 @@ def _chat_send_command(args: argparse.Namespace) -> int:
         raise CLIError("chat send requires text")
     body: Dict[str, Any] = {"text": text, "author": {"kind": "agent", "label": label}}
     if workspace:
-        body["workspace_path"] = os.path.abspath(_from_caller(*workspace))
+        body["workspace_path"] = str(pathlib.Path(_from_caller(*workspace)).absolute())
     elif not flags["--project"] and not flags["--correlation-id"] and (folder := _caller_folder()):
         # A first note without a room goes where its agent works (its folder's open Project, else Main); a note that
         # answers a letter (``--correlation-id``) keeps the room its recipe names, Main when it names none.

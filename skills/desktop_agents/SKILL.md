@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.8
+version: 1.1.9
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -131,9 +131,10 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   and hop it answers as its own claim; send back to that exact `session_id` with
   `reply_to_correlation_id`. The result's `reply_to.basis` says what backs that ref: `our_letter`
   (ours, to this chat), `other_chat` (ours, elsewhere) or `declared` (the note's claim, without
-  verified delivery). A Claude Code follow-up uses only the canonical profile of the exact letter it
-  answers, not the last letter to that ID. If that profile is unproven or its chat no longer runs,
-  nothing is sent to a different profile. Without a matching record of ours, a claimed address is
+  verified delivery). A Claude Code follow-up uses the exact letter's original profile only. If the
+  transport receipt was lost, the sending room can still prove a take in one 4 MB window from the
+  saved position, even before the watcher looks. Never repeat the letter. The chat must still run
+  in that profile. Without a matching record of ours, a claimed address is
   looked up like a first contact. A bare acknowledgement needs no answer.
 - **A note for other work.** A note may answer a letter that another task in this room sent. Read that
   exact ref here and compare its program and full `session_id` with the note's: a match ties the note
@@ -167,7 +168,9 @@ before sending. Its mode may have changed and the inbound rule is unknown. If st
 person can switch that chat to ordinary prompting.
 Explicit holds and refusals stand. Never alter either session's permissions to deliver a letter.
 
-**Antigravity replies.** A long letter can lose its middle in the short transcript. The watcher checks
+**Antigravity replies.** An early sidecar could record the same failure before or after launch.
+Without evidence separating them, `watch_ended` leaves room for a later take.
+A long letter can lose its middle in the short transcript. The watcher checks
 the same step and time in that chat's full log, including the exact cut and the whole letter's digest.
 If the full row is missing, receipt stays unconfirmed. Only the short transcript orders inputs and
 answers. In a chat idle after a finished response, the watcher recognizes one exact restart notice
@@ -235,10 +238,10 @@ manual advance is needed.
 The watcher keeps the text in memory only, up to `watched_until` (24 hours). It rechecks
 the original turn and permissions before release. A stopped origin, a new turn, Off, Panic
 or a watcher restart prevents an unclaimed release. Loss of an acknowledgment after a
-possible release leaves the outcome unknown. A later receipt can leave a passive timing
-notice in the sending room; it contains no letter text or answer. If the sender exits before the
-host saves its result, the room can miss both; the outbox keeps the outcome. A missing notice does
-not prove that the letter was unsent.
+possible release leaves the outcome unknown. An offer that expired or lost its acknowledgment
+keeps one passive notice due in the sending room, even if the sender got the result. It carries no
+letter text or answer. After an immediate acknowledgment or a refusal before the offer opened,
+losing the sender before the host saves its result can leave only the outbox record.
 An offer cannot interrupt a command or reach a turn without another supported tool boundary.
 Never move the letter to a later turn.
 
@@ -271,10 +274,13 @@ CLI `user_message`). A copy in model history alone is insufficient. A concurrent
 letter to the same turn leaves `attribution_pending` until its outcome is known. A possible take,
 mixed input, missing proof or a gap in that turn gives `reply_ambiguous`. The send and the sending room's read report
 `letter_taken: true` when the rollout proves the letter was taken, even if no answer can be tied
-to it. After an ambiguous, interrupted or expired watch, an ordinary read in that room checks one
-more rollout window for the take alone. `check_reply: false` skips this check and shows only saved
-correlation facts. Older attributed answers without proof stay in the record's history; this version
-does not return them as replies or announce them.
+to it. A CLI timeout or missing receipt leaves the watch open: an attributable answer can still
+arrive. After an ambiguous, interrupted or expired watch, a read in that room checks one more
+rollout window for the take alone. The same applies if the sender died, recovery marked the
+outcome `unknown` and we have the original queue position and file witness.
+`check_reply: false` shows only saved correlation facts.
+Older attributed answers without proof stay in the record's history; this version does not return
+them as replies or announce them.
 
 Never used: `claude --resume`, `codex exec resume`, `agy /resume`, Cursor's desktop bridge (it
 clears the composer draft), screen control of any app, or writes into the person's repositories.

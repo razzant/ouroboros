@@ -336,6 +336,57 @@ def test_a_job_that_was_never_born_leaves_the_capture_to_this_process(tmp_path, 
     assert mv.snapshot_json(held) == mv.snapshot_json(local) and why in caplog.text
 
 
+def test_a_job_the_bindings_do_not_answer_leaves_a_moved_work_where_its_worker_last_knew_it(tmp_path, monkeypatch):
+    """Only the worker's second read succeeds. Even with a carried room it needs that map to place a moved reply
+    when the job cannot read the bindings, whether the worker started with an old map or none."""
+    from ouroboros import store, store_bindings
+    from ouroboros.memory_view_events import CARRIED_NAMES
+    from tests._memory_inventory_shared import append, msg
+
+    env, _memory, rooms = world(tmp_path)
+    root = env.drive_root
+    job.held_view(root, dict(_TASK), _spec(root))  # activates the chronicle
+    append(root / "logs" / "chat.jsonl",
+           msg("2026-09-04T00:00:00+00:00", "MOVED WORK", direction="out", task_id="moved"))
+    # Commit as another worker would, without refreshing this process's map when dating the room.
+    store_bindings.bind(root, {"task_id": "moved", "project_id": "beta", "project_chat_id": rooms["beta"],
+                               "origin_absent": "system"}, {})
+    assert "bound" in store_bindings.last_known(root)
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
+    monkeypatch.setattr(job, "_ENTRY", ("-c", """
+from ouroboros import memory_view_job as j, store, store_bindings
+def busy(*_args):
+    raise store.StoreBusy("fixture: another writer holds it")
+store_bindings._current = busy
+j.main()"""))
+
+    current = store_bindings._current
+
+    def contended(*args):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        if len(waits) == 2:
+            return current(*args)
+        raise store.StoreBusy("fixture: another writer holds it")
+
+    monkeypatch.setattr(store_bindings, "_current", contended)
+    for room, stands in (("1", False), (str(rooms["beta"]), True)):
+        child = {"id": "h1", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "t1", "root_task_id": "t1",
+                 "memory_view": {"room_lanes": True}, "metadata": {CARRIED_NAMES: [f"room:{room}"]}}
+        waits = []
+        assert "moved" not in store_bindings.last_known(root)
+        spec = _spec(root, child)
+        assert waits == [0, 0]
+        assert spec.room_id == room and "moved" in store_bindings.last_known(root)
+        with store_bindings.read_before(root, 0):
+            assert _spec(root, child) == spec and len(waits) == 3  # no new probe under the lock
+        view = job.held_view(root, child, spec)
+        assert "StoreBusy" in vars(view)["_job"]["captured_here"]
+        assert view.active and view.room["room_id"] == room
+        assert any("MOVED WORK" in row["line"] for row in view.room["lane1"]) is stands, room
+        store_bindings.forget(root)  # the next worker starts cold
+
+
 def test_after_emergency_stop_a_job_that_was_not_born_is_not_replaced_by_a_capture_here(tmp_path, monkeypatch):
     env, _memory, _rooms = world(tmp_path)
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())

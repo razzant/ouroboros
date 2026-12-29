@@ -640,7 +640,7 @@ def test_composer_inserted_text_restores_send(subscription_ui, monkeypatch, widt
 
 
 def open_calls_settings(page):
-    """The Calls skill's own page, in Extensions over Skills: the form it registered (settings_extension_forms.js)."""
+    """The Calls skill's own page of Settings, over Skills: the form it registered (settings_extension_forms.js)."""
     page.wait_for_function("() => Boolean(window.__ouroSettings)")
     assert page.evaluate("() => window.__ouroSettings.open('skill/live_conversation')") is not False
 
@@ -1093,7 +1093,7 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     page.wait_for_timeout(300)
     assert page.evaluate(ended), 'a permission that came late started nothing'
     page.evaluate("window.__ouroSettings.open('tools', {map: true})")
-    expect(page.locator('#page-skills [data-settings-page="skill/live_conversation"]')).to_have_count(0)
+    expect(page.locator('#page-settings [data-settings-page="skill/live_conversation"]')).to_have_count(0)
     page.evaluate("window.dispatchEvent(new CustomEvent('ouro:extension-settings-mounted'))")
     open_calls_settings(page)
     expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
@@ -1222,7 +1222,7 @@ def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscripti
 
     # open_call_ui supplies synthetic tracks and a local config route; no hardware or call is opened.
     page, calls = open_call_ui(subscription_ui, monkeypatch, width=1360, scheme='light')
-    rail = page.locator('#page-skills [data-extensions-open="tools"]')
+    rail = page.locator('#page-settings [data-settings-open="appearance"]')  # another row of the list beside the form
     form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     words = form.locator('[name="instructions"]')
     subscription_ui['call_read_error'] = True
@@ -1295,7 +1295,7 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     assert page.evaluate('!window.__retainedCalls.isConnected')
     change('en')
     page.set_viewport_size({'width': end_width, 'height': 844})
-    page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if end_width == 1087 else 'hidden')
+    page.locator('#page-settings [data-settings-home]').wait_for(state='visible' if end_width == 1087 else 'hidden')
     header_back(page).click()
     settings_page(page, 'accounts').wait_for(state='visible')
     header_back(page).click()
@@ -1320,7 +1320,7 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     expect(settings_page(page, 'skill/without_settings')).to_contain_text('No extension settings registered.')
     assert page.evaluate('!window.__retainedCalls.isConnected')
     change('ru', {'System default': 'Устройство по умолчанию',
-                  'System default\x1f#page-skills [data-call-device="mic"]': 'Микрофон системы'})
+                  'System default\x1f#page-settings [data-call-device="mic"]': 'Микрофон системы'})
     header_back(page).click()
     settings_page(page, 'accounts').wait_for(state='visible')
     header_back(page).click()

@@ -470,7 +470,8 @@ def test_the_gate_reads_a_calls_end_only_during_its_own_batch(host_world, ending
                                                      invocation('second', 'send_user_message', text='later')]))
         assert await asyncio.to_thread(held.wait, 30)
         assert getattr(host.ctx, '_recorded_call_end', None) is None, 'the shared context never holds the reader'
-        (source, reader), = bound
+        (source, reader, key), = bound
+        assert key is not None, 'a nested job can match this call without holding its reader'
         assert source is host.ctx and reader() is None, "the running handler's own context reads this open call"
         job = next(iter(host.tool_jobs))
         if ending == 'control':

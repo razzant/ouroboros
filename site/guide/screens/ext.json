@@ -188,13 +188,14 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/browse\"]"],
         ["fill", "#skills-browse-chrome input[type=\"search\"]", "calendar"]
       ]
     },
     "grant": {
       "answers": {
+        "/api/places": {"places": [], "connectors": [], "circles": []},
         "/api/extensions": {
           "skills": [
             {
@@ -243,6 +244,7 @@
               "name": "telegram",
               "title": "Telegram",
               "type": "extension",
+              "destination": "vendor:Telegram",
               "version": "1.6.14",
               "description": "Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.",
               "enabled": true,
@@ -279,6 +281,7 @@
               "name": "unix_computer_use",
               "title": "Computer control",
               "type": "extension",
+              "destination": "host",
               "version": "1.3.2",
               "description": "See the screen, click and type on this Mac when a task needs an app with no API.",
               "enabled": true,
@@ -645,8 +648,9 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"]
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"][data-side=\"off\"]"],
+        ["tap", ".skills-card[data-skill=\"slack_bridge\"] .skills-card-name"]
       ]
     },
     "grant-ask": {
@@ -654,16 +658,34 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"][data-side=\"off\"]"],
+        ["tap", ".skills-card[data-skill=\"slack_bridge\"] .skills-card-name"],
         ["tap", ".skills-card[data-skill=\"slack_bridge\"] [data-skill-action=\"grant\"]"]
+      ]
+    },
+    "sheet": {
+      "like": "grant",
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"]
+      ]
+    },
+    "telegram": {
+      "like": "grant",
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skill/telegram\"]"]
       ]
     },
     "mcp": {
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
         ["tap", "[data-extensions-open=\"tools\"]"]
       ]
     },
@@ -671,7 +693,7 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
         ["tap", "[data-extensions-open=\"tools\"]"],
         ["tap", "[data-tools-add]"],
         ["fill", "[data-mcp-field=\"name\"]", "Sentry"],
@@ -682,8 +704,9 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"],
+        ["tap", ".skills-card[data-skill=\"telegram\"] .skills-card-name"],
         ["tap", ".skills-card[data-skill=\"telegram\"] [data-skill-menu-trigger]"]
       ]
     },
@@ -691,8 +714,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"]
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"]
       ]
     }
   }

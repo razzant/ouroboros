@@ -53,6 +53,7 @@ from ouroboros.plan_intention_ledger import (
     write_intention_record,
 )
 from ouroboros.review_execution_projection import plan_reply_name
+from ouroboros.review_wave import review_task_context
 from ouroboros.tools import plan_body_pack, plan_delivery, plan_packet
 from ouroboros.tools.plan_review_runtime import (
     PLAN_CALL_READ_ERRORS,
@@ -575,9 +576,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
 # ------------------------------------------------------------------ dispatch
 
 def run_plan_coroutine(coro: Any) -> Any:
-    """Run one coroutine to completion from the synchronous tool handler (the ToolEntry
-    envelope is the outer bound; the copied context carries the registry's result sidecar).
-    An interrupted handler leaves without joining the council it started."""
+    """An interrupted handler leaves without joining the council it started."""
     from ouroboros.review_wave import run_review_coroutine
 
     return run_review_coroutine(coro)
@@ -725,9 +724,11 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     }
     record = plan_record.append_ask(state_root, task_id, dispatched_ask)
 
+    ask_id, retry_key = prepared.ask_id, prepared.retry_key
+
     def bind_invocation(seat_id: str, operation_id: str, token: str, prompt_paged: bool = False) -> None:
-        checkpoint_participant(state_root, task_id, prepared.ask_id, seat_id, operation_id, token,
-                               retry_key=prepared.retry_key, prompt_paged=prompt_paged)
+        checkpoint_participant(state_root, task_id, ask_id, seat_id, operation_id, token,
+                               retry_key=retry_key, prompt_paged=prompt_paged)
         # The barrier can see this producer's answer after the Plan row has been replaced.
         participants[seat_id]["operation_id"] = operation_id
 
@@ -739,7 +740,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     first = str(prepared.callable[0].slot_id)
     try:
         rows = run_plan_coroutine(run_plan_review_slots(
-            ctx, list(prepared.callable), system_prompt=prepared.system_prompt, user_content=prepared.contents.get(first, ""),
+            review_task_context(ctx), list(prepared.callable), system_prompt=prepared.system_prompt, user_content=prepared.contents.get(first, ""),
             session_task=prepared.session_tasks.get(first, ""), session_root=str(prepared.active_root),
             output_contract=plan_packet.PLAN_REPLY_CONTRACT, slot_messages=prepared.delivery["slot_messages"],
             slot_session_tasks=prepared.delivery["slot_session_tasks"], request_policy=prepared.delivery["request_policy"],
@@ -876,10 +877,13 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     if record is None or (facts["status"] != "not_dispatched" and _ask_and_participant(record, ask_id, "", retry_key)[0] is not None):
         record = plan_record.load_plan_record(state_root, task_id)
     ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
+    target = ledger_record_id or str((ask or {}).get("record_id") or "")
+    if target and participant is not None and participant == expected and facts.get("delivery_only") and "cost" in facts:
+        # The two writes can succeed separately. A still-pending read retries the ledger even if Plan is current.
+        settle_ledger_seat(state_root, task_id, target, seat_id, facts, producer_assignment=(ask, participant))
     if participant is not None and not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
     reply_ref = refused = None
-    target = ledger_record_id or str((ask or {}).get("record_id") or "")
     masked = facts["status"] in {"answered", "unparseable"} and _producer_masks_reply(row)
     response = row.get("response_ref") or {}
     if facts["status"] in {"answered", "unparseable"} and "plan_original" in response:
@@ -1067,13 +1071,6 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     else:
         if record is None:
             return  # known loss or displacement must never reach the unreadable-store fallback
-    if slot is not None and record is not None:
-        try:  # D22: the seat's «runs as» row, recorded when it settles (the barrier skipped it as pending)
-            from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
-
-            record_reviewer_slot_executions("plan_review", [actor], {seat_id: slot}, keep_on=usage_ctx)
-        except Exception:
-            log.debug("plan ask %s: last-execution row for %s not recorded", ask_id, seat_id, exc_info=True)
     participants: List[Mapping[str, Any]] = []
     objections: List[Mapping[str, Any]] = []
     completed = None
@@ -1200,10 +1197,12 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
                                                 supersedes=str(decision["supersedes"]), facts=facts)
         return dict(_ask_and_participant(record, ask_id, seat)[1] or {})
 
-    custody = custody_root(ctx)
+    # The successor shares retry addresses and notifications, never the author's current commit wave.
+    task = review_task_context(ctx)
+    custody = custody_root(task)
     roster = Roster(task_id=task_id, retry_key=retry_key, rows=plan_roster_rows(ask), transition=transition, carried=carried)
     try:
-        outcome = arm(ctx, held, roster, selections, drive=state_root, custody=custody)
+        outcome = arm(task, held, roster, selections, drive=state_root, custody=custody)
     except ContinuationRefused as exc:  # a recorded choice is this ask's: its record answers for every seat it chose
         exc.plan_ask = {"plan_ask_id": ask_id, "plan_ask_record": record_id}
         raise
@@ -1242,7 +1241,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
         if lookup:
             run_id, observed = lookup_recorded_continuation_start(
                 custody, request, slot, {**participant, "slot_id": seat}, token, attach_only=True,
-                decide_plan_claim=item["rejoined"], usage_ctx=ctx)
+                decide_plan_claim=item["rejoined"], usage_ctx=task)
             if not run_id:
                 if (observed.usage or {}).get("engine_claim") in {"refused", "unsent"}:
                     save_observation(seat, _actor_row(observed, slot))
@@ -1261,7 +1260,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
                 continue  # the compare-and-set lost to a newer observation; never replace its result
         run_id = participant.get("delegated_run_id")
         if run_id:
-            if not await_bound_plan_publication(ctx, request, slot, participant, str(decision.get("window_end") or "")):
+            if not await_bound_plan_publication(task, request, slot, participant, str(decision.get("window_end") or "")):
                 continue
             # Collect a ready reply immediately; a still-bound live run keeps the normal released-worker delivery.
             observed = collect_pending(ctx, plan_record.load_plan_record(state_root, task_id), state_root=state_root,
@@ -1280,15 +1279,12 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             if not participant or participant.get("review_controller") != sender:
                 continue  # the compare-and-set lost to a newer observation; nothing is sent over it
         request = replace(request, reconcile_only=True, drain_deadline=time.monotonic())
-        pending = getattr(ctx, "_review_pending_invocations", None)
-        if not isinstance(pending, dict):
-            pending = ctx._review_pending_invocations = {}
-        pending[_attempt_key(request, slot)] = {
+        task._review_pending_invocations[_attempt_key(request, slot)] = {
             "pending_invocation_id": token, "operation_id": operation,
             **({"observe_bound_run_id": run_id} if run_id else {}),
         }
         try:
-            result = run_review_request(request, slots=[slot], drive_root=pathlib.Path(ctx.drive_root), llm=LLMClient(), usage_ctx=ctx)
+            result = run_review_request(request, slots=[slot], drive_root=pathlib.Path(task.drive_root), llm=LLMClient(), usage_ctx=task)
         except (ContinuationRefused, PhysicalDispatchInterrupted):
             raise  # keep the control/refusal path distinct from a lost response
         except (OSError, RuntimeError, ValueError) as exc:
@@ -1346,6 +1342,7 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
 
     current = dict(record)
     own_read = decide_claim and not unattended and getattr(ctx, "task_id", None) == task_id
+    collector = review_task_context(ctx) if ctx is not None else None
     ledger_seats, silent = {}, {}
     for ask, participant in list(plan_record.owed_participants(record)):
         if operations is not None and participant.get("operation_id") not in operations:
@@ -1358,7 +1355,7 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
                 current = settle_owed_seat(state_root, task_id, ask, participant)
                 continue
             row, observed = collect_plan_participant(
-                state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended,
+                state_root, task_id, ask, participant, usage_ctx=collector, unattended=unattended,
                 on_external_pending=on_external_pending,
                 decide_claim=own_read and not participant.get("superseded_operation_ids"), stop=stop, silent=silent)
             status = "pending" if row is None else reply_facts_from_row(row)["status"]

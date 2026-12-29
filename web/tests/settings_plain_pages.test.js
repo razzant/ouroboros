@@ -694,7 +694,7 @@ test('Second check left half made comes back as it was left, and so does what be
     forgetSettingRows();
     const env = setup(t), server = fakeServer(env.routes, { OUROBOROS_MODEL_SAFETY_RECHECK: '' });
     const path = 'permissions/second-check', pane = new NodeStub(), save = '/api/owner/safety-model';
-    const levels = createSectionLevels({ place: 'settings', pane, shown: () => true, ctx: { readSettings } });
+    const levels = createSectionLevels({ pane, shown: () => true, ctx: { readSettings } });
     t.after(() => levels.destroy());
     const show = async () => { levels.open(path); levels.showTop(); levels.announce(); await settle(); };
     const leave = () => levels.closeLevels(0);

@@ -231,12 +231,10 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
     from supervisor import queue, workers
     from supervisor.conversation_lane import (
         ConversationAdmissionUnconfirmed, _stop_projection_identity,
-        admit_turn, armed, dispatch_admitted_turn, withdraw_refused_presence_intake,
+        admit_turn, armed, binding_allowed, dispatch_admitted_turn, withdraw_refused_presence_intake,
     )
     from supervisor.conversation_lane import request_replenish, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
-    from supervisor.restart_returns import update_list_taken
-    from supervisor.worker_chat_lane import owner_conversation_gate_open
 
     if not gate_wait:
         # Version 2 never waits in the gate, and a busy gate costs no lane admission (no row, no barrier, no
@@ -266,15 +264,16 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         if projection[1] is not None:
             intents, unseen = read_active_intents(drive_root, disclose_corruption=True)
             stop_pending = task["id"] in intents or task["id"] in (unseen or ())
+    gate = workers.repo_writer_admission_fact(quiz=True)
     with queue._queue_lock, workers._repo_writer_gate_lock:
         standalone = not (managed_queue or queue.INITIALIZED or armed())
         if not standalone and (not queue.owns_live_queue(drive_root) or (not armed() and not spawn_refusal())):
             # A managed Host may receive input before queue.init(); a spawn failure only
             # allows degradation once that server's snapshot has landed.
             raise PresenceTurnNotStarted("the worker pool of this server has not started yet; retry the event")
-        if queue.RETURNS_NAMED or update_list_taken() and not owner_conversation_gate_open():
-            # The stop already took its list: a turn started now would be cut and in none. A resolver-held update admits it.
-            raise PresenceTurnNotStarted("this server is stopping its work for a restart; retry the event")
+        if not binding_allowed(gate, host=True):
+            # A destructive drain can no longer hand this turn to a carrier, even before it takes its return list.
+            raise PresenceTurnNotStarted("this server is preparing an update or restart; retry the event")
         held = workers.RUNNING.get(task["id"])
         if any(str(row.get("id") or "") == task["id"] for row in queue.PENDING):
             raise _retained_lane_intake(task["id"])

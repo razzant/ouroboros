@@ -318,7 +318,6 @@ def handle_chat_direct(
             run_inline_turn(chat_id, text, image_data, task_constraint, task_metadata,
                             realtime_turn=realtime_turn, executor=EXECUTOR_INLINE_CALL, execution=execution)
             return
-        _pool().repo_writer_admission_closed()  # a held update gate is waited out here, never under the queue lock
         return admit_owner_turn(chat_id, text, image_data, task_constraint=task_constraint, task_metadata=task_metadata,
                                 admission_author=admission_author)
     finally:
@@ -488,8 +487,24 @@ def admit_owner_turn(
     quiz = not admission_author and _deferred_quiz_source(task_metadata)
     intake = open_owner_intake(task, root)  # before its row exists: a carrier only ever replaces the fact
     meta, update_return = None, ""
-    closed_quiz_intake, waits_for = False, None  # the update these words wait for: its return id, or "" without one
+    closed_quiz_intake = False
     try:
+        # One marker observation before Q. A new local gate invalidates it and
+        # physical handoff independently checks the phase after publication.
+        local = _pool()._repo_writer_return_id
+        latch = _pool()._repo_writer_gate_reason
+        gate = None
+        opened = False
+        if not report_ref and not (quiz and (queue.RETURNS_NAMED or local and agent_restart_draining())):
+            if quiz and not local:
+                gate = _pool().repo_writer_admission_fact(quiz=True)
+            opened = owner_conversation_gate_open(gate)
+            if quiz and opened and (local or gate[0]):
+                from supervisor.update_quiz_turn import prepare_quiz_intake
+
+                # The resolver can finish during publication. A rollback can hand this same row to a worker.
+                if not prepare_quiz_intake(root, task, live=True):
+                    return None
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
                 if wake_gate_refusal():  # unlike owner input, a program's note cannot use the owner's Restart deferral door
@@ -503,31 +518,30 @@ def admit_owner_turn(
             elif (task_metadata or {}).get("act_refused") and wake_gate_refusal():
                 return None  # the program's own turn (``promotion_intent.ACT_REFUSED``): no notice about words nobody sent
             else:
-                gate = None
                 closed_quiz_intake = bool(quiz and queue.RETURNS_NAMED)
+                current = _pool()._repo_writer_return_id
+                if (local, latch) != (current, _pool()._repo_writer_gate_reason):
+                    opened, gate = False, None
+                draining = agent_restart_draining()
+                waits_for = None if opened else current  # ordinary words, "" for a closure without a return
                 if quiz and not closed_quiz_intake:
-                    if apply_return := _pool()._repo_writer_return_id:
-                        if agent_restart_draining() or not owner_conversation_gate_open():
-                            update_return = apply_return
-                    else:
+                    if (current or local) and (not opened or draining):
+                        update_return = current or None  # a released Apply cannot lend its receipt
+                    elif gate is not None:
                         from supervisor.update_quiz_turn import assisted_quiz_return, landed_quiz_boot
 
-                        gate = _pool().repo_writer_admission_fact(quiz=True)
                         restart = agent_restart_snapshot()
-                        if gate[0] == "managed_update_tx:pending_boot_smoke" and landed_quiz_boot(*gate[1:]):
-                            update_return = None  # this boot's queue, never the previous process's receipt
+                        if (gate[0] == "managed_update_tx:pending_boot_smoke" and landed_quiz_boot(*gate[1:])
+                                or _recovered_assisted_quiz_window(gate, restart)):
+                            update_return = None  # this boot's queue, without borrowing another return ID
                         else:
                             update_return = assisted_quiz_return(*gate[1:], restart)
-                            if not update_return and _recovered_assisted_quiz_window(gate, restart):
-                                update_return = None  # leave it to the eventual cut, without borrowing a return ID
-                if not closed_quiz_intake and update_return == "" and not owner_conversation_gate_open(gate):
-                    waits_for = _pool()._repo_writer_return_id
+                deferred = update_return != "" or not opened or draining
                 if not closed_quiz_intake and agent_restart_pending() and queue.RETURNS_NAMED:
                     text, kwargs = _restart_intake_refusal(task_metadata)
                     _pool().send_with_budget(chat_id, text, **kwargs, **_in_app(admission_author),
                         role="system", system_type="task_not_started")
                     return None
-                deferred = update_return != "" or waits_for is not None or agent_restart_draining()
             meta = None if closed_quiz_intake or deferred else admit_turn(
                 task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False,
                 reply_expected=reply_expected({"metadata": task_metadata or {}}),
@@ -699,24 +713,26 @@ def handle_wake_direct(
     return {"admitted": True, "task_id": task_id, "reason": ""}
 
 
-def _degrade_if_no_carrier_can_start(meta: Dict[str, Any]) -> None:
-    """Under Q (``conversation_lane.dispatch_admitted_turn``, after the row's barrier): a row no carrier holds takes
+def _degrade_if_no_carrier_can_start(meta: Dict[str, Any], *, gate: tuple | None = None) -> None:
+    """After the row's barrier, outside Q: a row no carrier holds takes
     the degraded executor only on a physical fact (2A).
 
     A spare still booting is a carrier that will come: the row waits for it. A
     marker window, a parked carrier or a refused spawn means none will: the same
     worker body runs on a thread of this process, disclosed in the chat and the vitals.
     """
+    from supervisor import queue
     from supervisor.conversation_lane import lane_carriers
     from supervisor.inline_carrier import EXECUTOR_INLINE_DEGRADED, refused_carrier_reason, start_inline_turn
 
-    if meta.get("worker_id") is not None or meta.get("_unpublished"):  # held, or its row not on disk yet
-        return
-    if any(w.booting and w.busy_task_id is None for w in lane_carriers()):
-        return
-    reason = refused_carrier_reason()
+    with queue._queue_lock:
+        if meta.get("worker_id") is not None or meta.get("_unpublished"):
+            return
+        if any(w.booting and w.busy_task_id is None for w in lane_carriers()):
+            return
+        reason = refused_carrier_reason(gate)
     if reason:
-        start_inline_turn(meta, executor=EXECUTOR_INLINE_DEGRADED, reason=reason)
+        start_inline_turn(meta, executor=EXECUTOR_INLINE_DEGRADED, reason=reason, gate=gate)
 
 
 class ConversationRefusal(Exception):
@@ -855,7 +871,9 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
 
     program = bool(task.get("admission_author") or task_metadata.get("act_refused"))
     basis = task.get("_project_admission")
-    deferred_quiz = not program and WAITING_ANSWER_SEQ in task_metadata
+    queued = not program and "admitted_dispatch" in task
+    deferred_quiz = not program and WAITING_ANSWER_SEQ in task_metadata and (queued or not task.get("_fresh_identity"))
+    needs_basis = admitted_folder(basis, pid) is None
 
     def publish(facts):
         if broadcast is None:
@@ -873,9 +891,9 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             else:
                 raise
 
-    # Resume keeps even a folderless basis (#2547). A saved quiz answer has its queue's frozen resources
-    # but still owes the binding. Only my human's words make or reopen a room.
-    if pid and (deferred_quiz or admitted_folder(basis, pid) is None):
+    # A queued opening can have a frozen basis (even folderless) before it has a binding. A completed
+    # move already bound it. A fresh turn beside a resolver still binds in this carrier as usual.
+    if pid and (deferred_quiz or needs_basis or queued and not task.get("placement_applied_at")):
         from ouroboros.project_admission import direct_turn_basis, project_admission_view
         from ouroboros.projects_registry import bind_task_to_project
 
@@ -892,9 +910,9 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             run_step(root, task, "project_bind", bind, _program_refusal)
         else:
             try:
-                if not deferred_quiz:
+                if needs_basis and not deferred_quiz:
                     basis = direct_turn_basis(root, pid)
-                elif (admitted_folder(basis, pid) is None or basis.get("frozen") is not True
+                elif (needs_basis or basis.get("frozen") is not True
                       or basis["project"].get("chat_id") != task.get("chat_id")):
                     raise ValueError("No verified Project basis for the saved answer")
                 bind()

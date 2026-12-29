@@ -805,8 +805,9 @@ function pin(stack, toast) {
  * not cause passes `{ haptic: false }`.
  * Optional `host` confines the stack to a room (above its composer) or to a blocking surface, whose page behind is inert.
  * Its owner calls the returned node's `dispose()` on teardown. `translate: false` keeps already composed words out of the overlay; `'server'` marks an answer of the server.
+ * `gone()` hears once that the notice leaves, whatever ended it; its action, if that is what ended it, has run by then.
  */
-export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null, onlyIfVisible = false, replace = null, translate = true } = {}) {
+export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null, onlyIfVisible = false, replace = null, translate = true, gone = null } = {}) {
     if (onlyIfVisible && !host && pageNoticesHeld()) return null;
     // Measured in the words the reader sees (`translateNow` below): while the page's own read of its dictionary has not
     // answered, those words are not known, and English ones may fit where the page's own would not. It waits for that
@@ -845,7 +846,10 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     let hovered = false;
     let focused = false;
     const clear = () => { if (timer) { clearTimeout(timer); timer = 0; } };
+    let leaves = gone;
+    const left = () => { if (leaves) queueMicrotask(leaves); leaves = null; };
     const dispose = ({ quiet = false } = {}) => {
+        left();
         clear();
         clearTimeout(removalTimer);
         globalThis.window?.removeEventListener?.('pagehide', onPageHide);
@@ -859,6 +863,7 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     const onPageHide = () => dispose();
     toast.dispose = dispose;
     const dismiss = () => {
+        left();
         clear();
         globalThis.window?.removeEventListener?.('pagehide', onPageHide);
         if (toast.classList.contains('is-hiding')) return;

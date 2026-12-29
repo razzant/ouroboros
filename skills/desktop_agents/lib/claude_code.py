@@ -336,19 +336,21 @@ def _profiles(profile: str = "") -> list[pathlib.Path]:
     return [root for real, root in kept.items() if profile in ("", real)]
 
 
-def bound_transcript(record: dict) -> Optional[dict]:
-    """Read a late take for a follow-up through the original profile's canonical path, never a drifting alias."""
+def can_follow(record: dict) -> bool:
+    """One take-only look through the original profile. Older marks named the session only by path."""
     mark, profile, sid = record.get("pre_send_watermark") or {}, record.get("profile"), record["session_id"]
-    if not profile or not mark.get("path") or mark.get("session_id") != sid or not mark.get("letter_sha256"):
-        return None
+    if (not profile or not mark.get("path") or not mark.get("letter_sha256")
+            or type(mark.get("offset")) is not int or mark["offset"] < 0):
+        return False
     try:
         path = pathlib.Path(mark["path"]).resolve(strict=True)
         if (path.name == f"{sid}.jsonl" and path.parent.parent == pathlib.Path(profile) / "projects"
                 and _profiles(profile)):
-            return {**record, "pre_send_watermark": {**mark, "path": str(path)}}
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return None
+            proof = progress({**mark, "path": str(path)}, record["corr_id"], sid, take_only=True)[2]
+            return proof.get("took") is True
+    except (OSError, RuntimeError, ValueError, TypeError):  # an unreadable transcript proves nothing
+        return False
+    return False
 
 
 def _sessions(session_id: str, profile: str, run, *, reading: bool = False,
@@ -873,9 +875,11 @@ def _answer(handle, mark: dict) -> tuple[str, Optional[str], dict]:
         return "unmasked", None, mark  # progress verifies the take and rewinds before handing this to Service
 
 
-def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[str, Optional[str], dict]:
+def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool, recipient: str, take_only: bool
+             ) -> tuple[str, Optional[str], dict]:
     """Replace, never mutate, the links in the previous checkpoint. A pre-1.1.7 anchor restores only the link it proved."""
     sid = mark.get("session_id")
+    expected = sid or recipient  # the outer id can veto a foreign take, never upgrade a legacy reply proof
     if "peer_input_uuid" in mark:
         anchor, prior = mark.pop("peer_input_uuid"), mark.get("answer")
         if prior:
@@ -888,7 +892,7 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[st
         answer = mark.get("answer") or {}
         if row and c.is_gap(row) and answer.get("stopped") and caught_up and at == rows[-1][1]:
             break  # an unreadable tail after Stop cannot bridge to any later block
-        if row is None or c.is_gap(row) or (sid and row.get("sessionId") not in (None, "", sid)):
+        if row is None or c.is_gap(row) or (expected and row.get("sessionId") not in (None, "", expected)):
             if mark.get("seen") or command:
                 return _ambiguous(mark)
             mark = _gap(mark)
@@ -899,7 +903,8 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[st
             mark["compact_summary_seen"] = True
         incoming = _input(row)
         queued = row["attachment"] if incoming == "queued" else None
-        if sid and row.get("sessionId") == sid and (key := _command_key(row, queued, mark)):
+        addressed = bool(expected and row.get("sessionId") == expected)
+        if addressed and (key := _command_key(row, queued, mark)):
             if key == (absorption if queued else command):
                 return "steered", None, _checkpoint(mark, seen=True, took=True, turn_effect="steered")
             mark["peer_command" if queued else "peer_absorption"] = key
@@ -910,6 +915,10 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[st
                        or _exact_prompt(queued.get("prompt"), mark)):
             return _ambiguous(mark)
         ours = incoming == "prompt" and _peer_letter(row.get("origin"), mark)
+        if ours and expected and not addressed:
+            return _ambiguous(mark)  # An unnamed peer input cannot prove a take by this recipient.
+        if ours and take_only:
+            return "running", None, {"took": addressed}
         if command and (incoming in ("prompt", "uncertain") or row.get("type") == "assistant"):
             # A card answer stays in the turn where the native receipt may still prove our queued letter's take.
             if ours:
@@ -948,7 +957,7 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[st
     return ("running" if mark.get("seen") else "queued"), None, mark
 
 
-def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
+def progress(mark: dict, corr_id: str, session_id: str = "", *, take_only: bool = False) -> tuple[str, Optional[str], dict]:
     """Observe the exact recipient. Absorption proves steering. Only a separate prompt can yield a reply, after
     a proven boundary: Claude Code 2.1.348 can mark several blocks of one message ``end_turn``."""
     if mark.get("closed"):
@@ -958,7 +967,8 @@ def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
     if not mark.get("path"):
         return "queued", None, mark
     path, start = pathlib.Path(mark["path"]), int(mark.get("offset") or 0)
-    if mark.get("before_unreadable") or (mark.get("seen") and not mark.get("file")):
+    if (mark.get("before_unreadable") or (mark.get("seen") and not mark.get("file"))
+            or session_id and mark.get("session_id", session_id) != session_id):
         return _ambiguous(dict(mark))
     try:
         with path.open("rb") as handle:
@@ -966,7 +976,7 @@ def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
             witness = _witness(handle, start)
             if size < start or (mark.get("file") and mark["file"] != witness):
                 return _ambiguous(dict(mark))
-            if mark.get("session_id") and "prior_prompt" not in mark:  # new watches record even a missing id
+            if not take_only and mark.get("session_id") and "prior_prompt" not in mark:
                 mark = dict(mark)
                 try:
                     restored = _look_back(handle, start, mark)
@@ -976,7 +986,7 @@ def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
                     return _ambiguous(mark)
             rows, offset = _window(handle, start, size)
             after = _witness(handle, offset)
-            result = _observe(handle, rows, {**mark, "offset": offset, "file": after}, offset == size)
+            result = _observe(handle, rows, {**mark, "offset": offset, "file": after}, offset == size, session_id, take_only)
             info = path.stat()
             if [info.st_dev, info.st_ino] != after[:2] or info.st_size < offset or _witness(handle, offset) != after:
                 return _ambiguous(dict(mark))

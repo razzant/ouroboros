@@ -17,8 +17,56 @@ import hashlib
 import json
 import logging
 import pathlib
+from functools import partial, wraps
 
 log = logging.getLogger(__name__)
+
+
+def begin_review_wait(ctx):
+    """A new turn, commit, result delivery or interactive review starts without a wait."""
+    take_review_wait(ctx, (None, None, []))
+
+
+def take_review_wait(ctx, wait):
+    """The one live wait: the left review, its wake selection and the reviewers its author detached from."""
+    ctx._left_review_wait, ctx._review_wait_selection, ctx._review_detached_operations = wait
+
+
+def review_invocation(handler):
+    """Let a tool keep using its inputs after a timeout. A wait it chose travels with its answer: the tool loop takes
+    it with the result, a direct caller at once. A call that chose none, raised or was answered too late leaves the
+    turn's wait as it is. Every call still delivers its own receipt and keyed settlement notice.
+    """
+    @wraps(handler)
+    def invoke(ctx, *args, **kwargs):
+        from ouroboros.tool_call_log import _ACTIVE_CALL
+        from ouroboros.tools.tool_result import (
+            _install_tool_result_sidecar, _published_tool_result, _publish_tool_result, _restore_tool_result_sidecar,
+        )
+
+        if not hasattr(ctx, "_task_reviews"):
+            from ouroboros.review_wave import review_task_context
+
+            review_task_context(ctx)  # establish a standalone caller's replay tables before copying the author
+        author = copy.copy(ctx)  # handler only. Producers and collectors take review_task_context.
+        begin_review_wait(author)
+        missing = object()
+        token = _install_tool_result_sidecar(author, missing)
+        try:
+            text = handler(author, *args, **kwargs)
+            result = _published_tool_result(author, missing)
+        finally:
+            _restore_tool_result_sidecar(token)
+        wait = (author._left_review_wait, author._review_wait_selection, author._review_detached_operations)
+        if wait[0] or wait[1] is not None:  # settlement keeps updating the wait itself, wherever it is held
+            invocation = _ACTIVE_CALL.get()
+            if invocation is None:
+                take_review_wait(ctx, wait)
+            else:
+                invocation["_review_wait"] = wait  # loop_tool_execution._execute_with_timeout
+        return _publish_tool_result(ctx, result) if result is not missing and result.text == text else text
+
+    return invoke
 
 
 def _refresh_reviewer_pins(record, pins):
@@ -327,8 +375,20 @@ def revise_readable(drive, record_id, mutate):
         raise ReviewRecordUnreadable(f"{type(exc).__name__}: {exc}") from exc
 
 
-def save_wait(ctx, record_id, state):
-    """Merge this listener's wait into its record. ``None``: nothing saved (no such record, or another listener's);
+def _shared_helpers(wait, delivered):
+    """Only ordinary wake sources can belong to two different reviews."""
+    from ouroboros.model_sleep import named_tasks
+
+    chosen = wait.get("selection") or {}
+    selected = {f"task:{task}" for task in named_tasks(chosen)}
+    selected.update(f"run:{run}" for run in chosen.get("runs") or ())
+    if stamp := chosen.get("wake_at"):
+        selected.add(f"time:{stamp}")
+    return selected.intersection(delivered)
+
+
+def save_wait(ctx, record_id, state, *, helpers_only=False):
+    """Merge this listener's wait into its record. ``None``: nothing saved (absent, another listener's or unchanged).
     ``ReviewRecordUnreadable``: the record could not be read or locked, so nothing was written (``revise_readable``)."""
     from ouroboros.review_ledger import RecordUnchanged, ledger_root
 
@@ -339,11 +399,18 @@ def save_wait(ctx, record_id, state):
         nonlocal accepted
         if not _current_listener(ctx, record):
             raise RecordUnchanged()
-        accepted = True
         origin = str(record.get("task_id") or "")
         old = record.get("waiting") or {}
         old_owner = _wait_owner(record, old) or origin
         same_owner = not old or old_owner == own
+        if helpers_only:  # A different review delivered these. Never replace a wait or take over its listener.
+            shared = _shared_helpers(old, state["seen_helpers"])
+            seen = set(old.get("seen_helpers") or ())
+            if not same_owner or shared <= seen:
+                raise RecordUnchanged()
+            accepted = True
+            return {**record, "waiting": {**old, "seen_helpers": sorted(seen | shared)}}
+        accepted = True
         by_task = copy.deepcopy(old.get("outcome_states_by_task") or {})
         if old.get("seen_outcome_states") and old_owner:
             by_task[old_owner] = sorted(set(by_task.get(old_owner) or ()) | set(old["seen_outcome_states"]))
@@ -438,6 +505,8 @@ def publish_delivery(ctx, text, record, rendered_rows=None, rendered_verdict="")
     own_left = left if isinstance(left, dict) and left and _wait_owner(record, left) in ("", own) else None
     own_mem = mem if isinstance(mem, dict) and mem and _wait_owner(record, mem) in ("", own) else None
     state = own_left or own_mem or _listener_wait(ctx, record)
+    if own_mem and not own_left:  # a synchronous call has no left wait to identify its selection
+        own_mem.setdefault("record_id", record_id)
     helpers = delivery_ready(ctx, state) if not record.get("task_id") or _current_listener(ctx, record) else []
     from ouroboros.model_sleep import question_sources
     questions = question_sources(ctx)
@@ -508,10 +577,11 @@ def _current_listener(ctx, record):
     return _wait_owner(record) in ("", own) if own == origin else _verified_listener(ctx, record)
 
 
-def acknowledge_delivery(ctx, receipt):
+def acknowledge_delivery(ctx, receipt, *, call_selection=None):
     """Called after complete transcript insertion, never from a readiness peek. Once a saved state holds it
     (``working_checkpoint``), the cursor is durable and a whole receipt of a result record ends that record's unread
-    duty; a crash or a failed save before then acknowledges nothing."""
+    duty; a crash or a failed save before then acknowledges nothing. A batch supplies each call's own
+    selection (empty if it took none). Direct notices use the turn's wait."""
     from ouroboros.review_ledger import ledger_root, load_record
     from ouroboros.working_checkpoint import defer_content_ack
 
@@ -527,19 +597,38 @@ def acknowledge_delivery(ctx, receipt):
         from ouroboros.sleep_custody import record_question_notice
         record_question_notice(ctx, receipt["questions"])
     own, origin = str(ctx.task_id), str(record.get("task_id") or "")
-    mem = getattr(ctx, "_review_wait_selection", None)
-    own_mem = copy.deepcopy(mem) if isinstance(mem, dict) and mem and _wait_owner(record, mem) in ("", own) else {}
+    mem, wait = getattr(ctx, "_review_wait_selection", None), getattr(ctx, "_left_review_wait", None)
+    if not isinstance(wait, dict) or _wait_owner(record, wait) not in ("", own):
+        wait = {}
+    mem = mem if isinstance(mem, dict) else {}
+    live_id = wait.get("record_id") or mem.get("record_id")
+    other = live_id != record_id if live_id else call_selection is not None and bool(wait or mem)
+    own_mem = mem if not other and _wait_owner(record, mem) in ("", own) else {}
     state = _listener_wait(ctx, record) or copy.deepcopy(own_mem)
     state.update(task_id=own, record_id=record_id, **({"attempt_task_id": origin} if own != origin else {}))
-    if not state.get("selection") and own_mem.get("selection"):
-        state["selection"] = copy.deepcopy(own_mem["selection"])
+    if not state.get("selection") and (chosen := call_selection or own_mem.get("selection")):
+        state["selection"] = copy.deepcopy(chosen)
+    current = dict(mem or wait) if other else state
     for target, source in (("seen_helpers", "helpers"), ("seen_outcomes", "outcomes"),
                            ("seen_outcome_states", "outcome_states")):
-        state[target] = sorted(set(state.get(target) or ()) | set(own_mem.get(target) or ())
-                               | set(receipt.get(source) or ()))
-    ctx._review_wait_selection = state
-    wait = getattr(ctx, "_left_review_wait", None)
-    if isinstance(wait, dict) and wait.get("record_id") == record_id and _wait_owner(record, wait) in ("", own):
+        delivered = set(receipt.get(source) or ())
+        state[target] = sorted(set(state.get(target) or ()) | set(own_mem.get(target) or ()) | delivered)
+        if not other or not delivered:
+            continue
+        if source == "helpers":
+            delivered = _shared_helpers(wait or current, delivered)
+            if not delivered:
+                continue
+            if wait:
+                wait[target] = sorted(set(wait.get(target) or ()) | delivered)
+                if wait.get("record_id"):  # a rejoin reads the saved wait, even in this process
+                    defer_content_ack(ctx, partial(save_wait, ctx, wait["record_id"], {"seen_helpers": delivered},
+                                                   helpers_only=True))
+        elif source != "outcomes" or call_selection is not None:
+            continue  # only a direct notice can carry the turn's selected reviewer readiness beside another record
+        current[target] = sorted(set(current.get(target) or ()) | set(wait.get(target) or ()) | delivered)
+    ctx._review_wait_selection = current
+    if wait.get("record_id") == record_id:
         wait.update({key: copy.deepcopy(state[key]) for key in ("selection", "seen_helpers", "seen_outcomes", "seen_outcome_states")
                      if key in state})
 

@@ -421,6 +421,25 @@ def test_derived_scope_retains_realpath_matching_and_refuses_new_folder_claim(ro
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
 
 
+def test_exact_folder_claims_include_closed_rooms_and_guard_their_registry_order(room, tmp_path):
+    (tmp_path / "shared").mkdir()
+    folder = str(tmp_path / "shared")
+    registry.update_project(room.root, "target", working_dir=folder,
+                            closed={"at": "2026-12-11T00:00:00Z", "by": "owner", "note": "done"})
+    registry.update_project(room.root, "other", working_dir=folder, last_active_at="2099-01-01T00:00:00Z")
+    basis = registry.project_scope_admission(room.root, workspace_root=folder)
+    assert basis["project_id"] == "target"
+    assert [claim[0] for claim in basis["workspace_claims"]["owners"]] == ["target", "other"]
+    with registry.project_admission_guard(room.root, basis) as current:
+        assert current["id"] == "target"
+    path = registry._registry_path(room.root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"].reverse()  # same rows and generations, a different first owner
+    path.write_text(json.dumps(data), encoding="utf-8")
+    refused = room.queue.enqueue_task(task(), project_admission=basis)
+    assert refused["_admission_blocked"] == "project_routing_fence_changed"
+
+
 def test_never_admitted_refusal_is_durable_but_not_a_late_project_completion(room, monkeypatch):
     from ouroboros.terminal_projection import reconcile_terminal_projections
     from supervisor.events_project_routing import _persist_promote_rejection

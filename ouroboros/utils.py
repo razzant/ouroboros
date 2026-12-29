@@ -692,17 +692,16 @@ def append_jsonl(
     """Append a JSON object as a line to a JSONL file (concurrent-safe).
 
     ``ensure_record_boundary`` separates an unfinished line without changing its bytes.
-    Authority streams use ``require_lock`` rather than appending unlocked on contention;
-    ``lock_timeout_sec=0`` gives shutdown callers one attempt without a wait, and
+    Both lanes wait for a live holder. On refusal, only the lane without ``require_lock``
+    appends unlocked. ``lock_timeout_sec=0`` gives shutdown callers one attempt without a wait, and
     ``lock_held`` borrows the caller's hold for a read-and-append transaction.
     Runtime logs stream to the sink after confirmation; their dedicated live owners
     suppress duplicates and durable replicas pass ``live=False``.
 
     ``True`` confirms the full write, handle close and return from releasing any owned
     lock. ``False`` is unconfirmed and logged; some or all bytes may be present.
-    Only opens are retried. If supplied, ``outcome['write_attempted']`` starts false
-    and flips immediately before the write, so a caller can distinguish a refusal
-    before writing from a call it must not blindly replay.
+    Only opens are retried. In ``outcome``, ``write_attempted`` flips from false to true just
+    before the write. Only a refused required lock sets ``lock_refusal``.
 
     ``record_integrity`` is for a receipt that gates deleting a unique file: an unlocked
     writer can still append while we hold the sidecar lock, so on either lane the row is
@@ -712,30 +711,27 @@ def append_jsonl(
     """
     if outcome is not None:
         outcome["write_attempted"] = False
+        outcome.pop("lock_refusal", None)
     if not isinstance(path, pathlib.Path):
         raise TypeError(f"append_jsonl: path must be pathlib.Path, got {type(path).__name__}")
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (machine_json(obj) + "\n").encode("utf-8")
 
-    from ouroboros.platform_layer import (
-        acquire_exclusive_file_lock,
-        release_exclusive_file_lock,
-    )
+    from ouroboros import platform_layer, platform_lock_stamp
 
     lock_path = jsonl_append_lock_path(path)
     try:
-        # Both lanes wait out a live lock holder, never displacing it;
-        # the non-required lane then appends unlocked.
-        lock_fd = None if lock_held else acquire_exclusive_file_lock(
-            lock_path,
-            timeout_sec=lock_timeout_sec,
-            stale_sec=10.0,
-            poll_sec=0.01,
-            owner_aware_stale=True,
+        started = time.monotonic() if require_lock else 0.0
+        lock_fd = None if lock_held else platform_layer.acquire_exclusive_file_lock(
+            lock_path, timeout_sec=lock_timeout_sec, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True,
         )
         if require_lock and lock_fd is None and not lock_held:
-            log.warning("append_jsonl: required lock unavailable for %s", path)
+            detail = (f"waited {time.monotonic() - started:.3f}s, "
+                      f"stamp_pid={platform_lock_stamp.stamped_pid(lock_path)}")
+            if outcome is not None:
+                outcome["lock_refusal"] = f"required lock unavailable ({detail})"
+            log.warning("append_jsonl: required lock unavailable for %s (%s)", path, detail)
             return False
         try:
             seen_size = 0
@@ -772,7 +768,7 @@ def append_jsonl(
                     handle.close()
         finally:
             if lock_fd is not None:
-                release_exclusive_file_lock(lock_path, lock_fd)
+                platform_layer.release_exclusive_file_lock(lock_path, lock_fd)
     except Exception:
         log.warning("append_jsonl: write not confirmed for %s", path, exc_info=True)
         return False

@@ -235,7 +235,8 @@ def _bind_tool_future(row: dict, future: Any) -> None:
         row["future"] = future
     def done(_future):
         with _TOOL_LOCK:
-            row["done"] = True
+            # Holds may outlive a completed tool. Its callbacks and traceback belong to the caller.
+            row["done"], row["future"] = True, None
         _finish_tool_row(row)
     future.add_done_callback(done)
 
@@ -261,7 +262,8 @@ def _tool_owner_release(row: dict) -> Callable[[], None]:
             # No logical timeout/control wait here: it would abandon this tail
             # again. Direct Stop remains cooperative; Panic/process exit is independent.
             try:
-                future.exception()  # physical join, without adopting its result or exception
+                if future is not None:  # else it already finished and only its holds remain
+                    future.exception()  # physical join, without adopting its result or exception
             except Exception:  # a cancelled-before-entry Future has also finished
                 pass
             _finish_tool_row(row)  # passive done callbacks need not have run

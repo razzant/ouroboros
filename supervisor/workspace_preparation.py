@@ -150,10 +150,10 @@ class PreparationGeneration:
     appends, and starts a thread while the lane may have one more; a thread exits when its lane is
     empty. Closing never joins: a running copy keeps its custody until it returns."""
 
-    def __init__(self, stop: Optional[Callable[[], bool]] = None):
+    def __init__(self, stop: Optional[Callable[[], bool]] = None, *, host_stop: Optional[Callable[[], bool]] = None):
         self.token = uuid.uuid4().hex
         self.owner = _process_owner()
-        self._stop = stop
+        self._stop, self._host_stop = stop, host_stop or stop
         self._closed = threading.Event()
         self._pauses = 0  # process-ending stops under way, each its own (``pause_admission``)
         self._lock = threading.Lock()
@@ -162,14 +162,15 @@ class PreparationGeneration:
         self._threads: Dict[str, set] = {lane: set() for lane in self._jobs}
         self._width = {COPY_LANE: COPIES_AT_ONCE}  # any other lane is one thread
 
-    def closed(self) -> bool:
+    def closed(self, *, host: bool = False) -> bool:
         """Closed explicitly, or its server generation / process stop or restart was requested."""
-        return self._closed.is_set() or bool(self._stop is not None and self._stop())
+        stop = self._host_stop if host else self._stop
+        return self._closed.is_set() or bool(stop is not None and stop())
 
-    def launches_closed(self) -> bool:
+    def launches_closed(self, *, host: bool = False) -> bool:
         """Closed, or paused by a stop under way: no worker launch or warm Resume starts a durable step
         (a child's admission reads ``closed`` alone and is queued as ever)."""
-        return self._pauses > 0 or self.closed()
+        return self._pauses > 0 or self.closed(host=host)
 
     def pause(self, resume: bool = False) -> None:
         """Count one stop's pause (or end one): a door that finished never lifts another's."""
@@ -274,13 +275,11 @@ class PreparationGeneration:
                 log.warning("Workspace preparation job raised", exc_info=True)
 
 
-def start_generation(*, stop: Optional[Callable[[], bool]] = None) -> PreparationGeneration:
-    """Open the preparation owner of a starting supervisor generation (an older one closes).
-
-    ``stop`` answers True once that generation must not start or admit anything
-    more: its own stop token, an explicit server stop, or a requested restart.
-    """
-    generation = PreparationGeneration(stop)
+def start_generation(*, stop: Optional[Callable[[], bool]] = None,
+                     host_stop: Optional[Callable[[], bool]] = None) -> PreparationGeneration:
+    """Replace the preparation owner. Only a Host serving after pool startup failed outlives
+    the supervisor's stop token. Server shutdown, pauses and replacement still close both."""
+    generation = PreparationGeneration(stop, host_stop=host_stop)
     with _STATE_LOCK:
         previous, _CURRENT[0] = _CURRENT[0], generation
     if previous is not None:

@@ -37,6 +37,7 @@ import {
     extraCertificateDiagnostic,
     facetReadState,
     familyLabel,
+    humanizeResetAt,
     INCLUDED_USAGE_DENIED, quotaWindowCoversText, quotaWindowIsGeneral, undatedTextQuotaBlock,
     nextUpAccount,
     quotaConstraintFact,
@@ -54,9 +55,9 @@ import { formatRelativeAge } from './ui_helpers.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
 
 // The entry point in use for these names: its tests import them from here. Each is
-// defined once, where its rule lives (the store owns the payload projections and the
-// family name, harness_profile_names.js the profile-name alphabet), and re-exported.
-export { accountName, accountRows, familyLabel, normalizeProfileName };
+// defined once, where its rule lives (the store owns the payload projections, the
+// family name and a reset's words, harness_profile_names.js the profile-name alphabet), and re-exported.
+export { accountName, accountRows, familyLabel, humanizeResetAt, normalizeProfileName };
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -113,18 +114,6 @@ export function verificationBadge(profile, { known = true } = {}) {
     // some harnesses have); only its claim is dated, and the green goes with it.
     if (known) return value;
     return { tone: 'muted', label: `${value.label} — last known` };
-}
-
-export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
-    // "resets in 2h", not "resets 2026-08-09T21:04:00Z". Absence is absence.
-    const at = Date.parse(String(resetsAt || ''));
-    if (!Number.isFinite(at)) return '';
-    const minutes = Math.round((at - nowMs) / 60000);
-    if (minutes <= 1) return 'in a moment';
-    if (minutes < 60) return `in ${minutes}m`;
-    const hours = Math.round(minutes / 60);
-    if (hours < 48) return `in ${hours}h`;
-    return `in ${Math.round(hours / 24)}d`;
 }
 
 export function quotaSummary(snapshots, harnessId, subjectId = '',

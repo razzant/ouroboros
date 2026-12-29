@@ -230,7 +230,7 @@ def review_prepaid_start(invocation: Any, request: dict, *, first: bool) -> dict
 
     stamp = invocation.dispatch_stamp
     if (first and "creditApproval" in request and not continuation_send(invocation)
-            and isinstance(stamp, ReviewPaidStamp) and stamp.fail_closed and callable(stamp.reserve)
+            and isinstance(stamp, ReviewPaidStamp) and stamp.fail_closed and stamp.created_with_reserve
             and callable(invocation.pending_invocation_checkpoint)):
         return {"review_prepaid_owner": {"pid": getpid(), "session": current_custody_session_id()}}
     return {}

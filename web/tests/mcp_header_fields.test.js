@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { apiClient } from '../modules/api_client.js';
 import {
-    HEADER_PLACEHOLDER as MASK, bindHeaderFields, canonicalServerId, credentialPayload, headerDraftRows, headerImportFacts,
-    headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, validateHeaderFields,
+    HEADER_PLACEHOLDER as MASK, bindHeaderFields, canonicalServerId, collectServer, credentialPayload, headerDraftRows, headerImportFacts,
+    headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, unsupportedFields, validateHeaderFields,
 } from '../modules/mcp_header_fields.js';
 import { endpointChange, openMcpImportDialog } from '../modules/mcp_import_dialog.js';
 import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
@@ -357,4 +357,12 @@ test('a refusal names a header and a server as written: only its sentence is ask
     said.forEach((line) => tx(line));
     assert.deepEqual(pendingMisses().sort(), ['The saved value belongs to header {header}. Restore that name, or enter a new value.',
         'The saved value belongs to server {server}. Restore its Server ID, or enter the value again.']);
+});
+
+test('the service a saved server names is a field it has: Save keeps it and the form offers no removal of it', () => {
+    for (const server of [{ id: 'slack', transport: 'streamable_http', url: 'https://slack.example.test/mcp', destination: 'vendor:Slack' },
+        { id: 'screen', transport: 'stdio', command: 'npx', destination: 'host' }]) {
+        assert.deepEqual([unsupportedFields(server), collectServer(server).destination], [[], server.destination]);
+        assert.deepEqual(unsupportedFields({ ...server, service: 'Slack' }), ['service'], 'an unknown word still is one');
+    }
 });

@@ -402,6 +402,29 @@ test('a background rate arrival patches the mounted list in place: the price app
     assert.equal(origin.open, true, 'and it stays open');
 });
 
+test('an open agent\'s page hears another reason of the engine in place: the field being typed in stays', async (t) => {
+    const next_up = { kind: 'none', reason: 'a reserve saved by the owner' };
+    const page = await open(t, 'agents/s', { items: [session('s', 'agy=gemini-x')], meta: { setup_contract: { scopedModelCatalogs: true }, connections: [] },
+        catalog: async () => response({ read_state: 'ok', items: [], errors: [], session_catalog: { models: [{ id: 'gemini-x' }] } }),
+        status: { daemon: { state: 'running' }, harnesses: [{ id: 'agy', display_name: 'Antigravity' }], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+            profiles: { accountPools: [{ harness_id: 'agy', next_up }], profiles: [
+                { profile: { harness_id: 'agy', profile_id: 'agy-1', enabled: true }, status: { verification: 'passed' } }] } } });
+    const [field, reason, said] = ['[data-subagent-field="recommended_use"]', '[data-subagent-engine-reason]', '[data-subagent-status]']
+        .map((selector) => page.container.querySelector(selector));
+    assert.deepEqual([reason.hidden, reason.querySelector('dd').textContent], [false, 'a reserve saved by the owner']);
+    assert.match(said.textContent, /accounts are signed in, but none is offered now/);
+    next_up.reason = 'every enabled account is over its quota window';
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(reason.querySelector('dd').textContent, 'every enabled account is over its quota window');
+    assert.equal(page.container.querySelector('[data-subagent-field="recommended_use"]'), field);
+    Object.assign(next_up, { kind: 'profile', profileId: 'agy-1' });
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(reason.hidden, true, 'an account is offered again: nothing to quote');
+    page.handle.unmount();
+});
+
 test('a late session verdict reaches the mounted list: the warning, the Unavailable count and the row itself', async (t) => {
     const status = {
         daemon: { state: 'running' },

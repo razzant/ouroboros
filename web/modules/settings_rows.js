@@ -594,7 +594,8 @@ export const HAND_WRITTEN = [
 // finds them, and a title its page had is `was`, which the rows on that page answer to as well. `reads` names the
 // sources its answer comes from, read again when its page is left or saved (the home's READS; a row of this device's
 // choices reads none, the device is asked at every repaint, and Updates reads none: the home takes the update status
-// each reader shares, a save of the channel included, with no read of its own then).
+// each reader shares, a save of the channel included, with no read of its own then; Extensions reads none either: a
+// skill's change and each status of the servers are heard as they happen).
 export const HOME_ROWS = [
     { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
     { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
@@ -607,10 +608,9 @@ export const HOME_ROWS = [
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
     // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
     { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
-    // Extensions holds skills and MCP servers (extensions.js): Settings keeps one door to it, found by the names its
-    // pages and the Skills and Tools rows had.
-    { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'page:skills', glyph: 'skills',
-        aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'] },
+    // Extensions holds services, skills and MCP servers (extensions_sheet.js), found by the names its pages and the Skills and Tools rows had.
+    { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'extensions', glyph: 'skills',
+        aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'], reads: [] },
     { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'], reads: [] },
     { id: 'home:notifications', group: 'Interface', name: 'Notifications', to: 'notifications', glyph: 'bell', aliases: ['Sound'], reads: [] },
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
@@ -621,7 +621,9 @@ export const HOME_ROWS = [
 
 // Search doors to pages a home row does not open directly (settings_home.js searchEntries).
 export const SEARCH_DOORS = [
-    { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
+    { id: 'door:browse', name: 'Browse', where: 'Extensions', to: 'extensions/browse', glyph: 'globe', aliases: ['Browse more', 'Skill catalog', 'Install a skill'] },
+    { id: 'door:sources', name: 'Sources', where: 'Extensions', to: 'extensions/sources', glyph: 'webhook', aliases: ['Skill sources', 'Where skills come from'] },
+    { id: 'door:skill', name: 'Skill settings', where: 'Extensions', to: 'skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
     // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
     { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
         aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },

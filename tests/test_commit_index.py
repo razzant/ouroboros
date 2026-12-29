@@ -2755,47 +2755,39 @@ def test_the_record_keeps_only_this_wave_s_own_forced_staging_as_returned(task):
     assert record["subject"].get("returned_staging") == ["a.txt"], record["subject"]
 
 
-def test_every_attribute_the_commit_review_reset_assigns_is_saved_and_restored_by_a_wave():
-    """The reset assigns exactly ``COMMIT_REVIEW_CALL_FIELDS``, which a ``review_change`` wave saves and restores."""
-    import types
-
-    from ouroboros.tools import git_plumbing, git_review_cycle, review_change
-
-    fields = git_plumbing.COMMIT_REVIEW_CALL_FIELDS
-    ns = types.SimpleNamespace()
-    git_review_cycle._reset_commit_review_state(ns)
-    assert set(vars(ns)) == set(fields), sorted(set(vars(ns)) ^ set(fields))
-    assert len(fields) == len(set(fields))
-    assert all(isinstance(name, str) and name.isidentifier() for name in fields)
-    assert set(fields) <= set(review_change._CTX_FIELDS)
-
-
 @pytest.mark.parametrize("outer_has_state", [True, False], ids=["outer-values", "outer-absence"])
-def test_nested_review_wave_restores_outer_retry_state(outer_has_state):
+def test_nested_review_wave_keeps_the_commit_state_throughout(tmp_path, outer_has_state):
     from types import SimpleNamespace
 
-    from ouroboros.tools import review_change
+    from ouroboros.tools import git_review_cycle, review_change
+    from ouroboros.tools.tool_context import ToolContext
 
-    outer = {
-        "_review_resume_pending": True,
-        "_pending_review_attempt": object(),
-        "_review_open_peers": [object()],
-        "_review_cyber_pending": "outer-pending",
-        "_review_moved_peer": True,
-        "_review_continuation_seats": frozenset({"outer-op"}),
-    } if outer_has_state else {}
-    ctx = SimpleNamespace(**outer)
+    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, messages=[{"content": "turn"}])
+    if outer_has_state:
+        # Cover every field of the real reset without a second list of its names.
+        git_review_cycle._reset_commit_review_state(author)
+        author._review_resume_pending = author._review_moved_peer = True
+        author._pending_review_attempt = object()
+        author._review_open_peers = [object()]
+        author._review_cyber_pending = "outer-pending"
+        author._review_continuation_seats = frozenset({"outer-op"})
+        author._staged_selection = {"own": ["outer.py"]}
+    outer = vars(author).copy()
     wave = SimpleNamespace(
         request=SimpleNamespace(subject="worktree", surface="preflight", since_review=""),
         frames={}, retry_key="inner-key", record_id="inner-record", rebuttal_sha="", contract_fp="",
         execution=None, usage_wave_id="", rejoin=None,
     )
-    with review_change._wave_context(ctx, wave):
+    with review_change._wave_context(author, wave) as (ctx, gap):
+        assert not gap and ctx is not author and ctx.messages is None
+        assert ctx._task_reviews is author._task_reviews and ctx.pending_events is author.pending_events
         assert ctx._current_review_retry_key == "inner-key"
         assert not ctx._review_resume_pending and not ctx._review_moved_peer
         assert ctx._pending_review_attempt is None and ctx._review_open_peers == []
         assert ctx._review_cyber_pending == "" and not ctx._review_continuation_seats
-    assert vars(ctx) == outer
+        assert ctx._staged_selection is None
+        assert vars(author) == outer
+    assert vars(author) == outer
 
 
 # --- #5180: a staged entry stage_working_files replaces is kept in Git before the first index write -----------------

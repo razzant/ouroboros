@@ -156,7 +156,106 @@ test('a failed Restore or Replace asks for a restart once', () => {
     for (const body of [{ restart_required: false }, undefined]) assert.equal(restartSuffix(body), '');
 });
 
-test('the panel says a refused stop once, and a refused Restore names its blockers in a notice that stays', async (t) => {
+test('an active turn is named by its kind in the notice and Last attempt, and the advice covers a turn that waits for an answer', (t) => {
+    const page = overlayPage(t, { entries: {
+        'Live call': { text: 'Звонок' }, Chat: { text: 'Чат' },
+        'Try again when it finishes.': { text: 'Дождись окончания работы и попробуй снова.' },
+        'If you paused the chat, resume it.': { text: 'Если ты приостановил чат, возобнови его.' },
+        'Answer any open question, then try again when the work finishes.': { text: 'Ответь на открытый вопрос.' },
+    } });
+    const body = { reason: 'update_writer_fence_blocked', restart_required: false,
+        error: 'No work was stopped. Wait for this work to finish, then try again.',
+        blockers: ['active:presence-direct', 'active:outside', 'active:voice', 'active:other'],
+        active_writers: {
+            'presence-direct': { kind: 'direct_chat', chat_id: 1, executor: 'inline_degraded' },
+            outside: { kind: 'presence', chat_id: 42, executor: 'inline_degraded' },
+            voice: { kind: 'direct_chat', chat_id: 7, executor: 'inline_call' },
+            other: { kind: 'unknown' },
+        } };
+    const attempt = { ...body, operation_id: 'refused', result: 'failed', outcome: 'not_applied',
+        current_generation: false, work_stop: 'none', concluded_by: 'executor' };
+    const brief = applyFailureText({ message: body.error, body });
+    const steps = 'Если ты приостановил чат, возобнови его. Ответь на открытый вопрос.';
+    assert.equal(brief, `Work was still active: Чат, Presence, Звонок, Work. ${steps}`);
+    const pair = { ...body, blockers: ['active:outside', 'active:second'],
+        active_writers: { outside: body.active_writers.outside, second: { kind: 'presence', chat_id: 9 } } };
+    assert.equal(applyFailureText({ message: body.error, body: pair }), 'Work was still active: Presence ×2. Ответь на открытый вопрос.');
+    assert.match(applyFailureText({ message: body.error, body: { ...pair, restart_required: true } }),
+        /Presence ×2\. New work is held\. Restart Ouroboros to continue\.$/, 'held work asks for the restart, not a wait');
+    assert.ok(applyFailureText({ message: body.error, body: { ...body, stash_note: 'Edits are in a stash.' } }).endsWith('Edits are in a stash.'));
+    // A live call asks aloud: only its end is awaited.
+    assert.equal(applyFailureText({ message: body.error, body: { ...body, blockers: ['active:voice'] } }), 'Work was still active: Звонок. Дождись окончания работы и попробуй снова.');
+    const opaque = /presence-direct|outside|voice|other|inline_|\d/;
+    assert.equal(updateAttemptView(attempt).text, 'Work was still active: Чат, Presence, Звонок, Work. '
+        + `This attempt stopped no running work. ${steps}`);
+    assert.match(updateAttemptView({ ...attempt, ...pair }).text, /active: Presence ×2\. This attempt/);
+    // One turn without facts keeps its id: nothing else names it.
+    assert.match(updateAttemptView({ ...attempt, active_writers: { outside: body.active_writers.outside } }).text,
+        /active: presence-direct, Presence, voice, other\./);
+    assert.doesNotMatch(JSON.stringify(page.asked()), /presence-direct|outside|voice|42/);
+    const legacy = { ...attempt, active_writers: undefined, error: 'pause it or restart Ouroboros' };
+    assert.doesNotMatch(updateAttemptView(legacy).text, /pause|restart|Presence|Чат|Звонок/);
+    assert.equal(applyFailureText({ message: legacy.error, body: legacy }), 'Work was still finishing. Дождись окончания работы и попробуй снова.');
+    assert.doesNotMatch(updateAttemptView({ ...attempt, concluded_by: 'boot' }).text, /stopped no running work/);
+    // Held work: the panel says the kinds and the restart above, the record below repeats neither, and the stash stays.
+    const held = { ...attempt, restart_required: true, current_generation: true,
+        error: 'New work is held. Restart Ouroboros to continue. Active at timeout: Presence from source room 42 (outside, inline_degraded).' };
+    const above = updateVerdict({ managed: true, update_progress: held });
+    assert.deepEqual([above.state, above.action.id, above.composed], ['restart_needed', 'restart', true]);
+    assert.equal(above.hint, 'Work was still active: Чат, Presence, Звонок, Work. '
+        + 'This attempt stopped no running work. New work is held. Restart Ouroboros to continue.');
+    assert.equal(updateAttemptView(held).text, above.hint);
+    assert.equal(updateAttemptView(held, null, { saidAbove: above.hint }).text, '');
+    assert.equal(updateAttemptView({ ...held, stash_note: 'Edits are in a stash.' }, null, { saidAbove: above.hint }).text, 'Edits are in a stash.');
+    for (const text of [brief, above.hint, updateAttemptView(attempt).text]) assert.doesNotMatch(text, opaque);
+    // An older hold has only its server's sentence. After a restart no hold is claimed.
+    const heldLegacy = { ...held, active_writers: undefined };
+    assert.equal(updateVerdict({ managed: true, update_progress: heldLegacy }).hint, held.error);
+    assert.equal(updateAttemptView(heldLegacy, null, { saidAbove: held.error }).text, '');
+    assert.equal(updateVerdict({ managed: true, update_progress: { ...held, current_generation: false } }).composed, undefined);
+    assert.doesNotMatch(updateAttemptView({ ...held, current_generation: false }).text, /restart|held/i);
+});
+
+test('the Details of a refusal by active work keep its codes and ids, and only a sentence that still holds', () => {
+    const refused = { operation_id: 'refused', result: 'failed', outcome: 'not_applied', current_generation: true,
+        reason: 'update_writer_fence_blocked', blockers: ['active:presence-1', 'active:task-2'], work_stop: 'none', concluded_by: 'executor',
+        restart_required: false, stash_note: 'Edits are in a stash.', keep_branch: 'local-keep',
+        error: 'Active work is still running (presence-1, task-2); wait for it to finish, pause it, or restart Ouroboros to clear the blocker.' };
+    const rows = (progress) => Object.fromEntries(updateAttemptView(progress).details.map((row) => [row.label, row.value]));
+    for (const current_generation of [true, false]) { // read at once and after the reload and restart that follow it
+        const old = rows({ ...refused, current_generation });
+        assert.deepEqual([old.Error, old.Reason, old['Blocked by'], old['Saved local work']],
+            [undefined, 'update_writer_fence_blocked', 'active:presence-1, active:task-2', 'local-keep']);
+        assert.match(updateAttemptView({ ...refused, current_generation }).text, /local-keep.*Edits are in a stash\./);
+    }
+    const active_writers = { 'presence-1': { kind: 'presence', chat_id: 42, executor: 'inline_degraded' } };
+    assert.equal(rows({ ...refused, active_writers })['Blocked by'],
+        'active:presence-1 (kind: presence, source chat_id: 42, executor: inline_degraded), active:task-2');
+    // Held work needs this server's restart, and any other refusal has no words but its own.
+    const held = { ...refused, restart_required: true, error: 'New work is held. Restart Ouroboros to continue.' };
+    assert.equal(rows(held).Error, held.error);
+    assert.equal(updateAttemptView(held).text.startsWith(held.error), true);
+    const known = { ...held, blockers: ['active:presence-1'], active_writers };
+    assert.deepEqual([rows(known).Error, rows(known)['Blocked by']],
+        [held.error, 'active:presence-1 (kind: presence, source chat_id: 42, executor: inline_degraded)'], 'exact words stay in Details');
+    assert.equal(rows({ ...held, current_generation: false }).Error, undefined, 'another server already runs');
+    // A turn that awaits its start: the server alone knows whether a Project folder holds it, so its words are shown whole.
+    const folder = { ...refused, stash_note: '', keep_branch: '', blockers: ['conversation_handoff:moved'],
+        error: 'No work was stopped by this request. A conversation is waiting for its Project folder. Restore the folder or choose a usable one, then try again.' };
+    assert.deepEqual([updateAttemptView(folder).text, rows(folder)['Blocked by'], rows(folder).Error],
+        [folder.error, 'conversation_handoff:moved', folder.error]);
+    const notice = (body) => applyFailureText({ message: body.error, body });
+    assert.equal(notice(folder), folder.error, 'the record beside this notice keeps its code and id');
+    assert.equal(notice({ ...folder, stash_note: 'Edits are in a stash.' }), `${folder.error} Edits are in a stash.`);
+    assert.match(notice({ ...folder, blockers: ['conversation_handoff:moved', 'service:web'] }), /blocked by: conversation_handoff:moved, service:web$/);
+    assert.match(notice({ ...folder, stash_note: '', blockers: Array.from({ length: 7 }, (_, i) => `service:s${i}`) }), /service:s4 and 2 more$/, 'a cut list says so');
+    for (const other of [{ blockers: ['service:web'] }, { blockers: ['active:task-2', 'maintenance:gc'] }, { blockers: [] },
+        { reason: 'update_rescue_incomplete' }, { outcome: 'failed' }]) {
+        assert.equal(rows({ ...refused, ...other }).Error, refused.error, JSON.stringify(other));
+    }
+});
+
+test('the panel says a refused stop once, and Recovery keeps the whole answer of a Restore refused by work until the next request', async (t) => {
     // The real panel, its versions list, confirmation and notice, over the answers of ouroboros/gateway/control.py `_fence_failure`.
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { mount, ws, window, document, routes, toasts } = setup(t);
@@ -180,18 +279,156 @@ test('the panel says a refused stop once, and a refused Restore names its blocke
     await settle();
     assert.deepEqual(shown(), ['', held.error], 'after the restart the record keeps it');
 
-    const refusal = { error: 'Nothing was applied. The blockers name what may still be running.', reason: held.reason, blockers, restart_required: false };
-    routes.set('/api/git/rollback', reply(refusal, 409));
-    const pressed = mount.querySelector('.updates-restore-row').querySelector('button').fire('click');
-    await settle();
-    const dialog = document.body.querySelector('[role="dialog"]');
-    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
-    await pressed;
-    await settle();
-    assert.ok(toasts()[0].includes(refusal.error) && toasts()[0].includes(`blocked by: ${blockers[0]}`), toasts()[0]);
+    const section = mount.querySelector('#updates-restore-refusal'), recovery = mount.querySelector('.updates-recovery');
+    const facts = () => { const cells = section.querySelector('dl').children; return Object.fromEntries(cells.flatMap((cell, i) => (i % 2 ? [] : [[cell.textContent, cells[i + 1].textContent]]))); };
+    const words = () => section.querySelector('p').textContent;
+    const press = async (ok = true, button = mount.querySelector('.updates-restore-row').querySelector('button')) => {
+        const pressed = button.fire('click');
+        await settle();
+        const dialog = document.body.querySelector('[role="dialog"]');
+        await dialog.parentElement.fire('click', { target: dialog.querySelector(ok ? '[data-confirm-ok]' : '[data-confirm-cancel]') });
+        await pressed;
+        await settle();
+    };
+    const wait = () => { t.mock.timers.tick(6000); t.mock.timers.tick(1000); };  // a notice's time, then its leaving
+    const restore = async (body, status = 409) => {
+        wait();
+        routes.set('/api/git/rollback', () => { assert.equal(section.hidden, true, 'an earlier answer is gone once the next is asked'); return reply(body, status); });
+        await press();
+        return toasts().at(-1);
+    };
+    const base = { reason: held.reason, restart_required: false };
+    assert.equal(section.hidden, true, 'nothing was refused yet');
+
+    // Seven turns, one of a kind the server does not know: kinds in the notice and in view, every id and room in the rows.
+    const active_writers = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`turn-${i}`,
+        i < 2 ? { kind: 'direct_chat', chat_id: 100 + i, executor: 'inline_degraded' } : i < 6 ? { kind: 'presence', chat_id: 100 + i } : { kind: 'unknown' }]));
+    const active = { ...base, active_writers, blockers: Object.keys(active_writers).map((id) => `active:${id}`),
+        error: 'No work was stopped by this request. Active at timeout: seven.' };
+    let toast = await restore(active);
+    assert.match(words(), /^Work was still active: Chat ×2, Presence ×4, Work\. .*open question.*try again/);
+    assert.ok(toast.includes(words()) && /Recovery/.test(toast) && !/turn-|\b10\d\b/.test(toast), toast);
+    assert.equal(recovery.open, true);
+    for (let i = 0; i < 7; i += 1) assert.ok(facts()['Blocked by'].includes(`active:turn-${i}`));
+    for (let i = 0; i < 6; i += 1) assert.ok(facts()['Blocked by'].includes(`source chat_id: ${100 + i}`));
+    assert.deepEqual([facts().Reason, facts().Error], [active.reason, active.error]);
+    wait();
+    assert.equal(toasts().length, 0, 'the notice leaves the buttons');
+    assert.ok(!section.hidden && words(), 'the answer stays');
+    const details = section.querySelector('details'), summary = details.querySelector('summary');
+    details.open = true;
+    summary.focus();
+    const memory = overlayPage(t, { doc: document, entries: { Chat: { text: 'Чат' } } });
+    assert.match(words(), /Чат ×2/);
+    assert.ok(details.open && section.querySelector('summary') === summary && document.activeElement === summary);
+    assert.equal(memory.asked().includes('If you paused the chat, resume it.'), false);
+    recovery.open = false;
+    window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+    assert.ok(!recovery.open && section.querySelector('details') === details && details.open);
+    recovery.open = true;
+    await press(false);
+    assert.equal(section.hidden, false, 'a cancelled question asked nothing');
+
+    // More handoffs than a notice ever named, and a stash: the sentence, the stash and every id.
+    const waiting = { ...base, blockers: Array.from({ length: 6 }, (_, i) => `conversation_handoff:wait-${i}`),
+        error: 'A conversation was waiting to start.', stash_note: 'Edits are in a stash.' };
+    toast = await restore(waiting);
+    assert.equal(words(), `${waiting.error} ${waiting.stash_note}`);
+    assert.ok(toast.includes(waiting.stash_note) && !toast.includes('wait-'));
+    assert.equal(facts()['Blocked by'], waiting.blockers.join(', '));
+    assert.equal(facts().Error, undefined, 'the whole server sentence is already in the hint');
+
+    // Turns without facts keep no guess about their kind; mixed blockers keep the server's sentence.
+    await restore({ ...base, blockers: ['active:bare'], error: 'Busy.' });
+    assert.ok(!/bare|Chat|Presence/.test(words()) && facts()['Blocked by'] === 'active:bare');
+    await restore({ ...base, blockers, error: 'The blockers name what may still be running.' });
+    assert.deepEqual([words(), facts()['Blocked by']], ['The blockers name what may still be running.', blockers[0]]);
+    assert.equal(facts().Error, undefined);
+
+    // A sent update takes the answer away, and its own refusal is Last attempt's.
+    wait();
+    routes.set('/api/update/preflight', reply({ merge_plan: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } }));
+    let asked = 0;
+    routes.set('/api/update/apply', () => { asked += 1; assert.equal(section.hidden, true); return reply(active, 409); });
+    await press(true, mount.querySelector('#btn-update-replace'));
+    assert.deepEqual([asked, section.hidden], [1, true]);
+
+    // Any other failure keeps its own notice, which stays, and never the block: raw Git text is not said.
+    toast = await restore({ error: 'Nothing was restored.', reason: 'restore_not_applied', details: 'fatal: raw git text', status: { details: 'fatal: raw git text' } });
+    assert.equal(section.hidden, true);
+    assert.match(toast, /Nothing was restored\. · reason: restore_not_applied$/);
     t.mock.timers.tick(600000);
-    assert.equal(toasts().length, 1, 'no timer takes it away');
+    assert.equal(toasts().at(-1), toast, 'only this notice names it');
+
+    // Held work asks for the restart, which ends the answer.
+    await restore({ ...active, restart_required: true });
+    assert.match(words(), /New work is held\. Restart Ouroboros/);
+    assert.doesNotMatch(words(), /try again/);
+    assert.equal(mount.querySelector('#btn-update-primary').dataset.action, 'restart');
+    routes.set('/api/command', reply({ status: 'ok' }));
+    await mount.querySelector('#btn-update-primary').fire('click');
+    await settle();
+    assert.deepEqual([section.hidden, section.textContent], [true, '']);
 });
+
+for (const next of ['Restore', 'Update', 'Replace', 'Restart']) {
+    test(`a late Restore refusal cannot replace a later ${next} or reopen Recovery`, async (t) => {
+        const { mount, ws, window, document, routes, toasts, calls } = setup(t);
+        const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
+        const settle = () => new Promise(resolve => setImmediate(resolve));
+        const turn = { reason: 'update_writer_fence_blocked', blockers: ['active:older'], error: 'Earlier refusal.' };
+        const newer = { reason: turn.reason, blockers: ['service:newer'], error: 'Newer refusal.' };
+        const plan = { available: true, kind: 'clean', base_sha: 'a', target_sha: 'b', local_dirty_count: 0 };
+        const owed = { operation_id: 'op', current_generation: true, active: false, result: 'failed', restart_required: true };
+        routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+        routes.set('/api/update/status', reply({ managed: true, update_channel: 'stable', check_ok: true, available: true,
+            current_sha: 'a', latest_sha: 'b', update_progress: next === 'Restart' ? owed : {} }));
+        routes.set('/api/git/log', reply({ commits: [{ sha: 'a', message: 'Earlier' }] }));
+        routes.set('/api/update/preflight', reply({ merge_plan: plan }));
+        routes.set('/api/update/apply', reply(newer, 409));
+        let finish, restart;
+        routes.set('/api/command', () => new Promise(resolve => { restart = resolve; }));
+        routes.set('/api/git/rollback', () => new Promise(resolve => { finish = resolve; }));
+        initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+        await settle();
+        const recovery = mount.querySelector('.updates-recovery'), section = mount.querySelector('#updates-restore-refusal');
+        const restore = mount.querySelector('.updates-restore-row').querySelector('button'), primary = mount.querySelector('#btn-update-primary');
+        const confirm = async () => {
+            await settle();
+            const dialog = document.body.querySelector('[role="dialog"]');
+            await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+            await settle();
+        };
+        recovery.open = true;
+        const first = restore.fire('click');
+        await confirm();
+        assert.equal(typeof finish, 'function');
+        routes.set('/api/git/rollback', reply(newer, 409));
+        const press = (next === 'Restore' ? restore : next === 'Replace' ? mount.querySelector('#btn-update-replace') : primary).fire('click');
+        if (next !== 'Restart') await confirm();
+        await press;
+        await settle();
+        assert.equal(calls.filter(url => url === '/api/git/rollback').length, next === 'Restore' ? 2 : 1);
+        if (next !== 'Restore') assert.ok(calls.includes(next === 'Restart' ? '/api/command' : '/api/update/apply'));
+        assert.equal(section.hidden, next !== 'Restore');
+        if (!section.hidden) assert.match(section.textContent, /Newer refusal/);
+        const before = section.textContent, notices = toasts().length;
+        recovery.open = false;
+        const held = next === 'Replace';
+        finish(reply(held ? { ...turn, restart_required: true, stash_note: 'Keep stash 123.' } : turn, 409));
+        await first;
+        window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+        assert.deepEqual([section.textContent, recovery.open], [before, false]);
+        assert.deepEqual(toasts().slice(notices), held ? ['Keep stash 123.'] : []);
+        if (held) assert.deepEqual([primary.dataset.action, primary.disabled], ['restart', false]);
+        if (next === 'Restart') {
+            restart(reply({ status: 'ok' }));
+            await settle();
+            assert.deepEqual([primary.dataset.action, primary.disabled], ['restart', true]);
+        }
+    });
+}
 
 // The panel's three questions each read first: the update's plan, or the effect on connected computers. A form opened during
 // that read holds what is being typed, and a question mounted now would close it: the older press asks and sends nothing.
@@ -349,7 +586,11 @@ test('an unusable Apply reply never announces a restart or repeats the request; 
     const unreadable = status => ({ ok: status === 200, status, json: async () => JSON.parse('') });
     const needsRestart = reply({ error: 'Merge failed', rolled_back: false, rollback: 'held',
         restart_required: true, stash_note: 'Check your files.' }, 500);
+    const busy = reply({ error: 'Work still active.', reason: 'update_writer_fence_blocked', restart_required: false,
+        blockers: ['active:outside'], active_writers: { outside: { kind: 'presence', chat_id: 42, executor: 'inline_degraded' } } }, 409);
     for (const [strategy, answer, ...words] of [
+        ['auto_merge', busy, 'did not complete: Work was still active: Presence. Answer any open question, then try again when the work finishes.'],
+        ['replace', busy, 'failed: Work was still active: Presence. Answer any open question, then try again when the work finishes.'],
         ['replace', unreadable(200), 'Recovery outcome unconfirmed'],
         ['replace', reply({}), 'Recovery outcome unconfirmed'],
         ['replace', reply({ status: 'assisted_started' }), 'Recovery outcome unconfirmed'],
@@ -382,7 +623,7 @@ test('an unusable Apply reply never announces a restart or repeats the request; 
         assert.deepEqual(calls, ['/api/update/apply', '/api/update/status']);
         assert.equal(toasts().length, before + 1);
         for (const part of words) assert.ok(toasts().at(-1).includes(part), toasts().at(-1));
-        assert.doesNotMatch(toasts().at(-1), /Restart requested|assisted_confirmation_required/);
+        assert.doesNotMatch(toasts().at(-1), /Restart requested|assisted_confirmation_required|update_writer_fence_blocked|outside|room 42/);
         assert.equal(mount.querySelector('#btn-update-replace').disabled, answer === needsRestart);
     }
 });

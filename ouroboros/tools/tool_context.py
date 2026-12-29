@@ -6,10 +6,12 @@ targets retain the same bindings.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import pathlib
+import weakref
 
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field, fields
 
 from typing import TYPE_CHECKING
 
@@ -45,6 +47,26 @@ class BrowserState:
     browser: Any = None
     page: Any = None
     last_screenshot_b64: Optional[str] = None
+
+
+@dataclass
+class _TaskReviews:
+    """Exact rejoin addresses and notifications survive a call, never a new task attempt."""
+
+    settled: dict = field(default_factory=dict)
+    invocations: dict = field(default_factory=dict)
+    pending: dict = field(default_factory=dict)
+
+
+def _review_table(name: str) -> property:
+    """A replacement table must reach both the author and the outstanding reviews."""
+    def read(ctx):
+        return getattr(ctx._task_reviews, name)
+
+    def replace(ctx, value):
+        setattr(ctx._task_reviews, name, value)
+
+    return property(read, replace)
 
 
 @dataclass
@@ -140,6 +162,15 @@ class ToolContext:
     # an immutable value replaced on each change; read through ``serving_preferences.work_route_state``.
     work_route_options: Optional[WorkRouteOptions] = None
 
+    def __post_init__(self):
+        # Process-local custody is outside the constructor and its serialized task fields.
+        self._task_reviews = _TaskReviews()
+        self._progress_keepers = {}  # the turn's own; shallow copies share it and a review never takes it
+
+    _review_settled_attempts = _review_table("settled")
+    _review_pending_invocations = _review_table("invocations")
+    _pending_review_context = _review_table("pending")
+
     @property
     def call_ref(self) -> str:
         """A scoped return reference for a reviewed extension call; empty on other tools."""
@@ -210,3 +241,66 @@ class ToolContext:
         if isinstance(self.task_metadata, dict) and isinstance(self.task_metadata.get("executor_ref"), dict):
             return dict(self.task_metadata["executor_ref"])
         return {}
+
+
+@dataclass(frozen=True)
+class _LentProgress:
+    """A review's weak step to the callback it started with, for as long as that callback lives."""
+
+    original: Callable[[], Any]
+
+    def __call__(self, *args, **kwargs):
+        if (callback := self.original()) is not None:
+            return callback(*args, **kwargs)
+
+
+def _lend_progress(source, emit):
+    """Hold a method through its owner and any other callback directly. A callable that takes no weak
+    reference (``__slots__``) gets a stand-in kept by the turn that lent it, so it reports while that turn lives."""
+    try:
+        return _LentProgress((weakref.WeakMethod if inspect.ismethod(emit) else weakref.ref)(emit))
+    except TypeError:
+        previous = getattr(source, "_lent_progress", None)
+        if previous is not None and getattr(previous.original(), "func", None) is emit:
+            return previous  # ``change_task`` puts the original back; the turn's stand-in outlives that task
+        if (keepers := getattr(source, "_progress_keepers", None)) is None:
+            keepers = source._progress_keepers = {}
+        # The stand-in keeps the callback alive, so its id cannot name another one.
+        return _LentProgress(weakref.ref(keepers.setdefault(id(emit), functools.partial(emit))))
+
+
+def review_task(source):
+    """Give a review the task contract and its event destinations, never the tool stack.
+
+    Take the declared fields alone. In particular a registry, acceptance callbacks, the
+    context fit and owner-mail bindings attached by a running loop never travel. The
+    task's queue and fallback list receive events even when the review outlives its call.
+    """
+    from types import SimpleNamespace
+    from ouroboros.subagent_messages import TaskProgress
+
+    borrowed = {"messages", "_execution_trace", "model_turn_state", "browser_state", "last_owner_delivery",
+                "unconfirmed_routing_acts", "pending_restart_request", "emit_progress_fn",
+                "_review_advisory", "_review_history", "_review_iteration_count"}
+    values = {f.name: getattr(source, f.name) for f in fields(ToolContext)
+              if f.name not in borrowed and hasattr(source, f.name)}
+    if isinstance(source, ToolContext):
+        task = ToolContext(**values)
+        task._task_reviews = source._task_reviews
+    else:
+        task = SimpleNamespace(**values)
+    metadata = getattr(source, "task_metadata", None)
+    task.task_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    # Bound after construction at task start or Resume. CostCeiling is immutable.
+    for name in ("task_attempt", "task_started_at", "root_task_id", "server_usage_bus", "execution_id",
+                 "deadline_ts", "_cost_ceiling"):
+        if hasattr(source, name):
+            setattr(task, name, getattr(source, name))
+    if isinstance(policy := getattr(source, "_cost_stop_policy", None), dict):
+        task._cost_stop_policy = dict(policy)
+    emit = getattr(source, "emit_progress_fn", None)
+    if isinstance(emit, (TaskProgress, _LentProgress)) or not callable(emit):
+        task.emit_progress_fn = emit  # a nested review keeps the one weak step to the original callback
+    else:  # Standalone callers can lend an arbitrary callback, even an agent method.
+        task.emit_progress_fn = task._lent_progress = _lend_progress(source, emit)
+    return task

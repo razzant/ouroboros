@@ -131,7 +131,9 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
         let settled = false;
         let disposeFocus = () => {}, disposeLayer = () => {};
         let controller = null;
-        const pageChanged = (event) => { if (event.detail?.page !== 'skills') finish(null); };
+        // It belongs to the list of servers: another place or another page of Settings ends it.
+        const pageChanged = (event) => { if (event.detail?.page !== 'settings') finish(null); };
+        const levelChanged = (event) => { if (event.detail?.path !== 'tools') finish(null); };
         const pageHidden = () => finish(null);
         const setStatus = (message, tone = 'muted') => {
             statusEl.textContent = message || '';
@@ -162,6 +164,7 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             disposeLayer();
             disposeFocus();
             window.removeEventListener('ouro:page-shown', pageChanged);
+            window.removeEventListener('ouro:settings-page-shown', levelChanged);
             window.removeEventListener('pagehide', pageHidden);
             text.value = ''; preview = null;
             backdrop.remove();
@@ -222,6 +225,7 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             if (event.target === backdrop || event.target.closest('[data-mcp-import-cancel]')) finish(null);
         });
         window.addEventListener('ouro:page-shown', pageChanged);
+        window.addEventListener('ouro:settings-page-shown', levelChanged);
         window.addEventListener('pagehide', pageHidden);
         document.body.appendChild(backdrop);
         disposeFocus = bindDialogFocus(q('[role="dialog"]'), { initialFocus: text, onEscape: () => finish(null) });

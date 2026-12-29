@@ -213,7 +213,7 @@ export async function connectSkillTools(skill, { dialog = openConfirmDialog, api
         // The host's blockers are readiness tokens and launch diagnostics: the body says the outcome, Details keep them.
         const blockers = preview.blockers || [];
         await dialog({ title: fmt('{skill} can’t connect its tools yet', { skill: skillTitle(skill) }), alert: true,
-            body: conflict ? fmt('{conflict}. Remove or rename that server in Extensions → MCP servers.', { conflict: conflict.conflict })
+            body: conflict ? fmt('{conflict}. Remove or rename that server in Extensions → All MCP servers.', { conflict: conflict.conflict })
                 : 'It can’t run them now, so nothing was changed.',
             details: conflict ? null : { summary: 'What stops it', rows: [
                 ...(blockers.length ? [{ label: blockers.length > 1 ? 'Reasons' : 'Reason', value: blockers.join('; '), authored: true }] : []),
@@ -544,7 +544,7 @@ export function firstStartTrustHtml(rows = []) {
     return `<p>Ouroboros comes connected to its public hub. Confirm how its skills install — you do this once.</p>
         <div class="skills-first-rows">${rows.map(choice).join('')}</div>
         <p class="skills-dialog-note">Suggested choices apply until you choose. Official doesn’t skip the review by itself: if you choose “Review each skill” for Ouroboros, its Official skills are reviewed too. A review sends the skill’s files to your review models.</p>
-        <p class="skills-dialog-note">You choose once. You can change it later in Extensions → Sources.</p>`;
+        <p class="skills-dialog-note">You choose once. You can change it later in Extensions → Browse more → Sources.</p>`;
 }
 
 /** First start of the public hub (B3). Resolves {id: trust} or null (Later). */

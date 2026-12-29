@@ -710,7 +710,7 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
 
 
 def test_mcp_transport_fields_use_named_shared_controls_without_changing_drafts(subscription_ui):
-    """A tool server's page (Extensions › MCP servers › a server, opened by its old Settings address): every field is
+    """A tool server's page (Settings › Extensions › MCP servers › a server, opened by its address): every field is
     the shared control under its own label, an edit changes that field alone, and the environment's JSON is judged by
     the form before any Save. A second server's page replaces the first; it never lies over it."""
     servers = [dict(id='web', name='HTTP server', transport='streamable_http', url='https://example.test/mcp',
@@ -744,7 +744,7 @@ def test_mcp_transport_fields_use_named_shared_controls_without_changing_drafts(
     refused = f'async () => {module}.validateMcpSettings().map(e=>e.input.dataset.mcpField)'
     assert page.evaluate(refused) == []
     level = server_page('local')
-    assert page.locator('#page-skills [data-settings-page^="tools/"]').count() == 1, 'one server page at a time'
+    assert page.locator('#page-settings [data-settings-page^="tools/"]').count() == 1, 'one server page at a time'
     cards = level.locator('[data-mcp-card]')
     field = level.get_by_label('Environment (JSON)', exact=True)
     for invalid in ['{unfinished', '[]', '5', '{"PORT":8080}', '{"":"value"}']:
