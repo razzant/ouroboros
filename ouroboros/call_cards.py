@@ -9,6 +9,7 @@ never an absence.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import os
 import pathlib
@@ -16,6 +17,8 @@ import sqlite3
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 from ouroboros import task_source_dense as dense
+
+_CALLS = ("observability", "calls")
 
 
 def _too_large() -> ValueError:
@@ -58,7 +61,7 @@ class CallFolder:
         from ouroboros.task_source_views import _translate_container_error
 
         place, label = self.folder.parent.parent / "call_containers" / f"{self.folder.name}.sqlite", f"cards of {self.folder.name}"
-        if self._conn is None and self.folder.parts[-3:-1] == ("observability", "calls"):
+        if self._conn is None and self.folder.parts[-3:-1] == _CALLS:
             try:
                 ask = dense.may_hold_cards(_read_header(place))
             except FileNotFoundError:
@@ -85,9 +88,10 @@ class CallFolder:
 
     def names(self, pattern: str = "*.json") -> Dict[str, int]:
         """``{file name: mtime_ns}`` of the cards whose names match PATTERN, in either place. The container is asked before
-        and after the folder: a card that moves one way or the other meanwhile is in one of the answers."""
+        and after the folder: a card that moves one way or the other meanwhile is in one of the answers. What stands at the
+        folder's place and is no folder raises: nobody knows what it hides."""
         moved, files = self.moved_names(), {}
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError), os.scandir(self.folder) as listing:
+        with contextlib.suppress(FileNotFoundError), os.scandir(self.folder) as listing:
             for entry in listing:
                 if fnmatch.fnmatchcase(entry.name, pattern):
                     with contextlib.suppress(FileNotFoundError):
@@ -110,19 +114,29 @@ class CallFolder:
                     return fact[1]
         return None
 
-    def moved(self, name: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
+    def moved(self, name: str, *, max_bytes: Optional[int] = None, again: bool = True) -> Optional[bytes]:
         """The exact bytes of a card whose file was not there: the container's or, when the way back put the file there just
-        now, the file's. ``None`` when neither holds it, ``SourceSizeExceeded`` past MAX_BYTES."""
+        now, the file's. ``None`` when neither holds it, ``SourceSizeExceeded`` past MAX_BYTES. The file is asked AGAIN for
+        whoever found none, never for one whose own look at it was refused, and through no link."""
+        from ouroboros.confined_files import open_regular_file
+
         with self._container() as conn:
             fact = dense.card_fact(conn, name) if conn is not None else None
             raw = dense.card(conn, name) if fact and (max_bytes is None or fact[1] <= max_bytes) else None
         if fact and raw is None:
             raise _too_large()
-        if fact:
+        if fact or not again or self.folder.parts[-3:-1] != _CALLS:
             return raw
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-            return file_bytes(self.folder / name, max_bytes)
-        return None
+        try:
+            with open_regular_file(self.folder, name)[0] as handle:
+                raw = handle.read(-1 if max_bytes is None else max_bytes + 1)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EINVAL):  # no file of that name lies there itself
+                return None
+            raise
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise _too_large()
+        return raw
 
     def read(self, name: str, *, max_bytes: Optional[int] = None) -> bytes:
         """The card's exact bytes; ``FileNotFoundError`` when neither place holds it, ``SourceSizeExceeded`` past MAX_BYTES."""
@@ -139,7 +153,7 @@ def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
     container on the drive when PATH is its ``observability/calls``, a folder around that or the drive itself. UNREAD gains
     a folder of containers that refuses its listing."""
     for folder in (path, path.parent):
-        if folder.parts[-3:-1] == ("observability", "calls"):
+        if folder.parts[-3:-1] == _CALLS:
             yield folder
             return
     for drive in (path, path.parent, path.parent.parent):

@@ -143,6 +143,21 @@ def test_a_listing_that_crosses_the_move_names_every_card(tmp_path, monkeypatch)
         assert folder.names() == {name: at for name, (_, at) in cards.items()} and moved
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+@pytest.mark.parametrize("linked", [".", "..", "../.."])
+def test_a_card_refused_at_its_address_is_not_opened_by_the_second_look(tmp_path, linked):
+    """The file, its task's folder or every task's leads to another drive: the container's "not here" opens nothing."""
+    foreign, root = tmp_path / "foreign", tmp_path / "own"
+    ref = observability.persist_call(foreign, task_id=TASK, call_id="answer", call_type="llm_response", payload={})["manifest_ref"]
+    link, target = (Path(os.path.normpath(_path(drive, "answer.json") / linked)) for drive in (root, foreign))
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    assert _path(root, "answer.json").read_bytes() == Path(ref["path"]).read_bytes(), "the very bytes the reference names"
+    with pytest.raises(ValueError, match="outside its drive"):
+        observability.read_call_manifest_ref(root, {**ref, "path": str(_path(root, "answer.json"))}, task_id=TASK)
+    assert linked == "../.." or call_cards.moved(_path(root, "answer.json")) is None
+
+
 def test_a_version_kept_as_a_file_is_found_beside_a_container_that_does_not_read(tmp_path):
     cards, name = written(tmp_path, TASK), "safety_1.json"
     ref = reference(tmp_path, TASK, name, cards[name][0])
