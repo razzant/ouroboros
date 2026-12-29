@@ -323,8 +323,11 @@ def test_authored_signed_and_untyped_rows_never_become_a_miss_but_a_fixed_notice
     """A notice written before templates (``fields(code, ...)`` with its constant phrase as the row's text, as
     ``Promotion to Stable failed.`` and the budget refusal still are) is offered by that phrase on a send, as before
     templates; its details, an authored or signed row, and a bare row without a notice are never offered."""
-    from ouroboros import i18n_memory as memory
+    from ouroboros import i18n_memory as memory, ui_translation
 
+    woke = []  # Keep the real pending file for inspection, without a worker draining it.
+    monkeypatch.setattr(ui_translation, "on_language_event", lambda *event: woke.append(event))
+    monkeypatch.setattr(host_notice, "_MISSES", {})
     text = "Words signed by a source."
     for tags in ({"role": "user"}, {"role": "assistant"}, {"role": "system", "narration": True},
                  {"role": "system", "system_type": "agent_note_received"}, {"role": "system", "provenance": "agent_note"},
@@ -337,15 +340,16 @@ def test_authored_signed_and_untyped_rows_never_become_a_miss_but_a_fixed_notice
     assert not memory.pending_path(tmp_path, "ru").exists()
 
     monkeypatch.setattr(memory, "current_language", lambda: "ru")
-    host_notice._MISSES.clear()
     fixed = {"text": "Promotion to Stable failed.", "role": "system", "system_type": "promotion_notice",
              **host_notice.fields("promotion_failed", details="origin: ref error /tmp/x")}
     assert host_notice.view(fixed, lang="ru", drive_root=tmp_path)["notice"]["line"] == fixed["text"]
     assert not memory.pending_path(tmp_path, "ru").exists(), "a read offers nothing"
+    assert not woke
     sent = host_notice.view(fixed, lang="ru", drive_root=tmp_path, record_misses=True)["notice"]
     assert sent["line"] == fixed["text"], "while the phrase has no translation the row stays English"
     queue = json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]
     assert list(queue) == ["Promotion to Stable failed."], "its phrase is offered, never its details"
+    assert woke == [("missing", tmp_path, "ru")]
     budget = {"text": "The total budget is spent, so this turn did not start.", "role": "system",
               **host_notice.fields("budget_exhausted", step="raise_total_budget")}
     unpaused = {"text": "Paused: the authority could not be read.", "role": "system", "system_type": "task_pause_notice",

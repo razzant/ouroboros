@@ -23,6 +23,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 from ouroboros.review_state import load_state
 from ouroboros.task_results import write_task_result
+from tests._review_wait import HANG_GUARD_SEC, HOLD_SEC, join_author as _join, until
 from tests._slow_git import posix_git, slow_git  # noqa: F401
 from tests._task_controls import ENDINGS, LETTERS, end_the_work, forget, last_turn_asked, running
 
@@ -31,16 +32,6 @@ TASK = "receptive-author"
 
 def _git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def until(predicate, timeout=60.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = predicate()
-        if value:
-            return value
-        time.sleep(0.02)
-    raise AssertionError("expected state did not arrive")
 
 
 def _extract(_response):
@@ -67,14 +58,14 @@ class Reviewer:
             first, self._first[model] = self._first[model], False
         if first and model == "m2":
             self.preparing_m2.set()
-            assert self.launch_m2.wait(60)
+            assert self.launch_m2.wait(HOLD_SEC)
 
         def send():
             from ouroboros.llm_attempt import require_physical_dispatch_window
             require_physical_dispatch_window()  # the real final-sender handoff: Pause's refusal lives here
             self.rounds.append(model)
             self.sent[model].set()
-            assert not first or self.gates[model].wait(60)
+            assert not first or self.gates[model].wait(HOLD_SEC)
             return {"round": model}
         ua.execute_physical_attempt(ua.AttemptRequest(model=model, provider="test", reservation_usd=.05),
                                     send, extractor=_extract)
@@ -164,10 +155,10 @@ def author(tmp_path, monkeypatch):
     # not prove a call stopped (it may not have registered yet), and a call that outlives teardown
     # runs on restored real bindings (#1955).
     for producer in producers:
-        producer.join(60)
+        producer.join(HANG_GUARD_SEC)
     assert not [p.name for p in producers if p.is_alive()], "an author call outlived its test"
     from ouroboros import review_operation
-    until(lambda: not [op for op in review_operation._LIVE.values() if op.task_id == TASK], timeout=60)
+    until(lambda: not [op for op in review_operation._LIVE.values() if op.task_id == TASK], timeout=HANG_GUARD_SEC)
     config.reset_runtime_mode_baseline_for_tests()
 
 
@@ -175,12 +166,6 @@ def _parent(a):
     import queue
     return model_wait.task_model_wait_scope(task={"id": TASK, "chat_id": 7, "_attempt": 1}, drive_root=a.data,
                                             event_queue=queue.Queue(), worker_slot_held=False)
-
-
-def _join(thread):
-    """Wait for completion, failing at the hang bound before reading the result."""
-    thread.join(60)
-    assert not thread.is_alive(), f"author call {thread.name} did not finish"
 
 
 def _produce(a, run):
