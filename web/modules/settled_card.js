@@ -315,7 +315,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (evt.system_type === 'subagent_started' && !isReplayActive()) noteChildStartAttempt(record, evt.task_attempt);
         observeChildStart(record, evt);
         noteChildFailure(record, evt, summary);
-        const reviewsChanged = attachTaskDetailReviews(childId, evt);
+        const reviewsChanged = attachTaskDetailReviews(childId, evt);  // its reviews alone: the ending is told right here
         return Boolean(queueTaskLiveUpdate(summary, childId, summary.childCauseTs || rawTs) || filled || reviewsChanged);
     };
 }
