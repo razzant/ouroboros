@@ -143,6 +143,23 @@ def test_a_listing_that_crosses_the_move_names_every_card(tmp_path, monkeypatch)
         assert folder.names() == {name: at for name, (_, at) in cards.items()} and moved
 
 
+@pytest.mark.parametrize("stands", ["no folder", "a link that leads nowhere"])
+def test_what_stands_there_and_cannot_be_read_is_no_folder_without_cards(tmp_path, stands):
+    written(tmp_path, TASK)
+    card = _path(tmp_path, f"tool_dispatch_{INVOCATIONS[0]}.json")
+    if stands == "no folder":
+        card.parent.rename(tmp_path / "aside")
+        card.parent.write_text("", encoding="utf-8")
+    elif os.name == "nt":
+        pytest.skip("a link asks for a privilege there")
+    else:
+        card.unlink()
+        card.symlink_to(tmp_path / "nowhere")
+    with pytest.raises(OSError):
+        list(tool_call_log.dispatch_times(tmp_path, TASK, ""))
+    assert model_send_seal.reconcile_model_send_seals(tmp_path)["status"] == "unknown"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
 @pytest.mark.parametrize("linked", [".", "..", "../.."])
 def test_a_card_refused_at_its_address_is_not_opened_by_the_second_look(tmp_path, linked):

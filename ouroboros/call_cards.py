@@ -89,13 +89,20 @@ class CallFolder:
     def names(self, pattern: str = "*.json") -> Dict[str, int]:
         """``{file name: mtime_ns}`` of the cards whose names match PATTERN, in either place. The container is asked before
         and after the folder: a card that moves one way or the other meanwhile is in one of the answers. What stands at the
-        folder's place and is no folder raises: nobody knows what it hides."""
+        folder's place and is no folder raises, as a card's link that leads nowhere does: nobody knows what it hides."""
         moved, files = self.moved_names(), {}
-        with contextlib.suppress(FileNotFoundError), os.scandir(self.folder) as listing:
-            for entry in listing:
+        try:
+            listing = os.scandir(self.folder)
+        except FileNotFoundError:
+            listing = contextlib.nullcontext(())
+        with listing as entries:
+            for entry in entries:
                 if fnmatch.fnmatchcase(entry.name, pattern):
-                    with contextlib.suppress(FileNotFoundError):
+                    try:
                         files[entry.name] = entry.stat().st_mtime_ns
+                    except FileNotFoundError:  # it moved just now
+                        if entry.is_symlink():
+                            raise
         moved.update(self.moved_names())
         return {**{name: at for name, (at, _) in moved.items() if fnmatch.fnmatchcase(name, pattern)}, **files}
 
