@@ -36,8 +36,8 @@ def file_bytes(path: pathlib.Path, max_bytes: Optional[int] = None) -> bytes:
         return path.read_bytes()
     with path.open("rb") as handle:
         raw = handle.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        raise _too_large(path.stat().st_size)
+        if len(raw) > max_bytes:
+            raise _too_large(os.fstat(handle.fileno()).st_size)
     return raw
 
 
@@ -175,11 +175,8 @@ def folders_under(path: pathlib.Path, unread: set) -> Iterator[pathlib.Path]:
         if calls.is_relative_to(path):
             try:
                 names = sorted(os.listdir(containers))
-            except FileNotFoundError:
-                unread.update([containers] if containers.is_symlink() else [])  # it leads nowhere
-                continue
             except OSError as exc:
-                if not (isinstance(exc, NotADirectoryError) and drive.is_file()):  # but in one file nothing lies
+                if os.path.lexists(containers) or not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
                     unread.add(containers)
                 continue
             yield from (calls / name[:-len(".sqlite")] for name in names if name.endswith(".sqlite"))
