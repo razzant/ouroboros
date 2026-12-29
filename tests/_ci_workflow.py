@@ -19,9 +19,9 @@ class _Needs(dict):
         return SimpleNamespace(result=self.results.get(name, "success"), outputs=SimpleNamespace(**outputs))
 
 
-def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=False, attempt=1,
+def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=False, attempt=1, run_id=77,
                    repository="razzant/ouroboros", e2e_live="false", scope="", macos=False, run_live_lane="",
-                   macos_after_release=False, signer="", results=None, outputs=None):
+                   macos_after_release=False, signer="", results=None, outputs=None, pr_number=42):
     """Evaluate the workflow's small expression vocabulary against real event shapes.
 
     ``scope``/``macos``/``run_live_lane`` are dispatch inputs; a push carries none (``inputs`` is empty there).
@@ -40,12 +40,13 @@ def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=Fa
     expression = re.sub(r"needs\.([\w-]+)", lambda match: f"needs[{match[1]!r}]", expression)
     dispatch = {"e2e_live": e2e_live, "scope": scope, "macos": macos, "run_live_lane": run_live_lane}
     github = SimpleNamespace(
-        event_name=event, ref=ref, base_ref=base, run_id=77, run_attempt=attempt, repository=repository,
+        event_name=event, ref=ref, base_ref=base, run_id=str(run_id), run_attempt=str(attempt), repository=repository,
         event=SimpleNamespace(
             schedule=schedule, before="previous-tip",
             inputs=SimpleNamespace(**{key: str(value).lower() if type(value) is bool else value
                                       for key, value in dispatch.items()}),
-            pull_request=SimpleNamespace(number=42, base=SimpleNamespace(sha="pr-base")),
+            pull_request=SimpleNamespace(number=pr_number if event == "pull_request" else "",
+                                         base=SimpleNamespace(sha="pr-base")),
         ),
     )
     return eval(expression, {"__builtins__": {}}, {
