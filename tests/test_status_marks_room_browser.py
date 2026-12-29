@@ -290,9 +290,24 @@ def test_the_first_answer_grows_out_of_the_dots_and_no_other_row_does(room_ui):
     page.get_by_text("That is all there is").last.wait_for()
     transport.refresh()
     opened["found by a reconnect"] = page.evaluate("window.__opened.length")
-    seen = {"opened": opened, "before": before, "along": along, "after": after}
+    # Once more, and a wheel takes the feed as it comes: everything stands where it is, at once.
+    transport.activities = [rw.activity("t-more", kind="direct_chat", client_message_id="cm-more")]
+    transport.send({"type": "chat", "chat_id": 1, "row_address": "row:1@8#more", **rw.owner("And the index?", "cm-more", 8)})
+    transport.refresh()
+    typing.wait_for(state="visible")
+    page.evaluate("window.__held.splice(0)")
+    opened["and one more"] = answer("t-more", "The index " + "is read as well " * 40, 9)
+    riding = """() => ({growing: document.querySelectorAll('[data-growing]').length, pictures: document.querySelectorAll('.typing-picture').length,
+        tracks: window.__held.filter((track) => track.playState !== 'idle').length})"""
+    held = page.evaluate(riding)
+    page.mouse.move(700, 300)
+    page.mouse.wheel(0, -30)
+    page.wait_for_function("() => !document.querySelector('[data-growing]')")
+    hand = page.evaluate(riding)
+    seen = {"opened": opened, "before": before, "along": along, "after": after, "held": held, "a hand": hand}
     rw.evidence("status-marks-answer-grows", seen)
-    assert opened == {"another work first": 0, "his own": 1, "delivered again": 1, "found by a reconnect": 1}, seen
+    assert opened == {"another work first": 0, "his own": 1, "delivered again": 1, "found by a reconnect": 1, "and one more": 2}, seen
+    assert held["growing"] == 1 and held["tracks"] > 2 and hand == {"growing": 0, "pictures": 0, "tracks": 0}, ("a hand on the feed ends it", seen)
     start, middle, end = along["start"], along["middle"], along["end"]
     near = lambda one, other, by=1: all(abs(a - b) <= by for a, b in zip(one, other))  # noqa: E731
     assert near(start["open"], before["dots"]) and near(start["asked"], before["asked"]), ("the first frame is the last one before it", seen)

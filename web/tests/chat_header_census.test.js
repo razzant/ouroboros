@@ -30,7 +30,7 @@ const markOf = (chip) => {
 };
 
 function makeInstance({ details = {}, calls = [], state = { census: null }, chatId = 1, asPanel = false, hook = null,
-    latest = () => null, readState = true, windowEvents = false, initiallyConnected = true, retained = false } = {}) {
+    latest = () => null, readState = true, windowEvents = false, initiallyConnected = true, retained = false, more = {} } = {}) {
     const env = installDom(async (url) => {
         calls.push(String(url));
         // A test's own answer for one address (held, refused), else the fixture's.
@@ -81,7 +81,7 @@ function makeInstance({ details = {}, calls = [], state = { census: null }, chat
             // The page-wide sequencer fans a fetched census into the instance.
             apply: (request, data) => { inst?.hydrateStateSnapshot(data, request.requestedAt); },
         },
-        chatId, idPrefix: 'chat', mountEl: env.mount, asPanel,
+        chatId, idPrefix: 'chat', mountEl: env.mount, asPanel, ...more,
     });
     inst = instance;
     const status = () => env.mount.querySelector('.status-badge')?.textContent;
@@ -845,36 +845,20 @@ const atRest = (activity) => ({ activity, live: false });
 
 // ---- the first answer to his words grows out of the dots (chat_status.js); what is seen is tests/test_answer_grows_browser.py's
 
-/** An engine that animates and says which rows a task has put into a feed, as a browser does: until that task's
- * microtasks. The feed is 600 px of a longer one, at its end; a new row is `row(at)`. */
-function living(t, chatId = 1) {
-    const prior = globalThis.MutationObserver, { insertBefore, animate, cloneNode } = ElementStub.prototype, observers = new Set(), played = [];
-    globalThis.MutationObserver = class {
-        constructor() { this.records = []; observers.add(this); }
-        observe(target) { this.target = target; }
-        disconnect() { observers.delete(this); }
-        takeRecords() { return this.records.splice(0); }
-    };
+/** An engine that animates. The feed is 600 px of a longer one, at its end; a new row is `row(at)`. */
+function living(t, chatId = 1, more = {}) {
+    const { animate, cloneNode } = ElementStub.prototype, played = [];
     Object.assign(ElementStub.prototype, {
-        insertBefore(node, before) {
-            const from = node.parentNode;
-            for (const watch of observers) {
-                if (watch.target === from) watch.records.push({ addedNodes: [], removedNodes: [node] });
-                if (watch.target === this) watch.records.push({ addedNodes: [node], removedNodes: [] });
-                queueMicrotask(() => { watch.records = []; });
-            }
-            return insertBefore.call(this, node, before);
-        },
         animate(frames, timing) {
-            const track = { row: this, frames, ...timing };
+            const track = { row: this, frames, ...timing, cancel() { track.cancelled = true; } };
             track.finished = new Promise((end) => { track.end = end; });
             played.push(track);
             return track;
         },
         cloneNode() { return Object.assign(new ElementStub(this.tagName, this.ownerDocument), { picture: true }); },
     });
-    t.after(() => { globalThis.MutationObserver = prior; Object.assign(ElementStub.prototype, { insertBefore, animate, cloneNode }); });
-    const fx = makeInstance({ chatId, asPanel: chatId !== 1 }), { document, window } = globalThis;
+    t.after(() => { Object.assign(ElementStub.prototype, { animate, cloneNode }); });
+    const fx = makeInstance({ chatId, asPanel: chatId !== 1, more }), { document, window } = globalThis;
     t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
     const css = { '--motion-open': '340ms', '--motion-close': '280ms', '--motion-fade': '180ms', '--ease-sheet': 'sheet' };
     const feed = document.byId.get('chat-messages'), box = (top, height, width = 600, left = 20) => ({ top, height, left, width, bottom: top + height, right: left + width });
@@ -923,6 +907,89 @@ for (const chatId of [1, 7]) {
     });
 }
 
+test('the dots are lent once, and to a row that comes where they stand', async (t) => {
+    const fx = living(t);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'), OTHER);
+    const later = fx.say('a', { ts: '2126-12-16T08:21:00Z' });
+    assert.deepEqual([await fx.grew(), dots()], [[later], 'moving'], 'another work keeps the dots moving');
+    fx.say('a', { content: 'Said before it', ts: '2126-12-16T08:20:30Z' });
+    assert.deepEqual([fx.rows().at(-1), await fx.grew()], [later, []], 'words of the same turn that come late, over it');
+    await fx.send('cm-b');
+    fx.works(TAKEN('b', 'cm-b'), OTHER);
+    fx.say('other', { system_type: 'proactive_message', ts: '2126-12-16T08:30:00Z' });
+    fx.say('b', { ts: '2126-12-16T08:29:00Z' });
+    assert.deepEqual(await fx.grew(), [], 'another work stands where the dots stood');
+    await fx.send('cm-c');
+    fx.works(TAKEN('c', 'cm-c'));
+    const quiz = (state) => fx.handlers.get('quiz')({ ...question('c', state), type: 'quiz', chat_id: 1, ts: '2126-12-16T08:40:00Z' });
+    quiz('open');
+    assert.deepEqual([(await fx.grew()).length, dots()], [1, ''], 'its question comes out of them');
+    quiz('answered');
+    fx.works(TAKEN('c', 'cm-c'));
+    assert.equal(dots(), 'moving', 'his answer sends it on');
+    assert.deepEqual(await fx.grew(), []);
+    const answer = fx.say('c', { ts: '2126-12-16T08:41:00Z' });
+    assert.deepEqual(await fx.grew(), [answer], 'and what it says then comes out of these');
+});
+
+test('at rest nobody looks for an answer among the rows', async (t) => {
+    const fx = living(t), rest = () => fx.census([], true, Infinity, room('idle'));
+    fx.handlers.get('chat')({ ...ASKED, type: 'chat', chat_id: 1, content: 'Written on the phone', client_message_id: 'cm-a', row_address: 'row:mine', ts: '2126-12-16T08:19:00Z' });
+    for (let n = 0; n < 5; n += 1) fx.say('other', { system_type: 'proactive_message', content: `Night report ${n}`, row_address: `row:n${n}` });
+    rest();
+    await fx.settle();
+    const { querySelector } = ElementStub.prototype;
+    let asked = 0;
+    ElementStub.prototype.querySelector = function (selector) { asked += selector.startsWith('.chat-quote') ? 1 : 0; return querySelector.call(this, selector); };
+    t.after(() => { ElementStub.prototype.querySelector = querySelector; });
+    rest();
+    assert.deepEqual([asked, dots()], [0, '']);
+    fx.works(TAKEN('a', 'cm-a'));
+    assert.deepEqual([asked > 0, dots()], [true, 'moving'], 'the case: while his words wait, it is looked for');
+});
+
+test('an answer still growing is read by nobody; as it stands the room is offered its read', async (t) => {
+    let offers = 0;
+    const fx = living(t, 7, { onReadingLatest: () => { offers += 1; } });
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const answer = fx.say('a', { row_address: 'row:a', content: 'Words of a' });
+    fx.at(globalThis.document.byId.get('chat-input-area'), 560, 40);
+    fx.at(answer, 300, 220, 500);
+    answer.closest = (selector) => (selector.includes('[data-growing]') && answer.hasAttribute('data-growing') ? answer : null);
+    await fx.settle();
+    fx.state.pages = new Map([['recent', { messages: [words('a', { history_id: 'chat:a', row_address: 'row:a', ts: '2126-12-16T08:20:00Z' })],
+        window: { complete: true, latest_message: { history_id: 'chat:a', out_of_order: false } } }]]);
+    const early = await fx.instance.refreshHistory({ revision: 3 });
+    assert.deepEqual([answer.dataset.historyId, answer.hasAttribute('data-growing'), early.painted, early.read, offers], ['chat:a', true, true, false, 0]);
+    fx.played.forEach((track) => track.end());
+    await fx.settle();
+    assert.deepEqual([answer.hasAttribute('data-growing'), offers], [false, 1]);
+    assert.equal((await fx.instance.refreshHistory({ revision: 3 })).read, true);
+});
+
+test('a landing meets the rows where they stand: Find\'s match is not carried away by the answer', async (t) => {
+    const fx = living(t), { feed, at } = fx;
+    fx.say('other', { system_type: 'proactive_message', row_address: 'row:found' });
+    const found = fx.rows().at(-1);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const answer = fx.say('a');
+    // The feed has followed it to its end: 1953 px that the rows above ride.
+    at(answer, -1453, 2000, 500);
+    at(found, -1600, 40);
+    Object.assign(feed, { scrollTop: 3000, scrollHeight: 3600 });
+    await fx.settle();
+    const ride = fx.played.find(({ row, frames }) => row === answer && frames[0].clipPath);
+    assert.ok(ride, 'the case: it grows');
+    const drawn = (top) => ({ top, bottom: top + 40, left: 20, right: 620, width: 600, height: 40 });
+    found.getBoundingClientRect = () => drawn(ride.cancelled ? -1600 : -819);  // four tenths of the way to go
+    const { state } = await fx.instance.revealSource('row:found', undefined, null, { focus: false, locate: () => null });
+    assert.deepEqual([state, fx.played.every((track) => track.cancelled), answer.hasAttribute('data-growing')], ['found', true, false], 'all of it has ended');
+    assert.ok(Math.abs(feed.scrollTop - (3000 - 1600)) < 100, `it lands on the place the row has: ${feed.scrollTop}`);
+});
+
 test('the card of the work that took his words grows out of the dots', async (t) => {
     const fx = living(t);
     await fx.send('cm-a');
@@ -943,6 +1010,11 @@ test('what no frame of the present brought stands at once: history, frames kept 
     await fx.instance.refreshHistory({ revision: 2 });
     fx.works(TAKEN('cm-a', 'cm-a'));
     assert.deepEqual([await fx.grew(), dots()], [[], ''], 'an answer a reconnect found in history');
+    await asked('cm-a2');
+    const live = fx.say('cm-a2', { row_address: 'row:a3' });
+    assert.deepEqual(await fx.grew(), [live], 'the case: in this same room one that comes live does grow');
+    fx.say('cm-a2', { row_address: 'row:a3' });
+    assert.deepEqual(await fx.grew(), [], 'and not again as it is delivered again');
     await asked('cm-b');
     globalThis.document.hidden = true;
     fx.say('cm-b');
@@ -953,12 +1025,6 @@ test('what no frame of the present brought stands at once: history, frames kept 
     await fx.settle();
     fx.works(TAKEN('cm-c', 'cm-c'));
     assert.deepEqual([await fx.grew(), dots()], [[], ''], 'a row that stood before its work was known to be his');
-    await fx.send('cm-d');
-    const early = fx.say('cm-d');
-    await fx.settle();
-    fx.feed.insertBefore(early, typingBubble());
-    fx.works(TAKEN('cm-d', 'cm-d'));
-    assert.deepEqual(await fx.grew(), [], 'nor has a row come that only moved');
     fx.feed.still = true;
     await asked('cm-e');
     fx.played.length = 0;
