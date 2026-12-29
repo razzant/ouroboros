@@ -147,8 +147,8 @@ def idle_carriers(pool: Any = None) -> list:
 
 def carrier_rss() -> Dict[str, Any]:
     """In a carrier: its own resident size now, measured in-process (``update_generation_facts._rss``:
-    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size its
-    last memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before one ran): that job is gone by
+    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size this
+    turn's memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before it ended): that job is gone by
     now, so no process's size holds what a start takes while it reads (``pool_admission.view_job_size``)."""
     try:
         from ouroboros.update_generation_facts import _rss
@@ -221,12 +221,14 @@ def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, 
 
 
 def _note_view_job(slot: Any, sample: Dict[str, Any]) -> None:
-    """Under the checks of the reading it rode (its process, task and handoff): keep what this process's last
-    memory-view job measured of itself, by the read's own time, so a late delivery never replaces a later job's."""
+    """Under the checks of the reading it rode (its process, task and handoff): keep the largest a memory-view job of
+    this process measured of itself (a helper's small read after a full one lowers no price), by the read's own time."""
     size, at, prior = sample.get("view_job_bytes"), sample.get("at"), getattr(slot, "view_job", None)
     if type(size) is not int or (prior and prior["pid"] == sample.get("pid") and type(at) in (int, float)
                                  and type(prior["at"]) in (int, float) and at <= prior["at"]):
         return
+    if prior and prior["pid"] == sample.get("pid"):
+        size = max(size, prior["bytes"])
     slot.view_job = {"bytes": size, "pid": sample.get("pid"), "at": at}
 
 
@@ -243,7 +245,7 @@ def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any =
     slot.loaded_rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
                        "pid": sample["pid"], "task_id": str(task_id or ""), "phase_generation": str(generation or ""),
                        "at": sample["at"]}
-    _note_view_job(slot, sample)  # the first reading after a build is the first to carry that build's job
+    _note_view_job(slot, sample)  # this control frame can arrive before the beat that names the build's job
 
 
 def carrier_vitals() -> Dict[str, Any]:
