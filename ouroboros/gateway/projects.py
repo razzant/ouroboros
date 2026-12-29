@@ -198,6 +198,41 @@ async def api_projects_list(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+async def api_projects_page(request: Request) -> JSONResponse:
+    """Keep decoding, the catalogue read and response encoding off the server loop."""
+    raw = await request.body()
+
+    def read():
+        import json
+
+        from ouroboros.gateway.client_contracts import ProjectPageRequest
+        from ouroboros.gateway.schema import validate_ingress
+        from ouroboros.project_pages import InvalidProjectPage, ProjectCatalogChanged, project_page
+
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            return json_error("Expected a JSON object.", 400)
+        if errors := validate_ingress(body, ProjectPageRequest):
+            return json_error(errors[0], 400)
+        try:
+            page = project_page(request_drive_root(request), mode=body["mode"], query=body.get("query", ""),
+                                after=body.get("after"), limit=body.get("limit"), keep=body.get("keep", ()))
+            if scope := request_profile_scope(request):
+                page["profile_scope"] = scope
+            return UTF8JSONResponse(page)
+        except InvalidProjectPage as exc:
+            return json_error(str(exc), 400)
+        except ProjectCatalogChanged:
+            return json_error("Projects changed. Start again from the first page.", 409,
+                              error_code="project_catalog_changed")
+        except Exception:
+            log.warning("Project page unavailable", exc_info=True)
+            return json_error("Could not read Projects.", 503)
+
+    return await run_in_threadpool(read)
+
+
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -852,5 +887,6 @@ __all__ = [
     "api_project_update",
     "api_projects_create",
     "api_projects_list",
+    "api_projects_page",
     "api_projects_resolve_folder",
 ]

@@ -126,6 +126,12 @@ class Gateway:
                                  **({"after_cursor": after} if mode != "older" and not limits else {})})
         if path == "/api/health":
             return JSONResponse({"status": "ok", "abi_version": "test-abi", "boot": {"phase": "ready"}})
+        if path == "/api/projects/page":
+            if body != {"mode": "cli", "limit": 30} or len(self.projects) > 30:
+                return JSONResponse({"error": "Script this search or next page in replies."}, 400)
+            return JSONResponse({"projects": self.projects, "basis": "message", "next_key": None, "complete": True,
+                                 "total": len(self.projects), "remaining": 0, "catalog_revision": None,
+                                 "profile_scope": self.profile})
         if path == "/api/projects":
             rows = [row for row in self.projects if query.get("chat_id", str(row["chat_id"])) == str(row["chat_id"])]
             return JSONResponse({"projects": rows, "complete": True, "profile_scope": self.profile})
@@ -169,7 +175,8 @@ class Gateway:
         self.url = f"http://127.0.0.1:{self._sock.getsockname()[1]}"
         routes = [Route(path, self._http, methods=[method]) for method, path in (
             ("GET", "/api/health"), ("GET", "/api/state"), ("GET", "/api/chat/history"),
-            ("GET", "/api/projects"), ("GET", "/api/tasks/{task_id}"), ("POST", "/api/tasks/{task_id}/{action}"),
+            ("GET", "/api/projects"), ("POST", "/api/projects/page"),
+            ("GET", "/api/tasks/{task_id}"), ("POST", "/api/tasks/{task_id}/{action}"),
             ("POST", "/api/decisions"), ("POST", "/api/decisions/secret"), ("POST", "/api/command"),
             ("POST", "/api/chat/upload"),
         )]
