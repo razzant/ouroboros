@@ -780,6 +780,8 @@ def _seal_manifest_paths(drive_root: pathlib.Path, limit: int) -> List[pathlib.P
             with call_cards.CallFolder(folder) as cards:
                 found += [(at, folder / name) for name, at in cards.names().items()
                           if not name.endswith(".model_send_violation.json")]
+        except NotADirectoryError:
+            continue  # Python 3.10 names files too
         except (OSError, ValueError):  # cannot be listed now: as a manifest that does not read it makes the pass unknown
             found.append((sys.maxsize, folder))
     return [path for _, path in heapq.nlargest(max(0, int(limit)), found)]

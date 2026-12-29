@@ -13,6 +13,7 @@ from pathlib import Path
 from ouroboros import call_cards, observability, usage_store
 from ouroboros.evidence_packs import EvidenceUnavailable
 from ouroboros.model_send_seal import SEAL_VERSION
+from ouroboros.task_source_store import SourceSizeExceeded
 from ouroboros.usage_ledger import HTTP_REFUSED
 
 _PAGE_SIZE = 40
@@ -179,10 +180,13 @@ def read_attempt(root: Path, task_id: str, attempt_id: str, *, max_bytes: int | 
         raise ValueError("Attempt and manifest identifiers differ")
     body_limit, record_limit = max(max_bytes or 0, _BODY_LIMIT), max(max_bytes or 0, _MANIFEST_LIMIT)
     try:
-        record, manifest = observability.read_call_manifest_ref(
-            root, ref, task_id=task_id, max_bytes=record_limit, admit=_admit_record(record_limit),
-            call_types=("physical_llm_candidate",), with_raw=True,
-        )
+        try:
+            record, manifest = observability.read_call_manifest_ref(
+                root, ref, task_id=task_id, max_bytes=record_limit, admit=_admit_record(record_limit),
+                call_types=("physical_llm_candidate",), with_raw=True,
+            )
+        except SourceSizeExceeded:  # a card its finished task's container holds is refused by its size alone
+            raise _RecordTooLarge(call_cards.size(observability.call_manifest_path(root, task_id, attempt_id)) or 0) from None
         seal = manifest.get("model_send_seal")
         digest, size, basis = (row.get(k) for k in (
             "candidate_raw_sha256", "candidate_raw_size_bytes", "candidate_measurement_kind"))

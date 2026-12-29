@@ -133,26 +133,26 @@ def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
             continue
         if admit is not None:
             admit(path)
-        try:
-            with path.open("rb") as stream:
-                raw = stream.read(_MANIFEST_BYTES + 1)
-        except FileNotFoundError:
+
+        def look() -> bytes:  # what stands there and is no file is no record
             try:
-                raw = call_cards.moved(path, admit=admit, max_bytes=_MANIFEST_BYTES)
-            except PermissionError:  # only ``admit``'s: the container's own failures have their own type
-                raise
-            except SourceSizeExceeded:
-                continue
-            except (OSError, ValueError) as exc:  # a damaged container is no absence either
-                unreadable = exc
-                continue
-            if raw is None:
-                continue
-        except OSError as exc:
+                if path.is_file():
+                    return call_cards.file_bytes(path, _MANIFEST_BYTES)
+            except PermissionError as exc:
+                raise OSError(f"{path.name}: PermissionError") from exc
+            raise FileNotFoundError(path)
+
+        try:
+            raw = call_cards.read(path, admit=admit, max_bytes=_MANIFEST_BYTES, look=look)
+        except (FileNotFoundError, SourceSizeExceeded):
+            continue
+        except PermissionError:  # only ``admit``'s: every other failure has its own type
+            raise
+        except (OSError, ValueError) as exc:  # a damaged container is no absence either
             unreadable = exc
             continue
         try:
-            manifest = json.loads(raw.decode("utf-8")) if len(raw) <= _MANIFEST_BYTES else None
+            manifest = json.loads(raw.decode("utf-8"))
         except ValueError:
             continue
         if isinstance(manifest, dict) and manifest.get("task_id") == task_id and manifest.get("call_id") == call_id:

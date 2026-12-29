@@ -850,17 +850,22 @@ class RetentionWalk:
 
         if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
             raise InvalidRetainedSource("linked call inventory destination", target.parent)
-        try:
+        info = None
+
+        def look():
+            nonlocal info
             handle, info = open_regular_file(target.parent, target.name)
+            with handle:
+                return handle.read()
+
+        try:
+            return call_cards.read(target, look=look), info
         except FileNotFoundError:
-            try:
-                return call_cards.moved(target), None
-            except packs.EvidenceCorrupt:
-                if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
-                    raise  # the card this one displaces can lie there still: owed, as while the container is busy
-                return None, None
-        with handle:
-            return handle.read(), info
+            return None, None
+        except packs.EvidenceCorrupt:
+            if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
+                raise  # the card this one displaces can lie there still: owed, as while the container is busy
+            return None, None
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs

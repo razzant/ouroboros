@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from devtools.benchmarks.gaia import audit_leakage
 from ouroboros import call_cards, call_record_fold, headless, late_tool_results, model_send_seal, observability
-from ouroboros import saved_state_retirement, store, task_source_store as tss, tool_call_log
+from ouroboros import saved_state_retirement, store, task_source_store as tss
 from ouroboros.evidence_packs import EvidenceCorrupt, EvidenceUnavailable
 from ouroboros.task_results import STATUS_COMPLETED, write_task_result
 from ouroboros.tools.core_file_tools import _list_files, _read_file
@@ -50,8 +51,7 @@ def test_a_card_that_cannot_be_read_now_is_unknown_and_never_absent(tmp_path):
     readers = [lambda: call_cards.read(_path(tmp_path, name)), lambda: call_cards.size(_path(tmp_path, name)),
                lambda: call_cards.CallFolder(_path(tmp_path, name).parent).names(),
                lambda: observability.read_call_manifest(tmp_path, task_id=TASK, call_id="safety_1"),
-               lambda: observability.read_call_manifest_ref(tmp_path, ref, task_id=TASK),
-               lambda: list(tool_call_log.dispatch_times(tmp_path, TASK, ""))]
+               lambda: observability.read_call_manifest_ref(tmp_path, ref, task_id=TASK)]
     with contextlib.closing(sqlite3.connect(place, isolation_level=None)) as holder:
         holder.execute("BEGIN EXCLUSIVE")
         for read in readers:
@@ -81,8 +81,7 @@ def test_a_container_this_body_cannot_judge_never_hides_the_cards_it_may_hold(tm
     folder = _path(tmp_path, name).parent
     for read in (lambda: call_cards.read(folder / name), lambda: call_cards.CallFolder(folder).names(),
                  lambda: observability.read_call_manifest(tmp_path, task_id=TASK, call_id="safety_1"),
-                 lambda: observability.read_call_manifest_ref(tmp_path, ref, task_id=TASK),
-                 lambda: list(tool_call_log.dispatch_times(tmp_path, TASK, ""))):
+                 lambda: observability.read_call_manifest_ref(tmp_path, ref, task_id=TASK)):
         with pytest.raises((EvidenceCorrupt, EvidenceUnavailable)):
             read()
     persist = observability.persist_call(tmp_path, task_id="another", call_id="1", call_type="tool_call", payload={"result": 1})
@@ -145,8 +144,9 @@ def test_a_listing_that_crosses_the_move_names_every_card(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("stands", ["no folder", "a link that leads nowhere"])
 def test_what_stands_there_and_cannot_be_read_is_no_folder_without_cards(tmp_path, stands):
+    """The audit of sent requests asks folders alone: a file beside them (``.DS_Store``) is none of its business."""
     written(tmp_path, TASK)
-    card = _path(tmp_path, f"tool_dispatch_{INVOCATIONS[0]}.json")
+    card = _path(tmp_path, "safety_1.json")
     if stands == "no folder":
         card.parent.rename(tmp_path / "aside")
         card.parent.write_text("", encoding="utf-8")
@@ -156,23 +156,29 @@ def test_what_stands_there_and_cannot_be_read_is_no_folder_without_cards(tmp_pat
         card.unlink()
         card.symlink_to(tmp_path / "nowhere")
     with pytest.raises(OSError):
-        list(tool_call_log.dispatch_times(tmp_path, TASK, ""))
-    assert model_send_seal.reconcile_model_send_seals(tmp_path)["status"] == "unknown"
+        call_cards.CallFolder(card.parent).names()
+    assert model_send_seal.reconcile_model_send_seals(tmp_path)["status"] == ("completed" if stands == "no folder" else "unknown")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+@pytest.mark.parametrize("comes_back", [False, True])
 @pytest.mark.parametrize("linked", [".", "..", "../.."])
-def test_a_card_refused_at_its_address_is_not_opened_by_the_second_look(tmp_path, linked):
-    """The file, its task's folder or every task's leads to another drive: the container's "not here" opens nothing."""
+def test_a_look_after_the_container_refuses_what_the_first_one_would(tmp_path, monkeypatch, linked, comes_back):
+    """The file, its task's folder or every task's leads to another drive, where the card stands or comes back meanwhile."""
     foreign, root = tmp_path / "foreign", tmp_path / "own"
     ref = observability.persist_call(foreign, task_id=TASK, call_id="answer", call_type="llm_response", payload={})["manifest_ref"]
     link, target = (Path(os.path.normpath(_path(drive, "answer.json") / linked)) for drive in (root, foreign))
     link.parent.mkdir(parents=True)
     link.symlink_to(target)
-    assert _path(root, "answer.json").read_bytes() == Path(ref["path"]).read_bytes(), "the very bytes the reference names"
-    with pytest.raises(ValueError, match="outside its drive"):
-        observability.read_call_manifest_ref(root, {**ref, "path": str(_path(root, "answer.json"))}, task_id=TASK)
-    assert linked == "../.." or call_cards.moved(_path(root, "answer.json")) is None
+    place, raw, container = Path(ref["path"]), Path(ref["path"]).read_bytes(), call_cards.CallFolder._container
+    assert _path(root, "answer.json").read_bytes() == raw, "the very bytes the reference names"
+    monkeypatch.setattr(call_cards.CallFolder, "_container", lambda folder: (place.write_bytes(raw), container(folder))[1])
+    for read in (lambda: observability.read_call_manifest_ref(root, {**ref, "path": str(_path(root, "answer.json"))}, task_id=TASK),
+                 lambda: observability.read_call_manifest(root, task_id=TASK, call_id="answer")):
+        if comes_back:
+            place.unlink()
+        with pytest.raises(ValueError, match="outside its drive"):
+            read()
 
 
 def test_a_version_kept_as_a_file_is_found_beside_a_container_that_does_not_read(tmp_path):
@@ -213,12 +219,14 @@ def test_the_container_is_judged_by_the_reader_s_own_policy_and_loose_only_does_
 
 def test_what_lists_a_tasks_cards_finds_the_moved_ones(tmp_path):
     asked = {"latest answer": lambda: observability.latest_llm_response_text(tmp_path, TASK),
-             "calls of a tool": lambda: sorted(tool_call_log.dispatch_times(tmp_path, TASK, "run_")),
+             "calls a benchmark's audit counts": lambda: records._dispatched(TASK),
              "a request with its history": lambda: saved_state_retirement._call_records(tmp_path, TASK),
              "newest records of all tasks": lambda: model_send_seal._seal_manifest_paths(tmp_path, 5)}
+    records = object.__new__(audit_leakage._ServerRecords)
+    records.data_root = tmp_path
     cards = written(tmp_path, TASK)
     before = {what: ask() for what, ask in asked.items()}
-    assert before["latest answer"] == "answer 1" and len(before["calls of a tool"]) == len(INVOCATIONS)
+    assert before["latest answer"] == "answer 1" and before["calls a benchmark's audit counts"] == len(INVOCATIONS)
     assert before["a request with its history"] and len(before["newest records of all tasks"]) == 5
     assert call_record_fold.fold(tmp_path, TASK)[0] == "folded"
     after = {what: ask() for what, ask in asked.items()}
@@ -261,8 +269,6 @@ def test_a_late_result_that_moved_is_handed_to_the_turn_that_looks_for_it(tmp_pa
         look()
     with pytest.raises(OSError, match="unreadable now"):
         late_tool_results.late_call_ref(tmp_path, TASK, late["call_id"], late["manifest_sha256"])
-    with pytest.raises(EvidenceCorrupt):
-        list(tool_call_log.dispatch_times(tmp_path, TASK, "run_"))
 
 
 def test_a_history_carried_after_the_fold_keeps_the_moved_card_it_displaces(tmp_path):
