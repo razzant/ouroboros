@@ -42,12 +42,11 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_members
-from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
+from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_lineage
 from ouroboros.chronicle_quotes import SPEAKERS
 from ouroboros.chronicle_lead import LEAD_RULE
 from ouroboros.chronicle_store import (DELEGATED_FOCUS_ROLES, STORY_KINDS, ChronicleStore, ChronicleWriteUnconfirmed,
@@ -640,10 +639,10 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     source = chat_chain.iter_room_rows(root, room, from_addr=bounds.get("from") or None,
                                        to_addr=bounds.get("to") or None, task_ids=[task_id] if task_id else None,
                                        period=bounds.get("period") or None, gaps=gaps)
-    if bounds.get("untold"):  # before the page is filled: a told stretch, however long, takes no room of it
-        every = source
-        pages = iter(lambda: list(islice(every, 200)), [])
-        source = (entry for page in pages for entry in memory_inventory.open_candidate_rows(root, room, page))
+    if bounds.get("untold"):  # ``memory_inventory.open_room_rows``' rule, before the page is filled: what is told takes no room of it
+        store = ChronicleStore(root)
+        told, since = store.sealed_row_refs(room), legacy_frontier(store).get("pos")
+        source = (entry for entry in source if type(since) is int and entry[2] >= since and entry[0]["row_sha256"] not in told)
     filters = [f"{key} {bounds[key]}" for key in ("from", "to", "task_id") if bounds.get(key)]
     if bounds.get("period"):
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")

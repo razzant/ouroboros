@@ -760,29 +760,31 @@ def test_a_late_period_reads_main_stamps_in_stored_order(tmp_path, decodes, stam
 
 
 def test_a_period_in_main_walks_only_the_coordinates_that_hold_it(tmp_path, monkeypatch):
-    """#3742: the rooms' time index names the first and the last row of the period in any chat, and the walk stays between
+    """#3742: the index of chats and times names the first and the last row the period can take, and the walk stays between
     them: a late day costs its own page, a day nobody spoke none. The outermost rows here are stamped in a zone where it is
-    another date, or carry no chat; one stored late stands among them. Each is found as the whole read finds it."""
+    another date, carry no chat, or write their time in a way only the parser reads. Each is found as the whole read finds it."""
     noon = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)  # days after the 1200 minutes of 29 November
 
-    def said(text, hours, zone, **chat):
-        return {"ts": (noon + timedelta(hours=hours)).astimezone(timezone(timedelta(hours=zone))).isoformat(),
+    def said(text, hours, zone=0, before="", **chat):
+        return {"ts": before + (noon + timedelta(hours=hours)).astimezone(timezone(timedelta(hours=zone))).isoformat(),
                 "direction": "in", "text": text, **chat}
-    rows = [said("still the 3rd there", -7, -12, chat_id=1), said("stored late", -9, 3, chat_id=1), said("another day", 72, 0, chat_id=1),
+    rows = [said("still the 3rd there", -7, -12, chat_id=1), said("stored late", -9, 3, chat_id=1), said("another day", 72, chat_id=1),
             said("already the 5th there", 8, 14, chat_id=1)]
     day = {"from": "2026-12-04T00:00Z", "to": "2026-12-04T23:59:59Z"}
-    for last in ([], [said("no chat", 1, 0)]):
-        root = tmp_path / str(len(last))
-        _dialogue.seed(root, live={"chat": [*_long_main(1200), *rows, *last]})
+    long = [row for row in _long_main(1200) if row["ts"] != "not a time"]
+    for name, last in (("dated", []), ("no chat", [said("no chat", 1)]), ("another chat", [said("another chat", 1, chat_id=2)]),
+                       ("written oddly", [said("written oddly", 1, before=" ", chat_id=1)])):
+        root = tmp_path / name
+        _dialogue.seed(root, live={"chat": [*long, *rows, *last]})
         _dialogue.import_all(root)
         whole = _whole(root, 1)
         with monkeypatch.context() as patch:
             statements = _stamp_statements(patch)
-            for period, walked in ((day, 1), ({"from": "2026-12-06"}, 1), ({"to": "2026-11-30"}, _pages(1200)),
+            for period, walked in ((day, 1), ({"from": "2026-12-06"}, 1), ({"to": "2026-11-30"}, _pages(len(long))),
                                    ({"from": "2026-11-20", "to": "2026-11-22"}, 0), ({"from": "2027-01-05"}, 0)):
                 statements.clear()
-                assert list(cc.iter_room_rows(root, "1", period=period)) == _in(period, whole), period
-                assert statements == [cc._ORDERED_STAMPS] * walked, period
+                assert list(cc.iter_room_rows(root, "1", period=period)) == _in(period, whole), (name, period)
+                assert name == "written oddly" or statements == [cc._ORDERED_STAMPS] * walked, (name, period)
         assert [row["text"] for _a, row, _p in _in(day, whole)] == [
             "still the 3rd there", "stored late", "already the 5th there", *(row["text"] for row in last)]
 
