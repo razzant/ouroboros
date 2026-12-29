@@ -24,7 +24,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from typing import Any
 
-from ouroboros import evidence_packs as packs, store
+from ouroboros import call_cards, evidence_packs as packs, store
 from ouroboros.evidence_part_cache import LegacyWholeRead, PackedPartReplay, PackedReadOrder, may_have_packs
 from ouroboros.utils import file_identity
 
@@ -843,7 +843,7 @@ class RetentionWalk:
             pass
 
     def _manifest(self, node, data):
-        from ouroboros import observability as obs
+        from ouroboros import observability as obs, task_source_store as tss
         from ouroboros.confined_files import open_regular_file
 
         raw, manifest = data
@@ -860,10 +860,16 @@ class RetentionWalk:
         try:
             handle, info = open_regular_file(target.parent, target.name)
         except FileNotFoundError:
-            previous = None
+            previous = info = None
+            try:
+                previous = call_cards.moved(target)  # its task was folded before this history came
+            except packs.EvidenceCorrupt:
+                if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
+                    raise  # the card this one displaces can lie there still: owed, as while the container is busy
         else:
             with handle:
                 previous = handle.read()
+        if previous is not None:
             try:
                 previous_manifest = json.loads(previous)
             except (ValueError, RecursionError) as exc:
@@ -1039,8 +1045,8 @@ class RetentionWalk:
             if ref is not None:
                 self.reference(ref, task_id)
                 cards.append(raw)
-                with suppress(OSError):  # the card this one displaces
-                    cards.append(obs.call_manifest_path(self.parent, task_id, ref["call_id"]).read_bytes())
+                with suppress(OSError, ValueError):  # the card this one displaces
+                    cards.append(call_cards.read(obs.call_manifest_path(self.parent, task_id, ref["call_id"])))
                 if len(cards) >= _VERSION_BATCH or sum(map(len, cards)) >= _VERSION_BATCH_BYTES:
                     self._prime_versions(task_id, cards)
                     cards = []

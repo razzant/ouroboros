@@ -42,7 +42,9 @@ Code: `tools/shell_audit.py` (undeclared files), `workspace_executor_paths.py` a
 
 **SQL** runs one read-only statement in a process of its own, for 1 second by default and 10 at most. Writers of tasks wait 10 seconds for the lock such a read holds, so a direct read of the task store for more than 5 is refused; a longer one needs `snapshot=true`, which queries a temporary copy.
 
-Code: `tools/query_data.py`, `query_data_sql.py`.
+**The records of model and tool calls** lie in `observability/` under the root `runtime_data`: a card for each call, `calls/<task>/<call>.json`, and the bodies it names by SHA-256 (`query_data` with `op=blob`). Once a task is long over, its cards can stand inside its container `call_containers/<task>.sqlite` in place of files, with every byte kept. The address stays: `read_file`, `list_files` and `search_code` open, list and search them there. A script finds no file any more, so mine asks `ouroboros.call_cards.read(path)`, or writes all records of a task out as files with `python3 ouroboros/task_source_dense.py CONTAINER FOLDER`.
+
+Code: `tools/query_data.py`, `query_data_sql.py`, `call_cards.py`.
 
 ### How my view is built
 

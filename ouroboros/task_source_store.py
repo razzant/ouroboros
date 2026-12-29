@@ -6,6 +6,7 @@ import contextlib, errno, hashlib, io, logging, os, pathlib, sqlite3, stat, thre
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from ouroboros import task_source_dense as dense
 from ouroboros.task_results import validate_task_id
 from ouroboros.utils import _atomic_overwrite, assert_test_data_path, fsync_folder
 
@@ -17,7 +18,7 @@ SOURCE_CONTAINER_FILES = frozenset({
     f"{SOURCE_CONTAINER_NAME}-journal", f"{SOURCE_CONTAINER_NAME}.lock",
 })
 SCHEMA_VERSION = 1
-_CONTAINER_APP_ID = 0x4F555453  # 'OUTS'
+_CONTAINER_APP_ID = dense.APPLICATION_ID
 CHECKPOINT_CATEGORY = "context_checkpoints"
 # Call bodies live in a task's private call container, never in the public one. The name is also the marker a version
 # switch reads in a target's own copy of this file: a body that names it reads every container this one writes.
@@ -276,10 +277,10 @@ def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path, 
     if not app_id or int(app_id[0]) != _CONTAINER_APP_ID:
         raise SourceContainerError(f"not an Ouroboros source container: {db_path}")
     set_busy_timeout(conn, deadline)  # the first standalone read released its SQLite lock
-    ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    if ver is None or str(ver[0]).strip() != str(SCHEMA_VERSION):
-        got = ver[0] if ver is not None else None
-        raise SourceContainerError(f"unsupported schema_version {got!r} in Ouroboros source container: {db_path}")
+    ver = conn.execute("SELECT value, user_version FROM meta, pragma_user_version WHERE key = 'schema_version'").fetchone()
+    got = (None, 0) if ver is None else (str(ver[0]).strip(), int(ver[1]))  # one statement: a fold changes both at once
+    if got not in ((str(SCHEMA_VERSION), 0), (str(dense.SCHEMA_VERSION), dense.SCHEMA_VERSION)):
+        raise SourceContainerError(f"unsupported schema_version {got[0]!r} in Ouroboros source container: {db_path}")
 
 
 def _configure_conn(conn: sqlite3.Connection, *, readonly: bool, sql_deadline: float) -> sqlite3.Connection:
@@ -572,6 +573,8 @@ def _write_row(
             raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
         if same_payload and not is_retired:
             return result
+    elif (kept := dense.snapshot(conn, norm_rel)) is not None and kept[:2] == (size, digest):
+        return result  # a finished task's record, written again late
     fence_publication()
     result["stored_delta"] = _store_chunk_iter(conn, norm_rel, chunks_factory(), digest=digest, size=size,
                                                category=category, source_id=source_id, now=now)
@@ -813,11 +816,12 @@ def get_source_info(
     drive_root: Any, task_id: str, rel_path: Any, *, include_retired: bool = False, container_path: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """Return metadata for ``rel_path`` in ``sources.sqlite``, or None if absent."""
-    with _ro_conn(drive_root, task_id, container_path, rel_path) as (conn, db_path, norm_rel):
+    with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, db_path, norm_rel):
         if conn is None:
             return None
         clause = "" if include_retired else " AND retired_at IS NULL"
         row = conn.execute(f"SELECT * FROM source WHERE rel_path = ?{clause}", (norm_rel,)).fetchone()
+        row = row or next((record for record in dense.rows(conn) if record["rel_path"] == norm_rel), None)
         return _row_to_info(row, db_path) if row else None
 
 
@@ -831,8 +835,9 @@ def active_source_path_hints(drive_root, task_id, paths, *, container_path):
         if conn is None:
             return None if os.path.lexists(path) else set()
         placeholders = ",".join("?" for _ in paths)
-        return {row[0] for row in conn.execute(
+        found = {row[0] for row in conn.execute(
             f"SELECT rel_path FROM source WHERE rel_path IN ({placeholders}) AND retired_at IS NULL", paths)}
+        return found | dense.held(conn, paths)
 
 
 def list_sources(
@@ -840,7 +845,7 @@ def list_sources(
     container_path: Any = None, lock_timeout_sec: float = 30.0,
 ) -> List[Dict[str, Any]]:
     """List source entries stored in ``sources.sqlite`` (returns ``[]`` if DB absent)."""
-    with _ro_conn(drive_root, task_id, container_path, timeout_sec=lock_timeout_sec) as (conn, db_path, _):
+    with _ro_conn(drive_root, task_id, container_path, txn=True, timeout_sec=lock_timeout_sec) as (conn, db_path, _):
         if conn is None:
             return []
         return _list_rows(conn, db_path, category=category, include_retired=include_retired)
@@ -852,7 +857,9 @@ def _list_rows(
     wheres = ([] if include_retired else ["retired_at IS NULL"]) + (["category = ?"] if category is not None else [])
     params: List[Any] = [str(category)] if category is not None else []
     where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
-    return [_row_to_info(r, db_path) for r in conn.execute(f"SELECT * FROM source {where_sql} ORDER BY rel_path", params).fetchall()]
+    found = {row["rel_path"]: row for row in dense.rows(conn) if category in (None, row["category"])}
+    found.update((row["rel_path"], row) for row in conn.execute(f"SELECT * FROM source {where_sql}", params).fetchall())
+    return [_row_to_info(found[path], db_path) for path in sorted(found)]
 
 
 def _iter_snapshot_chunks(
@@ -882,7 +889,7 @@ def _read_snapshot_chunks(
     clause = "" if include_retired else " AND retired_at IS NULL"
     meta = conn.execute(f"SELECT sha256, size FROM source WHERE rel_path = ?{clause}", (norm_rel,)).fetchone()
     if meta is None:
-        return None
+        return dense.snapshot(conn, norm_rel)
     expected_sha, expected_size = str(meta["sha256"]), int(meta["size"])
     return expected_size, expected_sha, _iter_snapshot_chunks(conn, norm_rel, expected_sha, expected_size)
 

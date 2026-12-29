@@ -10,7 +10,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from ouroboros import observability, usage_store
+from ouroboros import call_cards, observability, usage_store
 from ouroboros.evidence_packs import EvidenceUnavailable
 from ouroboros.model_send_seal import SEAL_VERSION
 from ouroboros.usage_ledger import HTTP_REFUSED
@@ -39,7 +39,7 @@ _USAGE_COUNTS = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "comple
 
 
 class _RecordTooLarge(Exception):
-    """The attempt's sealed record (its call manifest) lies loose, larger than this read admits: a gap, not an error."""
+    """The attempt's sealed record (its call manifest) is larger than this read admits: a gap, not an error."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -47,10 +47,10 @@ class _RecordTooLarge(Exception):
 
 
 def _admit_record(limit: int):
-    """``read_call_manifest_ref``'s admission: the loose record, its file's size its recorded one, is measured before
-    it is opened; the bounded read and the digest check still follow for what is admitted."""
+    """``read_call_manifest_ref``'s admission: the record at its address (a file, or a card its finished task's container
+    holds) is measured before it is opened; the bounded read and the digest check still follow for what is admitted."""
     def admit(path: Path) -> None:
-        if path.suffix == ".json" and (size := path.stat().st_size) > limit:
+        if path.suffix == ".json" and (size := call_cards.size(path) or 0) > limit:
             raise _RecordTooLarge(size)
     return admit
 

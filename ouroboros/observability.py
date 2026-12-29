@@ -24,6 +24,7 @@ import uuid
 import zlib
 from typing import Any, Callable, Container, Dict, List, Optional, Tuple
 
+from ouroboros import call_cards
 from ouroboros.finalization_timing import (  # noqa: F401 — compatibility exports
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
@@ -571,8 +572,8 @@ def read_call_manifest_ref(
     """Read one exact task/call manifest, including a retired store alias.
 
     Admission checks logical version addresses and physical copies; its refusals propagate. Filesystem EACCES
-    becomes a path-free OSError. ``loose_only`` skips version lookup; ``prefer_loose`` orders it. Reads can be
-    byte/family-bounded; ``with_raw`` also returns verified bytes without rereading or reserialization.
+    becomes a path-free OSError. ``loose_only`` skips the lookup in containers and by version, ``prefer_loose`` orders
+    it. Reads can be byte/family-bounded; ``with_raw`` also returns verified bytes without rereading or reserialization.
     """
     call_id = str(ref.get("call_id") or "")
     # System scopes (system:ui_translation, system:update_letter) use the
@@ -598,37 +599,39 @@ def read_call_manifest_ref(
     try:
         path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json", str(task_id))
         admitted(path)
-        if max_bytes is None:
-            raw = path.read_bytes()
-        else:
-            with path.open("rb") as stream:
-                raw = stream.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ValueError("observability call manifest exceeds byte limit")
+        raw = call_cards.file_bytes(path, max_bytes)
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             raise ValueError("observability call manifest ref failed sha256 verification")
     except (OSError, ValueError) as original_error:
-        if admission_refused or loose_only:
-            if not admission_refused and isinstance(original_error, PermissionError):
-                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
-            raise
-        from ouroboros.evidence_packs import blob_bytes
-        from ouroboros.source_retention import manifest_version_ref
+        def moved() -> bytes:  # the card at this very address, in its finished task's container
+            own = call_manifest_path(drive_root, str(task_id), call_id)
+            found = call_cards.moved(own, max_bytes=max_bytes, admit=admitted if admit is not None else None)
+            if found is None or hashlib.sha256(found).hexdigest() != expected_sha:
+                raise FileNotFoundError(own)
+            admitted(own)
+            return found
 
-        version = manifest_version_ref(pathlib.Path(drive_root), expected_sha)
-        admitted(pathlib.Path(version["path"]))
-        try:
-            raw = blob_bytes(drive_root, version, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
-                             admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
-        except PermissionError as exc:
-            if admission_refused:
-                raise
-            # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
-            raise OSError("observability call manifest is unreadable now: PermissionError") from exc
-        except FileNotFoundError:
-            if isinstance(original_error, PermissionError):
-                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
-            raise original_error
+        def version() -> bytes:
+            from ouroboros.evidence_packs import blob_bytes
+            from ouroboros.source_retention import manifest_version_ref
+
+            admitted(pathlib.Path((kept := manifest_version_ref(pathlib.Path(drive_root), expected_sha))["path"]))
+            return blob_bytes(drive_root, kept, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
+                              admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
+
+        raw, failure = None, original_error
+        for place in () if admission_refused or loose_only else (version, moved) if prefer_loose else (moved, version):
+            try:
+                if raw is None and not admission_refused:
+                    raw = place()
+            except (OSError, ValueError, sqlite3.Error) as exc:  # the other place may hold it still
+                if not isinstance(exc, FileNotFoundError) and (admission_refused or failure is original_error):
+                    failure = exc
+        if raw is None:
+            if isinstance(failure, PermissionError) and not admission_refused:
+                # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
+                raise OSError("observability call manifest is unreadable now: PermissionError") from failure
+            raise failure
     manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or str(manifest.get("task_id") or "") != str(task_id) or str(manifest.get("call_id") or "") != call_id:
         raise ValueError("observability call manifest task/call identity mismatch")
@@ -1089,13 +1092,17 @@ def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> 
 def read_call_manifest(drive_root: pathlib.Path, *, task_id: str, call_id: str) -> tuple:
     """Read the current manifest and its exact identity without opening the body."""
     path = call_manifest_path(drive_root, task_id, call_id)
-    if not path.exists():
-        from ouroboros.source_retention import retained_task_roots
+    store = pathlib.Path("calls", path.parent.name, path.name)
+    try:
+        raw = (path := _ref_path(drive_root, {"path": str(path)}, store, task_id)).read_bytes()
+    except FileNotFoundError:
+        if (raw := call_cards.moved(path)) is None:
+            from ouroboros.source_retention import retained_task_roots
 
-        path = next((candidate for child in retained_task_roots(drive_root, task_id)
-                     if (candidate := call_manifest_path(child, task_id, call_id)).is_file()), path)
-    path = _ref_path(drive_root, {"path": str(path)}, pathlib.Path("calls", path.parent.name, path.name), task_id)
-    manifest = json.loads(raw := path.read_bytes())
+            path = next((candidate for child in retained_task_roots(drive_root, task_id)
+                         if (candidate := call_manifest_path(child, task_id, call_id)).is_file()), path)
+            raw = (path := _ref_path(drive_root, {"path": str(path)}, store, task_id)).read_bytes()
+    manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
         raise ValueError("observability call identity mismatch")
     return manifest, {"call_id": call_id, "manifest_ref": {"path": str(path), "call_id": call_id,
@@ -1340,23 +1347,16 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
     """
     if not task_id:
         return ""
-    calls_dir = call_manifest_directory(drive_root, task_id)
-    if not calls_dir.is_dir():
-        return ""
-    manifests = sorted(
-        (p for p in calls_dir.glob("llm_*_response.json")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
     # Scan ALL manifests, newest first: long tool-driven tasks legitimately
     # have dozens of newest responses with empty assistant content (tool-call
     # rounds), and the salvage must still reach the older real text. Manifests
     # are tiny JSON files; blobs are read only until the first non-empty hit.
-    for manifest_path in manifests:
+    for name, raw in call_cards.newest(call_manifest_directory(drive_root, task_id), "llm_*_response.json"):
+        if raw is None:
+            return ""
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict) or (manifest.get("task_id"), manifest.get("call_id")) != (
-                    task_id, manifest_path.stem):
+            manifest = json.loads(raw)
+            if not isinstance(manifest, dict) or (manifest.get("task_id"), f"{manifest.get('call_id')}.json") != (task_id, name):
                 continue  # The physical folder is not a task identity.
             from ouroboros.evidence_packs import EvidenceUnavailable, blob_bytes
             try:

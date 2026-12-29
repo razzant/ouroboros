@@ -258,6 +258,7 @@ def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str 
     Only a complete request with history counts, never a parts list, service call, temp file or another task's bytes.
     A malformed, unreadable or oversized entry leaves the next eligible; a typed busy read ends this look at once.
     """
+    from ouroboros.call_cards import CallFolder
     from ouroboros.confined_files import open_regular_file
     from ouroboros.evidence_packs import blob_ref_fields, evidence_read_contended
     from ouroboros.observability import call_manifest_directory, read_blob_ref
@@ -273,25 +274,26 @@ def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str 
         folder = call_manifest_directory(root, task_id)
         if pathlib.Path(os.path.realpath(folder)) != local / "calls" / folder.name:
             return ""  # a linked call folder is not this task's own
-        listing = os.scandir(folder)
     except (OSError, ValueError):
         return ""
-    with listing, store.acquisition_budget(0):
-        for entry in listing:
+    with CallFolder(folder) as cards, store.acquisition_budget(0):
+        try:
+            names = cards.names("llm_*_request.json")
+        except (OSError, ValueError) as exc:
+            return None if evidence_read_contended(exc) else ""
+        for name in filter(_REQUEST_MANIFEST.fullmatch, names):
             _check_stop(should_stop)
-            if not _REQUEST_MANIFEST.fullmatch(entry.name):
-                continue
             try:
-                handle, info = open_regular_file(folder, entry.name)
-                with handle:
-                    if info.st_size > _CALL_MANIFEST_LIMIT:
-                        continue
-                    raw = handle.read(_CALL_MANIFEST_LIMIT + 1)  # bound the read even if the file grew after fstat
+                try:
+                    with open_regular_file(folder, name)[0] as handle:
+                        raw = handle.read(_CALL_MANIFEST_LIMIT + 1)
+                except FileNotFoundError:
+                    raw = cards.moved(name, max_bytes=_CALL_MANIFEST_LIMIT) or b""
                 if len(raw) > _CALL_MANIFEST_LIMIT:
                     continue
                 manifest = json.loads(raw)
                 if not isinstance(manifest, dict) or (manifest.get("call_type"), manifest.get("task_id"), manifest.get(
-                        "call_id")) != ("llm_request", task_id, entry.name[:-len(".json")]):
+                        "call_id")) != ("llm_request", task_id, name[:-len(".json")]):
                     continue
                 ref = manifest.get("full_payload_ref")
                 _, _, size = blob_ref_fields(ref)  # a bounded read alone also accepts a ref with no size
@@ -305,7 +307,7 @@ def _call_records(root: pathlib.Path, task_id: str, *, should_stop=None) -> str 
                     return None
                 continue
             if isinstance(payload, dict) and isinstance(payload.get("messages"), list) and payload["messages"]:
-                return (folder / entry.name).relative_to(root).as_posix()
+                return (folder / name).relative_to(root).as_posix()
             del payload
     return ""
 

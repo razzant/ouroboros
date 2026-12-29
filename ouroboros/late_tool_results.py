@@ -54,7 +54,10 @@ import pathlib
 import re
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from ouroboros import call_cards
+from ouroboros.evidence_xz import EvidenceCorrupt
 from ouroboros.observability import call_manifest_path, new_call_id
+from ouroboros.task_source_store import SourceSizeExceeded
 from ouroboros.tool_policy import bare_tool_name, call_label
 
 log = logging.getLogger(__name__)
@@ -117,7 +120,8 @@ def late_hint(ctx: Any, invocation: Optional[Dict[str, Any]]) -> str:
 
 def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
                  admit: Optional[Callable[[pathlib.Path], None]] = None) -> Optional[Tuple[dict, dict]]:
-    """The first loose manifest of ``call_id`` among ``roots``: ``(manifest, ref)``, else ``None``.
+    """The first manifest of ``call_id`` among ``roots``, a file or in its finished task's container: ``(manifest, ref)``,
+    else ``None``.
 
     Only ``admit``'s own refusal propagates as ``PermissionError``. A file system failure is no
     absence: when no root yields the manifest and one could not be read, ``OSError`` says so."""
@@ -130,10 +134,20 @@ def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
         if admit is not None:
             admit(path)
         try:
-            if not path.is_file():
-                continue
             with path.open("rb") as stream:
                 raw = stream.read(_MANIFEST_BYTES + 1)
+        except FileNotFoundError:
+            try:
+                raw = call_cards.moved(path, admit=admit, max_bytes=_MANIFEST_BYTES)
+            except PermissionError:  # only ``admit``'s: the container's own failures have their own type
+                raise
+            except SourceSizeExceeded:
+                continue
+            except (OSError, ValueError) as exc:  # a damaged container is no absence either
+                unreadable = exc
+                continue
+            if raw is None:
+                continue
         except OSError as exc:
             unreadable = exc
             continue
@@ -205,10 +219,12 @@ def late_call_ref(root: pathlib.Path, task_id: str, call_id: str, digest: str,
                                               prefer_loose=prefer_loose, loose_only=loose_only)
         except PermissionError:
             raise
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             continue
-        except OSError as exc:
+        except (OSError, EvidenceCorrupt) as exc:
             unreadable.append(exc)
+            continue
+        except ValueError:
             continue
         tool, invocation_id = str(manifest.get("tool") or ""), str(manifest.get("invocation_id") or "")
         for result_id, timeout_id in _record_pairs(tool, invocation_id) if _INVOCATION.fullmatch(invocation_id) else ():
