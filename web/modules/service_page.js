@@ -9,7 +9,7 @@
  *  A press means what stood on the page when it was pressed: the parts it was for, each skill's revision, the revision of the
  *  server list, a chat's own. Try again and Undo are held to the same. */
 import { authored, connectionRowHtml, known, mountSignIns, noteOf, paintExtensions, paintLines, pressLine, readConnections, serviceGlyph, skillPages, standPage } from './service_facts.js';
-import { needsOwner, quietWords, rowOf, stateWords } from './connections.js';
+import { needsOwner, partWaits, quietWords, rowOf, stateWords } from './connections.js';
 import { groupPlaces } from './circles.js';
 import { PLACES_CHANGED_EVENT, failureText, normalizePlace, updatePlace } from './consciousness_api.js';
 import { placeInstance, placeStateWord, placeTitle, wholeAccount } from './consciousness_words.js';
@@ -169,9 +169,9 @@ export function partsHtml(row, forms = [], turning = null) {
         if (part.kind === 'server') {
             // Its tools, unless the head of the page has just said them: a service that is this server alone.
             const tools = part.answers && (row.parts.length > 1 || row.places.length) ? fmt(part.tools === 1 ? '{n} tool' : '{n} tools', { n: part.tools }) : '';
-            const waits = !off && part.move ? tx(part.move.fact) : '';  // what stands beside the name of a server that waits
+            const name = servers.length > 1 || part.name !== row.name ? partName(part) : '', waits = partWaits(row, part);
             return [connectionRowHtml({ key: partKey(part), attrs: `data-service-door="${escapeHtml(part.path)}"`, name: `>${escapeHtml(tx('Server settings'))}`, quiet: off, button: wake, owner: Boolean(waits),
-                fact: [servers.length > 1 || part.name !== row.name ? partName(part) : '', off ? tx('Off') : waits || tools].filter(Boolean).join(' · ') })];
+                fact: (waits ? [waits, name] : [name, off ? tx('Off') : tools]).filter(Boolean).join(' · ') })];  // the owner's move first: a long name is cut
         }
         const undone = list(part.skill.mcp_servers).some((server) => !server.configured), form = forms.find((each) => each.skill === part.name);
         const connect = part.on && undone ? pillHtml('act', `data-connect-tools="${escapeHtml(part.name)}"`, tx('Connect tools'), fmt('Connect the tools of {name}', { name: part.title })) : '';

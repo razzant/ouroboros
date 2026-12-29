@@ -377,7 +377,7 @@ test('a skill that needs the owner is said in the head of its service, with the 
     assert.deepEqual([lead(page)[0], words(open), open.getAttribute('aria-label')], ['On · Slack bot needs you', 'Open', 'Open Slack bot']);
     await page.press(open);
     assert.deepEqual(opened(w), [['skill card', 'slack_bot']]);
-    assert.deepEqual(rows(page, 'data-service-door'), [['Server settings', 'slack · 11 tools', ''], ['Server settings', '!mail · Sign-in needed: not signed in yet', '']]);
+    assert.deepEqual(rows(page, 'data-service-door'), [['Server settings', 'slack · 11 tools', ''], ['Server settings', '!Needs sign-in · mail', '']], 'in the words its row on the sheet would say');
 });
 
 test('a chat changed elsewhere before the press is not overwritten either; the next press is on what is shown, and a switch whose write is on its way takes none', async (t) => {

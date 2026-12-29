@@ -211,6 +211,8 @@ export function stateWords(row) {
 export const needsOwner = (row) => row.moves.find(({ kind }) => kind === 'needs')?.part;
 
 const WAITS = { stopped: 'Stopped', ended: 'Sign-in ended', access: 'Needs more access', needs: 'Needs you', first: 'Needs sign-in' };
+/** What one part of a row waits for, in the words its row would say; '' where it waits for nothing. */
+export const partWaits = (row, part) => tx(WAITS[row.moves.find((move) => move.part === part)?.kind] || '');
 
 /** The one thing a row says at its end, in the interface's language: `{ text, owner }`, `owner` where the next move is the
  *  owner's. The worst part first, then what is switched off beside working parts or does not run yet, then a fact: its chats,

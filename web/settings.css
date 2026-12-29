@@ -1701,6 +1701,7 @@ html[data-layout="stack"] .connection-line > .btn { grid-column: 1 / -1; }
 .connection-lead-words > [data-owner] { color: var(--status-warn-fg); font-weight: 600; }
 .connections [data-service-head], .connections [data-service-accounts], .connections [data-service-body] { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .connections [data-service-head]:empty, .connections [data-service-body]:empty { display: none; }
+[data-service-body] .connection-fact[data-owner] { flex: 1 1 0; }  /* a server's name may stand behind the owner's move */
 .connection-chats { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4) 18px; align-items: start; }
 .connection-chats-column { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 @container settingspane (min-width: 600px) { .connection-chats:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
