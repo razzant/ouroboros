@@ -133,9 +133,8 @@ class TestSkillExecBudget:
         # typed refusal the agent can act on.
         from ouroboros.tools import skill_exec as skill_exec_mod
 
-        from tests.test_skill_exec import (
-            _build_skill, _make_ctx, _mark_reviewed_and_enabled,
-        )
+        from tests._skill_review_shared import _build_script_skill as _build_skill
+        from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
         skills_root = tmp_path / "skills"
         skill_dir = _build_skill(skills_root, "hello")

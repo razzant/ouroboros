@@ -19,8 +19,8 @@ from ouroboros import review_ledger
 from ouroboros.skill_loader import load_review_state
 from ouroboros.tools.registry import ToolContext
 from tests import _contributor_packet_shared as shared
+from tests._skill_review_shared import _build_script_skill as _build_skill
 from tests.review_pool_rosters import set_review_pool
-from tests.test_skill_exec import _build_skill
 
 CLEAN = "[]\nNO_FINDINGS"
 HARD = json.dumps([{"item": "no_repo_mutation", "verdict": "FAIL", "severity": "advisory",

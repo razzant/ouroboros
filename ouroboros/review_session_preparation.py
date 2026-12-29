@@ -634,12 +634,31 @@ def _start_refused(cause: str, continuing: bool) -> Exception:
 
 
 def continuation_window_ended() -> Exception:
-    """Refuses the POST of a continuation start at or after its window's end: UNKNOWN, its key and bytes kept."""
+    """Only a confirmed local closure can replace the original uncertainty about this start."""
     from ouroboros.review_execution import ReviewRouteUnavailable
 
-    return ReviewRouteUnavailable("this continuation's original review window ended before its recorded start was "
-                                  "sent; a POST now could begin new work, so its outcome stays unknown and it is "
-                                  "never re-posted", code="continuation_window_ended")
+    reason = "this continuation's original review window ended before its recorded start was sent"
+    refusal = ReviewRouteUnavailable(f"{reason}; a POST now could begin new work, so its outcome stays unknown and "
+                                     "it is never re-posted", code="continuation_window_ended")
+    refusal.if_unsent = (refusal.code, "The original review window ended. This continuation was never sent.")
+    return refusal
+
+
+def continuation_budget_refusal(admission: dict) -> Exception:
+    """Keep the payer's fence and remedy even when the claim sender proves nothing left."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.tools.review_helpers import review_wave_binding_fence
+
+    fence, remedy = review_wave_binding_fence(admission)
+    unread = admission.get("reason") == "billing_authority_unavailable"
+    reason = fence if unread else "known spend has reached the " + fence
+    retry = f"To review again, {remedy} first."
+    refusal = ReviewRouteUnavailable(
+        f"{reason}, so this continuation's recorded start was not POSTed: its outcome stays unknown, its key and "
+        f"bytes kept, and no collection re-posts it. {retry}",
+        code="continuation_billing_authority_unavailable" if unread else "continuation_budget_insufficient")
+    refusal.if_unsent = (refusal.code, f"{reason}. This continuation was never sent. {retry}")
+    return refusal
 
 
 def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) -> Optional[int]:

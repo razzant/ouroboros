@@ -328,7 +328,8 @@ def test_author_finish_reads_the_payload_after_lane_admission(tmp_path, monkeypa
     from ouroboros.skill_loader import load_review_state, compute_content_hash
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tools import skill_exec
-    from tests.test_skill_exec import _make_ctx, _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _make_ctx
 
     monkeypatch.setenv('OUROBOROS_RUNTIME_MODE', 'pro')
     monkeypatch.setenv('OUROBOROS_REVIEW_ENFORCEMENT', 'advisory')

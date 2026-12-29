@@ -18,7 +18,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from types import SimpleNamespace
-from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
+from ouroboros.delegate_engine_claims import first_handoff, ordinary_sender, start_claim_policy
 from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
 from ouroboros.delegate_resume import unsent_proof
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
@@ -662,6 +662,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     delivery_facts = invocation.source_delivery if invocation.source_delivery is not None else {}
     continuations, session_usages = [], []
     start_attempted = remote_unrun = claimed = fresh_credit = False  # handoff and proven non-admission are separate facts
+    reserved = False
     author = continuation_send_source(invocation)
     launch_source = author or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
     registration_resolution = None
@@ -680,6 +681,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 record, run_request, started_custody, root=root, prompt=review_rejoin_prompt(prompt, run_request, source_request),
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
+            reserved = not run_id and first_handoff(record)  # A preparation failure leaves this seat's claim open.
             delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
             state.update(service_gap_fact(source_request))
             shape = recorded_review_shape(run_request)  # replay original rights and checking copy
@@ -764,7 +766,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                         work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
                         **review_prepaid_start(invocation, run_request, first=unrequested and not recovering),
                         **usage_custody, **checking.get("custody", {}), **seat_engine, **claim_fields)
-                except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
+                except BillingAuthorityUnavailable as exc:  # before this write or POST; a reservation may already exist
                     raise ReviewRouteUnavailable(f"{exc}; the delegated review session was NOT started",
                                                  code="billing_authority_unavailable") from exc
                 except BaseException as exc:  # an ambiguous write can be replayed; a registry refusal preceded the write
@@ -889,7 +891,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         }
     except BaseException as failure:
         registry_preparation.close()
-        exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
+        exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering, reserved=reserved,
                                          claimed=claimed, attempted=start_attempted, run_id=run_id, unrequested=unrequested)
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""

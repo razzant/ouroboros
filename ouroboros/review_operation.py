@@ -1222,7 +1222,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
-    from ouroboros.delegate_invocation import NOTHING_RAN, QUEUED_WITHOUT_RUN_ID, start_is_unsent
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID, start_is_unsent
     from ouroboros.review_session_custody import with_transport_status
     from ouroboros.review_session_usage import bound_run_pending, join_pending_source_delivery
     from ouroboros.review_state_custody import lookup_recorded_continuation_start, pending_claim_observation
@@ -1290,14 +1290,13 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "No durable start request was found for this reviewer; the custody history cannot prove "
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
-        actor = _row_actor(slot, operation_id, row, state="not_dispatched",
-                           reason=NOTHING_RAN)
-        # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
-        from ouroboros.review_session_usage import prompt_page_delivery
+        from ouroboros.review_session_usage import plain_start_closure_actor, prompt_page_delivery
 
+        actor = plain_start_closure_actor(root, slot, row, record["invocation_id"], record)
+        # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
         if page := prompt_page_delivery(recorded_source_delivery(record)):
             actor.usage["review_source_delivery"] = page
-        return actor, NEVER_DISPATCHED
+        return actor, COLLECTED if actor.operation_state == "settled" else NEVER_DISPATCHED
     actor = with_transport_status(lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=(
         "A start was requested but no run was ever bound to it; its outcome stays unknown and it is never re-posted.")), delivery_status)
     actor.operation_state = "custody_lost"  # no worker to wait for; final collection can still close this as unknown

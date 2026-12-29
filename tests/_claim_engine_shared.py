@@ -5,6 +5,7 @@ import json
 
 import httpx
 
+from ouroboros import delegate_custody as custody, delegate_engine_claims as claims, delegate_invocation as inv
 from ouroboros.gateways import claudexor_start_claims as wire
 from tests import _delegated_transport_shared as transport
 
@@ -86,3 +87,92 @@ class ClaimEngine(transport.Engine):
 def _tool(tmp_path, monkeypatch, engine_class=ClaimEngine):
     monkeypatch.setattr(transport, "Engine", engine_class)
     return transport._delegating(tmp_path, monkeypatch)
+
+
+class RegistrationClaimEngine(ClaimEngine):
+    """Adds the addressed registry API to the same in-memory engine/store."""
+
+    PROJECT = "prj-temporary"
+    REGISTRY = "/v2/projects"
+
+    def __init__(self, tmp_path):
+        super().__init__(tmp_path)
+        self.projects, self.releases, self.refused_releases = {}, [], 0
+
+    def __call__(self, request):
+        path, method = request.url.path, request.method
+        if path == "/v2/operations":
+            operations = super().__call__(request).json()["operations"]
+            return httpx.Response(200, json={"operations": [*operations,
+                {"method": "GET", "path": f"{self.REGISTRY}/:id/registration"},
+                {"method": "POST", "path": f"{self.REGISTRY}/:id/release"}]})
+        if path == self.REGISTRY:
+            if method == "GET":
+                return httpx.Response(200, json={"projects": [
+                    {"id": project, "root": root} for root, project in self.projects.items()]})
+            assert method == "POST" and request.headers["Idempotency-Key"]
+            root = json.loads(request.read())["root"]
+            created = root not in self.projects
+            return httpx.Response(200, json={"id": self.projects.setdefault(root, self.PROJECT),
+                                             "root": root, "storeId": self.store, "created": created})
+        if path.startswith(self.REGISTRY + "/"):
+            _, _, _, project, operation = path.split("/")
+            fields = json.loads(request.read()) if method == "POST" else request.url.params
+            root = fields["expectedRoot"]
+            assert fields["expectedStoreId"] == self.store and self.projects[root] == project
+            receipt = {"projectId": project, "root": root, "storeId": self.store}
+            if operation == "release":
+                assert method == "POST" and set(fields) == {"expectedRoot", "expectedStoreId"}
+                if any(job["state"] in ("queued", "running") and pending["job"] == job_id
+                       and pending["body"]["execution"]["workspaceRoot"] == root
+                       for job_id, job in self.commands.items() for pending in self.pending.values()):
+                    self.refused_releases += 1
+                    return httpx.Response(409, json={"code": "project_has_active_run", "message": "unfinished work"})
+                self.releases.append(project)
+                del self.projects[root]
+                return httpx.Response(200, json={**receipt, "state": "released"})
+            assert operation == "registration" and method == "GET" and set(fields) == {"expectedRoot", "expectedStoreId"}
+            return httpx.Response(200, json={**receipt, "state": "present"})
+        return super().__call__(request)
+
+
+def _continued_review(root, engine, monkeypatch, *, already_entered=False, surface="scope_review",
+                      credit_approval=None, window_sec=180):
+    from datetime import timedelta
+
+    from ouroboros import execution_domain, review_custody, review_ledger
+    from ouroboros.review_continuation import PREFIX
+    from ouroboros.review_execution import SessionInvocation, run_delegated_review_session
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import review_helpers, review_subject
+
+    task, key, slot, operation = "review-owner", "continued-start", "seat", PREFIX + "decision"
+    write_task_result(root, task, "running", root_task_id=task, task_attempt=1)
+    subject_reads = []
+    subject = {"kind": review_subject.SUBJECT_KIND_INDEX}
+    monkeypatch.setattr(review_ledger, "load_record", lambda _root, record_id: (
+        {"task_id": task, "surface": "commit_gate", "subject": subject} if record_id == "original-review" else None))
+    monkeypatch.setattr(review_subject, "require_live_index_reader", lambda *a: subject_reads.append(a))
+    monkeypatch.setattr(review_helpers, "review_wave_budget_gate", lambda *_a, **_k: None)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
+    request = {"prompt": "Read the recorded index", "mode": "ask", "access": "readonly",
+               "scope": {"kind": "project", "root": str(root)}, "primaryHarness": "some-route",
+               "harnesses": ["some-route"], "authPreference": "subscription", "model": "review-model"}
+    if credit_approval is not None:
+        request.update(primaryHarness="codex", harnesses=["codex"], creditApproval=credit_approval)
+    with engine.gateway() as gateway:
+        mode = claims.opt_in(gateway)
+    end = review_custody.utc_now() + timedelta(seconds=-60 if already_entered else window_sec)
+    assert custody.record_start_requested(root, task_id=task, root_task_id=task, invocation_id=key,
+        idempotency_key=key, request=request, route=request["primaryHarness"], daemon_store_id=engine.store,
+        source="deep_self_review" if surface == "deep_self_review" else f"review_substrate:{surface}",
+        operation_id=operation, surface=surface,
+        slot_id=slot, generation_end_at=end.isoformat(),
+        handoff=inv.HANDOFF_UNSENT, **mode)
+
+    def run(state):
+        return run_delegated_review_session(prompt=request["prompt"], root=str(root), custody_drive=root,
+            invocation=SessionInvocation(task, surface, slot, 10, retry_state=state, reconcile_only=True,
+                                         first_send_only=True, operation_id=operation, review_record_id="original-review"))
+
+    return task, key, request, run, subject_reads

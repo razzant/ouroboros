@@ -670,7 +670,8 @@ def test_script_payload_lease_follows_tracked_tree(registry, monkeypatch, tmp_pa
     """Keep replacement excluded after the real skill handler returns, until measured tree retirement."""
     import io
     from ouroboros.extension_registry_state import live_skill_replacement_guard
-    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
     ctx = _make_ctx(tmp_path)
     skills = tmp_path / "skills"

@@ -1131,7 +1131,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import NO_REPLAY
     from ouroboros.delegate_engine_claims import opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import CLAIM_FAILURE, NOTHING_RAN, PENDING_PROJECTION, RECEIPT
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT
     from ouroboros.execution_domain import seat_gateway
     from ouroboros.gateways.claudexor_observation import is_observation_hole, unanswered_code
     from ouroboros.review_continuation import PREFIX
@@ -1151,6 +1151,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     from ouroboros.review_session_usage import (
         claim_failure_details,
         join_pending_source_delivery,
+        plain_start_closure_actor,
         recorded_source_delivery,
     )
 
@@ -1182,8 +1183,8 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             state = "in_flight"  # retain the original operation even if the attach or its acknowledgement fails
         if claimed:
             facts = resolution(current.get(RECEIPT))
-        elif current.get("state") == "failed_definite" and not current.get(RECEIPT):  # as ``_observe_delegated_review`` says it
-            return "", claim_closure_actor(slot, operation_id, row, NOTHING_RAN, None, code="")
+        elif current.get("state") == "failed_definite" and not current.get(RECEIPT):
+            return "", plain_start_closure_actor(root, slot, row, token, current)
         record, run_id, _started = recover_review_start(
             custody, root, token, str(request.task_id or ""), str(request.surface or ""),
             slot_id=str(slot.slot_id or ""), operation_id=operation_id, record=current)

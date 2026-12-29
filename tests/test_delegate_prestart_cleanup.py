@@ -18,7 +18,7 @@ from tests._delegated_transport_shared import (
     _owned_gateway_uses_each_test_transport as _owned_gateway_fixture,
 )
 from tests._review_session_route_shared import (
-    FakeGateway, _agent_request, _agent_slot, _run_session_directly, fake_route as _fake_route,
+    FakeGateway, _agent_request, _agent_slot, _deciding_operation, _run_session_directly, fake_route as _fake_route,
 )
 from tests._slow_git import posix_git, slow_git  # noqa: F401
 from tests._store_journal_shared import use_journal
@@ -398,14 +398,6 @@ def test_a_fenced_replay_of_an_ordinary_lost_start_stays_lost(tmp_path, monkeypa
 
 
 
-
-
-def _deciding_operation(**facts):
-    """The bound review operation of a selected continuation: the deciding task owns its controls."""
-    author = SimpleNamespace(task_id="deciding-task", root_task_id="deciding-task", drive_root=facts.pop("root"))
-    return SimpleNamespace(continuation_author=author, continuation_pause_seen=facts.get("paused", False),
-                           control_state=facts.get("state", ""),
-                           control=lambda *, strict_current=False, propagate_busy=False: facts.get("control"))
 
 
 @pytest.mark.parametrize("case", ["budget_pause", "owner_pause_at_launch", "pause_and_stop", "wave_task_fenced"])
