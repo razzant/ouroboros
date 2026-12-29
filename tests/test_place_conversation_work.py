@@ -543,6 +543,12 @@ def test_the_exact_handover_refuses_what_it_cannot_prove_and_writes_nothing(host
     assert "arrival_not_a_place_focus" in _tell_task(root_ctx, closed["id"], arrival=True)
 
 
+def _by_whole_path(manifest):
+    """The files as another work reads them: its own artifact folder is not theirs, so only the whole path is named."""
+    assert all(Path(row["abs_path"]).as_posix().endswith("/" + row["relpath"]) for row in manifest)
+    return [{key: value for key, value in row.items() if key not in ("root", "relpath")} for row in manifest]
+
+
 def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_paraphrase(host, tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
 
@@ -558,7 +564,7 @@ def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_par
     assert "exactly as captured" in _tell_task(ctx, work["id"], arrival=True)
     words = json.loads(place_rows(world.data, work["id"])[0]["text"])
     assert words["event"] == "See the file", "the immutable room row decides, not a later copy"
-    assert words["attachment_manifest"] == task["attachment_manifest"]
+    assert words["attachment_manifest"] == _by_whole_path(task["attachment_manifest"])
     assert words["facts"] == ["any_message", "mention"] and words["actor"]["platform_actor_id"] == "U2"
 
 
@@ -1372,7 +1378,8 @@ def test_a_later_arrival_the_focus_received_is_handed_on_exactly_by_its_source_e
     rows = place_rows(world.data, work["id"])
     assert len(rows) == 1 and rows[0]["msg_id"] == "place-event:" + third["metadata"]["presence_event_identity"]
     words = json.loads(rows[0]["text"])
-    assert words["event"] == "The third message." and words["attachment_manifest"] == third["attachment_manifest"]
+    assert words["event"] == "The third message."
+    assert words["attachment_manifest"] == _by_whole_path(third["attachment_manifest"])
     assert words["facts"] == ["any_message"] and words["actor"]["platform_actor_id"] == "U2"
     assert rows[0]["place_arrival"]["source_event_id"] == "third-message" and rows[0]["place_arrival"]["wake"] is True
     assert "arrival_held_by:" + work["id"] in _tell_task(ctx, other["id"], arrival="third-message"), "one holder"
