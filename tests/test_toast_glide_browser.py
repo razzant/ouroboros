@@ -4334,6 +4334,7 @@ def test_the_answer_to_a_skills_switch_leaves_the_first_card_its_controls(toast_
         'sha': '', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': [], 'project_chat_ids': [],
         'github_token_configured': False}))
     page.route('**/api/skills/lifecycle-queue*', lambda route: route.fulfill(json={'events': []}))
+    page.route('**/api/sign-in/status', lambda route: route.fulfill(json={'ok': True, 'services': []}))
     name, facts, card = f'toast-over-skills-{toast_ui["engine"]}', {}, '#page-settings .skills-installed-card'
     try:
         with page.expect_response('**/api/skills/lifecycle-queue*'):
