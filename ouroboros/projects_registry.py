@@ -63,7 +63,7 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 from ouroboros.project_admission import (  # noqa: E402, F401
     ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot, require_project_name,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
+    project_scope_admission, read_mark_rooms, reserved_rooms, task_project_membership, validate_project_admission,
 )
 
 
@@ -1539,8 +1539,8 @@ __all__ = [
     "all_task_bindings",
     "begin_project_deletion",
     "bind_task_to_project",
-    "by_chats",
-    "by_ids",
+    "by_chats", "by_ids",
+    "read_mark_rooms",
     "complete_project_deletion",
     "create_project",
     "delete_project",

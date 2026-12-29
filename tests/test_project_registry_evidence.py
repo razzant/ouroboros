@@ -333,6 +333,32 @@ def test_reservations_read_one_fresh_document_in_file_order_and_default_only_rou
     assert projects.by_ids(tmp_path, ["team-a"]) == {}
 
 
+def test_display_candidates_keep_the_full_views_order_duplicates_and_lifecycles(tmp_path):
+    import json
+    from unittest.mock import patch
+
+    from ouroboros import project_admission as admission
+
+    path = projects._registry_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    raw = [{"id": "a", "chat_id": 12, "visible_revision": "3", "working_dir": False, "extra": [1]},
+           {"id": "b", "chat_id": 12}, {"chat_id": 12}, {"id": "b", "chat_id": 13},
+           {"id": "a", "chat_id": 14, "lifecycle": "deleting", "routing_generation": "broken"},
+           {"id": "old", "lifecycle": "tombstoned"}, {"id": "a", "chat_id": 15, "lifecycle": None}]
+    path.write_text(json.dumps({"projects": raw}), encoding="utf-8")
+    full = admission.display_registry_snapshot(tmp_path)["projects"]
+    with patch.object(admission, "read_document", wraps=admission.read_document) as parse:
+        result = admission.display_candidates(tmp_path, ids=["a", "a"], chat_ids=[project_chat_id("old"), 12])
+    parse.assert_called_once()
+    assert result == [full[0], full[1], *full[3:]]  # the other b was not addressed
+    assert [row["lifecycle"] for row in result] == ["active", "active", "deleting", "tombstoned", "invalid"]
+    assert result[0]["working_dir"] == "" and result[0]["visible_revision"] == 3 and result[0]["extra"] == [1]
+    assert result[2]["routing_generation"] == 0
+    path.write_text('{"projects":[],"projects":[]}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        admission.display_candidates(tmp_path, ids=["a"])
+
+
 def test_reservation_keys_are_checked_before_deduplication(tmp_path):
     class Name(str):
         pass

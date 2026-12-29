@@ -8,14 +8,16 @@ passing a revision drops it there. Read is neither an answer nor done.
 """
 from __future__ import annotations
 
+import json
 import queue
 import types
+from unittest.mock import Mock
 
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros import dialogue_store as ds
+from ouroboros import chat_chain, dialogue_store as ds, project_admission, projects_registry as registry
 from ouroboros.gateway.router import collect_routes
 from ouroboros.tools.control_runtime import _send_user_message
 from tests.test_main_notice import host as host_fixture
@@ -117,12 +119,18 @@ def test_read_ahead_is_lossless_and_only_a_rooms_own_cursor_drops_it(rooms, host
 
 @pytest.mark.parametrize("body, reason", [
     ({"read_ahead_revisions": {"1": [[1, 9]]}}, "recorded by the host"),
+    ({"project_seen_revision": {"nova": "bad"}}, "values must be integers"),
     ({"shared_read": ["not-an-address"]}, "row addresses"),
+    ({"shared_read": [f"row:{2**64}@2026-10-28T00:00:00Z#abcdefabcdef"]}, "out of range"),
     ({"shared_read": ["row:1@2026-10-28T00:00:00Z#abcdefabcdef"] * 65}, "at most 64"),
 ])
 def test_read_facts_are_host_owned(rooms, body, reason):
-    response = rooms.client.post("/api/ui/preferences", json=body)
+    _prefs(rooms, sidebar_width=300)
+    path = rooms.root / "state/ui_preferences.json"
+    before = path.read_bytes()
+    response = rooms.client.post("/api/ui/preferences", json={**body, "sidebar_width": 400})
     assert response.status_code == 400 and reason in response.text
+    assert path.read_bytes() == before
     assert rooms.client.get("/api/ui/preferences").json()["read_ahead_revisions"] == {}
 
 
@@ -135,25 +143,218 @@ def test_a_message_counted_in_one_room_only_records_no_other_room(rooms):
     assert _prefs(rooms, shared_read=[own["row_address"]])["read_ahead_revisions"] == {}
 
 
-def test_an_unreadable_store_never_fails_a_cursor_ack_or_drops_read_facts(rooms, monkeypatch):
+def test_only_addressed_rooms_are_read_and_only_their_own_intervals_can_shrink(rooms, monkeypatch):
+    first = rooms.m3["row_address"]
+    second = _notice(rooms.root, rooms.host, "nova-root", rooms.nova, "Another notice.")["row_address"]
+    quiet = _project(rooms.root, "quiet")
+    ds.append(rooms.root, "chat", {"chat_id": quiet, "direction": "out", "text": "Elsewhere"}, feed=True)
+    # An earlier ACK saved its cursor while pruning was unavailable. Leave its facts and unknown rooms alone.
+    untouched = {str(quiet): [[1, 1]], "0": [[1, 2]], "-2": [[2, 3]], "777": [[4, 4]]}
+    (rooms.root / "state/ui_preferences.json").write_text(json.dumps({
+        "project_seen_revision": {"quiet": 1}, "read_ahead_revisions": untouched,
+    }), encoding="utf-8")
+    resolved, reads = [], []
+    resolve, room = chat_chain.resolve_row, ds.room
+    parse = Mock(wraps=project_admission.read_document)
+    lookup = Mock(wraps=registry.read_mark_rooms)
+
+    def resolving(root, address):
+        resolved.append(address)
+        return resolve(root, address)
+
+    def addressed(root, chat):
+        assert resolved == [first, second]
+        reads.append(chat)
+        return room(root, chat)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a read ACK enumerated rooms or looked up Projects one by one")
+
+    monkeypatch.setattr(ds, "rooms", forbidden)
+    monkeypatch.setattr(registry, "list_reserved_projects", forbidden)
+    monkeypatch.setattr(registry, "get_project", forbidden)
+    monkeypatch.setattr(chat_chain, "resolve_row", resolving)
+    monkeypatch.setattr(project_admission, "read_document", parse)
+    monkeypatch.setattr(registry, "read_mark_rooms", lookup)
+    monkeypatch.setattr(ds, "room", addressed)
+
+    prefs = _prefs(rooms, shared_read=[first, second, first], main_seen_revision=0,
+                   project_seen_revision={"nova": 3, "missing": 17})
+    lookup.assert_called_once_with(rooms.root, {"nova": 3, "missing": 17}, {rooms.nova})
+    parse.assert_called_once()
+    assert sorted(reads) == [1, rooms.nova]
+    assert prefs["project_seen_revision"] == {"quiet": 1, "nova": 3}
+    assert prefs["read_ahead_revisions"] == {**untouched, "1": [[1, 2]], str(rooms.nova): [[4, 4]]}
+
+    reads.clear()
+    assert _prefs(rooms, main_seen_revision=1)["read_ahead_revisions"] == {
+        **untouched, "1": [[2, 2]], str(rooms.nova): [[4, 4]]}
+    assert reads == [1]
+    parse.assert_called_once()  # no further parse for Main, even with read-ahead in several rooms
+    reads.clear()
+    assert _prefs(rooms, project_seen_revision={"nova": 999})["read_ahead_revisions"] == {**untouched, "1": [[2, 2]]}
+    assert reads == [rooms.nova] and parse.call_count == 2
+    lookup.assert_called_with(rooms.root, {"nova": 999}, set())
+
+
+def test_a_readable_project_keeps_its_marks_beside_an_unreadable_room(rooms):
+    path = registry._registry_path(rooms.root)
+    # The same neighbour as in test_project_unread_latest_arrival.
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"].append({"chat_id": rooms.nova + 1})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        registry.by_ids(rooms.root, ["nova"])
+    marked = _prefs(rooms, project_seen_revision={"nova": 2})
+    assert marked["project_seen_revision"] == {"nova": 2}
+    # Even a legacy room with an unusable launch route can have a clear identity.
+    target = {"id": "nova", "working_dir": False, "routing_generation": "broken"}
+    path.write_text(json.dumps({"projects": [target]}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        registry.by_chats(rooms.root, [rooms.nova])
+    shared = _prefs(rooms, shared_read=[rooms.m3["row_address"]])
+    assert shared["read_ahead_revisions"] == {"1": [[1, 1]], str(rooms.nova): [[3, 3]]}
+    assert rooms.client.get("/api/ui/preferences").json()["project_seen_revision"] == {"nova": 2}
+
+
+def _assert_registry_refusal(rooms):
+    path = rooms.root / "state/ui_preferences.json"
+    before = path.read_bytes()
+    # Look up just one side so that a collision on the other has to be detected independently.
+    for required in ({"project_seen_revision": {"nova": 3}}, {"shared_read": [rooms.m3["row_address"]]}):
+        body = {**required, "main_seen_revision": 99, "sidebar_width": 400}
+        refused = rooms.client.post("/api/ui/preferences", json=body)
+        assert refused.status_code == 503 and path.read_bytes() == before
+        assert refused.json() == {"error": "dialogue history unavailable: cannot verify the Project address"}
+
+
+def test_ambiguous_read_addresses_and_unknown_schema_refuse_the_whole_write(rooms):
+    _prefs(rooms, shared_read=[rooms.m3["row_address"]])
+    target = {"id": "nova"}  # even a derived chat must be unique
+    for document in (
+        {"projects": [{"id": "other", "chat_id": rooms.nova}, target]},
+        {"projects": [target, {"id": "nova", "chat_id": rooms.nova + 1}]},
+        {"projects": [{"chat_id": rooms.nova}, target]},
+        {"projects": [target, {"id": "nova", "chat_id": False}]},
+        {"projects": [target], "_schema_version": 999},
+    ):
+        registry._registry_path(rooms.root).write_text(json.dumps(document), encoding="utf-8")
+        _assert_registry_refusal(rooms)
+
+
+def test_a_legacy_project_at_chat_one_neither_advances_nor_supplies_mains_cursor(rooms):
+    path = registry._registry_path(rooms.root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"].append({"id": "legacy", "chat_id": 1})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert _prefs(rooms, project_seen_revision={"legacy": 999})["project_seen_revision"] == {}
+    # Even an existing mark under that id cannot hide a message in Main.
+    (rooms.root / "state/ui_preferences.json").write_text(
+        json.dumps({"project_seen_revision": {"legacy": 1}}), encoding="utf-8")
+    prefs = _prefs(rooms, shared_read=[rooms.m3["row_address"]])
+    assert prefs["main_seen_revision"] is None
+    assert prefs["read_ahead_revisions"] == {"1": [[1, 1]], str(rooms.nova): [[3, 3]]}
+    assert _prefs(rooms, main_seen_revision=99)["read_ahead_revisions"] == {str(rooms.nova): [[3, 3]]}
+
+
+def test_only_visible_reserved_stamps_count_even_after_project_deletion(rooms):
+    # All of these have a real revision. A hidden, synthetic or outside chat gets no owner cursor.
+    receipt = ds.append(rooms.root, "chat", {
+        "ts": "2026-10-28T10:00:00Z", "chat_id": 1, "direction": "out", "text": "One shared row",
+    }, feed=True, also_feed=[rooms.nova, 0, -7, 777], room_revisions=True)
+    address = chat_chain.format_address(chat_chain.row_address(receipt.row))
+    registry.begin_project_deletion(rooms.root, "nova")
+    registry.complete_project_deletion(rooms.root, "nova")
+    prefs = _prefs(rooms, shared_read=[address], project_seen_revision={"nova": 99})
+    assert prefs["project_seen_revision"] == {}
+    assert prefs["read_ahead_revisions"] == {"1": [[2, 2]], str(rooms.nova): [[4, 4]]}
+
+
+def test_a_stamp_beyond_the_stored_revision_is_not_read_or_clamped_to_another_message(rooms, monkeypatch):
+    room = ds.room
+
+    def earlier(root, chat):
+        actual = room(root, chat)
+        return {**actual, "revision": 2} if chat == rooms.nova else actual
+
+    monkeypatch.setattr(ds, "room", earlier)
+    prefs = _prefs(rooms, shared_read=[rooms.m3["row_address"]])
+    assert prefs["read_ahead_revisions"] == {"1": [[1, 1]]}
+    assert prefs["project_seen_revision"] == {}
+
+
+def test_a_project_ack_needs_no_census_or_reverse_lookup_and_keeps_uncovered_facts(rooms, monkeypatch):
     held = _prefs(rooms, shared_read=[rooms.m3["row_address"]])["read_ahead_revisions"]
-    from ouroboros.store import StoreError
 
     def unreadable(*_args, **_kwargs):
-        raise StoreError("dialogue store busy")
+        raise ds.StoreError("dialogue store busy")
+
+    # The old pruning pass could fail after a successful cursor read. That same read now
+    # proves both the chat and the limit: only the interval it actually covers can go.
     monkeypatch.setattr(ds, "rooms", unreadable)
-    acked = rooms.client.post("/api/ui/preferences", json={"project_seen_revision": {"nova": 3}})
-    assert acked.status_code == 200 and acked.json()["read_ahead_revisions"] == held  # kept, not pruned blind
-    assert acked.json()["project_seen_revision"]["nova"] == 3
-    refused = rooms.client.post("/api/ui/preferences", json={"shared_read": [rooms.m3["row_address"]]})
-    assert refused.status_code == 503  # a new read fact needs the store: the client offers it again
+    monkeypatch.setattr(registry, "by_chats", unreadable)
+    assert _prefs(rooms, project_seen_revision={"nova": 2})["read_ahead_revisions"] == held
+    acked = _prefs(rooms, project_seen_revision={"nova": 3})
+    assert acked["project_seen_revision"] == {"nova": 3}
+    assert acked["read_ahead_revisions"] == {"1": held["1"]}
 
 
-def test_a_torn_projects_registry_never_fails_mains_cursor_ack_or_drops_read_facts(rooms):
-    from ouroboros import projects_registry as registry
-
+def test_an_unreadable_room_keeps_mains_cursor_and_all_intervals_and_refuses_required_reads(rooms, monkeypatch):
     held = _prefs(rooms, shared_read=[rooms.m3["row_address"]])["read_ahead_revisions"]
+
+    def unreadable(*_args, **_kwargs):
+        raise ds.StoreError("dialogue store busy")
+
+    monkeypatch.setattr(ds, "room", unreadable)
+    acked = _prefs(rooms, main_seen_revision=1)
+    assert acked["main_seen_revision"] is None and acked["read_ahead_revisions"] == held
+    path = rooms.root / "state/ui_preferences.json"
+    before = path.read_bytes()
+    for required in ({"project_seen_revision": {"nova": 3}}, {"shared_read": [rooms.m3["row_address"]]}):
+        refused = rooms.client.post("/api/ui/preferences", json={**required, "sidebar_width": 400})
+        assert refused.status_code == 503 and path.read_bytes() == before
+
+
+def test_a_failed_room_read_refuses_the_whole_shared_write(rooms, monkeypatch):
+    _prefs(rooms, sidebar_width=300)
+    path = rooms.root / "state/ui_preferences.json"
+    before = path.read_bytes()
+    room = ds.room
+
+    def busy(root, chat):
+        if chat == rooms.nova:
+            raise ds.StoreError("dialogue store busy")
+        return room(root, chat)
+
+    monkeypatch.setattr(ds, "room", busy)
+    answer = rooms.client.post("/api/ui/preferences", json={
+        "shared_read": [rooms.m3["row_address"]], "main_seen_revision": 1, "sidebar_width": 400})
+    assert answer.status_code == 503 and path.read_bytes() == before
+
+
+def test_main_drops_only_its_confirmed_interval_without_reading_even_a_torn_registry(rooms, monkeypatch):
+    path = rooms.root / "state/ui_preferences.json"
+    untouched = {"777": [[3, 5]], "0": [[1, 1]]}
+    path.write_text(json.dumps({"read_ahead_revisions": untouched}), encoding="utf-8")
+    _prefs(rooms, shared_read=[rooms.m3["row_address"]])
+    receipt = ds.append(rooms.root, "chat", {
+        "ts": "2026-10-28T10:00:00Z", "chat_id": 1, "direction": "out", "text": "Only Main",
+    }, feed=True, room_revisions=True)
+    address = chat_chain.format_address(chat_chain.row_address(receipt.row))
     registry._registry_path(rooms.root).write_text("{torn", encoding="utf-8")
-    acked = rooms.client.post("/api/ui/preferences", json={"main_seen_revision": 1})
-    assert acked.status_code == 200, acked.text  # Main's own ACK never needed the registry
-    assert acked.json()["main_seen_revision"] == 1 and acked.json()["read_ahead_revisions"] == held
+    snapshot = Mock(wraps=project_admission._registry_snapshot)
+    monkeypatch.setattr(project_admission, "_registry_snapshot", snapshot)
+    other = {**untouched, str(rooms.nova): [[3, 3]]}
+    empty = _prefs(rooms, main_seen_revision=0, project_seen_revision={}, shared_read=[])
+    assert empty["read_ahead_revisions"] == {**other, "1": [[1, 1]]}
+    stamped = _prefs(rooms, main_seen_revision=0, shared_read=[address])
+    assert stamped["read_ahead_revisions"] == {**other, "1": [[1, 2]]}
+    # Main's own cursor now proves coverage without a registry read. Losing the Project
+    # mapping cannot justify removing any other room's facts or the rest of Main's span.
+    acked = _prefs(rooms, main_seen_revision=1)
+    assert acked["main_seen_revision"] == 1 and acked["read_ahead_revisions"] == {**other, "1": [[2, 2]]}
+    snapshot.assert_not_called()
+    _assert_registry_refusal(rooms)
+    registry._registry_path(rooms.root).unlink()
+    monkeypatch.setattr(project_admission, "could_be_first_registry", lambda *_: pytest.fail("searched past dialogue"))
+    _assert_registry_refusal(rooms)
