@@ -20,7 +20,7 @@ At its start the server chooses its interface until the next start: the built-in
 
 A page keeps each room's newest messages and drafts in the browser. If it was closed when my human's sign-in ended, the messages stay on that device.
 
-`GET /api/state` says in `works_complete` whether it read all works; if not, one missing there may still be running (§3.1).
+`GET /api/state` can omit running work when `works_complete` is false (§3.1). Reuse checks the dialogue file, stream ends and revisions without starting import.
 
 Code: `server_web.py`, `gateway/state_publication.py`.
 
@@ -28,7 +28,7 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 
 The files under a table are in `gateway/` or beside it.
 
-200 or 202 often says only that the request was taken; the answer or a status route tells the rest. After a lost reply read the state before repeating: the first request may have acted. "Paid" means model requests.
+200 or 202 can mean acceptance alone. Check the answer or status, especially before retrying a lost reply: the request may have acted. "Paid" means model requests.
 
 ### Routes: the page, first setup and language
 

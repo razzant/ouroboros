@@ -247,21 +247,20 @@ def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Opti
             for ref in refs]
 
 
-def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None) -> List[Dict[str, Any]]:
+def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None,
+                        on_unreadable=None) -> List[Dict[str, Any]]:
     """Origin rows a Project lens can SYNTHESIZE when the canonical row is gone.
 
-    Only bindings that carry ``source_text`` qualify (cross-thread origins — the
-    binding is the retention-proof copy of the message that started the project),
-    with the attachment refs, ``source`` and placeholder mark recorded from its row,
-    and, for an opening that answered a card, its typed facts (``source_input``,
-    ``opening_input``; readers show it through ``opening_words``). Deduplicated by
-    complete origin identity so several bindings created from one owner message
-    yield one row. A binding that predates its recorded visibility shows only while
+    A cross-thread binding retains the opening message (``source_text``), attachment refs,
+    ``source``, placeholder mark and any card answer (``source_input``, ``opening_input``,
+    shown through ``opening_words``). Only bindings with that text qualify, once per
+    complete origin identity. A binding that predates its recorded visibility shows only while
     its one original is readable and visible: the read's older partial addresses
     resolve together (``owner_message_entries``, room-and-checksum ones included),
     an exact address one by one (``resolve_owner_message_source``); a recorded
     visibility with an exact address reads no chat. The room's rows come with their copies by the room index
-    (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
+    (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises.
+    ``on_unreadable`` reports a recorded ``HistoryGap`` or the original read error for date corrections."""
     from ouroboros.chat_chain import source_row_id
     from ouroboros.host_notice import record_origin_gap
     from ouroboros.room_membership import binding_origin_allowed
@@ -274,6 +273,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
         ref, text = row.get("source_ref"), row.get("source_text")
         if same_chat and row.get("source_text_unreadable"):  # store_bindings.COPY_UNREADABLE
             record_origin_gap(gaps, gap_notices, "origin_unreadable", task=row.get("task_id"))
+            if on_unreadable is not None and projectable_ref(row) is not None:
+                on_unreadable(dialogue_store.HistoryGap("Retained opening unavailable"))
         if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):
@@ -283,7 +284,9 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
         bound.append((row, ref, text))
     try:  # one read for every partial address, whatever their number
         partial = owner_message_entries(drive_root, [ref for _row, ref, _text in bound if not ref.get("row_sha256")])
-    except (OSError, StoreError):
+    except (OSError, StoreError) as exc:
+        if on_unreadable is not None:
+            on_unreadable(exc)
         partial = {}
     rows: List[Dict[str, Any]] = []
     seen: Dict[Any, Dict[str, Any]] = {}
@@ -293,8 +296,9 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
         if ref.get("row_sha256") and "source_projectable" not in row:
             try:
                 original = resolve_owner_message_source(drive_root, ref)
-            except (OSError, StoreError):
-                pass
+            except (OSError, StoreError) as exc:
+                if on_unreadable is not None:
+                    on_unreadable(exc)
         if "source_projectable" not in row and original is None:
             record_origin_gap(gaps, gap_notices, "origin_visibility")
             continue

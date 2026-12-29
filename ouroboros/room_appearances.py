@@ -134,11 +134,17 @@ def _older_imports(root: Any) -> List[Tuple[int, int, int]]:
     from ouroboros import dialogue_store as ds
 
     with ds.transaction(root, write=False) as conn:
-        awaiting = ds._meta(conn, ds.APPEARANCES_AWAITING) or []
-        if not awaiting:
-            return []
-        records = conn.execute(f"SELECT id, base, size FROM import_ledger WHERE id IN ({','.join('?' * len(awaiting))}) "
-                               "AND state='done'", [int(entry) for entry in awaiting]).fetchall()
+        return _older_imports_in(conn)
+
+
+def _older_imports_in(conn: Any) -> List[Tuple[int, int, int]]:
+    from ouroboros import dialogue_store as ds
+
+    awaiting = ds._meta(conn, ds.APPEARANCES_AWAITING) or []
+    if not awaiting:
+        return []
+    records = conn.execute(f"SELECT id, base, size FROM import_ledger WHERE id IN ({','.join('?' * len(awaiting))}) "
+                           "AND state='done'", [int(entry) for entry in awaiting]).fetchall()
     return [(int(record["id"]), int(record["base"]), int(record["base"]) + int(record["size"])) for record in records]
 
 
@@ -169,24 +175,34 @@ def pending_below(root: Any, upper: int, lower: int = 0) -> bool:
     from ouroboros import dialogue_store as ds
 
     try:
-        below, contact, covered = (mark(root), ds.meta(root, ds.APPEARANCES_CONTACT_REPLIES),
-                                   ds.meta(root, ds.APPEARANCES_COVERED))
-        start, stop = (contact["next"], contact["upper"]) if isinstance(contact, dict) else (0, below or 0)
-        covered = covered if type(covered) is int else stop
-        return (below is None or below < upper or any(base < upper for _id, base, _end in _older_imports(root))
-                or any(first < last and lower < last and first < upper
-                       for first, last in ((start, stop), (covered, below))))
+        with ds.transaction(root, write=False) as conn:
+            return pending_in(conn, upper, lower)
     except Exception:
         log.debug("appearance derivation facts unreadable; reported pending", exc_info=True)
         return True
 
 
-def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, chat: Optional[int] = None) -> bool:
+def pending_in(conn: Any, upper: int, lower: int = 0) -> bool:
+    """Check the mark and both sides of a Reply pass handover in the caller's snapshot."""
+    from ouroboros import dialogue_store as ds
+
+    below = ds._meta(conn, ds.APPEARANCES_MARK)
+    if type(below) is not int or below < upper or any(base < upper for _id, base, _end in _older_imports_in(conn)):
+        return True
+    contact = ds._meta(conn, ds.APPEARANCES_CONTACT_REPLIES)
+    start, stop = (contact["next"], contact["upper"]) if isinstance(contact, dict) else (0, below)
+    covered = ds._meta(conn, ds.APPEARANCES_COVERED)
+    covered = covered if type(covered) is int else stop
+    return any(first < last and lower < last and first < upper for first, last in ((start, stop), (covered, below)))
+
+
+def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, chat: Optional[int] = None,
+                    strict: bool = False) -> bool:
     """Whether a Reply in ``[lower, upper)`` could join a room with these appearance keys (``chat``, or any
     room they reach) but its saved target cannot be read (``room_membership.TARGET_UNKNOWN``): one seek per
     key and gap prefix (this rule's, and the one an older body may have erased) finds the rows derived so,
     and each is decided again, so a target an import or a repair made readable closes its gap at once; an
-    unreadable fact is a gap too."""
+    unreadable fact is a gap too. A strict reader needs the read failure itself to retry."""
     from ouroboros import dialogue_store as ds
     from ouroboros.room_membership import GAP_KEYS, unknown_target_rooms
 
@@ -206,12 +222,16 @@ def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, c
         rows, (projects, rooms) = ds.rows_at(root, "chat", seqs), _rule(root)
         for seq in seqs:
             if seq not in rows:  # a row the index names that the store does not give: unknown
+                if strict:
+                    raise ds.StoreLost("An indexed Reply is missing")
                 return True
             could = unknown_target_rooms(rows[seq].row, projects, rooms)
             if chat in could if chat is not None else could:
                 return True
         return False
     except Exception:
+        if strict:
+            raise
         log.debug("appearance gap facts unreadable; reported as a gap", exc_info=True)
         return True
 

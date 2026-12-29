@@ -1105,7 +1105,7 @@ def test_an_expired_panic_holds_confirmed_blocker_is_no_doubt_and_is_reused(serv
 
 
 @pytest.mark.parametrize("heals", [True, False], ids=["recovered", "persistent"])
-@pytest.mark.parametrize("failure", ["census", "saved-queue", "work-conversion", "work-identity"])
+@pytest.mark.parametrize("failure", ["census", "saved-queue", "work-conversion", "work-identity", "dialogue"])
 def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(serving, monkeypatch, failure, heals):
     """Retry pressed while another reader's flight is already reading: its failed read (a census read, or the saved
     queue's, which its key holds) may predate the press, so the readers who joined it after its reads began get one
@@ -1120,6 +1120,11 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
         heal = _failed_work_observation(serving, monkeypatch, "conversion_rooms_unavailable")
     elif failure == "work-identity":
         _task_id, heal = _paused_direct_episode(serving, monkeypatch)
+    elif failure == "dialogue":
+        from ouroboros import dialogue_store as ds
+
+        ds.ensure(serving.root)
+        heal = _fails_until_healed(monkeypatch, ds, "_meta", lambda conn, key: key == "created_at")
     else:
         heal, _hidden = _census_world(serving, monkeypatch, "presence-row")
     checks = _counting(monkeypatch, publication.Publisher, "refresh")
@@ -1152,12 +1157,13 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
 
     before, after = asyncio.run(scenario())
     work_only = failure in {"work-conversion", "work-identity"}
-    assert _payload(before)["panic_recovery_reason"] == (None if work_only else "read_failed")
+    panic_failed = failure in {"census", "saved-queue"}
+    assert _payload(before)["panic_recovery_reason"] == ("read_failed" if panic_failed else None)
     assert len(checks) == 2, "the late readers share one later check, never one each or a loop"
     # A failed census read proves nothing of the next; the queue's is in the key, which a persistent one keeps.
     assert len(productions) == (1 if failure == "saved-queue" and not heals else 2)
     assert {_payload(response)["panic_recovery_reason"] for response in after} == {
-        None if heals or work_only else "read_failed"}
+        "read_failed" if panic_failed and not heals else None}
     if work_only:
         assert _payload(before)["works_complete"] is False
         assert {_payload(response)["works_complete"] for response in after} == {heals}
@@ -1682,6 +1688,137 @@ def test_bindings_the_client_holds_are_not_sent_again(serving):
     assert again.headers[publication.GENERATION_HEADER] == "1"
     stale = _payload(_get(serving.app, b"bindings_since=other"))
     assert stale["task_bindings"] == first["task_bindings"] and stale["task_bindings_unchanged"] is False
+
+
+def test_progress_below_the_latest_activity_refreshes_the_sidebar(serving):
+    from ouroboros import dialogue_store as ds, projects_registry as registry, room_messages
+
+    root = serving.root
+    chat = registry.create_project(root, "quiet", name="Quiet")["chat_id"]
+    ds.mark_room_read(root, chat, 0)
+    ds.append(root, "progress", {"chat_id": 1, "ts": "2099-01-01T00:00:00Z", "text": "Latest"})
+    room_messages.run(root, lambda: False)
+    before = _payload(_get(serving.app))
+    assert not before["projects"][0]["has_thread_activity"]
+    held = serving.app.state.state_publication.held
+    _get(serving.app)
+    assert serving.app.state.state_publication.held is held
+    for ts in ("", "2098-01-01T00:00:00Z"):
+        ds.append(root, "progress", {"chat_id": chat, "ts": ts, "text": "Step"})
+        after = _payload(_get(serving.app))
+        [project] = after["projects"]
+        assert project["has_thread_activity"] and project["visible_revision"] == 0
+        assert project["last_active_at"] == (ts or before["projects"][0]["last_active_at"])
+        assert after["project_messages_revision"] == before["project_messages_revision"]
+
+
+def test_passive_state_reuses_empty_dialogue_and_never_migrates_old_files(serving, monkeypatch):
+    from ouroboros import dialogue_import, dialogue_store as ds, projects_registry as registry
+    from tests._dialogue import seed
+
+    root = serving.root
+    registry.create_project(root, "quiet", name="Quiet")
+    calls = _counting(monkeypatch, dialogue_import, "cutover")
+    assert _payload(_get(serving.app))["main_visible_revision"] == 0
+    held = serving.app.state.state_publication.held
+    _get(serving.app)
+    assert serving.app.state.state_publication.held is held and not ds.present(root)
+    seed(root, live={"chat": [{"chat_id": 1, "text": "Before cutover"}]})
+    assert publication._dialogue_revision(root) is None
+    assert _payload(_get(serving.app))["main_visible_revision"] is None
+    assert not serving.app.state.state_publication.held.census_reusable
+    assert not calls and not ds.present(root) and (root / "logs/chat.jsonl").is_file()
+    ds.ensure(root)
+    assert len(calls) == 1 and ds.present(root)
+
+
+def test_passive_state_reads_a_store_whose_cutover_stopped_as_importing(serving, monkeypatch):
+    """A cutover that failed after ``create`` leaves a store file without its plan while the server serves on:
+    its rooms are unknown to the display, never empty, until the first stored row finishes the plan."""
+    from ouroboros import dialogue_import, dialogue_store as ds, projects_registry as registry, store
+    from ouroboros.store_access import published_dialogue_reads
+    from tests._dialogue import seed
+
+    root = serving.root
+    registry.create_project(root, "quiet", name="Quiet")
+    assert publication._dialogue_revision(root) == () and _payload(_get(serving.app))["main_visible_revision"] == 0
+    seed(root, live={"chat": [{"chat_id": 1, "ts": "2026-10-01T00:00:00Z", "direction": "in", "text": "Before cutover"}]})
+
+    def append_lock_held(*_args):
+        raise ds.StoreBusy("the append lock of logs/chat.jsonl is held", reason="contention")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(dialogue_import, "rotate_final", append_lock_held)
+        with pytest.raises(ds.StoreBusy):
+            ds.ensure(root)
+    assert ds.present(root) and ds.meta(root, "cutover") is None
+    opened, real = [], store.transaction
+    with monkeypatch.context() as watched:
+        watched.setattr(store, "transaction", lambda *a, **k: opened.append(k.get("write")) or real(*a, **k))
+        with published_dialogue_reads(), pytest.raises(ds.StoreMigrating):
+            ds.rooms(root)
+    assert opened == [False], "the plan's mark and the rows are one read"
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] is None and body["project_listable_count"] is None
+    publisher = serving.app.state.state_publication
+    assert ("dialogue", None) in publisher.held.key and not publisher.held.census_reusable
+    assert ds.meta(root, "cutover") is None, "a display read plans nothing"
+    ds.append(root, "chat", {"chat_id": 1, "ts": "2026-10-02T00:00:00Z", "direction": "out", "text": "After"}, feed=True)
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] == ds.room(root, 1)["revision"] > 0 and body["project_listable_count"] == 1
+    held = publisher.held
+    assert held.census_reusable
+    _get(serving.app)
+    assert publisher.held is held
+
+
+def test_passive_state_reports_a_dangling_dialogue_store_as_unavailable(serving):
+    from ouroboros import dialogue_store as ds, projects_registry as registry
+
+    registry.create_project(serving.root, "quiet", name="Quiet")
+    link = ds.path(serving.root)
+    try:
+        link.symlink_to(serving.root / "missing")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires a privilege on this Windows host")
+        raise
+    assert publication._dialogue_revision(serving.root) is None
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] is None and body["project_listable_count"] is None
+    assert not serving.app.state.state_publication.held.census_reusable
+    assert link.is_symlink() and not link.exists()
+
+
+@pytest.mark.parametrize("failed", ["main", "feed", "sidebar", "rooms"])
+def test_dialogue_body_read_retries_under_the_same_stamp(serving, monkeypatch, failed):
+    from ouroboros import dialogue_store as ds, projects_registry as registry, room_messages
+
+    ds.ensure(serving.root)
+    if failed == "main":
+        heal = _fails_until_healed(monkeypatch, ds, "room")
+    elif failed == "feed":
+        heal = _fails_until_healed(monkeypatch, room_messages, "read")
+    elif failed == "sidebar":
+        heal = _fails_until_healed(monkeypatch, registry, "list_sidebar_projects")
+    else:  # readable_rooms catches the read error and returns None
+        heal = _fails_until_healed(monkeypatch, registry, "display_registry_snapshot",
+                                   lambda *args, **kwargs: kwargs.get("require_known_absence"))
+    before = _payload(_get(serving.app))
+    assert before["project_chat_ids"] == (None if failed == "rooms" else [])
+    assert before["main_visible_revision" if failed == "main" else "project_listable_count"] is None
+    publisher = serving.app.state.state_publication
+    first = publisher.held
+    assert not first.census_reusable
+    heal()
+    after = _payload(_get(serving.app))
+    assert after["main_visible_revision"] == after["project_listable_count"] == 0
+    assert after["project_messages_revision"] is None and after["project_chat_ids"] == []
+    assert before["task_bindings_revision"] and after["task_bindings_revision"] == before["task_bindings_revision"]
+    recovered = publisher.held
+    assert recovered.key == first.key and recovered.census_reusable
+    _get(serving.app)
+    assert publisher.held is recovered
 
 
 def test_only_project_times_move_the_public_message_revision(serving):
