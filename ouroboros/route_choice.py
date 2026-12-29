@@ -792,28 +792,34 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
             ctx.task_use_local_override = bool(task_metadata.get("use_local_model"))
 
 
-def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[str, bool]]:
-    """At a new logical call: the binding a following route moves to, or ``None``.
+def refresh_primary(ctx: Any, primary: dict, role: str, llm: Any = None) -> None:
+    """Refresh a followed primary under the caller's settings view, on the work or its preview."""
+    from ouroboros.compatible_profiles import route_choice_excluded
+    if role and not route_choice_excluded(ctx, role):
+        primary["model"], primary["use_local"] = following_route(role, llm)
 
-    A move is a changed binding (a Settings save), never an acting route that differs for another
-    reason (a card's reprepare, the task's own locality); the first round after a restore compares to
-    the acting route, which a following route ran on. A following primary is re-read too, so the primary
-    stays a reference to its role (``switch_model(primary="return")`` returns to the current one) and the
-    configured-route walk tries the current Main. A turn without a recorded choice keeps its route."""
+
+def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[str, bool]]:
+    """Only a Settings move changes a following binding. A pending return can still point to an older save."""
     choice = getattr(ctx, "route_choice", None)
     if not isinstance(choice, dict):
         return None
     from ouroboros.compatible_profiles import carry_followed_move_exclusion, route_choice_excluded
-    opening, primary = opening_choice(ctx), getattr(ctx, "primary_route", None)
     with live_route_scope():
-        if (open_role := follows(opening)) and isinstance(primary, dict) and primary.get("model") and not route_choice_excluded(ctx, open_role):
-            primary["model"], primary["use_local"] = following_route(open_role, llm)
+        if isinstance(primary := getattr(ctx, "primary_route", None), dict) and primary.get("model"):
+            refresh_primary(ctx, primary, follows(opening_choice(ctx)), llm)
         if not (role := follows(choice)) or route_choice_excluded(ctx, role): return None
         acting = (str(acting[0] or ""), bool(acting[1]))
         bound = tuple(getattr(ctx, "_route_binding", None) or acting)
         current = following_route(role, llm)
-        if current in (acting, bound) or not carry_followed_move_exclusion(ctx, role, current): return None
+        if current in (acting, bound):
+            pending = (getattr(ctx, "active_model_override", None), bool(getattr(ctx, "active_use_local_override", False)))
+            if not pending[0] or not getattr(ctx, "active_role_override", None) or current == pending:
+                return None
+        if not carry_followed_move_exclusion(ctx, role, current): return None
         ctx._route_binding = current
+        if "attempt_source" in choice:
+            ctx.route_choice = following(role)  # the old send's chooser does not sign a Settings move
     return current
 
 
@@ -974,15 +980,8 @@ def classify_legacy(ctx: Any, state: Mapping) -> dict:
 
 
 def initial_round_route(ctx: Any, llm: Any, initial_effort: str) -> tuple:
-    """The route this turn opens on: model, effort, local flag and context modes.
-
-    Unknown routes get one honest call; no synthetic short-window capacity, so a
-    fit plan is adopted only while it still answers the preferred mode. The same
-    binding is recorded as the turn's primary (task override or role slot, role,
-    locality) for configured-route recovery and ``switch_model(primary=...)``, and
-    the turn's route choice says whether that binding follows its role live or is
-    the task's own (``route_choice``).
-    """
+    """Keep the opening model, role and locality for recovery and Return, and whether they follow Settings.
+    Adopt a fit only for the preferred mode. Unknown routes get one call with no invented window."""
     from ouroboros.model_slots import task_model_role
     from ouroboros.config import get_context_mode
 

@@ -6,7 +6,7 @@
 // contract's shapes; geometry and the real page are covered by the browser tests.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords, resayCardModel } from '../modules/card_model.js';
+import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords, resayCardModel, workTier } from '../modules/card_model.js';
 import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 import { cardFaceSourcePrefix, describeRoute, buildModelIndex } from '../modules/chat_model_routes.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
@@ -21,6 +21,8 @@ import { modelSheetOutline, modelSheetRows, stubDocument } from './composer_cont
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const OPUS = 'anthropic::claude-opus-5.5';
 const GLM = 'z-ai/glm-5.3';
+const CITED_WORDS = 'Ouroboros chose it, citing your words';
+const CITED_OPTION = 'Ouroboros chose it, citing the option you selected';
 const route = (model, local = false) => ({ model, use_local: local });
 const lead = (model, basis, extra = {}) => ({ ...route(model), basis, ...extra });
 const todayAt0214 = () => new Date().setHours(2, 14, 0, 0);
@@ -145,13 +147,13 @@ function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATA
 test('the words of a fact follow its basis; a follower says nothing beside its model', () => {
     const words = (basis, extra) => leadView(lead(GLM, basis, extra)).why;
     assert.equal(words('main'), '');
-    assert.equal(words('room'), 'this room\'s model');
+    assert.equal(words('room'), 'this room\'s model when the work started');
     // A room's model its owner did not choose there (the one the room started with) is told apart from their choice.
     assert.equal(words('room', { copied: true }), 'this room\'s initial model');
     assert.equal(words('owner', { copied: true }), words('owner'), 'only a room\'s model is an initial one');
     assert.equal(words('owner'), 'you chose it');
-    assert.equal(words('owner_words'), 'you asked for it');
-    assert.equal(words('owner_press'), 'you pressed this option');
+    assert.equal(words('owner_words'), CITED_WORDS);
+    assert.equal(words('owner_press'), CITED_OPTION);
     assert.equal(words('mind'), 'Ouroboros switched to it');
     // Its own model for the work, by its decision in Cyber Pro, is no passing switch; the card's face says it too.
     assert.equal(words('mind', { own: true }), 'Ouroboros chose it in Cyber Pro');
@@ -194,6 +196,14 @@ test('a fallback names where it came from, since when and what it left', () => {
     assert.doesNotMatch(said.name + said.why, /\$|\d+\.\d\d/, 'no money on the amber line');
 });
 
+// The sheet's head line by line: its words and the quotation standing on that line.
+const headOf = (c) => {
+    const quoted = c.popup().querySelectorAll('.card-model-pop-line').map((line) =>
+        [line.querySelector('.card-model-pop-words'), line.querySelector('.card-model-cited').textContent]);
+    return c.popup().querySelectorAll('.card-model-pop-words').map((words) =>
+        [words.textContent, quoted.find(([own]) => own === words)?.[1] ?? null]);
+};
+
 test('cited words keep their exact text and published clipping fact, including away from the primary', () => {
     const cited = { text: '  Use GPT-6-astra\nfor <THIS> work 🙂  ', clipped: false };
     assert.equal(leadView(lead(ASTRA, 'owner_words')).cited, null);
@@ -203,14 +213,40 @@ test('cited words keep their exact text and published clipping fact, including a
     assert.deepEqual(leadView(lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited }) })).cited, cited);
 });
 
+test('a cited choice names the chooser even with an old dictionary, and translates without touching the citation', () => {
+    const previous = currentPayload(), c = card();
+    const cited = { text: 'Compare both drafts', clipped: false };
+    const old = {
+        'code:model.basis.owner_words': { text: 'по твоей просьбе', provenance: 'imported' },
+        'code:model.basis.owner_press': { text: 'ты выбрал этот вариант', provenance: 'generated' },
+    };
+    try {
+        applyPayload({ language: 'ru', entries: old });
+        for (const [basis, why] of [['owner_words', CITED_WORDS], ['owner_press', CITED_OPTION]]) {
+            withPassiveLookups(() => c.paint({ lead: lead(GLM, basis, { cited }) }));
+            assert.equal(c.said('why'), 'Ouroboros chose it');
+            assert.equal(c.record.leadModelDetail, `OpenRouter · ${GLM} · ${why}`);
+            assert.ok(c.fact().getAttribute('aria-label').includes(why));
+        }
+        applyPayload({ language: 'ru', entries: { ...old,
+            'code:model.basis.cited_choice': { text: 'Выбрал Ouroboros' },
+            'code:model.basis.cited_option': { text: 'Ouroboros сослался на выбранный тобой вариант' },
+        } });
+        withPassiveLookups(() => resayCardModel(c.record));
+        assert.equal(c.said('why'), 'Выбрал Ouroboros');
+        assert.match(c.record.leadModelDetail, /Ouroboros сослался на выбранный тобой вариант$/);
+        assert.equal(c.record.cardModel.view.said.cited.text, cited.text);
+    } finally { c.unfollow(); applyPayload(previous); }
+});
+
 test('a wait-card move names its unchanged primary in ordinary ink, with no inferred pending route', async () => {
     const moved = lead(OPUS, 'owner', { primary: lead(ASTRA, 'main'), cause: 'wait_card', since: '2026-11-11T02:14:00Z' });
     const said = leadView(moved);
     assert.equal(said.fallback, false);
     assert.equal(said.name, 'claude-opus-5.5');
-    assert.equal(said.why, 'you chose it · left Main (gpt-6-astra)');
+    assert.equal(said.why, 'your temporary choice · left Main (gpt-6-astra)');
     assert.equal(said.pending, '');
-    assert.equal(leadView({ ...moved, primary: lead(GLM, 'room') }).why, 'you chose it · left glm-5.3');
+    assert.equal(leadView({ ...moved, primary: lead(GLM, 'room') }).why, 'your temporary choice · left glm-5.3');
     const c = card();
     c.paint({ lead: moved });
     assert.equal(c.part().dataset.basis, 'own');
@@ -219,12 +255,19 @@ test('a wait-card move names its unchanged primary in ordinary ink, with no infe
     c.fact().click();
     await flush();
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'Model for this work · you chose it · left Main (gpt-6-astra)');
+        'Model for this work · your temporary choice · left Main (gpt-6-astra)');
     assert.deepEqual(c.acts(), []);
     assert.deepEqual([c.rows()[0].key, c.rows()[0].name, c.rows()[0].facts], ['main', 'Main', 'this work will follow Main']);
     c.paint({ lead: { ...moved, pending: route(GLM) } });
     assert.equal(c.said('pending'), '→ glm-5.3 at the next step', 'a published pending route is still shown');
-    assert.equal(c.said('why'), 'you chose it · left Main (gpt-6-astra)', 'a different pending route does not hide the primary left');
+    assert.equal(c.said('why'), 'your temporary choice · left Main (gpt-6-astra)', 'a different pending route does not hide the primary left');
+    // The same route picked for the work changes the choice's scope, though the same person makes it.
+    c.paint({ lead: { ...moved, pending: lead(OPUS, 'owner') } });
+    assert.equal(c.said('pending'), 'Next step: your choice for this work');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
+        'Model for this work · your temporary choice · left Main (gpt-6-astra) · Next step: your choice for this work');
+    c.paint({ lead: lead(OPUS, 'owner', { pending: lead(OPUS, 'owner') }) });
+    assert.equal(c.said('pending'), '', 'an unchanged chooser and scope say nothing');
     closeCardModel();
 });
 
@@ -232,20 +275,25 @@ test('an accepted cited primary awaiting its first call is named as pending, not
     const c = card();
     const cited = { text: 'Use glm-5.3 next.', clipped: false };
     const primary = lead(GLM, 'owner_words', { cited });
-    const moving = lead(ASTRA, 'main', { primary, pending: route(GLM) });
-    assert.equal(leadView(moving).awaitingPrimary, true);
+    const moving = lead(ASTRA, 'main', { primary, pending: lead(GLM, 'owner_words', { cited }) });
     assert.equal(leadView(moving).why, '');
     c.paint({ lead: moving });
     c.fact().click();
     await flush();
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'Model for this work · follows Main · → glm-5.3 at the next step · you asked for it');
-    assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
-    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary, pending: route(GLM), cause: 'auth_error' }), sinceMs: todayAt0214() });
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · → glm-5.3 at the next step · ${CITED_WORDS}`, cited.text]],
+        'the waiting choice brings its own quotation, said once');
+    // Without `pending.cited` the quotation stays on the primary it was published on; nothing was left.
+    c.paint({ lead: { ...moving, pending: route(GLM) } });
     assert.equal(c.said('why'), '');
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
-        'fallback from Settings · claude-opus-5.5 · since 02:14 · → glm-5.3 at the next step · Sign-in required · you asked for it');
-    assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · Primary: glm-5.3 · ${CITED_WORDS}`, cited.text],
+        ['→ glm-5.3 at the next step', null]]);
+    c.paint({ lead: lead(GLM, 'main', { primary, pending: lead(GLM, 'owner_words') }) });
+    assert.equal(c.said('pending'), "Next step: Ouroboros's choice");
+    assert.deepEqual(headOf(c), [[`Model for this work · follows Main · Primary: glm-5.3 · ${CITED_WORDS}`, cited.text],
+        [`Next step: ${CITED_WORDS}`, null]]);
+    c.paint({ lead: { ...primary, pending: lead(GLM, 'owner_words') } });
+    assert.equal(c.said('pending'), '');
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, cited.text]]);
     closeCardModel();
 });
 
@@ -259,7 +307,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     const quote = c.popup().querySelector('.card-model-cited');
     const line = c.popup().querySelector('.card-model-pop-line');
     const toggle = c.popup().querySelector('.chat-clamp-toggle');
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you asked for it');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, `Model for this work · ${CITED_WORDS}`);
     assert.equal(line.children[1].textContent, ' “');
     assert.equal(line.children.at(-1).textContent, '”');
     assert.equal(quote.dataset.i18nAuthored, '');
@@ -283,7 +331,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     assert.equal(quote.textContent, cited.text, 'neither expansion nor collapse rewrites a byte');
 
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner_words', { cited: { ...cited, clipped: false } }) }) });
-    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · you asked for it');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, `Left gpt-6-astra · ${CITED_WORDS}`);
     // Its own choice for the work stays named as its own while a fallback answers; an inherited primary needs no name.
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'mind', { own: true }) }) });
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left gpt-6-astra · Ouroboros chose it in Cyber Pro');
@@ -299,7 +347,7 @@ test('the popover quotes authored words intact, reuses Show all, and labels a pu
     closeCardModel();
 });
 
-test('a pending route shows both models and when the change lands; the same route shows none', () => {
+test('a pending route shows both models and when the change lands; the same binding shows none', () => {
     const moving = lead(ASTRA, 'main', { pending: route(GLM) });
     assert.equal(leadView(moving).pending, '→ glm-5.3 at the next step');
     assert.equal(leadView(moving, { queued: true }).pending, '→ glm-5.3 when it starts');
@@ -941,14 +989,16 @@ test('a cause is said in the wait card\'s words where it has them, as its code w
 test('a fallback\'s popover offers Return, Wait and Keep, each its own act', async () => {
     const c = card();
     const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner'), since: '2026-11-11T02:14:00Z', cause: 'auth_error' });
-    for (const [action, toast] of [['return', APPLIED_WORDS.next_step], ['wait', 'Waits for glm-5.3: no paid calls until it answers.'],
+    for (const [action, toast] of [['return', 'Will try glm-5.3 at the next step; the running call finishes.'],
+        ['wait', 'Waits for glm-5.3 through quota limits and temporary failures.'],
         ['keep', 'Stays on claude-opus-5.5: your choice from now on.']]) {
         c.paint({ lead: fell, sinceMs: todayAt0214() });
         c.fact().click();
         await flush();
-        assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left glm-5.3 at 02:14 · Sign-in required');
+        c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: action === 'keep' ? lead(OPUS, 'owner') : fell };
+        assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Sign-in required · Left glm-5.3 at 02:14');
         assert.deepEqual(c.acts(), [['return', 'Return to glm-5.3', 'at the next step'],
-            ['wait', 'Wait for glm-5.3', 'no paid calls until it answers'], ['keep', 'Keep on claude-opus-5.5', 'your choice from now on']]);
+            ['wait', 'Wait for glm-5.3', 'through quota and temporary failures'], ['keep', 'Keep on claude-opus-5.5', 'your choice from now on']]);
         await c.pressAct(action);
         await flush();
         assert.deepEqual(c.calls.at(-1), ['t1', { action }]);
@@ -958,7 +1008,154 @@ test('a fallback\'s popover offers Return, Wait and Keep, each its own act', asy
     c.fact().click();
     await flush();
     assert.deepEqual(c.acts()[0], ['return', 'Return to Main', 'gpt-6-astra · at the next step'], 'a work that followed Main returns to Main');
+    // A target without a basis stays named, on the button and in the receipt, though the primary followed Main.
+    c.paint({ lead: { ...fell, primary: lead(ASTRA, 'main'), retry_target: route(GLM) } });
+    assert.deepEqual(c.acts()[0], ['return', 'Return to glm-5.3', 'at the next step']);
+    c.reply.value = { ok: true, task_id: 't1', applied: 'at_start', lead: { ...fell, primary: lead(ASTRA, 'main'), retry_target: route(GLM) } };
+    await c.pressAct('return');
+    await flush();
+    assert.deepEqual(c.toasts.at(-1), ['Will try glm-5.3 when it starts.', 'ok']);
     closeCardModel();
+});
+
+test('the citation stays with the primary and both exits name the wait-card replacement', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const primary = lead(ASTRA, 'owner_press', { cited: { text: 'Use the large model', clipped: false } });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary, cause: 'auth_error', retry_target: route(GLM) });
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    const heading = () => c.popup().querySelector('.card-model-pop-words').textContent;
+    assert.equal(heading(), `Sign-in required · Left gpt-6-astra · ${CITED_OPTION}`);
+    assert.equal(c.popup().querySelector('.card-model-cited').textContent, primary.cited.text);
+    assert.equal(c.said('pending'), '', 'an offered retry is not a pending switch');
+    assert.deepEqual(c.acts().map((row) => row[1]), ['Return to glm-5.3', 'Wait for glm-5.3', 'Keep on claude-opus-5.5']);
+    c.paint({ lead: { ...fell, retry_target: route('gpt-6-astra', true) } });
+    assert.equal(c.acts()[1][1], 'Wait for Local · gpt-6-astra');
+    c.paint({ lead: fell });
+    c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: fell };
+    await c.pressAct('wait');
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'wait' }]]);
+    assert.deepEqual(c.toasts, [['Waits for glm-5.3 through quota limits and temporary failures.', 'ok']]);
+});
+
+test('the retry target\'s basis, not the history, says whether Return and Wait follow Main', async (t) => {
+    t.after(closeCardModel);
+    for (const [left, will, main, name, sub] of [
+        ['main', 'owner', GLM, 'gpt-6-astra', 'at the next step'],  // Set for the work: Main moving does not move it
+        ['owner', 'main', ASTRA, 'Main', 'gpt-6-astra · at the next step'],  // the same model, now followed
+    ]) {
+        const c = card();
+        const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, left), cause: 'auth_error',
+            retry_target: lead(ASTRA, will) });
+        for (const [action, toast] of [['return', `Will try ${name} at the next step; the running call finishes.`],
+            ['wait', `Waits for ${name} through quota limits and temporary failures.`]]) {
+            c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: fell };
+            c.paint({ main: route(main), lead: fell });
+            c.fact().click();
+            await flush();
+            assert.deepEqual(c.acts().slice(0, 2), [['return', `Return to ${name}`, sub],
+                ['wait', `Wait for ${name}`, 'through quota and temporary failures']]);
+            await c.pressAct(action);
+            await flush();
+            assert.deepEqual(c.calls.at(-1), ['t1', { action }], 'the act carries no target of its own');
+            assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
+        }
+        closeCardModel();
+        c.unfollow();
+    }
+});
+
+test('Return and Wait say what the accepted receipt will try, or name nothing', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'owner'), cause: 'auth_error' });
+    const moved = { ...fell, retry_target: lead(GLM, 'owner') };  // another window chose GLM after this view was painted
+    for (const [action, applied, receipt, toast] of [
+        ['return', 'next_step', moved, 'Will try glm-5.3 at the next step; the running call finishes.'],
+        ['wait', 'next_step', moved, 'Waits for glm-5.3 through quota limits and temporary failures.'],
+        ['return', 'next_step', undefined, 'Will try again at the next step; the running call finishes.'],
+        ['return', 'at_start', lead(GLM, 'owner'), 'Will try again when it starts.'],
+        ['wait', 'next_step', { ...fell, primary: undefined }, 'Waits through quota limits and temporary failures.'],
+    ]) {
+        c.paint({ lead: fell });
+        c.fact().click();
+        await flush();
+        c.reply.value = { ok: true, task_id: 't1', applied, lead: receipt };
+        await c.pressAct(action);
+        await flush();
+        assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
+    }
+    // A receipt that lands after newer published state is still said, and still never painted over that state.
+    let answer;
+    c.reply.value = () => new Promise((resolve) => { answer = resolve; });
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    const pressed = c.pressAct('return');
+    c.paint({ lead: lead(GLM, 'owner') });
+    answer({ ok: true, task_id: 't1', applied: 'next_step', lead: fell });
+    await pressed;
+    await flush();
+    assert.deepEqual(c.toasts.at(-1), ['Will try gpt-6-astra at the next step; the running call finishes.', 'ok']);
+    assert.equal(c.record.lead.model, GLM, 'the older receipt did not replace the newer fact');
+});
+
+test('a new choice of the same model never borrows the older citation', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const older = { text: 'Older words', clipped: false }, newer = { text: 'Newer words', clipped: false };
+    const primary = lead(ASTRA, 'owner_words', { cited: older });
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary, cause: 'auth_error',
+        pending: lead(ASTRA, 'owner_words', { cited: newer }) });
+    const left = [`Sign-in required · Left gpt-6-astra · ${CITED_WORDS}`, 'Older words'];
+    c.paint({ lead: fell });
+    c.fact().click();
+    await flush();
+    assert.deepEqual(headOf(c), [left, [`→ gpt-6-astra at the next step · ${CITED_WORDS}`, 'Newer words']]);
+    assert.equal(c.said('why'), '', 'the face names the model once, in the pending words');
+    // A receipt without `pending.cited` proves nothing about the new choice; an ordinary retry has no basis at all.
+    for (const pending of [lead(ASTRA, 'owner_words'), route(ASTRA)]) {
+        c.paint({ lead: { ...fell, pending } });
+        assert.deepEqual(headOf(c), [left, ['→ gpt-6-astra at the next step', null]]);
+    }
+    // On the primary, with the same route and basis, other words are a new choice too.
+    c.paint({ lead: { ...primary, pending: lead(ASTRA, 'owner_words', { cited: newer }) } });
+    assert.equal(c.said('pending'), "Next step: Ouroboros's choice");
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, 'Older words'],
+        [`Next step: ${CITED_WORDS}`, 'Newer words']]);
+    c.paint({ lead: { ...primary, pending: lead(ASTRA, 'owner_words', { cited: older }) } });
+    assert.equal(c.said('pending'), '', 'the same words again change nothing');
+    assert.deepEqual(headOf(c), [[`Model for this work · ${CITED_WORDS}`, 'Older words']]);
+});
+
+test('a fact without cause, time or basis keeps each quotation on its own record and invents no departure', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const cited = { text: 'Older words', clipped: false };
+    const bare = { ...route(GLM), cited };  // a legacy primary: no basis
+    const legacy = lead(ASTRA, 'main', { primary: bare, pending: route(GLM) });
+    assert.deepEqual([leadView(legacy).why, leadView(legacy).nextCited], ['', null]);
+    assert.deepEqual(leadView(legacy).cited, cited);
+    c.paint({ lead: legacy });
+    c.fact().click();
+    await flush();
+    assert.deepEqual(headOf(c), [['Model for this work · follows Main · Primary: glm-5.3', 'Older words'],
+        ['→ glm-5.3 at the next step', null]]);
+    // A fallback is a departure by its basis alone: the quotation stands beside what was left.
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: bare, pending: route(GLM) }) });
+    assert.deepEqual(headOf(c), [['Left glm-5.3', 'Older words'], ['→ glm-5.3 at the next step', null]]);
+});
+
+test('a retry target without a basis is a fixed model: its tier never follows Main', () => {
+    const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'), retry_target: route(GLM) });
+    assert.equal(leadView(fell).retryFollows, false);
+    const view = { lead: fell, said: leadView(fell), processing: { choice: '' }, tiers: { main: 'economy', default: 'standard' } };
+    assert.equal(workTier(view), 'standard');
+    const followed = { ...fell, retry_target: undefined };
+    assert.equal(workTier({ ...view, lead: followed, said: leadView(followed) }), 'economy');
 });
 
 test('an open sheet follows its work\'s fact and closes with the control, with Escape or with a press outside', async () => {
@@ -1287,6 +1484,12 @@ test('an accepted handover moves the chosen row, endpoint read and strip togethe
 
     paint(ASTRA, 'main', lead(ASTRA, 'owner'));
     assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'some'], 'the same model as its own choice uses Auto');
+    assert.equal(c.said('pending'), 'Next step: your choice');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
+        'Model for this work · follows Main · Next step: you chose it');
+    paint(ASTRA, 'owner', lead(ASTRA, 'owner'));
+    assert.equal(c.said('pending'), '');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you chose it');
     c.paint({ lead: lead(GLM, 'fallback', { primary: lead(ASTRA, 'main'), role: 'fallback:0', pending: route(ASTRA) }), tiers });
     assert.deepEqual([c.rows()[0].selected, stripOf(c).support.ultrafast], [false, 'unknown'], 'retry or legacy pending does not prove a pin');
     assert.equal(c.fact().classList.contains('model-fallback'), true, 'no accepted primary reply yet');
@@ -1737,9 +1940,9 @@ test('remote server engine cards render the computer glyph, expose full Details 
     const comp = c.part().querySelector('.card-model-computer');
     assert.equal(comp.hidden, false);
     assert.match(comp.innerHTML, /data-computer="vps"/);
-    assert.equal(c.record.leadModelDetail, 'Codex · gpt-6-astra · on vps · this room\'s model');
+    assert.equal(c.record.leadModelDetail, 'Codex · gpt-6-astra · on vps · this room\'s model when the work started');
     // Without the remote engine's catalog descriptor, ownSourceMark is null (generic mark), so source text stays on face.
-    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model, this work\'s model');
+    assert.equal(c.fact().getAttribute('aria-label'), 'Codex · gpt-6-astra · vps, this room\'s model when the work started, this work\'s model');
     // With the connected remote engine descriptor supplying the Codex mark, the redundant source prefix drops cleanly.
     const remoteIndex = buildModelIndex({
         catalog: CATALOG,

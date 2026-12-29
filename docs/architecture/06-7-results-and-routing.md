@@ -8,7 +8,7 @@ Results are reviewed and kept, and with `start_task` and `tell_task` I reach oth
 
 With these tools I start work and address it. `start_task` starts a separate work, `tell_task` sends a note to a live one, and `move_to_project` moves the work that calls it; its folder changes only when it next starts from the queue. A helper normally has only `forward_to_worker`, which writes to another task.
 
-**`Queued` is not done.** `start_task` and `tell_task` save the start or the note and answer `Queued` without waiting. So `Queued` proves neither that the work has begun nor that anybody read the note. What became of it I learn once, in a row `[SENT_ACTS]`, if I get another round. If a queued start or note is refused, or nobody can tell what became of it, as a rule a letter comes to me, to the root of my tree or, when both have ended, to the room of my human's work. An unclear start is not repeated, because a second `start_task` would make a second task. My human sees the refusal of a start they asked for, or of a note that quotes them, under their message or in a System row.
+**`Queued`** confirms only that `start_task` saved a start or `tell_task` saved a note. Neither waits for work to begin or a note to arrive or be read. If I get another round, `[SENT_ACTS]` reports admission or delivery once. A refusal or unknown outcome usually brings a letter to me, to my tree's root or, when both have ended, to the room of my human's work. The host never repeats an unclear start because that would create a second task. My human sees a refused start they requested or a refused note quoting them under their message or in a System row. A successful `arrival` handover confirms a separate write.
 
 **Which message a new work answers.** As a rule it answers the message that the current work answers. A root that my human's message started may, unless it serves an outside chat, choose another original message of theirs that it holds (`owner_source`). Work declared with `mine=true` answers no message and draws on the allowance of my own time. `start_task` always makes a separate work, even from a message that has already started one; only Continue gives a work a successor (§6.8). The message goes along with its words and files, and a file that could not be copied is named.
 
@@ -26,7 +26,7 @@ Any independent work can send a note to any other that still takes mail, whichev
 
 **`forward_to_worker`** carries at most 8,000 characters. A helper below me reads it as a message of the work above it, another task of the tree as a peer's contribution, and an independent root as a signed note. The tool's answer never says that the message was read. Mail nobody read stays in the recipient's result.
 
-Code: `note_signature.py`, `owner_relay.py`.
+Code: `tools/control_relay.py`, `note_signature.py`, `owner_relay.py`.
 
 ### My human's words, Replies and clicks
 

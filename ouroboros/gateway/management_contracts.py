@@ -1492,6 +1492,7 @@ class RouteObservationResponse(TypedDict, total=False):
     target: Dict[str, Any]
     controls: Dict[str, Any]
     catalog_claims: Dict[str, Any]
+    context_window: Dict[str, Any]
     empirical: Dict[str, Any]
     configured: Dict[str, Any]
     start: Dict[str, Any]

@@ -142,7 +142,7 @@ def test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider(d
             # control's accessible name keeps why (card_model.js FACE_BASES; DESIGN principle 7) — as the sibling faces'
             # tests read it (test_new_work_browser's initial-model card).
             assert running["why"] == "" and running["basis"] == "own", running
-            assert "this room's model" in (running["label"] or ""), running
+            assert "this room's model when the work started" in (running["label"] or ""), running
             assert running["fact"].endswith("· mock-picked"), running
             state = _state(page)
             work = _work_of(state, running["task"])

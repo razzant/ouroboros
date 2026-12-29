@@ -122,7 +122,7 @@ class CitedModelWords(TypedDict):
 
 # A work's primary route and whose choice it is.
 class WorkPrimaryRoute(ChatModelRoute):
-    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules.
+    basis: str  # Followed role | room | owner | owner_words | owner_press | mind | fallback | place | circle | presence | rules | unknown (legacy departure).
     # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
@@ -133,7 +133,14 @@ class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
 
     basis: NotRequired[str]
+    cited: NotRequired[CitedModelWords]
     own: NotRequired[Literal[True]]
+
+
+class WorkRetryRoute(ChatModelRoute):
+    """Return and Wait's destination. A followed role moves with Settings. A wait_card choice stays fixed."""
+
+    basis: NotRequired[str]
 
 
 # Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with
@@ -146,6 +153,7 @@ class WorkLead(WorkPrimaryRoute):
     since: NotRequired[str]  # an ISO instant in UTC.
     cause: NotRequired[str]  # a short code or phrase: `switch_model`, a failure's code, `configured fallback`.
     pending: NotRequired[WorkPendingRoute]
+    retry_target: NotRequired[WorkRetryRoute]  # Return/Wait destination when its route or scope differs from primary.
 
 
 ProcessingTier = Literal["", "standard", "fast", "economy", "ultrafast"]  # '' = no tier of its own: the default resolution

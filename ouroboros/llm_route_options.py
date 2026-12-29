@@ -915,7 +915,8 @@ def confirm_catalog_retry(waiter: Any, wait_id: str, role: str, watch_state: dic
 
 
 def deferred_retry_account(task: dict, context_fit_plan: Any, waiter: Any, resumed: dict,
-                           slot: Any, llm: Any, model: str, local: bool, role: str, recovery: Any) -> Optional[str]:
+                           slot: Any, llm: Any, model: str, local: bool, role: str, recovery: Any, *,
+                           choice: dict | None = None) -> Optional[str]:
     """Resolve the deferred retry's checked account in one Settings snapshot, preserving exclusions and provenance."""
     from ouroboros.failure_classification import unheld_account
     from ouroboros.model_slots import prepared_model_binding
@@ -954,7 +955,7 @@ def deferred_retry_account(task: dict, context_fit_plan: Any, waiter: Any, resum
                     if resumed_ignored:
                         carry_excluded_pin(slot, role, (model, local), resumed_pin)
                     raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-        checked_pin = unheld_account(slot, role, (model, local), account, recovery, carry_pin=resumed_pin)
+        checked_pin = unheld_account(slot, role, (model, local), account, recovery, carry_pin=resumed_pin, choice=choice)
         if account is not resumed_pin and (account is None or inherited) and (is_verified or resumed_ignored):
             if checked_pin is None:
                 return resumed_pin

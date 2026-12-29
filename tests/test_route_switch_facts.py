@@ -448,8 +448,8 @@ def test_a_wait_card_choice_never_lends_an_earlier_binding_its_primary_call(main
              f"Its last accepted call was on the earlier binding {earlier} (round 1): cost unknown, "
              "engine billing unknown.") in facts)
     now = (f"{chosen} (role main; account {pin}) via claudexor" if engine else f"{chosen} (role main) via openai")
-    assert facts.startswith(f"[ROUTE FACTS] This task's primary route is {now}; {API_FALLBACK} (role fallback:0) via "
-                            "openai answered this round after ")
+    assert facts.startswith(f"[ROUTE FACTS] This task's primary route is {now}; chosen by my human on the wait card; "
+                            f"{API_FALLBACK} (role fallback:0) via openai answered this round after ")
     assert "cost $0.0042 reported, billing basis not reported" in facts  # the fallback's own call
     assert ctx.accumulated_usage[PRIMARY_CALL_KEY]["request_binding"] == [MODEL, False, "account-a"]  # round 1's, as recorded
 

@@ -27,7 +27,7 @@ from ouroboros.context_budget import (  # one rung order; dispatch stays in this
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
-from ouroboros.model_slots import send_processing_options, task_model_role
+from ouroboros.model_slots import kept_route_binding, local_lane_label, send_processing_options, task_model_role
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, skipped_denial, working_messages_on_model_switch
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, REBOUND_SEND_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
@@ -108,8 +108,7 @@ def _run_cross_model_fallback_chain(
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence)
-    from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice, named_route_binding
-    from ouroboros.model_slots import kept_route_binding, local_lane_label
+    from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice, named_route_binding, prepared_attempt, walk_choice
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_health import API_KEY_WAIT_REASONS
     from ouroboros.transport_custody import mixed_call, received_terminal_failure, restorable_provider_failure, round_provider_outcome_unknown
@@ -176,7 +175,7 @@ def _run_cross_model_fallback_chain(
         if is_primary is not None:
             tell_failed_attempt(rows, predecessor, fallback_route_words(slot, model, use_local, role, waiter, pin_note=True))
             trial = tell_fallback_trial(rows, tool_ctx=slot, model=model, use_local=use_local, role=role, waiter=waiter,
-                is_primary=is_primary, usage=accumulated_usage, round_idx=round_idx)
+                held=held_choices.get(role), is_primary=is_primary, usage=accumulated_usage, round_idx=round_idx)
         plan, mode = _loop()._rebind_context_fit_plan(basis, tools, rows, model=model, use_local=use_local,
             start_mode=mode, tool_schemas=schemas, model_role=role, model_route={}, credential_profile_id=checked,
             publish=is_primary is None, long_to_nano=True)  # no round of its own to make room in: the form that holds this length
@@ -335,11 +334,13 @@ def _run_cross_model_fallback_chain(
         model = resumed.get("model") or override.get("model") or getattr(failed, "active_model", active_model)
         local = resumed.get("use_local", override.get("use_local", getattr(failed, "active_use_local", active_use_local)))
         from ouroboros.llm_route_options import deferred_retry_account
-        checked_pin = deferred_retry_account(task, context_fit_plan, waiter, resumed, slot, llm, model, local, role, recovery)
+        checked_pin = deferred_retry_account(task, context_fit_plan, waiter, resumed, slot, llm, model, local, role, recovery,
+            choice=walk_choice(slot, waiter, role, getattr(failed, "fallback_is_primary", None), held_choices.get(role)))
         owner_switch(slot, accumulated_usage, role, waiter, held_choices.get(role))  # a Switch asks even a declined model
         slot._deferred_resource_refusal = None  # the answered wait and its refusal cannot describe the new send
         retry_call = prepare(model, local, role, getattr(failed, "fallback_is_primary", None), getattr(failed, "fallback_predecessor", {}),
             checked=checked_pin, defer=False)
+        prepared_attempt(retry_call)
         slot._pending_handover_reason = "owner_wait"
         meta_before = accumulated_usage.get("_last_llm_call_meta")
         msg, _cost, retry_mode = output_recovery.trial_call(retry_call, restore_acting_view)
@@ -1025,15 +1026,18 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
                             hint: Optional[_FirstContactHint] = None, held_override: Any = None, round_deferral: Any = None):
     """Rebuild from the same immutable core; never replay completed tools/review, nor the last route's reply ask."""
     from ouroboros.failure_classification import replacement_account
+    from ouroboros.lead_fact import prepared_attempt, standing_switch_choice
     from ouroboros.model_wait import PreparedModelCall, current_model_wait
     from ouroboros.usage_accounting import current_physical_attempt_predicate, bind_physical_attempt_context
 
     model, use_local, role = kwargs["model"], kwargs.get("use_local", False), kwargs["model_role"]
-    owner_switch(ctx.tools._ctx, ctx.accumulated_usage, role, current_model_wait(), held_override)
+    slot, waiter = ctx.tools._ctx, current_model_wait()
+    owner_switch(slot, ctx.accumulated_usage, role, waiter, held_override)
+    choice = standing_switch_choice(ctx, role, waiter, held_override, (model, use_local))
     # One account for the fit, its uploads and the send; a route whose own Retry-After still runs ends this call here.
     if ((account := kwargs.get("model_account_override")) is None
             or "_model_observed_route" not in kwargs or getattr(account, "verified_retry", False)):  # an adapter's repair keeps the one its request named, unless a verified retry must revalidate
-        kwargs["model_account_override"] = replacement_account(ctx, role, account, (model, use_local))
+        kwargs["model_account_override"] = replacement_account(ctx, role, account, (model, use_local), choice=choice)
     leave_max(ctx)  # the call goes on: the new request starts from the Low fold and decides my ask again; a sent one stays told
     revalidate_restored(ctx.tools._ctx, (getattr(ctx, "fallback_source", None) or (None, ctx.messages))[1])  # after the wait: linked rows heard now
     previous_model = str(ctx.active_model or "")
@@ -1048,13 +1052,11 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         if schemas is not None:
             ctx.tool_schemas[:] = schemas
         ctx.context_fit_plan, ctx.active_context_mode = plan, mode
-        tell_failed_attempt(prepared, ctx.fallback_predecessor, fallback_route_words(
-            ctx.tools._ctx, model, use_local, role, current_model_wait(), pin_note=True))
+        tell_failed_attempt(prepared, ctx.fallback_predecessor, fallback_route_words(slot, model, use_local, role, waiter, pin_note=True))
         ctx.fallback_trial = tell_fallback_trial(prepared, tool_ctx=ctx.tools._ctx, model=model, use_local=use_local, role=role,
-            waiter=current_model_wait(), is_primary=ctx.fallback_is_primary,
+            waiter=waiter, held=ctx.fallback_held_override, is_primary=ctx.fallback_is_primary,
             usage=ctx.accumulated_usage, round_idx=ctx.round_idx)
     else:
-        slot = ctx.tools._ctx
         prepared = working_messages_on_model_switch(
             ctx.messages, ctx.active_model, model,
             source_target=(getattr(slot, "drive_root", None), getattr(slot, "task_id", "")))
@@ -1076,11 +1078,10 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         model_role=role, model_route=observed or {}, long_to_nano=in_walk(ctx),
         credential_profile_id=kwargs.get("model_account_override"), publish=getattr(ctx, "fallback_source", None) is None)
     ctx.active_model, ctx.active_use_local, ctx.model_role = model, use_local, role
-    ctx.tools._ctx.active_model, ctx.tools._ctx.active_use_local = model, use_local
+    slot.active_model, slot.active_use_local = model, use_local
+    prepared_attempt(ctx, choice)
     if "processing_preference" in kwargs and not getattr(ctx.tools._ctx, "_late_report_ref", ""):
         from ouroboros.model_slots import moved_send_processing_options
-
-        waiter = current_model_wait()  # a tier confirmed for one destination is asked of the route now taken
         kwargs.pop("processing_connection", None)
         kwargs.update(moved_send_processing_options(
             getattr(ctx.tools._ctx, "task_metadata", None), kwargs["processing_preference"], model, use_local, role,
@@ -1091,7 +1092,6 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     if model != previous_model:
         ctx.tools._ctx._pending_handover_reason = "model_wait"
     _project_wake_input(ctx)
-    # The physical pre-send predicate rechecks this newly adopted route before dispatch.
     from ouroboros.loop_messages import _unsent_facts_row, append_context_facts, seal_refused_retry
     from ouroboros.response_limits import preparation_limit
 

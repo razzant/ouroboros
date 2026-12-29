@@ -70,7 +70,7 @@ review.py — size limits of my code and the summary of a change (§6.4)
 tools/control_scheduling.py, control_subagent_spec.py, control_delegation.py, ouroboros/configured_subagents.py, subagent_runtime.py, subagents.py, supervisor_route.py — start a helper: catalog row, model, rights
 tools/control_route_options.py — OpenRouter serving options of a route (§6.2)
 persistent_reasoning.py — run a delegated task in Persistent reasoning mode
-subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, engine_facts.py, subagent_inspection.py — whether a route or account can take a run (PASSIVE_QUOTA_READ)
+subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, route_window.py, engine_facts.py, subagent_inspection.py — routes, quotas and input room (PASSIVE_QUOTA_READ, §6.12)
 tools/control_task_results.py, task_result_views.py, join_ledger.py, ouroboros/child_result_handoff.py — wait for, read and settle helpers' results (§6.3)
 tools/task_tree.py, ouroboros/task_tree_ledger.py, depth_evidence.py — a task tree's shared notes, depth and limits
 tools/delegate.py, ouroboros/delegate_shared.py, subagent_bootstrap.py, subagent_work_order.py, delegate_start_instructions.py, delegated_owner_projection.py — the delegate tools, a run's first start and its work order (§6.9)
