@@ -5,8 +5,8 @@
 // this module only decides which positive/negative facts a card may honestly
 // claim.
 
-import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, INCLUDED_USAGE_DENIED, nextUpAccount,
-    quotaConstraintFact, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
+import { accountRows, applicableQuotaMeasurement, datedQuotaBlock, familyLabel, humanizeResetAt, INCLUDED_USAGE_DENIED, nextUpAccount,
+    quotaConstraintFact, quotaWindowIsGeneral, undatedFullTextWindow, undatedTextQuotaBlock } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { fmt, translateString, tx } from './i18n.js';
 import { agentEngineKey, agentShowsEngine, awayEngine, sameAgentEngineAs } from './agent_computer_field.js';
@@ -149,8 +149,15 @@ const LIMIT = ['Limit reached', 'warn'];
 const REREAD = 'reopen this page to read again';
 const SOME_UNREAD = `some accounts' lists are not read yet · ${REREAD}`;
 
-function verdict([label, tone], text, { specific = false } = {}) {
-    return { label, tone, text, reason: specific ? text : '' };
+// `quoted`: the engine's own words behind it, which the card's Details show as written.
+function verdict([label, tone], text, { specific = false, quoted = '' } = {}) {
+    return { label, tone, text, reason: specific ? text : '', ...(quoted && { quoted }) };
+}
+
+function limitReached(harness, resetsAt, nowMs, whose = '') {
+    const reset = humanizeResetAt(resetsAt, nowMs);
+    return verdict(LIMIT, fmt(`{agent} · all known accounts reached a limit${whose}${reset && ' · next reset {when}'}`,
+        { agent: harness, when: { own: reset } }), { specific: true });
 }
 
 // Actors store the pin as `credential_profile_id`, reviewer rows as
@@ -158,6 +165,21 @@ function verdict([label, tone], text, { specific = false } = {}) {
 // judged as an unpinned one.
 function routePin(route) {
     return String(route?.credential_profile_id || route?.profile_id || '');
+}
+
+/** The limit that every one of these accounts stands at, or null while one of them has no live, dated block of the engine:
+ * when the first account opens again (its last window to reset counts), and whether it holds for every model. The page's
+ * quota read names no model, so of a window that some models have to themselves (Antigravity's) it cannot say whether a
+ * card's model is one of them. */
+function limitOnAll(snapshot, harness, accounts, nowMs) {
+    const blocks = accounts.map((account) => (snapshot.quota || []).filter((row) => row?.subject?.harness === harness
+        && row.subject.credential_route === 'vendor_native' && row.subject.subject_id === account.profile_id && datedQuotaBlock([row], nowMs))
+        .flatMap((row) => (row.constraints || []).filter((window) => row.availability.blocking_constraints?.includes(window.id))));
+    if (!blocks.every((windows) => windows.length)) return null;
+    const every_model = blocks.every((windows) => windows.some(quotaWindowIsGeneral));
+    const opens = blocks.map((windows) => Math.max(...windows.filter((window) => !every_model || quotaWindowIsGeneral(window))
+        .map((window) => Date.parse(quotaConstraintFact(window, nowMs).resetsAt))));
+    return { every_model, resets_at: new Date(Math.min(...opens)) };
 }
 
 // Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
@@ -241,19 +263,27 @@ function sessionRouteAvailability(row, state, nowMs) {
         return verdict(NO_ACCOUNT, named('no usable account currently carries {model}'), { specific: true });
     }
     if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · account ready; quota not checked`);
-    const pool = nextUpAccount(state.snapshot, harness);
-    if (pool?.kind === 'none' || pool?.kind === 'api_key_route') {
-        return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
-    }
     const carriers = new Set(applicable.map((match) => match.profile));
     const attributed = carriers.size && !carriers.has('');
+    const pool = nextUpAccount(state.snapshot, harness);
+    if (pool?.kind === 'none' || pool?.kind === 'api_key_route') {
+        // The engine offers no account and names the cause only in prose. A session asks for a subscription, so an API
+        // key alone is no account; a limit is what the accounts' own blocks prove; any other cause (the owner's saved
+        // reserve, a sign-in that is not ready) is quoted, never guessed.
+        const seats = usable.filter((account) => account.credential_kind !== 'api_key' && (!attributed || carriers.has(account.profile_id)));
+        if (!seats.length) return verdict(NO_ACCOUNT, `${harness} · no usable subscription account currently`);
+        const limit = limitOnAll(state.snapshot, harness, seats, nowMs);
+        return limit ? limitReached(harness, limit.resets_at, nowMs, model && !limit.every_model ? ' for some models' : '')
+            : verdict(UNAVAILABLE, named('accounts are signed in, but the engine offers none of them now'),
+                { specific: true, quoted: String(pool.reason || '') });
+    }
     // Absences are subjects too: a non-carrier's gap must not hide the carriers' block.
     const carried = (rows) => (rows || []).filter((row) => carriers.has(String(row?.subject?.subject_id || '')));
     const quotaSnapshot = attributed ? { ...state.snapshot, quota: carried(state.snapshot.quota),
         quota_absences: carried(state.snapshot.quota_absences) } : state.snapshot;
     const quota = routeQuotaFact(quotaSnapshot, harness, model, '', nowMs);
     if (quota.exhausted) return quota.resets_at || quota.undated_window
-        ? verdict(LIMIT, `${harness} · all known accounts reached a limit`, { specific: true })
+        ? limitReached(harness, quota.resets_at, nowMs)
         : verdict(UNAVAILABLE, `${harness} · no known account has included usage`, { specific: true });
     if (quota.known) return windowNote ? verdict(NOT_CHECKED, `${harness} · account ready; ${windowNote}`) : verdict(AVAILABLE, `${harness} · available now`);
     return verdict(NOT_CHECKED, `${harness} · live availability not checked`);
