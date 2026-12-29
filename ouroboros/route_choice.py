@@ -872,8 +872,7 @@ def primary_wait_holds(ctx: Any, role: str) -> bool:
 
 def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
                      round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None) -> dict[str, Any]:
-    """Watch edits from wait entry, from the Safety slot selected before dispatch, or from the saved key the
-    ``refused`` send proved it used (``provider_connections.refused_dispatch_account``)."""
+    """Watch from entry, the pre-dispatch Safety slot or the saved connection the refused send used."""
     from ouroboros.compatible_profiles import is_acting_forced_call
     from ouroboros.model_slots import SAFETY_SLOT_WATCH
     from ouroboros.provider_connections import refused_dispatch_account
@@ -889,6 +888,8 @@ def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
     connection = api_connection_watch_state(model, bool(use_local))
     if connection is not None and (account := refused_dispatch_account(refused, model, bool(use_local))):
         connection = (account, connection[1])
+    elif connection is not None and getattr(getattr(refused, "physical_attempt_capture", None), "refused_key", ""):
+        connection = ("", False)  # Recheck the payer even if this alias was repaired before wait entry.
     return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
             "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
             "connection_entry": connection}

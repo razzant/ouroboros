@@ -30,21 +30,23 @@ When a model refuses because quota is spent, a sign-in is needed or a connection
 
 **Task time.** Usually the tighter limit wins: `execution_timeout_sec` or `OUROBOROS_TASK_ABS_CEILING_SEC`. Only proved quota exhaustion, Pause, sleep and the queue before first start stop this clock. Reading it takes no model-control lock, so a caller waiting for that lock can report the wait and check Stop. A task's own limit carries spent time across retries, Restart and Continue; helpers get the remainder. Under the ceiling alone, Continue and a retry without saved work count from zero. No wait moves a calendar deadline. A positive `timeout_sec` without `deadline_at` sets one.
 
-Code: `model_wait.py` (the wait and the clock), `gateway/task_model_wait.py` (choices on the card), `supervisor/task_model_wait.py` (what the pages show), `reply_wait.py` (what a chat without a card is told), `owner_mailbox.py`, `route_health.py` (refused keys).
+Code: `model_wait.py` (the wait and the clock), `gateway/task_model_wait.py` (choices on the card), `supervisor/task_model_wait.py` (what the pages and other works see), `reply_wait.py` (what a chat without a card is told), `owner_mailbox.py`, `route_health.py` (refused keys).
 
 ### Streams and transport waits
 
-**A reply counts only when it is whole.** The host puts a stream together before any of its tool calls can run. A stream that breaks off has an unknown outcome: the provider may still charge, so the host does not just repeat the request; see "After a lost answer". A reported price stands, but if new output or higher token counts follow a reported zero, the cost is unknown again. Without a final report the host never assumes zero.
+**Only a whole reply can run tools.** The host assembles the entire stream first. A broken stream leaves outcome and possible charges unknown. A reported price stands unless more output or higher token counts follow a reported zero. Never assume zero without a final report.
 
-**What may cut a stream.** The read timeout ends only a connection on which nothing arrives. A stream that has begun is cut by the deadline of the task or the caller, by the end of the work that owns it or, outside a paid review, by that work's limit on running time. The time allowed for sending and a reviewer's own wait do not cut it, so a late result can still be recorded.
+**What may cut a stream.** Read timeout applies only to silence. A task or caller deadline, the owning work ending or, outside paid review, its runtime limit can cut a stream. Send limits and reviewer waits leave it open for late results.
 
-**After a lost answer** the host first gets fresh evidence that the provider can be reached, without generating anything, and only then tries the round again on the same route. A `[SYSTEM NOTICE]` tells me that the outcome and any unreported cost of the first attempt stay unknown. A configured fallback may be asked without this evidence. An operation the engine has accepted and can still read is never replaced: the host looks it up again, never on another engine.
+**After a lost answer** the same route needs a fresh, free reachability check before retry. A configured fallback needs none. A `[SYSTEM NOTICE]` records the unknown outcome and unreported cost. An accepted, readable operation is only looked up on its own engine.
 
-**One repeat after a timeout.** If a provider itself reports a timeout after the answer has begun, a helper bound to one API model may repeat the same request once; if that fails, its parent decides.
+**Who still needs the answer?** After a loss or provider timeout a configured API child checks before retrying and after a queue wait. It stops only if the last author after any Continue finished normally and no reader, scheduled task, standing deferral, later mail or Resume remains. Doubt keeps it going. It accepts replies in flight.
 
-**Requests that may leave only once** are this repeat, a send with a skill's late result, the repair of a diagram, and the unanswered round of a pause saved by an older version, to which an explicit Resume gives one new send. For them the host turns off the retries and redirects of the providers' libraries, because a redirect does not prove that nothing was sent. If it cannot turn them off, nothing is sent. Every send with an original file and many ordinary routes, OpenRouter among them, refuse redirects too, so no key or file reaches another address. Some routes may still redirect, such as a compatible server in a tailnet.
+**One repeat after a timeout.** If the provider reports a timeout after output starts, that child may repeat the identical request once. If it fails, the parent decides.
 
-Code: `llm_stream.py` (putting replies together), `llm_observability.py` (their private record), `loop_transport.py` (trying again), `request_wire_receipts.py`, `transport_custody.py` (what left), `usage_accounting.py`.
+**Requests that may leave only once** include that repeat, a late skill result, a diagram repair and one explicit Resume send for an unanswered round saved by an older version. Library retries and redirects must be off or nothing leaves. A redirect cannot prove the first send failed. Originals and many ordinary routes including OpenRouter also refuse redirects to protect files and keys. A compatible tailnet server may still redirect.
+
+Code: `llm_stream.py` (putting replies together), `llm_observability.py` (their private record), `loop_transport.py` (trying again), `supervisor/ended_work_helpers.py` (who still reads it), `request_wire_receipts.py`, `transport_custody.py` (what left), `usage_accounting.py`.
 
 ### Exact budget pause and Resume
 
@@ -66,13 +68,15 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 ### The model's own sleep
 
-**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm on conversation turns, for service waits or with a pending child Resume. Otherwise the host tries cold and names what keeps it warm. With `in_slot` the call keeps its process and time counts. Only `in_slot` works for turns the host cannot restore, such as outside replies.
+**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm for conversation turns, service waits or a pending child Resume. Otherwise the host tries cold and names any blocker. Only `in_slot` works on turns the host cannot restore, such as outside replies. It keeps the process and time counts.
 
-**What wakes me.** My human's words, answers and controls end every sleep, and so do a Reply to the work, an outside message marked to wake me, a question a helper escalates and a new question of my ordinary delegated run. If `await_messages` names tasks, runs or services, ordinary messages of others stay unread until I wake, and their senders are told so. A lost task record (`await_messages` does not notice one) or a service that cannot be checked wakes me as `unknown`, never as success. If nothing is ready and a named task is itself held, the wait answers at once with `dependency_held`; the same request sleeps once I have read that answer whole, and a hold that begins later does not wake me.
+**What wakes me.** My human's words, answers and controls, a Reply, outside mail marked to wake me, a helper's escalation or a new question from my ordinary delegated run end any sleep. When `await_messages` names tasks, runs or services, other ordinary mail stays unread until I wake and senders hear why. A failed service check or lost task record wakes me as `unknown` (`await_messages` ignores missing records). If nothing is ready, a held task returns `dependency_held` until I read it whole. A later hold wakes nothing.
 
-**A warm sleep** keeps the browser and the services and does not count against the worker cap. A root keeps its turn to write in the folder, a conversation turn does not. A warm sleep is refused if queued work of another tree that I wait for needs that folder, because neither could go on.
+**A configured API helper's lost reply** (§6.3) wakes its parent's `delegate_wait` and, for the parent or verified Continue successor, any other wait naming the helper, even beside its end. Once shown, it wakes no other wait of that reader, even after Resume.
 
-**A cold sleep** closes the browser and frees the worker. The host watches my ordinary delegated runs and stops none on wake. My live services and local reviews need warm sleep: cold would cancel unsent requests, even a skill review still starting after install or update. Explicit cold is refused then. A root usually yields its folder (§6.15), so I commit first or sleep warm.
+**A warm sleep** keeps the browser and services but costs no worker slot. A root keeps its folder's writing turn. Conversation turns hold none. The host refuses warm sleep if another tree I await needs that folder to start.
+
+**A cold sleep** closes the browser and frees the worker. The host watches ordinary delegated runs and stops none on wake. Live services or local reviews rule out cold to protect unsent requests, even a skill review starting after install or update. A root usually yields its folder (§6.15), so I commit first or sleep warm.
 
 **A sleep holds only the task that sleeps:** its helpers go on, and queued ones start. Waking is not a permission to work: a Stop, a Pause, spent money, a passed limit or a taken folder can still hold the task. After my human's Restart a sleeper waits for a Resume, after a Panic for my human; after a crash or another stop of the app a cold sleeper sleeps on. A helper in cold sleep that nothing can wake is closed when the work it helped has ended, after a Restart or a shutdown only once that work's Continue is admitted. Its words and files are kept.
 

@@ -387,14 +387,8 @@ def record_subscription_window_exhausted(
         + f"; the child runs executor={executor or '?'}."
     )
     seed = "|".join([rid, child, "subscription_window_exhausted", reset])
-    row = {
-        "ts": utc_now_iso(),
-        "kind": DELEGATION_CONSTRAINT_KIND,
-        "text": text,
-        "task_id": child,
-        "role": "system",
-        "needs_parent_attention": True,
-        "payload": {
+    try:
+        return _append_host_row(rid, child, DELEGATION_CONSTRAINT_KIND, text, {
             "constraint_id": "dc_" + sha256(seed.encode("utf-8")).hexdigest()[:16],
             "directive": "halt_fanout",
             "scope": {"route": str(route or ""), "executor": str(executor or "")},
@@ -404,18 +398,64 @@ def record_subscription_window_exhausted(
             "reason": "subscription_window_exhausted",
             "reset_at": reset,
             "child_task_id": child,
-        },
-    }
-    try:
-        path = tree_ledger_path(rid, data_root=data_root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        written = append_jsonl(path, row, ensure_record_boundary=True, require_lock=True)
-        if written:
-            from ouroboros.maintenance_retirement import artifact_changed
-            artifact_changed(path.parent.parent.parent)
-        return written
+        }, data_root=data_root)
     except Exception:
         log.debug("Failed to append subscription-window-exhausted beacon for %s", rid, exc_info=True)
+        return False
+
+
+def _append_host_row(rid: str, child: str, kind: str, text: str, payload: Dict[str, Any], *,
+                     data_root: pathlib.Path | None = None) -> bool:
+    """One row the host writes about a helper for its parent's attention; a failed write raises or answers False."""
+    path = tree_ledger_path(rid, data_root=data_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    written = append_jsonl(path, {
+        "ts": utc_now_iso(), "kind": kind, "text": text, "task_id": child, "role": "system",
+        "needs_parent_attention": True, "payload": payload,
+    }, ensure_record_boundary=True, require_lock=True)
+    if written:
+        from ouroboros.maintenance_retirement import artifact_changed
+        artifact_changed(path.parent.parent.parent)
+    return written
+
+
+def model_reply_loss_id(row: Dict[str, Any]) -> str:
+    """Only the host's typed attention fact identifies a lost-answer episode."""
+    payload = row.get("payload")
+    if (row.get("role") == "system" and row.get("kind") == "fact" and row.get("needs_parent_attention") is True
+            and isinstance(payload, dict) and payload.get("type") == "model_reply_lost"
+            and isinstance(payload.get("loss_id"), str)):
+        return payload["loss_id"]
+    return ""
+
+
+def record_model_reply_lost(ctx: Any, model: str, facts: Dict[str, Any]) -> bool:
+    """Tell the parent once while it can still choose another route for a configured API helper.
+
+    ``reply_wait.model_request_facts`` names the episode across losses, Pause and restart. Only its row read
+    back or a confirmed append establishes delivery. Otherwise the next slice tries again. A damaged line of
+    another author holds nothing back: it stays as it is, a gap each reader of the ledger still counts.
+    """
+    from ouroboros.subagent_bootstrap import is_configured_api_child
+    from ouroboros.tool_access_paths import canonical_data_root
+    from ouroboros.tools.task_tree import tree_root_id
+
+    if not (facts.get("loss_id") and is_configured_api_child(ctx)):
+        return False
+    try:
+        root, rid, child = canonical_data_root(ctx), validate_task_id(tree_root_id(ctx)), validate_task_id(ctx.task_id)
+        if any(row.get("task_id") == child and model_reply_loss_id(row) == facts["loss_id"]
+               for row in tree_ledger_rows(rid, data_root=root)):
+            return True
+        goes_on = (f"by itself, next at about {facts['next_try_at']}" if facts.get("next_try_at") else
+                   f"only within its own time, which ends at about {facts.get('wait_ends_at')}")
+        return _append_host_row(rid, child, "fact", (
+            f"Host note about helper {child}: it was sending a request to its model {model}, and no final answer came back "
+            f"({facts.get('cause') or 'cause not reported'}). Whether the request arrived, its outcome and any unreported "
+            f"cost are unknown. The helper keeps its model and starts a new request {goes_on}. This is said once per wait; "
+            "peek_task shows how it goes on."), {"type": "model_reply_lost", "model": model, **facts}, data_root=root)
+    except Exception:
+        log.debug("Failed to append the lost-reply note for %s", ctx.task_id, exc_info=True)
         return False
 
 
@@ -749,6 +789,8 @@ def tree_ledger_attention_after(
     The ledger is whole-tree scoped, but a sleeping nanny may react only to its
     own direct children. Task waits pass their exact waited ids; callers that
     deliberately omit the optional filters keep the whole-tree projection.
+    A lost answer passes any time mark: a row is stamped before its append, so a late one can
+    carry an earlier time, and its episode's own id tells the caller what was shown.
     """
     out: List[Dict[str, Any]] = []
     allowed = {str(item) for item in task_ids} if task_ids is not None else None
@@ -757,6 +799,9 @@ def tree_ledger_attention_after(
         if not r.get("needs_parent_attention"):
             continue
         if allowed is not None and str(r.get("task_id") or "") not in allowed:
+            continue
+        if model_reply_loss_id(r):
+            out.append(r)
             continue
         ts = str(r.get("ts") or "")
         if after_ts and ts < after_ts:
@@ -829,6 +874,7 @@ __all__ = [
     "normalize_review_request_payload",
     "child_result_disposition_row",
     "record_subscription_window_exhausted",
+    "record_model_reply_lost",
     "tree_ledger_path",
     "tree_ledger_append",
     "tree_ledger_rows",

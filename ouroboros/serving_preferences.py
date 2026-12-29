@@ -523,14 +523,14 @@ def mind_layer_shed_kwargs(
     target: Mapping[str, Any],
     payload: Mapping[str, Any],
     *,
+    sent: Optional[Mapping[str, Any]] = None,
     failure: Optional[BaseException] = None,
     response: Any = None,
     rotate_affinity: Any = None,
 ) -> Optional[Tuple[Dict[str, Any], Tuple[int, str]]]:
     """Return ``(owner_baseline_kwargs, (status_code, words))`` for one differential wire retry, else ``None``.
 
-    Fires ONLY before work on HTTP 400 / 402 (excluding ``openrouter_in_flight_budget``) /
-    403 (excluding ToS/content-policy) / 404 / 422 when a mind-authored layer was active.
+    Only before work, for a refusal that dropping the active mind layer could cure.
     """
     if not isinstance(target, Mapping) or not target.get("_mind_routing_layer_active"):
         return None
@@ -539,8 +539,10 @@ def mind_layer_shed_kwargs(
     from ouroboros.failure_classification import raised_refusal_conflicts
     from ouroboros.llm_attempt import ProviderNotDispatched, _is_provider_policy_refusal, is_processing_refusal
     from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.openrouter_serving_fit import adds_room_after_refusal
     from ouroboros.route_health import (_CONTENT_POLICY_CODES, _is_tos_or_content_refusal, extract_provider_words,
-                                        provider_content_refusal)
+                                        openrouter_key_limit, provider_content_refusal)
+    from ouroboros.size_refusal import chat_overflow
     from ouroboros.transport_custody import returned_refusal_conflicts
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
@@ -584,12 +586,18 @@ def mind_layer_shed_kwargs(
         return None
     if status == 402 and any(c.lower() == "openrouter_in_flight_budget" for c in codes):
         return None
+    if answer.objects and openrouter_key_limit(target.get("provider"), status, answer.objects[0].value):
+        return None
     if status == 403 and (provider_content_refusal(answer, status)
                           or _CONTENT_POLICY_CODES.intersection(code.lower() for code in codes)
                           or _is_tos_or_content_refusal(failure, words, "")):
         return None
-    retry_payload = copy.deepcopy(dict(payload))
     baseline = copy.deepcopy(dict(target.get("_owner_baseline_routing") or {}))
+    wire = sent or payload
+    if status in (400, 422) and (overflow := chat_overflow(answer, status, wire, codes)):
+        if not adds_room_after_refusal(target, wire, baseline, *overflow):
+            return None  # fit needs this refusal's measurements, not another copy of its input
+    retry_payload = copy.deepcopy(dict(payload))
     extra = retry_payload.get("extra_body")
     if baseline:
         if not isinstance(extra, dict):

@@ -498,12 +498,10 @@ def remember_size_refusal(ctx, refused, *, measured):
     local count or prediction before sending, else an estimate of the bytes it sent or of the round) and the window it
     was sized against. ``refused``: the round's comparison candidate, a capture or a pre-send refusal's facts;
     ``measured``: the round measured that request, so its ``_context_`` facts describe it. Nothing is taken from another
-    attempt: what this refusal does not tell stays unknown. It lives through the round's failed fallback walk, which
-    restores none of it (``context_anchor._route_fit_key``), and through its unsent candidates, which refuse nothing;
-    an answer clears it and the next round reads none of it. This round's own attempt keeps the required book inside
-    that very request (``book``, as its own measurement counted it); only the host's known-window prediction before
-    sending also keeps the window its admission judged (``capacity``), the one decomposition ``required_book_fact``
-    subtracts from: a request the host sent was admitted with its book, and an exact local count is not in the units
+    attempt. A failed fallback walk and unsent candidates leave it intact until an answer or the next round.
+    A blocked Chat retry keeps its raw input bound for renewal. This round's own attempt keeps the required book inside
+    that request (``book``). Only the host's known-window prediction keeps the ``capacity`` used by ``required_book_fact``.
+    A request the host sent was admitted with its book, and an exact local count is not in the units
     of the book's estimate. A provider's own refusal keeps the input it takes beside the reply (``input_limit``) and its
     count per token of the host's estimate (``density``), where it states them: this round's retry is sized by them."""
     import math
@@ -537,6 +535,8 @@ def remember_size_refusal(ctx, refused, *, measured):
     slot = {"round": ctx.round_idx, "model": str(getattr(ctx, "active_model", "") or ""),
             "key": _anchor_model_key(plan) if plan is not None else "", "route_fp": route,
             "kind": kind, "tokens": tokens, "basis": basis, "reserve": int(reserve or 0)}
+    if own and getattr(refused, "retry_input_limit", None) is not None:
+        slot["retry_input_limit"] = refused.retry_input_limit
     if basis == "exact_local_count":
         slot["local_window"] = int(refused.context_window_tokens)  # the serving instance's own, which refused it
         slot["reply_limit"] = int(getattr(refused, "max_completion_tokens", 0) or 0)

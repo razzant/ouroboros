@@ -38,12 +38,18 @@ def test_queue_lookup_indexes_only_this_read_and_keeps_row_precedence(tmp_path, 
     snapshot = {"running": Rows([None, {"id": "both", "task": {"title": "first"}},
                                   {"id": "both", "task": {"title": "duplicate"}}]),
                 "pending": Rows([{"task_id": "both"}, {"task_id": "pending", "task": None}])}
+    call = {"model_request": {"state": "active_call"}, "awaits": []}
+    snapshot.update(generation="g", _queue_alive={"generation": "g", "ts": "1970-01-01T00:00:01Z",
+                                                  "row_waits": {"both": call, "pending": call}})
     monkeypatch.setattr(task_status, "_load_queue_snapshot", lambda root: snapshot)
-    reads = TaskReads(tmp_path)
+    reads = TaskReads(tmp_path, history_live={"epoch": 2.0})
     for _ in range(50):
         assert reads.queue_task_status(tmp_path, "both") == ("running", {"title": "first"})
         assert reads.queue_task_status(tmp_path, "pending") == ("scheduled", {})
         assert reads.queue_task_status(tmp_path, "missing") == ("", {})
+        for tid, expected in (("both", call["model_request"]), ("pending", None)):
+            observed = task_status.task_execution_observation(tmp_path, {"task_id": tid}, reads=reads)
+            assert observed.get("model_request") == expected
     assert visited == [3, 2]  # row work stays one traversal as lookup count grows
     for task in ("both", "pending", "missing"):
         assert reads.queue_task_status(tmp_path, task) == task_status._queue_task_status(snapshot, task)

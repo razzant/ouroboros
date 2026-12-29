@@ -197,6 +197,7 @@ PROGRESS_SITES = {
     "ouroboros/density_probe.py": (5, "raw probe outcome lines"),
     "ouroboros/failure_classification.py": (1, "the fallback announcer's typed attempt line"),
     "ouroboros/live_context_view.py": (1, "the work-room shortfall evidence line"),
+    "ouroboros/loop.py": (1, "host reason for closing a helper's retry at admission after its work finished"),
     "ouroboros/loop_budget.py": (1, "the host's lost-answer count and cost notice on a no-call ending"),
     "ouroboros/loop_delivery.py": (1, "an owner follow-up reopened the sealed task, frozen str"),
     "ouroboros/loop_forced_finalization.py": (1, "the plan-review gate line, frozen str"),

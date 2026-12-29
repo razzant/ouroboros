@@ -276,13 +276,14 @@ def _http_chat_target(target) -> bool:
                 and _wire_surface(target) == OPENAI_API_SURFACES["chat_completions"])
 
 
-def first_contact_scope(target, reply_cap: int, *, payload=None) -> str:
-    """Comparable HTTP Chat sends share the exact credentialed route, raw measure and reply allowance.
+def _routing_digest(routing):
+    return hashlib.sha256(json.dumps(routing or {}, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
-    A local server, a subscription harness, GigaChat and a native Ollama runner may carry a Chat-shaped body, but
-    their sizes are not comparable with an HTTP credential's, so this hint scopes none of them. ``_wire_surface`` itself
-    keeps naming the wire for every transport: its other readers price and finalize a send by it.
-    """
+
+def first_contact_scope(target, reply_cap: int, *, payload=None) -> str:
+    """Compare fresh HTTP Chat text on one credentialed route: the reply allowance can cause overflow
+    and submitted OpenRouter filters can change the window. Local, subscription, GigaChat and native Ollama
+    sizes aren't comparable even with Chat-shaped input. Keep _wire_surface for pricing and finalization."""
     from urllib.parse import urlsplit
     if (not _http_chat_target(target) or not target.get("capability_route") or not target.get("api_key")
             or target.get("keyless") or not target.get("resolved_model") or reply_cap <= 0):
@@ -308,7 +309,7 @@ def first_contact_scope(target, reply_cap: int, *, payload=None) -> str:
         if routing is not None and not isinstance(routing, dict):
             return ""
         try:
-            digest = hashlib.sha256(json.dumps(routing or {}, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            digest = _routing_digest(routing)
         except (TypeError, ValueError):
             return ""
         scope = f"{scope}:{digest}"  # never matches old observations which omitted the routing carrier
@@ -324,9 +325,10 @@ def text_chat_rows(rows) -> bool:
 
 
 def signed_first_contact(physical, target, payload, reply_cap):
-    """Stamp only the final Chat candidate of a fresh direct chat's plan (``ContextFitPlan.first_contact``), with the
-    scope its resolved target and reply allowance actually give it; other foci keep the window learning they had.
-    Advice compares function-schema Chat bodies only, not tool-less, server-tool or custom bodies."""
+    """Bind a text retry to the route and reply allowance the final Chat candidate carries.
+    Only a fresh direct chat's function-schema send can also advise a later start."""
+    from ouroboros.llm_route_options import openrouter_host_pins
+    from ouroboros.llm_routing import sealed_provider_routing
     from ouroboros.request_wire_contract import infer_tool_dialect
 
     if physical is None:
@@ -336,18 +338,25 @@ def signed_first_contact(physical, target, payload, reply_cap):
     compare = (planned and physical.view_kind == "owner_turn" and physical.rendered_mode in {"max", "low"}
                and physical.preferred_mode in {"max", "low"} and physical.round_id
                and not (cap.isdigit() and int(reply_cap) > int(cap)))
-    actual = first_contact_scope(target, reply_cap, payload=payload) if planned else ""
-    scope = actual if (compare and actual and payload.get("model") == target.get("resolved_model")
-            and infer_tool_dialect(payload) == "function"
-            and isinstance(payload.get("messages"), list) and text_chat_rows(payload["messages"])) else ""
-    bound = physical.window_witness_bound
+    retry = physical.round_id and target.get("provider") == "openrouter"
+    actual = first_contact_scope(target, reply_cap, payload=payload) if planned or retry else ""
+    model, messages = target.get("resolved_model"), payload.get("messages")
+    messages = messages if isinstance(messages, list) else []
+    text_scope = actual if actual and payload.get("model") == model and text_chat_rows(messages) else ""
+    scope = text_scope if compare and text_scope and infer_tool_dialect(payload) == "function" else ""
+    fit_scope = text_scope.rpartition(":")[0] if retry else ""  # input alone can exceed the window at any reply cap
+    filtered = (target.get("provider") == "openrouter"
+                and (sealed_provider_routing(payload) or {}) != openrouter_host_pins(model, messages))
+    bound = physical.window_witness_bound and not filtered
     if planned and bound:  # even when the physical target no longer speaks Chat
-        route = dict(provider=target["provider"], model=target.get("resolved_model"), use_local=False)
-        bound = bool(actual and payload.get("model") == target["resolved_model"]
+        route = dict(provider=target["provider"], model=model, use_local=False)
+        bound = bool(actual and payload.get("model") == model
                      and actual.rpartition(":")[0] == planned.rpartition(":")[0]
                      and route_observation_scope(route, None, target=target) == physical.window_observation_fp)
-    if scope or physical.first_contact_scope or bound != physical.window_witness_bound:
-        return replace(physical, first_contact_scope=scope, first_contact_dispatch=None, window_witness_bound=bound)
+    if (scope or physical.first_contact_scope or bound != physical.window_witness_bound
+            or fit_scope != physical.fit_scope or filtered != physical.filtered_pool):
+        return replace(physical, first_contact_scope=scope, first_contact_dispatch=None, window_witness_bound=bound,
+                       fit_scope=fit_scope, filtered_pool=filtered)
     return physical
 
 
@@ -884,13 +893,8 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     reply too, so it is recorded as the total's own refusal (``WindowRecord.admitted`` then charges the reserve).
     A numberless refusal of a request whose numeric reply was raised past the Main reserve (#4392) records that whole
     request as the refused total: the reply may alone have overrun the window, so its input is no refused size.
-    Without a stated limit or a measured size a refusal adds no ceiling, and a refusal of one input string's
-    length (``INPUT_STRING_LENGTH_CODES``) adds none at any size: it says nothing of the token window.
-    A refusal recognised only by HTTP 413 or by a cited number equal to a declared limit (``UNTAUGHT_BASES``)
-    writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
-    limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
-    records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
-    (#3334) or a byte bound (an HTTP body). Below an accepted input, a token limit teaches only a single-server route
+    No ceiling follows from a string or byte limit, HTTP 413 alone, a cited number, a retry-only refusal,
+    an ambiguous limit or a filtered OpenRouter pool. Below an accepted input, a limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
     serving endpoint; its smaller statement sizes only this round (``context_anchor._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
@@ -946,8 +950,10 @@ def planned_chat(candidate) -> bool:
 
 
 def observed_plan(plan, usage, candidate=None):
-    """Keep a witnessed plan's own window; bind Native to its observed account, never Auto's advertisement."""
+    """Keep only the witnessed account's window. Neither outcome of a filtered pool speaks for it."""
     physical = getattr(candidate, "physical_context", None)
+    if getattr(physical, "filtered_pool", False):
+        return None
     if (candidate is None and getattr(plan, "first_contact", "") and getattr(plan, "initial_mode", "") in {"max", "low"}
             and getattr(plan, "provider", "") not in {"claudexor", "anthropic", "local", "gigachat"}):
         return None  # this Chat plan has no physical receipt to bind

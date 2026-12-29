@@ -1063,6 +1063,6 @@ def test_a_host_control_notice_on_the_forced_call_stays_host_notice(tmp_path, mo
 
     monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
     text, usage, _trace = loop._handle_provider_unavailable(ctx, error_kind="llm_empty_response")
-    assert text.startswith("⚠️ ") and "Resume the task" in text
+    assert text.startswith("⚠️ ") and "Continue" in text
     assert len(calls) == (1 if late_case == "unknown_outcome" else 2)
     assert usage["terminal_origin"] == "host_notice", (text, usage["terminal_origin"])

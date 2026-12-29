@@ -26,7 +26,6 @@ def _vision_deadline_kwargs(ctx: Any) -> dict:
     from ouroboros.task_pacing import effective_finalization_reserve_sec
     from ouroboros.tools.shell_process import turn_stop_reader
 
-    # Only the parent holds the task. Read its pause-adjusted execution clock again after a wait or Switch.
     metadata = getattr(ctx, "task_metadata", {})
     return {"_deadline_at": metadata.get("deadline_at") if isinstance(metadata, dict) else None,
             "_deadline_ts": getattr(ctx, "deadline_ts", None),
@@ -75,7 +74,8 @@ def _send_vision_query(ctx: ToolContext, client: Any, operation_id: str, *, mode
     text, usage = _vision_query_with_timeout(
         client, prompt=prompt, images=images, model=model, **options,
         reasoning_effort=resolve_effort("task"),
-        **_vision_deadline_kwargs(ctx),
+        # Reprepare deep-copies the request. Keep the live task and its locks in the parent's closure.
+        _read_controls=lambda: _vision_deadline_kwargs(ctx),
     )
     _vision_phase(ctx, operation_id, "finished")
     _emit_usage(ctx, usage, model)
@@ -164,6 +164,8 @@ def _vision_query_attempt(client: Any, *, model_role: str = "vision",
     if kwargs.get("media") and (lane := own_lane_without_media(model, local)):
         raise MediaRecipientChanged(f"VLM_NO_MEDIA_ROUTE: our {lane} lane carries no video, audio or PDF original; nothing was sent")
     subscription = provider_for_model(model, use_local=local) == "claudexor"
+    if read_controls := kwargs.pop("_read_controls", None):
+        kwargs.update(read_controls())  # fresh deadlines and Stop reader on every attempt
     stop = kwargs.pop("_turn_stop", None)
     if not subscription and stop is not None:
         kwargs["stop"] = stop

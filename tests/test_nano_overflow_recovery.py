@@ -1152,6 +1152,29 @@ def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word
         assert [row.mode for row in sent[-2:]] == ["nano", "nano"] and _whole(sent[-1], 4) == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("status", [402, 403])
+def test_key_limit_at_a_full_window_asks_before_any_smaller_send(long_work, cards, monkeypatch, status):
+    from ouroboros import loop
+
+    work, refused = long_work.begin(300_000), []
+    capture = loop.last_physical_attempt_capture
+
+    def receipt():
+        current = capture()
+        return replace(current, refused_key="stamp") if current and refused and not cards else current
+
+    def turn(size, _kwargs):
+        if len(work.sent) > 4 and not cards:
+            refused.append(work.sent[-1].mode)
+            error = RuntimeError("Key spending limit reached")
+            error.status_code, error.task_resource_wait_reason = status, "api_key_billing"
+            raise error
+
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", receipt)
+    work.live(turn, *work.readings(4, size=199_000), loop_world.DONE)
+    assert len(refused) == 1 and refused[0] != "nano" and cards == ["primary"]
+
+
 @pytest.mark.parametrize("covered", [True, False], ids=["it-covers-the-smaller-one", "it-covers-neither"])
 def test_the_price_of_the_whole_request_opens_no_card_while_a_smaller_one_follows(long_work, cards, covered):
     """The same word about the price, in a work that can ask my human. The money left covers the round's request in Nano: it

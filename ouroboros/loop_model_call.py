@@ -1,7 +1,4 @@
-"""The per-round model call: context-fit identification, measurement and memory,
-dispatch, the main-context reclaim, overflow-retry predicates, the cross-model
-fallback chain and context-fit plan rebinding. Extracted from loop.py (v7 L-B
-split); loop.py re-exports every name."""
+"""Round dispatch, context measurement and recovery, fallback models and plan rebinding."""
 
 from __future__ import annotations
 
@@ -54,8 +51,7 @@ _ROUND_WAIT_KINDS = ("transport_unavailable", "provider_outcome_unknown")
 
 
 def _loop():
-    """The parent loop module, read at call time: its members stay monkeypatch-addressable at their
-    historical ``ouroboros.loop`` bindings, so every cross-reference resolves through the module."""
+    """Resolve the loop facade at call time so overrides at its public bindings still apply."""
     from ouroboros import loop
 
     return loop
@@ -100,11 +96,9 @@ def _run_cross_model_fallback_chain(
     accumulated_usage, task_type, emit_progress, context_fit_plan,
     active_context_mode, passive_move: bool = False,
 ) -> tuple:
-    """Try the configured routes other than the acting binding ahead of any further wait. An eligible unknown
-    outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible
-    one (an accepted operation still readable) or a spent deadline stops the walk. After a typed Codex
-    denial no unknown attempt of the round is recovered or redialed: the walk asks only other routes, and an unknown outcome
-    left in the round ends it; otherwise the round's own outage or unknown outcome keeps its wait when no route answers."""
+    """Try configured alternatives before waiting. Recover an eligible unknown with facts only (a new, possibly
+    charged generation). A readable accepted operation or spent deadline stops the walk. After a Codex denial
+    only other routes may try and any unknown ends the round. Otherwise an unanswered outage or unknown keeps its wait."""
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence)
@@ -225,7 +219,7 @@ def _run_cross_model_fallback_chain(
         return model, local, plan, mode
 
     rows = _route_candidates(tools._ctx, active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
-    recovery = RecoveryRoutes(accumulated_usage, round_idx, passive_move=passive_move)
+    recovery = RecoveryRoutes(accumulated_usage, round_idx, passive_move=passive_move, llm=llm)
     tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
     previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip, mixed = None, False, True, False, None, False
@@ -323,7 +317,7 @@ def _run_cross_model_fallback_chain(
         accumulated_usage["_acting_route_failure"] = entry_failure  # its own failure decides its salvage; the last row stays the walk's
     terminal_deferral, kept_entry = (None if adopted else deferred or first_refusal), not adopted
     if msg is None and kept_entry and _asks_owner() and not fenced:
-        # Retry the refusal's route; the primary might already have failed permanently.
+        slot._deferred_resource_refusal = deferred  # a Settings wake can leave the same key waiting
         resumed = ask_kept(deferred, quota_held, waiter, accumulated_usage, round_idx) or {}
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; "
                                     "the host is preparing another request after the owner's answer.")
@@ -894,6 +888,9 @@ def _dispatch_round_model(
             defer_allowed = waiter.waits_allowed and (candidate_predicate is None and getattr(ctx, "past_estimate", None) and nano_follows(
                 ctx, plan, ctx.active_context_mode) or (_fallback_route_follows(ctx) if round_entry else defer_wait))  # the asked request alone: a smaller one follows
             deferral = binding.enter_context(waiter.defer_resource_wait(role, defer_allowed=defer_allowed))
+            if round_entry:  # record a key limit before asking, even if Settings adds the first fallback during the wait
+                deferral.defer_key_limit = (waiter.waits_allowed and access_wait and not getattr(ctx.tools._ctx, "route_wait_on_primary", False)
+                    and not getattr(ctx.tools._ctx, "exact_model_route", False) and RESTORED_UNKNOWN_ROUND_KEY not in ctx.accumulated_usage)
             binding.enter_context(waiter.register_reprepare(
                 role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint, held_override=held_override,
                                                            round_deferral=deferral if round_entry else None), owner_model_wake=True,
@@ -925,7 +922,7 @@ def _dispatch_round_model(
                 model_turn_state=getattr(ctx.tools._ctx, "model_turn_state", None),
                 send_clock_policy=main_clock_policy(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
-                configured_api_child=is_configured_api_child(ctx.tools._ctx),
+                configured_api_child=is_configured_api_child(ctx.tools._ctx), helper_ctx=ctx.tools._ctx,
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
@@ -1467,18 +1464,21 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             target, slack = measured_units(density, fit.measurement, target, slack)
             continue
         cost = float(cost or 0.0) + float(retry_cost or 0.0)
-        if retry_msg is None:
-            sized = own_size_refusal(ctx, _loop().last_physical_attempt_capture(), fit.measurement, sized)
-        if (retry_msg is None and (ctx.accumulated_usage.get("_last_llm_error_kind") in (("request_too_large", "quota_exhausted") if asking else ("request_too_large",))
-                                   or asking and getattr(ctx.tools._ctx, "_deferred_resource_refusal", None))  # its question waits for the smaller form's own
-                and nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode)):
-            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone, or of the price of the whole request:
-            break  # the miss that opened this recovery stays the round's while its last step still asks for less
-        if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
-            return (retry_msg, cost, ctx.active_context_mode) if retry_msg is not None else lapse_round_refusal(ctx, cost)
+        if retry_msg is not None:
+            return retry_msg, cost, ctx.active_context_mode
+        capture = _loop().last_physical_attempt_capture()
+        if getattr(capture, "refused_key", ""):
+            return lapse_round_refusal(ctx, cost)  # Nano cannot repair a key limit. Keep the access wait.
+        sized = own_size_refusal(ctx, capture, fit.measurement, sized)
+        kind = ctx.accumulated_usage.get("_last_llm_error_kind")
+        price = asking and (kind == "quota_exhausted" or getattr(ctx.tools._ctx, "_deferred_resource_refusal", None))
+        if (kind == "request_too_large" or price) and nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode):
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+            break  # Nano may fit the price of this request.
+        if kind != "context_overflow":
+            return lapse_round_refusal(ctx, cost)
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
-        failed_capture, start_captions = ((_refused_candidate(refused), start_captions) if refused
-                                          else (_loop().last_physical_attempt_capture(), None))
+        failed_capture, start_captions = (_refused_candidate(refused), start_captions) if refused else (capture, None)
         remember_size_refusal(ctx, failed_capture, measured=True)
         if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
             return _skipped("round_holds_unresolved_attempt")
