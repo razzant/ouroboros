@@ -31,7 +31,7 @@ const PAGES = [
     { path: 'extensions/skills', title: 'Skills', glyph: 'hat-graduation', words: ['Installed skills'] },
     { path: 'extensions/browse', title: 'Browse', glyph: 'globe', words: ['Skill catalog'] },
     { path: 'extensions/sources', title: 'Sources', glyph: 'link', words: ['Skill sources'] },
-    { path: 'tools', title: 'All MCP servers', glyph: 'plug-connected', words: ['Tool servers', ...rowsOf('tools').filter((row) => row.control.kind !== 'door').flatMap((row) => [row.name, row.meta, ...row.aliases])] },
+    { path: 'tools', title: 'All MCP servers', glyph: 'plug-connected', words: [...rowsOf('tools').filter((row) => row.control.kind !== 'door').flatMap((row) => [row.name, row.meta, ...row.aliases])] },
 ];
 const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
 const glyphHtml = (name) => `<span class="connection-glyph" aria-hidden="true">${fluentIcon(name, 20, name === 'add' ? 'regular' : 'filled')}</span>`;

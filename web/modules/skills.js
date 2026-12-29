@@ -892,6 +892,8 @@ export function initSkills(ctx = {}) {
 
     const missingGrantItems = (grants) => [...(grants.missing_keys || grants.requested_keys || []), ...(grants.missing_permissions || grants.requested_permissions || [])];
 
+    // On names the revision it was pressed on (`shown`). Off names none: it starts nothing, and a skill that writes into its own
+    // folder, a new revision every time, is stopped by it all the same.
     async function toggleSkillEnabled(name, wantsEnabled, say = showToast, shown = '') {
         void removal.send();
         const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: wantsEnabled, ...(shown && { expected_content_hash: shown }) });
@@ -1324,7 +1326,7 @@ export function initSkills(ctx = {}) {
         target.dataset.skillPending = 'true';
         try {
             if (wantsEnabled) await turnOn(name);
-            else await toggleSkillEnabled(name, false, showToast, shownRevision(name));
+            else await toggleSkillEnabled(name, false);
             target.setAttribute('aria-checked', wantsEnabled ? 'true' : 'false');
         } catch (err) {
             if (err.cancelled) refresh = false;
@@ -1525,10 +1527,10 @@ export function initSkills(ctx = {}) {
         void store.sources({ fresh: true }).catch(() => null);
     },
     read: readRows, readSignIn: reloadSignIn,
-    // A skill's own acts, pressed from another page of Extensions: its switch, turned on the revision `shown` there, which
+    // A skill's own acts, pressed from another page of Extensions: its switch, turned on for the revision `shown` there, which
     // answers what the host answered and throws what the card would say; any other act of its card by its name; its card;
     // Browse with some words searched; and the column a count leads to, whole, whatever was looked for in it before.
-    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView), shown = shownRevision(name) } = {}) => (on ? turnOn(name, null, say, ask, shown) : toggleSkillEnabled(name, false, say, shown)),
+    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView), shown = shownRevision(name) } = {}) => (on ? turnOn(name, null, say, ask, shown) : toggleSkillEnabled(name, false, say)),
     act: host.runInstalledAction, showSkill: host.showInstalled,
     browseFor(words, opener) { go('extensions/browse', { opener }); void browse.searchFor(words); },
     showSide(side) { searchInput.value = ''; columns.show(side); } });

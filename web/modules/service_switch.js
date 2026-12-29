@@ -3,8 +3,9 @@
  *  reads as broken. On, and Undo of an Off: its skills first. A part that is there already is left alone, one whose switch does
  *  not move (`lock`, `busy`) too, and the first refusal stops the walk: what was done stays done.
  *
- *  A press means what stood on the screen: every step names the revision it was pressed on, and where something else stands by
- *  then, nothing is turned (`moved`). A part is turned when the host shows it so, never because an answer was not a refusal. */
+ *  A press means what stood on the screen: a step names the revision it was pressed on, and where something else stands by then,
+ *  nothing is turned (`moved`); a skill's Off alone names none, for it starts nothing. A part is turned when the host shows it
+ *  so, never because an answer was not a refusal. */
 import { apiClient } from './api_client.js';
 import { getContributions } from './contributions.js';
 import { fmt, tx } from './i18n.js';

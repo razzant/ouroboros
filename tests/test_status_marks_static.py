@@ -58,6 +58,7 @@ owner | web/style.css | @media (hover: hover) » .chat-budget-pill[data-attentio
 owner | web/settings.css | .accounts-bar[data-state="need"] > b | background
 owner | web/settings.css | .agent-family-accounts .harness-account-row[data-tone="warn"] | background
 owner | web/settings.css | .connection-fact[data-owner] | color
+owner | web/settings.css | .connection-lead-words > [data-owner] | color
 owner | web/settings.css | .connection-line | background
 owner | web/settings.css | .connection-line .connection-glyph | color
 owner | web/settings.css | .connection-line-said | color

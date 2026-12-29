@@ -906,8 +906,8 @@ test('the sign-ins have one reader: an account signed in again stops counting wh
     assert.deepEqual([again.hidden, w.counts()[0]], [true, ['2 on', '1 needs you']]);
 });
 
-test('a switch names the revision it was pressed on: a skill that is another by now is not turned, and nothing is asked for it', async (t) => {
-    const w = await joined(t, [{ name: 'weather', enabled: false }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }, { name: 'notes' }]);
+test('a switch turned on names the revision it was pressed on: a skill that is another by now is not started, and nothing is asked for it', async (t) => {
+    const w = await joined(t, [{ name: 'weather', enabled: false }, { name: 'mail', enabled: false }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }, { name: 'notes' }]);
     await w.controls.open('installed');
     await settle();
     const turned = async (name, on) => {
@@ -921,11 +921,11 @@ test('a switch names the revision it was pressed on: a skill that is another by 
     assert.deepEqual(w.host.sent.splice(0), [['toggle', 'weather', true, 'weather@1']]);
     w.host.listed = w.host.listed.map((each) => ({ ...each, content_hash: `${each.name}@2` }));  // updated in another window, not read here
     await assert.rejects(w.lent().turn('games', true, { say() {}, ask: async () => assert.fail('asked') }), { moved: true, message: moved });
-    w.host.listed = w.host.listed.map((each) => ({ ...each, content_hash: `${each.name}@3` }));
-    w.host.answer = () => w.reply({ ok: false, code: 'revision_changed', error: 'selected skill revision changed; inspect it before repeating the action' }, 409);
     await turned('notes', false);
-    assert.deepEqual([w.host.sent.length, w.host.sent[0].slice(0, 3)], [1, ['toggle', 'notes', false]]);
-    assert.equal(w.text(w.toasts().at(-1).querySelector('.toast-words')), `notes: ${moved}`);
+    assert.deepEqual(w.host.sent.splice(0), [['toggle', 'notes', false, '']], 'an Off starts nothing: whatever copy runs is stopped');
+    w.host.answer = () => w.reply({ ok: false, code: 'revision_changed', error: 'selected skill revision changed; inspect it before repeating the action' }, 409);
+    await turned('mail', true);
+    assert.equal(w.text(w.toasts().at(-1).querySelector('.toast-words')), `mail: ${moved}`, 'also where the host alone has seen the change');
     // An answer cut off on the way is no refusal and no success: whoever pressed is told that nothing is known.
     w.host.answer = () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('cut'); } });
     await assert.rejects(w.lent().turn('weather', false, { say() {} }), { lost: true, message: 'Not confirmed yet' });
