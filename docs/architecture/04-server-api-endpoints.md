@@ -292,11 +292,12 @@ Code: `tasks.py`, `task_events.py`, `task_reviews.py`, `task_archive.py`, `task_
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/projects` | Projects; only `complete: true` proves one missing |
-| POST | `/api/projects` | Creates one or returns the one of that name |
-| POST | `/api/projects/from-task` | Turns a work into one; can be paid |
-| POST | `/api/projects/{project_id}/update` | Its name, pin, open or closed |
-| POST | `/api/projects/{project_id}/delete` | Stops its work, then deletes it for good; chat, folder, memory stay |
+| GET | `/api/projects` | Only `complete: true` proves absence |
+| POST | `/api/projects` | Creates or finds one by name |
+| POST | `/api/projects/resolve-folder` | Local room lookup by folder (§6.15) |
+| POST | `/api/projects/from-task` | Converts a work, possibly paid |
+| POST | `/api/projects/{project_id}/update` | Name, pin, close or reopen |
+| POST | `/api/projects/{project_id}/delete` | Stops work and deletes permanently, keeping chat, folder and memory |
 | GET | `/api/projects/{project_id}/folder` | Inspects its folder |
 | POST | `/api/projects/{project_id}/folder` | Gives it one if none is usable |
 | GET | `/api/fs/dirs` | The server's folders |

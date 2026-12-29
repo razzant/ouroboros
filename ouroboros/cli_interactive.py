@@ -72,10 +72,6 @@ def _id() -> str:
     return f"terminal-{uuid.uuid4().hex}"
 
 
-class ProjectReselect(wire.WireError):
-    """Reading history again cannot repair this room's selected Project binding."""
-
-
 @dataclasses.dataclass
 class RoomView:
     room: Room
@@ -102,26 +98,21 @@ class RoomView:
 class Session:
     state_owed, bindings_revision = False, ""
     state_read, state_applied = 0, 0
+    _RESTART_STATUSES = (502, 503, 504)
 
     def __init__(self, gateway: wire.Gateway, folder: str, *, start_at: str | None = None):
-        self.gateway = gateway
-        self.folder = folder
+        self.gateway, self.folder = gateway, folder
         self.start_at = start_at  # None: no launch to resolve; '': implicit; otherwise the owner's fixed URL
         self.rooms: dict[int, RoomView] = {}
         self.view: RoomView | None = None
-        self.ws: Any = None
-        self.ready = False
-        self.online = False  # the WS has been reconciled with this installation
-        self.profile = ""
-        self.socket_profile = ""
-        self.profile_heard = asyncio.Event()
+        self.profile, self.profile_heard = "", asyncio.Event()
+        self._disconnect()
         self.first_connection = asyncio.Event()
         self.baseline = False
         self.outage = ""
         self._observation_order = count(1)
         self.during_read: list[tuple[dict, int]] = []
         self.read_gap = False
-        self.state: dict = {}
         self.net_task: asyncio.Task | None = None
         self.sync_task: asyncio.Task | None = None
         self.state_task: asyncio.Task | None = None
@@ -194,10 +185,12 @@ class Session:
 
     def start_modal(self, action: Awaitable[None]) -> None:
         async def run_action() -> None:
+            view, ws = self.view, self.ws
             try:
                 await action
             except Exception as exc:
-                self.term.say(f"Could not complete that action: {one(exc)}", "system")
+                if not self.profile_lost(exc, view, ws):
+                    self.term.say(f"Could not complete that action: {one(exc)}", "system")
 
         self.modal = asyncio.create_task(run_action())
 
@@ -244,36 +237,38 @@ class Session:
         except Exception as exc:
             self.term.say(f"Panic was not confirmed. Use Panic in the app or on the host computer. {one(exc)}", "system")
 
-    async def choose_room(self, *, first: bool = False) -> None:
+    async def choose_room(self, _arg: str = "", *, first: bool = False) -> None:
+        first = first or self.view is None
         if first:
             await self.first_connection.wait()
-            place = await wire.detachable_io(cli_rooms.place, self.gateway, self.folder)
-        else:
-            place = cli_rooms.Placement(note="Talk where?", options=(cli_rooms.Option("Main", room=Room()),
-                                                                     cli_rooms.PICK_OPTION))
-        room = await cli_rooms.choose(self.gateway, place, self.term.ask, self.term.say)
-        if self.term.ending or self.panic_task:
-            return
-        if room is None:
-            if first and not self.term.has_draft():
+        ws, view = self.ws, self.view
+        try:
+            self._check_socket(ws)
+            place = (await wire.detachable_io(cli_rooms.place, self.gateway, self.folder) if first
+                     else cli_rooms.Placement(note="Talk where?", options=cli_rooms.ROOM_OPTIONS))
+            room = await cli_rooms.choose(self.gateway, place, self.term.ask, self.term.say,
+                                          lambda page: self._match_profile(page, ws),
+                                          lambda: self._check_socket(ws, place.profile))
+            self._check_socket(ws, place.profile)
+            if room is not None:
+                self.open(room)
+            elif first and not self.term.has_draft():
                 self.term.finish()
             elif first:
                 self.term.say("Draft kept. Use /room to choose where to send it.")
-        else:
-            self.open(room)
+        except wire.WrongProfile as exc:
+            self.profile_lost(exc, view, ws)
 
     def open(self, room: Room) -> None:
         if self.ready and self.view is not None and room == self.view.room:
             return
-        if self.view is not None and self.view.chat != room.chat_id:
-            self.view.reply = None
         view = self.rooms.setdefault(room.chat_id, RoomView(room))
         if view.room.project_id != room.project_id:
             raise wire.WrongProfile("The same room number now names another Project. Reopen the terminal.")
-        view.room = room
-        self.view = view
-        self.ready = False
-        self.state = {}
+        if self.view is not None and self.view.chat != room.chat_id:
+            self.view.reply = None
+        view.room, self.view = room, view
+        self.ready, self.state = False, {}
         self.term.open_room(view.chat)
         self.term.say(one(room.title) + (f" · {one(room.root)}" if room.root else ""), "strong")
         if self.folder and not room.project_id:
@@ -290,7 +285,7 @@ class Session:
         parts = text.split(maxsplit=1)
         word = parts[0].casefold() if parts else ""
         arg = parts[1] if len(parts) > 1 else ""
-        actions = {"/room": self._room, "/history": self.history,
+        actions = {"/room": self.choose_room, "/history": self.history,
                    "/secret": self.secret, "/again": self.again, "/reply": self.reply, "/actions": self.actions}
         busy = self.modal is not None and not self.modal.done()
         if word == "/help":
@@ -323,9 +318,6 @@ class Session:
             self.start_modal(self.actions(""))
         else:
             self.term.say(f"Reading the current action. {self.stop_hint()}")
-
-    async def _room(self, _arg: str) -> None:
-        await self.choose_room(first=self.view is None)
 
     def _pin_start(self, address: str) -> None:
         if self.start_at and cli_rooms.endpoint(self.start_at).port != cli_rooms.endpoint(address).port:
@@ -380,7 +372,10 @@ class Session:
                     # The main binding is published before the listener accepts connections. A verified local
                     # process still opening its socket is not a missing binding, even when it predated this terminal.
                     opening = self.gateway.local and not isinstance(exc, wire.Unbound)
-                    if exc.status or not (starting or opening or self.first_connection.is_set() or last_phase is not None):
+                    reconnect = self.first_connection.is_set()
+                    if exc.status and not (reconnect and exc.status in self._RESTART_STATUSES):
+                        raise
+                    if not (starting or opening or reconnect or last_phase is not None):
                         raise
                 else:
                     if self.term.ending or self.panic_task:
@@ -428,8 +423,6 @@ class Session:
                         return
                     self.ws = ws
                     self.first_connection.set()
-                    self.socket_profile = ""
-                    self.profile_heard.clear()
                     self.sync()
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), 45)
@@ -444,10 +437,12 @@ class Session:
                 self.term.say(one(exc), "system")
                 return
             except InvalidStatus as exc:
-                self.outage = "Connection refused"
-                self.term.say(f"WebSocket refused at {self.gateway.base_url} (HTTP {exc.response.status_code}). "
-                              "Check the address or open it in the app or browser to sign in.", "system")
-                return
+                status = exc.response.status_code
+                if not self.first_connection.is_set() or status not in self._RESTART_STATUSES:
+                    self.outage = "Connection refused"
+                    self.term.say(f"WebSocket refused at {self.gateway.base_url} (HTTP {status}). "
+                                  "Check the address or open it in the app or browser to sign in.", "system")
+                    return
             except Exception as exc:
                 why = "Connection lost. Reconnecting…" if self.online else f"Connecting failed: {one(exc)}"
                 if not self.outage and not self.panic_task:
@@ -456,8 +451,7 @@ class Session:
                 if self.online:
                     delay = 0.7
             finally:
-                self.ws, self.online, self.ready = None, False, False
-                self.state = {}
+                self._disconnect()
                 self.during_read, self.read_gap = [], False
                 for task in (self.sync_task, self.state_task):
                     if task and not task.done():
@@ -489,39 +483,57 @@ class Session:
         if settled is self.sync_task and self.ready and self.view and self.view.history_owed:
             self.sync(quiet=True)
 
-    async def _match_profile(self, page: dict) -> None:
+    def _disconnect(self) -> None:
+        """Forget the socket's proof, retaining the session profile a reconnect must match."""
+        self.ws, self.online, self.ready = None, False, False
+        self.socket_profile, self.state = "", {}
+        self.profile_heard.clear()
+
+    def _check_socket(self, ws: Any, profile: str | None = None) -> None:
+        from websockets.protocol import State
+
+        if (ws is None or self.ws is not ws or getattr(ws, "state", State.OPEN) is not State.OPEN
+                or self.panic_task or self.term.ending):
+            if self.net_task is not None and self.net_task.done():
+                raise wire.WireError("The connection closed. Reopen the terminal.")
+            raise wire.WireError("The connection changed. Use /room to choose again.")
+        if profile is not None and (profile != self.socket_profile or (profile and not self.profile_heard.is_set())
+                                    or (self.profile and self.profile != profile)):
+            raise wire.WrongProfile("The data profile has changed or cannot be confirmed. Reopen the terminal.")
+
+    async def _match_profile(self, page: dict, ws: Any) -> None:
+        self._check_socket(ws)
         profile = str(page.get("profile_scope") or "")
         if profile or self.profile:
             try:
                 await asyncio.wait_for(self.profile_heard.wait(), 2)
             except asyncio.TimeoutError:
-                raise wire.WrongProfile("This connection did not confirm the history's data profile. Reopen the terminal.") from None
-        if profile != self.socket_profile or (self.profile and self.profile != profile):
-            raise wire.WrongProfile("The data profile has changed or cannot be confirmed. Reopen the terminal.")
-        if self.baseline and not self.online and not (profile or self.gateway.local):
+                raise wire.WrongProfile("This connection did not confirm its data profile. Reopen the terminal.") from None
+        self._check_socket(ws, profile)
+        if self.baseline and not self.online and not (self.profile or self.gateway.local):
             raise wire.WrongProfile("This endpoint cannot prove it is the same server after reconnect. Reopen the terminal.")
         self.profile = profile
 
-    async def check_project(self, selected: Room) -> tuple[Room, str]:
-        project = await self.gateway.call("GET", "/api/projects?" + urlencode({"id": selected.project_id}))
-        if not isinstance(project.get("projects"), list):
-            raise wire.WireError("The server did not return a Project list.")
-        rows = wire.rows(project.get("projects"))
-        if (len(rows) != 1 or rows[0].get("id") != selected.project_id or rows[0].get("chat_id") != selected.chat_id
-                or rows[0].get("lifecycle", "active") != "active" or rows[0].get("closed")
-                or not isinstance(rows[0].get("working_dir"), str)):
-            raise ProjectReselect("The selected Project and folder could not be confirmed.")
-        room = cli_rooms.room_of(rows[0])
-        if (room.root != selected.root or (selected.routing_generation is not None
-                                           and room.routing_generation != selected.routing_generation)):
-            raise ProjectReselect("The Project's working folder changed.")
-        return room, str(project.get("profile_scope") or "")
+    def profile_lost(self, exc: Exception, view: RoomView | None, ws: Any) -> bool:
+        """Leave a socket that can no longer carry the selected profile: drafts stay, and nothing here may send them."""
+        if not isinstance(exc, wire.WrongProfile):
+            return False
+        if ws is None or ws is not self.ws or view is not self.view or self.panic_task:
+            return True  # a late ordinary result cannot close a new socket or interrupt the Panic receipt
+        self._disconnect()
+        self.outage = "Reopen the terminal"
+        self.term.say(one(exc), "system")
+        if self.net_task is not None:
+            self.net_task.cancel()
+        self.term.refresh()
+        return True
 
     async def sync_view(self, view: RoomView, ws: Any, *, quiet: bool, announce: bool, latest: bool,
                         recheck_sends: bool = False) -> None:
         try:
-            room, project_scope = (await self.check_project(view.room) if view.room.project_id and not quiet
-                                   else (view.room, self.profile))
+            room, project_scope = view.room, self.profile
+            if room.project_id and not quiet:
+                room, project_scope = await cli_rooms.check_project(self.gateway, room, profile_scope=self.profile or None)
             reconnected = self.baseline and not self.online
             owed = reconnected and any(item.state == "pending" for item in view.recoveries.values())
             reason = "navigate" if latest else "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
@@ -530,7 +542,7 @@ class Session:
                 view, "" if latest or recheck_sends or owed else view.after, reason=reason)
             if self.view is not view or self.ws is not ws:
                 return
-            await self._match_profile(page)
+            await self._match_profile(page, ws)
             if room.project_id and project_scope != self.profile:
                 raise wire.WrongProfile("The Project list and chat history belong to different data profiles.")
             if self.view is not view or self.ws is not ws:
@@ -550,25 +562,16 @@ class Session:
             self.apply_buffered_frames(view)
             if not (latest and quiet):
                 self.refresh_state()
-            if reconnected:
-                for cmid, item in view.recoveries.items():
-                    if item.state == "pending":
-                        view.probes.setdefault(cmid, 2)
-                if any(item.state == "unknown" for item in view.recoveries.values()):
-                    self.term.say("Send not confirmed as saved. Check /again; nothing was resent.", "system")
+            if reconnected and cli_receipts.reconnected(view):
+                self.term.say("Send not confirmed as saved. Check /again; nothing was resent.", "system")
             if not quiet and (announce or reconnected):
                 self.term.say(f"{'Reconnected to' if reconnected else 'Connected to'} {self.gateway.base_url} · {one(view.room.title)}.")
         except wire.WrongProfile as exc:
-            self.outage = "Reopen the terminal"
-            self.ready = False
-            self.term.say(one(exc), "system")
-            if self.net_task is not None:
-                self.net_task.cancel()
-            self.term.refresh()
+            self.profile_lost(exc, view, ws)
         except Exception as exc:
+            if self.view is not view or self.ws is not ws or self.panic_task:
+                return
             if quiet:
-                if self.view is not view or self.ws is not ws:
-                    return
                 # Display the gap, not a connection failure; a failed read never authorizes a replay.
                 if not recheck_sends:
                     view.history_gap = True
@@ -577,7 +580,7 @@ class Session:
                 return
             self.outage = "Room not ready"
             self.ready = False
-            next_step = ("Use /room to choose again." if isinstance(exc, ProjectReselect)
+            next_step = ("Use /room to choose again." if isinstance(exc, cli_rooms.ProjectReselect)
                          else "Use /history latest to retry or /room to choose again.")
             self.term.say(f"Room could not be synchronized: {one(exc).rstrip('.')}. {next_step}", "system")
             self.term.refresh()
@@ -648,7 +651,7 @@ class Session:
 
     def receive(self, frame: dict) -> None:
         kind = frame.get("type")
-        if kind == "connection_profile":
+        if kind == "connection_profile" and self.ws is not None:
             self.socket_profile = str(frame.get("profile_scope") or "")
             self.profile_heard.set()
         elif kind == "panic_accepted" and self.panic_task is not None:
@@ -804,7 +807,7 @@ class Session:
             if not current() or not isinstance(state.get("works"), list):
                 raise wire.WireError("The state could not be confirmed on this connection.")
         except Exception as exc:
-            state, error = {}, one(exc)
+            state, error = {}, ("" if current() and self.profile_lost(exc, view, ws) else one(exc))
         else:
             error = ""
         if current():
@@ -835,7 +838,8 @@ class Session:
         if not self.view:
             status = self.outage or ("Choose a room" if self.ws is not None else connection)
             panic = " · /panic" if self.gateway.local or self.ws is not None else ""
-            return clip(f"{status} · /room{panic} · /exit", width)
+            room = "" if self.net_task is not None and self.net_task.done() else " · /room"
+            return clip(f"{status}{room}{panic} · /exit", width)
         view = self.view
         room = wire.mapping(wire.mapping(self.state.get("rooms")).get(str(view.chat)))
         activity = {"working": "Working", "queued": "Queued", "waiting": "Waiting", "paused": "Paused",
@@ -916,7 +920,7 @@ class Session:
                 if len(tried) == 1:
                     self.term.say("Reading earlier messages… Esc stops this read.")
         except wire.WireError as exc:
-            if not current():
+            if not current() or self.profile_lost(exc, view, ws):
                 return
             self.term.say(f"Earlier history could not be read: {one(exc)}", "system")
             if exc.status == 409:
@@ -979,7 +983,7 @@ class Session:
                 items.append(("Answer a question", self.answer))
             if reply_items(works):
                 items.append(("Reply to work", self.reply))
-        items += [("Switch rooms", self._room), ("Find a protected form", self.secret)]
+        items += [("Switch rooms", self.choose_room), ("Find a protected form", self.secret)]
         if self.gateway.local or self.ws is not None:
             items.append(("Panic: stop everything now", "/panic"))
         items.append(("Leave the terminal", "/exit"))

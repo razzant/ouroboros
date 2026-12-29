@@ -639,6 +639,254 @@ def managed_picker(tmp_path, monkeypatch):
     deployment_policy.reset_for_tests()
 
 
+@pytest.fixture
+def local_projects(client):
+    from starlette.testclient import TestClient
+
+    from ouroboros.server_auth import recall_serving_app
+
+    with TestClient(recall_serving_app(client.app)["app"], client=("127.0.0.1", 50000)) as local:
+        yield local
+
+
+def test_managed_terminal_can_create_and_reopen_a_mapped_project(local_projects, managed_picker, monkeypatch):
+    """Carry the terminal's choice through the real local routes, with the executor transport in the fixture."""
+    from ouroboros import cli_rooms
+
+    first, _ = managed_picker
+    folder = _folder(first, "Garden")
+    deep = folder / "src" / "tools"
+    deep.mkdir(parents=True)
+    commands = _managed_picker_commands(monkeypatch)
+    requests = []
+
+    def request(method, path, body):
+        requests.append((method, path))
+        if path == "/api/projects":
+            terminal.before_send()
+        response = local_projects.request(method, path, json=body)
+        response.raise_for_status()
+        return response.json()
+
+    terminal = types.SimpleNamespace(base_url="http://127.0.0.1:8765", request=request, binding={"port": 8765})
+    monkeypatch.setattr(cli_rooms, "local_owner_client", lambda _: terminal)
+    placement = cli_rooms.place(terminal, str(folder))
+    assert placement.room is None and placement.options[0].attach == ("Garden", str(folder)), placement.note
+    assert not commands
+    created = cli_rooms.attach(terminal, *placement.options[0].attach, placement.binding, lambda: None, lambda: None)
+    assert created.root == str(folder) and commands
+    commands.clear()
+    for path in (folder, deep):
+        assert cli_rooms.place(terminal, str(path)).room.project_id == created.project_id
+    lookup = ("POST", cli_rooms.RESOLVE_FOLDER)
+    assert requests == [lookup, ("POST", "/api/projects"), lookup, lookup] and not commands
+
+
+def test_saved_service_alias_keeps_its_mapped_claim_across_a_file(data, managed_picker):
+    from ouroboros import project_folders, projects_registry
+    from ouroboros.gateway import agent_note
+
+    mapped, _ = managed_picker
+    room, cache = mapped / "garden", mapped.parent / "cache"
+    room.mkdir()
+    cache.mkdir()
+    door = mapped.parent / "door"
+    door.symlink_to(pathlib.Path("cache") / ".." / mapped.name)
+    assert (door / "garden").samefile(room)
+    projects_registry.create_project(data, "old", working_dir=str(door / "garden"))
+    projects_registry.create_project(data, "direct", working_dir=str(room))
+    cache.rmdir()
+    cache.touch()
+    found = project_folders.resolve_folder(data, str(room))["found"]
+    assert [row["id"] for row in found["candidates"]] == ["old", "direct"]
+    assert agent_note._resolve_target(data, {"workspace_path": str(room)})[2]["resolved"] == "main_ambiguous"
+    with pytest.raises(agent_note.NoteTargetError) as refused:
+        agent_note._resolve_target(data, {"workspace_path": str(door / "garden")})
+    assert refused.value.status == 400
+
+    # A failure examining that registration is not a bad path supplied by the caller.
+    door.unlink()
+    door.symlink_to(pathlib.Path("cache") / ".." / door.name)
+    with pytest.raises(agent_note.NoteTargetError) as unavailable:
+        agent_note._resolve_target(data, {"workspace_path": str(room)})
+    assert unavailable.value.status == 503
+
+
+def test_folder_reads_follow_service_links_only_up_to_the_mapping(data, managed_picker, monkeypatch):
+    from ouroboros import project_facts, project_folders, work_domain
+
+    first, second = managed_picker
+    base = first.parent
+    service, jump = base / "service", base / "jump"
+    (service / "child").mkdir(parents=True)
+    jump.symlink_to(service / "child")
+    room = first / "garden "
+    (room / "leaf ").mkdir(parents=True)
+    (service / "door").symlink_to(room)
+    (first / "link").symlink_to(service)
+    (base / "back").symlink_to(first / "link" / "..")
+    # Older registrations predate the picker's restrictions on saved paths.
+    saved = {"outer": base, "local": jump / "..", "inner": jump / ".." / "door",
+             "ascent": first / "link" / "..", "indirect": base / "back"}
+    registry = data / "state" / "projects.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text(json.dumps({"projects": [{"id": pid, "working_dir": str(path)}
+                                                  for pid, path in saved.items()]}), encoding="utf-8")
+
+    def note(path):
+        found = project_facts.open_project_for_folder(data, str(path))
+        return found["status"], found["project"]["id"]
+
+    inspect, collision = work_domain.lstat, service.stat()
+
+    def held(path, *, pinned=False):
+        assert pinned
+        return collision if path == second else inspect(path, pinned=True)
+
+    monkeypatch.setattr(work_domain, "lstat", held)
+    assert note(jump / "..") == note(service) == ("exact", "local")
+    assert note(second) == ("ancestor", "outer")  # a service inode cannot be an exact work match
+    assert note(room / "leaf ") == ("ancestor", "inner")
+    for path in (base / "back", first / "link" / ".."):
+        with pytest.raises(work_domain.WorkDomainRefused):
+            note(path)
+
+    read = os.stat
+
+    def guarded(path, *args, **kwargs):
+        if kwargs.get("follow_symlinks", True):
+            assert str(path) not in (str(base), str(service))
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", guarded)
+    assert project_folders.resolve_folder(data, str(second))["found"]["status"] == "no_match"
+    for path, status in ((room, "exact"), (room / "leaf ", "ancestor")):
+        match = project_folders.resolve_folder(data, str(path))["found"]
+        assert match["status"] == status and [row["id"] for row in match["candidates"]] == ["inner"]
+
+
+def test_managed_folder_lookup_stays_inside_the_pinned_boundary(local_projects, data, managed_picker, monkeypatch):
+    from ouroboros import cli_rooms, deployment_policy, projects_registry, work_domain
+    from ouroboros.gateway import agent_note
+
+    first, second = managed_picker
+    jail = first / "allowed"
+    project = jail / "garden"
+    deep = project / "sub"
+    deep.mkdir(parents=True)
+    outside = _folder(first.parent, "outside")
+    linked = jail / "linked"
+    linked.mkdir()
+    shadowed = jail / "shadowed"
+    shadowed.mkdir()
+    door = first.with_name("service-door")
+    door.symlink_to(first)
+    plot, old = jail / "plot", door / "allowed" / "plot"
+    plot.mkdir()
+    for name, folder in (("other", outside), ("linked", linked), ("hidden", second), ("garden", project),
+                         ("former", shadowed), ("z-old", old), ("a-direct", plot)):
+        projects_registry.create_project(data, name, working_dir=str(folder))
+    linked.rmdir()
+    linked.symlink_to(project)
+    alias = first.with_name("configured-alias")
+    alias.symlink_to(first)
+    policy = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+    document = json.loads(policy.read_text(encoding="utf-8"))
+    mappings = document["execution"]["executor"]["path_mappings"]
+    mappings[0]["host_path"] = str(alias)
+    mappings[1]["backend_path"] = "/work/one/allowed/shadowed"
+    policy.write_text(json.dumps(document), encoding="utf-8")
+    deployment_policy.reset_for_tests()
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(alias / "allowed"))
+    assert work_domain.managed()  # pin the administrator's paths before watching the reads
+    inspect = work_domain.lstat
+    reads = []
+
+    def held(path, *, pinned=False):
+        assert pinned and path != shadowed
+        reads.append(path)
+        return inspect(path, pinned=pinned)
+
+    def guard(read, *, link=False):
+        def guarded(path, *args, **kwargs):
+            if isinstance(path, (str, pathlib.Path)):
+                named = pathlib.Path(path)
+                if (any(named.is_relative_to(root) for root in (first, second, alias)) or door in named.parents
+                        or named == door and not link and kwargs.get("follow_symlinks", True)):
+                    pytest.fail(f"direct service read of {path}")
+            return read(path, *args, **kwargs)
+        return guarded
+
+    def note(path):
+        return agent_note._resolve_target(data, {"workspace_path": str(path)})
+
+    def resolve(path, status):
+        reads.clear()
+        response = local_projects.post(cli_rooms.RESOLVE_FOLDER, json={"path": str(path)})
+        assert all(folder.is_relative_to(jail) for folder in reads)
+        assert response.status_code == status and response.headers["cache-control"] == "no-store", response.text
+        return response.json()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "resolve", guard(pathlib.Path.resolve))
+        patch.setattr(os.path, "realpath", guard(os.path.realpath))
+        patch.setattr(os, "stat", guard(os.stat))
+        patch.setattr(os, "lstat", guard(os.lstat, link=True))
+        patch.setattr(os, "readlink", guard(os.readlink, link=True))
+        patch.setattr(work_domain, "lstat", held)
+        for path in (outside, outside / "absent", first, second, shadowed, jail / ".." / "allowed", linked, linked / "sub"):
+            assert "found" not in resolve(path, 403)
+        plain = jail / "plain"
+        plain.touch()
+        for path in (plain, plain / "sub" / "leaf"):
+            assert "found" not in resolve(path, 400)
+        assert "found" not in resolve(old, 403)
+        answer = resolve(alias / "allowed" / "garden" / "sub", 200)
+        assert answer["complete"] and answer["found"]["status"] == "ancestor"
+        assert [row["id"] for row in answer["found"]["candidates"]] == ["garden"]
+        assert note(deep)[1] == "garden"
+
+        match = resolve(plot, 200)["found"]
+        assert match["status"] == "ambiguous"
+        expected = [("z-old", str(old)), ("a-direct", str(plot))]
+        assert [(row["id"], row["working_dir"]) for row in match["candidates"]] == expected
+        for path in (plot, old):
+            chat, pid, routing = note(path)
+            assert (chat, pid, routing["resolved"]) == (1, None, "main_ambiguous")
+            assert [(row["project_id"], row["working_dir"]) for row in routing["candidates"]] == expected
+        plot.rmdir()
+        assert resolve(plot, 200)["found"] == match
+
+        reads.clear()
+        assert note(outside)[1] == "other"
+        assert note(first.parent) == (1, None, {"resolved": "main_no_match"})
+        assert not reads
+        assert note(second)[1] == "hidden" and second in reads
+        for path in (linked / "sub", door / "allowed" / "linked" / "sub", shadowed):
+            with pytest.raises(agent_note.NoteTargetError) as refused:
+                note(path)
+            assert refused.value.status == 400
+
+        def unreadable(path, **options):
+            if path == project:
+                raise PermissionError("the mapped identity is unknown")
+            return held(path, **options)
+
+        patch.setattr(work_domain, "lstat", unreadable)
+        assert resolve(jail, 503)["reason_code"] == "projects_unreadable"
+        with pytest.raises(agent_note.NoteTargetError) as refused:
+            note(jail)
+        assert refused.value.status == 503
+
+        patch.setattr(work_domain, "lstat", held)
+        door.unlink()
+        door.symlink_to(door)
+        assert resolve(plot, 503)["reason_code"] == "projects_unreadable"
+        with pytest.raises(agent_note.NoteTargetError) as refused:
+            note(plot)
+        assert refused.value.status == 503
+
+
 def test_managed_picker_and_both_saves_use_the_mapping_union(client, data, managed_picker, monkeypatch):
     from ouroboros import project_sources, projects_registry
 

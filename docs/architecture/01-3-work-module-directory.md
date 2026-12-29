@@ -133,9 +133,10 @@ deployment_extensions.py — an administrator's required and trusted extensions 
 **Projects, chats, task records and work folders.** `ouroboros/projects_registry.py` is the way in for Projects. Task facts lie in `state/current.sqlite` (`ouroboros/store.py`, written by `task_results.py`), chats in `state/dialog.sqlite` (`dialogue_store.py`).
 
 ```
-projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py — the saved list of Projects and their rooms (§6.15)
-project_admission.py, project_lease.py, project_placement.py, project_naming.py — start or move work in a Project; one writer; names (§6.15)
-project_folder.py, project_sources.py, project_volume.py — a Project's working folder: attach, clone, change (§3.1)
+projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py — saved Projects and rooms (§6.15)
+project_admission.py, project_lease.py, project_placement.py, project_naming.py — starts, writer order, moves and names (§6.15)
+project_folder.py, project_sources.py, project_volume.py — attach, clone or change a working folder (§3.1)
+project_folders.py — find rooms by folder (§6.15)
 project_handoff.py, project_dialogue.py, project_completion_facts.py, terminal_projection.py — what Main and a Project show of each other's work (§3.1)
 tools/project_journal.py, project_journal_reader.py — a Project's journal, workpad and focus (§6.15)
 dialogue_store.py, dialogue_retry.py, dialogue_read_budget.py, dialogue_positions.py, dialogue_import.py, dialogue_history_evidence.py, dialogue_unpack.py — the chat store: writing, reading, older formats (PERSISTENCE)
