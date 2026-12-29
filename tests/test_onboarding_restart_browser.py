@@ -19,6 +19,7 @@ import pytest
 from tests import fixtures_mock_llm
 from tests._wizard_walk import press_step, sign_in_by_server, walk
 from tests.test_onboarding_attempt_browser import _start
+from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests.test_onboarding_consciousness_browser import (  # noqa: F401 - setup_server is a fixture
     OFFLINE, _browser, _get, _meetings, _record,
     _wait_supervisor_ready, setup_server,
@@ -284,3 +285,22 @@ def test_nothing_restarts_once_the_moment_has_passed(setup_server, tmp_path, mon
             released.set()
             browser.close()
     assert _running(srv) == ("advanced", True, born)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_what_is_typed_before_the_server_says_whether_setup_is_due_stays(subscription_ui, monkeypatch, engine):
+    """The room is drawn long before a loaded server answers that; the words a person types there meanwhile are his draft."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    page = subscription_ui["new_page"](viewport={"width": 1280, "height": 800})
+    held = []
+    page.route("**/api/onboarding", lambda route: held.append(route))
+    page.goto(subscription_ui["url"] + "/", wait_until="domcontentloaded")
+    field = page.locator("#page-chat textarea")
+    field.click()
+    page.keyboard.type("first words")
+    assert held and field.input_value() == "first words"
+    held[0].fulfill(status=204, body="")
+    page.keyboard.type(", and the next")
+    page.wait_for_function("() => window.__ouroLayers !== undefined")
+    assert field.input_value() == "first words, and the next"
+    assert page.evaluate("() => !document.getElementById('app').inert && !document.getElementById('onboarding-overlay')")
