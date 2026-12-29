@@ -1399,14 +1399,11 @@ def abort_orphaned_assisted_tx(
 
 
 def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any]:
-    """Disarm a replace that never moved HEAD off ``pre_update_sha`` (intent, then tx); earlier rescue/keep refs stay
-    and its attempt reads not_applied. A failed cleanup leaves the clear-only phase: bootstrap defers over it and boot
-    only retries the unlinks."""
+    """Keep rescue refs and disarm at the original HEAD, intent first. Boot retries only failed unlinks."""
     if not _g._clear_update_intent():
         mark_update_tx_gate_blocked(_ABANDON_INTENT_CLEANUP, cleanup_only=True)
         return {"finalized": False, "reason": "could not disarm replace replay"}
-    cleared = clear_update_tx()
-    if cleared is None:
+    if (cleared := clear_update_tx()) is None:
         return {"finalized": False, "reason": "bootstrap transition busy; replace marker retained"}
     if not cleared:
         mark_update_tx_gate_blocked("replace_abandon_tx_cleanup_failed", cleanup_only=True)
@@ -1417,8 +1414,7 @@ def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any
 
 def settle_replace_refusal(tx: dict, *, before_tree_effects: bool, cause: str, detail: str,
                            git_failure: Optional[dict] = None) -> Optional[dict]:
-    """Under the update lock (its door's or boot's), disarm only this replacement at its pinned base; held otherwise
-    (a reason, nothing touched). None leaves rollback in charge."""
+    """Under the update lock disarm only this attempt at its pinned base. None leaves rollback in charge."""
     status, live = read_update_tx_strict()
     keys = ("attempt_id", "pre_update_sha", "pre_update_branch", "target_sha", "strategy", "phase")
     if status != "valid" or any(not tx.get(key) or live.get(key) != tx[key] for key in keys):
@@ -1544,10 +1540,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             {"type": "managed_update_stash_recovered_on_boot"},
         )
     if phase == "stashing_local_work":
-        # Crash between the durable pre-stash marker and the merge apply:
-        # nothing was applied yet. Restore whatever the attempt stashed
-        # (the tx may predate the stash_sha write), then clear the marker —
-        # the owner simply retries the update.
+        # Nothing applied yet. Restore the stash even if the process died before writing its SHA.
         sha = str(tx.get("stash_sha") or "")
         if not sha:
             ok_lu, sha, _lu_error = lookup_update_stash(str(tx.get("attempt_id") or ""))
@@ -1564,9 +1557,16 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             {"finalized": False, "reason": "recovered pre-apply stash crash", **_observed(tx, "not_applied")},
             {"type": "managed_update_stash_recovered_on_boot"},
         )
-    from ouroboros.store_switch import refused_switch
-    if phase == "pending_boot_smoke" and refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id")):
-        return settle_replace_refusal(tx, before_tree_effects=True, cause="switch_refused", detail="intent set aside unconsumed")
+    if phase in {"pending_boot_smoke", "applying_replace"} and tx.get("strategy") == "replace":
+        from ouroboros.store_switch import read_switch_intent, refused_switch
+        try:
+            refused = refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id"), tx.get("target_sha"))
+            if not refused and phase == "pending_boot_smoke" and read_switch_intent(_g.DRIVE_ROOT, strict=True) is not None:
+                return {"finalized": False, "reason": "replacement switch still pending"}
+        except (OSError, RecursionError) as exc:
+            return {"finalized": False, "reason": "could not verify replacement refusal or intent", "msg": str(exc)}
+        if refused:
+            return settle_replace_refusal(tx, before_tree_effects=True, cause="switch_refused", detail="intent set aside unconsumed")
     if phase == "pending_boot_smoke":
         return _rollback_incomplete(tx, _finalize_pending_boot_smoke(tx, supervisor_ready))
     if phase == "applying_replace":

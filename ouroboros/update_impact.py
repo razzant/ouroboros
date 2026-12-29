@@ -119,6 +119,7 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     from ouroboros.claudexor_runtime import get_runtime_manager
     from ouroboros.claudexor_served_runtime import read_served
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+    from ouroboros.git_observation import local_git_objects
 
     pin = serving = current = record = None
     errors, unknown = ([unresolved], "the selected version could not be resolved") if unresolved else ([], "")
@@ -134,7 +135,8 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
         unread = "the record of the engine that served this data could not be read"
         errors.append(str(exc))
     try:
-        pin = _pin_at(repo_dir, sha)
+        with local_git_objects():  # Restore and vcs_rollback share this read. Apply has its own preflight.
+            pin = _pin_at(repo_dir, sha)
     except Exception as exc:
         errors.append(str(exc))
     if pin is None and sha:  # no pin file, no release in it, or one this reader refuses

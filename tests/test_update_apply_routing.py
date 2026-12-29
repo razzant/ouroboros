@@ -21,8 +21,8 @@ TARGET = "b" * 40
 def _reset_writer_admission(monkeypatch):
     import supervisor.restart_retention as retention
     import supervisor.workers as workers
-    from ouroboros import store_switch
     from supervisor import queue, queue_publication, queue_snapshot, update_merge
+    from tests._workspace_git import stub_switch_target
 
     # Only a conflict compares the two histories, in its preflight and at its resolver's start: no other path here.
     monkeypatch.setattr(update_merge, "detect_duplicate_local_commits",
@@ -36,7 +36,7 @@ def _reset_writer_admission(monkeypatch):
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)  # real Git matrix: test_update_preconditions
     # The synthetic SHAs here name no tree: the subject is the ordinary door, whose target
     # carries the store (the authority switch of a store-less target: test_store_activation).
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False})
+    stub_switch_target(monkeypatch)
     workers.open_repo_writer_admission()
     yield
     workers.open_repo_writer_admission()
@@ -173,6 +173,44 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
     assert _body(response)["reason"] == "update_writer_fence_blocked"
     assert released == [lock]
     assert checked == [TARGET]  # the door checks the exact resolved SHA before stopping any writer
+
+
+@pytest.mark.parametrize("restore", [True, False], ids=["restore", "replace"])
+def test_pending_reset_is_in_the_same_local_read_and_git_details_stay_out_of_the_error(monkeypatch, restore):
+    from ouroboros import launch_roots, store_switch
+    from supervisor import git_ops, update_merge
+
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+    monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
+    monkeypatch.setattr(control, "_refused_stop", lambda *_: pytest.fail("work stopped before reading the target"))
+    monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, TARGET, ""))
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kw: _plan())
+    batches = []
+    diagnostic = "Git cat-file failed for supervisor/state_initialization.py"
+
+    def unreadable(_repo, sha, paths):
+        assert sha == TARGET
+        batches.append(sorted(paths))
+        raise store_switch.TargetReadError(diagnostic)
+
+    monkeypatch.setattr(store_switch, "read_target_files", unreadable)
+    if restore:
+        response = asyncio.run(control.api_git_rollback(_Request({"target": "previous"})))
+    else:
+        response = asyncio.run(control.api_update_apply(_Request({
+            "strategy": "replace", "confirm_recovery": True, "expected_base_sha": BASE, "expected_target_sha": TARGET,
+        })))
+    expected = ["ouroboros/store.py", "ouroboros/usage_store.py", "ouroboros/evidence_packs.py",
+                "ouroboros/dialogue_store.py", "ouroboros/store_bindings.py", "supervisor/state_initialization.py"]
+    expected.append("ouroboros/delegate_restart_records.py" if restore else "BIBLE.md")
+    assert batches == [sorted(expected)]
+    body = _body(response)
+    assert (response.status_code, body["outcome"]) == (409, "not_applied")
+    assert body["reason"] == ("restore_not_applied" if restore else "target_unreadable")
+    assert body["status"]["details"] == diagnostic and diagnostic not in body["error"]
+    assert "selected version" in body["error"] and "Try again" in body["error"]
 
 
 def test_repo_mutation_lock_contention_is_a_clear_409(monkeypatch):
@@ -431,9 +469,7 @@ def test_smart_update_routes_clean_divergence_to_deterministic_git_path(monkeypa
         lambda *_args: (_ for _ in ()).throw(AssertionError("LLM must not run without conflicts")),
     )
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply("auto_merge")
 
     assert _body(response) == {"route": "clean", "merge": "c" * 40}
 
@@ -1009,9 +1045,7 @@ def test_unknown_plan_refuses_before_writer_fence(monkeypatch):
         lambda _reason: (_ for _ in ()).throw(AssertionError("must not stop workers")),
     )
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply("auto_merge")
 
     assert response.status_code == 409
     assert _body(response)["error"] == "status failed"
@@ -1022,9 +1056,7 @@ def test_post_fence_sha_drift_aborts_and_respawns(monkeypatch):
     calls = []
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: calls.append("respawn"))
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply("auto_merge")
 
     assert response.status_code == 409
     assert _body(response)["reason"] == "release_moved"
@@ -1038,9 +1070,7 @@ def test_late_local_changes_after_stash_abort_the_update(monkeypatch):
     calls = []
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: calls.append("respawn"))
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply("auto_merge")
 
     assert response.status_code == 409
     assert _body(response)["reason"] == "late_local_changes"

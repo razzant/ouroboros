@@ -2096,10 +2096,9 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     write_task_result(data, "t-zdrv", "cancelled", result="done", child_drive_root=str(z_drive))
     write_task_result(z_drive, "t-zdrv", "cancelled", result="done")
     assert task_custody.settle_child_drive(data, "t-zdrv", z_drive, live=lambda _t: False)["status"] == "removed"
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *_a: None)  # a target without containers
+    from tests._workspace_git import stub_switch_target
+
+    stub_switch_target(monkeypatch, {"ouroboros/task_source_store.py": None})
     # An app-id-only corrupt container is skipped and recorded (left on disk), the switch proceeds; a 0-byte container
     # alone succeeds and later accepts writes.
     res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))

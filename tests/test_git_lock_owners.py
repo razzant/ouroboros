@@ -7,8 +7,8 @@ owner chat, one line). A replace that Git refused at its first tree step is aban
 unapplied, and a Restore whose one reset it refused ends as an aborted update, unrestarted; every
 other update refusal keeps the fenced rollback, which runs no destructive command once its
 whole target is verified present, so a held lock traps no Update; only stashed owner work
-waits, gated, until a start finds Git can apply it. A store-less target moves only through the
-store switch. Only an index whose content Git reports corrupt is backed up and rebuilt, never
+waits, gated, until a start finds Git can apply it. A target that needs an export moves only through
+the store switch. Only an index whose content Git reports corrupt is backed up and rebuilt, never
 while the lock exists; a rebuild Git refuses puts the original back. Real Git and real writer
 processes throughout.
 """
@@ -694,7 +694,7 @@ def test_only_a_lock_refusal_on_every_attempt_of_a_locking_command_is_typed(tmp_
         returncode, stderr = results.pop(0)
         return subprocess.CompletedProcess(argv, returncode, "", stderr)
 
-    monkeypatch.setattr(git_ops_reset, "effective_index_path", lambda: repo / ".git" / "index")
+    monkeypatch.setattr(git_ops_reset, "effective_index_path", lambda *, bounded=False: repo / ".git" / "index")
     monkeypatch.setattr(git_ops_reset.subprocess, "run", fake_run)
     repaired = iter([case == "repair_between"])
     monkeypatch.setattr(git_ops, "_maybe_repair_git_index", lambda *_a, **_k: next(repaired, False))
@@ -1044,12 +1044,13 @@ def _next_boot(scene, monkeypatch):
     """The next process over the same roots: the store's boot door, the managed bootstrap (real
     Git) and the boot finalizer with passing smokes; deps, import test and remotes are inert."""
     import server
-    from ouroboros import store_switch
+    from ouroboros import server_restart, store_switch
     from ouroboros.store_import import ensure_current_store
     from supervisor import update_merge, workers
 
     store_switch.resume_pending_switch(scene.data, repo_dir=scene.repo)
     ensure_current_store(scene.data)
+    monkeypatch.setattr(server_restart, "DATA_DIR", scene.data)  # Restart's preflight sees this same installation
     for name, value in {"REPO_DIR": scene.repo, "DATA_DIR": scene.data, "_LAUNCHER_MANAGED": True,
                         "_LAUNCHER_MANAGED_REPO_DIR": str(scene.repo)}.items():
         monkeypatch.setattr(server, name, value)
@@ -1109,7 +1110,8 @@ def test_a_store_less_target_the_switch_did_not_reach_is_never_replayed_or_final
     (ok, message), result = _next_boot(scene, monkeypatch)
 
     assert _git(scene.repo, "rev-parse", "HEAD") == scene.base  # never the store-less target
-    assert ok is (lock_at_next_boot == "released"), message
+    assert ok, message  # the unchanged checkout needs no index write, even with the lock still held
+    assert not [row for row in _rows(scene.data, "checkout_step_failed") if row["reason"] == "bootstrap"]
     assert not _rows(scene.data, "managed_update_finalized") and not git_ops._read_update_intent()
     if seam == "refused":  # refused before its owner ran: abandoned, never rolled back (dirty trees: below)
         assert result["abandoned"] is True and result["observed"]["outcome"] == "not_applied", result
@@ -1128,7 +1130,7 @@ def test_a_store_less_target_the_switch_did_not_reach_is_never_replayed_or_final
     assert "did not happen" in words and "\n" not in details
     assert seam != "switch_failed" or ("index.lock" in details and "Another git process" not in switch_notice)
     startup = [text for kind, text in sent if kind == "startup_notice"]
-    assert startup == ([] if ok else [f"Startup could not prepare this code.\n{message.splitlines()[0]}"])
+    assert not startup
     assert lock.exists() is (lock_at_next_boot == "still_held")
 
 
@@ -1152,24 +1154,221 @@ def test_the_store_switch_itself_still_reaches_a_store_less_target(replace_scene
     assert _git(scene.repo, "rev-parse", "HEAD") == scene.storeless
 
 
+def _arm_replay(scene, target, **fields):
+    from supervisor import update_merge
+
+    update_merge.write_update_tx({"phase": "applying_replace", "pre_update_sha": scene.base,
+                                  "pre_update_branch": "ouroboros", "target_sha": target,
+                                  "merge_commit": target, "strategy": "replace", **fields})
+    git_ops._write_update_intent({"branch": "ouroboros", "target_sha": target})
+
+
+def _current_replay_target(scene):
+    """The shared release predates the task bindings reader."""
+    _git(scene.repo, "checkout", "-q", "--detach", scene.target)
+    target = _commit(scene.repo, "bindings reader", {"ouroboros/store_bindings.py": "# bindings\n"})
+    _git(scene.repo, "checkout", "-q", "ouroboros")
+    return target
+
+
 def test_bootstrap_still_replays_an_armed_intent_whose_target_has_the_store(replace_scene, monkeypatch):
-    """The replay guard is narrow: a replace that armed its intent and died before its checkout
-    still lands a target WITH the store at the next bootstrap and finalizes after its smokes."""
+    """A refused attempt stays refused even if the target now qualifies for direct replay.
+    A new attempt with the same target can still land after a crash before checkout."""
+    from ouroboros import store_switch
+    from ouroboros.store_import import ensure_current_store
     from supervisor import update_merge
 
     scene = replace_scene
+    scene.target = _current_replay_target(scene)
+    ensure_current_store(scene.data)
+    _arm_replay(scene, scene.target, phase="pending_boot_smoke", attempt_id="earlier")
+    store_switch.record_switch_intent(scene.data, target_sha=scene.target, target_ref="official",
+                                      reason="ui_update_apply", door="update_replace", attempt_id="earlier")
+    assert store_switch.run_switch_seam(scene.data, repo_dir=scene.repo, blockers=["worker:42"])["status"] == "refused"
+    refused = git_ops.checkout_and_reset("ouroboros", reason="owner_restart", unsynced_policy="rescue_and_reset")
+    assert not refused[0] and refused.before_tree_effects
+    assert git_ops._read_update_intent()["target_sha"] == scene.target
+    (ok, message), result = _next_boot(scene, monkeypatch)
+    assert ok, message
+    assert result["abandoned"] and result["observed"]["attempt_id"] == "earlier", result
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base
+
     monkeypatch.setattr(git_ops, "_resolve_managed_update_target", lambda *_a: ("official", scene.target, ""))
     ok, payload = git_ops.prepare_managed_update("replace", expected_base_sha=scene.base,
                                                  expected_target_sha=scene.target)
     assert ok, payload
     update_merge.write_update_tx({"phase": "applying_replace", "pre_update_sha": scene.base,
                                   "pre_update_branch": "ouroboros", "target_sha": scene.target,
-                                  "merge_commit": scene.target, "strategy": "replace"})
+                                  "merge_commit": scene.target, "strategy": "replace", "attempt_id": "later"})
 
     (ok, message), result = _next_boot(scene, monkeypatch)
 
     assert ok, message
     assert _git(scene.repo, "rev-parse", "HEAD") == scene.target and result["finalized"] is True, result
+
+
+@pytest.mark.parametrize("case", ["matching", "attempt_id", "target_sha", "door", "damaged", "missing",
+                                  "git_intent_unreadable", "unlaunched_without_intent", "import_failed"])
+def test_restart_now_after_a_failed_replace_callback_only_forwards_the_matching_switch(replace_scene, monkeypatch, case):
+    from ouroboros import server_restart, store_switch
+    from ouroboros.gateway import control
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import git_ops_reset, update_merge
+
+    scene = replace_scene
+    ensure_current_store(scene.data)
+    monkeypatch.setattr(control, "_request_restart", lambda _request: False)
+    status, body = scene.apply(scene.storeless)
+    assert (status, body["status"]) == (200, "restart_required")
+    tx = update_merge.read_update_tx_strict()[1]
+    pending = scene.data / store_switch.INTENT_REL
+    switch = json.loads(pending.read_bytes())
+    assert switch["attempt_id"] == tx["attempt_id"] and tx["pre_restart_smoke"] == "pending"
+    if case == "missing":
+        pending.unlink()
+    elif case == "damaged":
+        pending.write_bytes(b"{")
+    elif case in {"attempt_id", "target_sha", "door"}:
+        switch[case] = {"attempt_id": "earlier", "target_sha": scene.target, "door": "ui_rollback"}[case]
+        pending.write_text(json.dumps(switch), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(server_restart, "DATA_DIR", scene.data)
+    monkeypatch.setattr(git_ops, "_is_launcher_managed_repo", lambda: case != "unlaunched_without_intent")
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda reason: calls.append(reason) or (True, "ok"))
+    monkeypatch.setattr(git_ops, "import_test", lambda: calls.append("import") or {"ok": case != "import_failed"})
+    with monkeypatch.context() as restart:
+        if case in {"git_intent_unreadable", "unlaunched_without_intent"}:
+            restart.setattr(git_ops, "_read_update_intent", lambda: {})
+        restart.setattr(git_ops_reset, "_tree_step", lambda *_: pytest.fail("checkout before exit"))
+        restart.setattr(git_ops_reset, "_recovery_checkout", lambda *_: pytest.fail("fallback over a pending switch"))
+        ok, detail = server_restart._safe_restart_serialized(
+            git_ops.safe_restart, reason="owner_restart", unsynced_policy="rescue_and_reset")
+    assert ok is (case == "matching"), detail
+    assert calls == (["owner_restart", "import"] if case in {"matching", "import_failed"} else [])
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base
+    assert git_ops._read_update_intent()["target_sha"] == scene.storeless
+    assert update_merge.read_update_tx_strict() == ("valid", tx)
+    if case == "damaged":
+        snapshot = _local_work(scene.repo)
+        before = snapshot()
+        rollbacks = _observe_boot_rollback(monkeypatch)
+        result = _next_boot(scene, monkeypatch)[1]
+        assert not result["finalized"] and "intent" in result["reason"]
+        assert not rollbacks and snapshot() == before and pending.read_bytes() == b"{"
+        assert update_merge.read_update_tx_strict() == ("valid", tx)
+    if ok:
+        assert store_switch.read_switch_intent(scene.data) == switch
+        census = {"worker_exits": {"unconfirmed": []}, "live_children": [],
+                  "owned_stop": {"state": "completed", "unconfirmed": []}}
+        result = store_switch.switch_at_restart(scene.data, scene.repo, census, restart_drained=True)
+        assert result["status"] == "switched" and _git(scene.repo, "rev-parse", "HEAD") == scene.storeless
+
+
+@pytest.mark.parametrize("case", ["bindings", "reset"])
+def test_applying_replace_replay_cannot_bypass_an_owed_handoff(replace_scene, monkeypatch, case):
+    from ouroboros import launch_roots, projects_registry, store_bindings
+    from supervisor import git_ops_reset, update_merge
+
+    scene = replace_scene
+    target = scene.target if case == "bindings" else _current_replay_target(scene)
+    projects_registry.bind_task_to_project(scene.data, "task", "alpha", origin={"absent": "system"})
+    _arm_replay(scene, target, attempt_id="applying")
+    if case == "reset":
+        monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+    monkeypatch.setattr(git_ops_reset, "_tree_step", lambda *_: pytest.fail("replay bypassed the handoff"))
+    monkeypatch.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: pytest.fail("export outside the door"))
+    ok, message = git_ops.checkout_and_reset("ouroboros", reason="bootstrap")
+    assert ok and ("task bindings" if case == "bindings" else "pending Reset") in message
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base and git_ops._read_update_intent()["target_sha"] == target
+    assert update_merge.finalize_managed_update_on_boot()["abandoned"]
+    assert list(store_bindings.projection(scene.data)) == ["task"] and not store_bindings.legacy_path(scene.data).exists()
+
+
+@pytest.mark.parametrize("release", ["current", "before_bindings", "deferred"])
+def test_landed_replace_reaches_boot_smoke_with_its_own_readers(replace_scene, monkeypatch, release):
+    from ouroboros import store_switch
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import update_merge
+
+    scene = replace_scene
+    target = _current_replay_target(scene) if release == "current" else (
+        scene.storeless if release == "deferred" else scene.target)
+    ensure_current_store(scene.data)
+    monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
+    assert scene.apply(target)[0] == 200
+    if release == "deferred":
+        assert store_switch.run_switch_seam(scene.data, repo_dir=scene.repo)["status"] == "switched"
+    assert _git(scene.repo, "rev-parse", "HEAD") == target
+    assert update_merge.read_update_tx_strict()[1]["pre_restart_smoke"] == (
+        "pending" if release == "deferred" else "passed")
+    (ok, message), result = _next_boot(scene, monkeypatch)
+    assert ok, message
+    assert result["finalized"] and _git(scene.repo, "rev-parse", "HEAD") == target
+    assert not git_ops._read_update_intent() and update_merge.read_update_tx_strict()[0] == "absent"
+
+
+def _older_dialogue_target(scene, *, missing=False):
+    _git(scene.repo, "checkout", "-q", "--detach", scene.target)
+    path = "ouroboros/dialogue_store.py"
+    target = (_commit(scene.repo, "before dialogue", delete=(path,)) if missing else
+              _commit(scene.repo, "before shared threads", {path: "# inline threads only\n"}))
+    _git(scene.repo, "checkout", "-q", "ouroboros")
+    return target
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["no-dialogue", "inline-threads-only"])
+def test_replace_interrupted_before_recording_its_export_never_replays_directly(replace_scene, monkeypatch, missing):
+    """The facts reader is present. A crash before switch_or_reset left no refusal to look up."""
+    scene = replace_scene
+    target = _older_dialogue_target(scene, missing=missing)
+    _arm_replay(scene, target)
+
+    (ok, message), result = _next_boot(scene, monkeypatch)
+
+    assert ok, message
+    assert result["abandoned"] and result["observed"]["outcome"] == "not_applied", result
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base
+    assert not git_ops._read_update_intent()
+
+
+@pytest.mark.parametrize("rel", ["ouroboros/dialogue_store.py", "BIBLE.md"])
+def test_a_failed_reader_at_exit_keeps_the_original_boot_and_a_new_replace_can_export(replace_scene, monkeypatch, rel):
+    """A Git read fails only at exit. At the next boot both commits are complete and the tree is clean."""
+    from ouroboros import store_switch
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import git_ops_reset, update_merge
+
+    scene = replace_scene
+    ensure_current_store(scene.data)
+    target = _older_dialogue_target(scene)
+    assert scene.apply(target)[0] == 200
+    attempt = update_merge.read_update_tx_strict()[1]["attempt_id"]
+    oid = _git(scene.repo, "rev-parse", f"{target}:{rel}")
+    blob = scene.repo / ".git" / "objects" / oid[:2] / oid[2:]
+    hidden = blob.rename(scene.repo / ".git" / "unavailable")
+    try:
+        outcome = store_switch.run_switch_seam(scene.data, repo_dir=scene.repo)
+    finally:
+        hidden.rename(blob)
+    assert (outcome["status"], outcome["reason"]) == ("refused", "target_unreadable")
+    assert rel in outcome["message"]
+    assert not json.loads((scene.data / store_switch.RECEIPT_REL).read_bytes())["steps"]
+    assert store_switch.refused_switch(scene.data, "update_replace", attempt)["target_sha"] == target
+
+    (ok, message), result = _next_boot(scene, monkeypatch)
+
+    assert ok, message
+    assert result["abandoned"] and result["observed"] == {
+        "outcome": "not_applied", "attempt_id": attempt, "commit": scene.base}, result
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base
+    assert not git_ops._read_update_intent() and update_merge.read_update_tx_strict()[0] == "absent"
+    assert scene.apply(target)[0] == 200
+    assert store_switch.read_switch_intent(scene.data)["attempt_id"] != attempt
+    assert _git(scene.repo, "rev-parse", "HEAD") == scene.base
+    monkeypatch.setattr(git_ops_reset, "read_target_files", lambda *_: pytest.fail("late constitution read after export"))
+    switched = store_switch.run_switch_seam(scene.data, repo_dir=scene.repo)
+    assert switched["status"] == "switched" and switched["needs"]["threads"], switched
+    assert _git(scene.repo, "rev-parse", "HEAD") == target
 
 
 def _local_work(repo):
@@ -1183,6 +1382,198 @@ def _local_work(repo):
                ("rev-parse", "--abbrev-ref", "HEAD"), ("stash", "list"))
     return lambda: ({name: ((repo / name).read_bytes(), (repo / name).stat().st_uid, (repo / name).stat().st_mode)
                      for name in ("seed.txt", "staged.txt", "draft.txt")}, [_git(repo, *query) for query in queries])
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "truncated", "empty_object", "wrong_target"])
+def test_an_unreadable_replace_refusal_holds_replay_and_boot_smoke(replace_scene, monkeypatch, damage):
+    from ouroboros import store_switch
+    from ouroboros.store_import import ensure_current_store
+    from supervisor import git_ops_reset, update_merge
+
+    scene = replace_scene
+    target = _current_replay_target(scene)  # would qualify for direct replay if the refusal were lost
+    ensure_current_store(scene.data)
+    _arm_replay(scene, target, phase="pending_boot_smoke", attempt_id="refused")
+    tx = update_merge.read_update_tx_strict()
+    intent = store_switch.record_switch_intent(scene.data, target_sha=target, target_ref="official",
+                                               reason="ui_update_apply", door="update_replace", attempt_id="refused")
+    assert store_switch.run_switch_seam(scene.data, repo_dir=scene.repo, blockers=["worker:42"])["status"] == "refused"
+    path = store_switch._refused_intent_path(scene.data, "refused")
+    original = path.read_bytes()
+    if damage == "unreadable":
+        path.unlink()
+        path.mkdir()  # portable read failure even for a privileged test process
+    else:
+        path.write_bytes({"truncated": b"{", "empty_object": b"{}",
+                          "wrong_target": json.dumps({**intent, "target_sha": scene.base}).encode()}[damage])
+    snapshot = _local_work(scene.repo)
+    before = snapshot()
+    rollbacks = _observe_boot_rollback(monkeypatch)
+    monkeypatch.setattr(git_ops_reset, "_tree_step", lambda *_: pytest.fail("checkout over an unreadable refusal"))
+    assert not git_ops.checkout_and_reset("ouroboros", reason="owner_restart")[0]
+    (ok, detail), outcome = _next_boot(scene, monkeypatch)
+    assert ok and "replay skipped" in detail, detail
+    assert outcome["finalized"] is False and "refusal" in outcome["reason"]
+    assert not rollbacks and snapshot() == before
+    assert update_merge.read_update_tx_strict() == tx and git_ops._read_update_intent()["target_sha"] == target
+    if damage == "unreadable":
+        path.rmdir()
+    path.write_bytes(original)
+    assert update_merge.finalize_managed_update_on_boot()["abandoned"]
+    assert not rollbacks and snapshot() == before
+
+
+def _target_missing_blob(scene, rel):
+    _git(scene.repo, "checkout", "-q", "--detach", scene.target)
+    target = _commit(scene.repo, "reader", {rel: "# unavailable blob\n"})
+    _git(scene.repo, "checkout", "-q", "ouroboros")
+    oid = _git(scene.repo, "rev-parse", f"{target}:{rel}")
+    (scene.repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(scene.repo / ".git" / "missing-reader")
+    return target
+
+
+@pytest.mark.parametrize(("missing", "reason", "smoke_ok"), [
+    ("ouroboros/store.py", "bootstrap", True),
+    ("ouroboros/store_bindings.py", "bootstrap", True),
+    ("BIBLE.md", "bootstrap", False),
+    ("commit", "bootstrap", True),
+    ("tree", "bootstrap", True),
+    ("BIBLE.md", "owner_restart", None),
+    ("ouroboros/dialogue_store.py", "agent_restart_request", None),
+])
+def test_bootstrap_skips_only_the_unreadable_replay_and_smokes_the_unchanged_tree(
+        replace_scene, monkeypatch, caplog, missing, reason, smoke_ok):
+    from supervisor import git_ops_reset, update_merge
+
+    scene = replace_scene
+    if missing in ("commit", "tree"):
+        target = scene.target
+        oid = _git(scene.repo, "rev-parse", f"{target}^{{{missing}}}")
+        (scene.repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(scene.repo / ".git" / "missing-object")
+    else:
+        target = _target_missing_blob(scene, missing)
+    _arm_replay(scene, target)
+    snapshot, calls = _local_work(scene.repo), []
+    before = snapshot()
+    monkeypatch.setattr(git_ops, "_is_launcher_managed_repo", lambda: True)
+    monkeypatch.setattr(git_ops_reset, "_tree_step", lambda *_: pytest.fail("replay fell through to checkout"))
+    monkeypatch.setattr(git_ops_reset, "_recovery_checkout", lambda *_: pytest.fail("fallback over retained work"))
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda reason: calls.append(reason) or (True, "ok"))
+    monkeypatch.setattr(git_ops, "import_test", lambda: calls.append("smoke") or {"ok": smoke_ok, "stderr": "broken"})
+
+    ok, message = git_ops.safe_restart(reason=reason)
+
+    assert ok is bool(smoke_ok), message
+    assert "Managed update replay skipped" in caplog.text and target[:12] in message
+    assert calls == (["bootstrap", "smoke"] if reason == "bootstrap" else [])
+    if smoke_ok is False:
+        assert "broken" in message
+    assert snapshot() == before and git_ops._read_update_intent()["target_sha"] == target
+    assert update_merge.read_update_tx_strict()[1]["phase"] == "applying_replace"
+    assert not _rows(scene.data, "managed_update_intent_invalid")
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["absent", "empty"])
+def test_replay_disarms_a_target_proven_to_have_no_constitution(replace_scene, monkeypatch, missing):
+    scene = replace_scene
+    _git(scene.repo, "checkout", "-q", "--detach", scene.target)
+    target = (_commit(scene.repo, "absent", delete=("BIBLE.md",)) if missing else
+              _commit(scene.repo, "empty", {"BIBLE.md": ""}))
+    _git(scene.repo, "checkout", "-q", "ouroboros")
+    _arm_replay(scene, target)
+    snapshot = _local_work(scene.repo)
+    before = snapshot()
+    monkeypatch.setattr(git_ops, "import_test", lambda: pytest.fail("invalid update was accepted"))
+
+    ok, message = git_ops.safe_restart(reason="bootstrap")
+
+    assert not ok and "invalid" in message and not git_ops._read_update_intent()
+    assert snapshot() == before
+    [invalid] = _rows(scene.data, "managed_update_intent_invalid")
+    assert invalid["cleared"] and invalid["target_sha"] == target
+
+
+@pytest.mark.parametrize(("door", "rel"), [
+    (door, rel) for door in ("ui_rollback", "replace")
+    for rel in ("ouroboros/store.py", "ouroboros/store_bindings.py", "supervisor/state_initialization.py")
+] + [("vcs_rollback", "ouroboros/delegate_restart_records.py"), ("replace", "BIBLE.md")])
+def test_an_unreadable_switch_target_stops_no_work(replace_scene, monkeypatch, door, rel):
+    from ouroboros import launch_roots, store_switch
+    from ouroboros.gateway import control
+    from supervisor import update_merge
+
+    scene = replace_scene
+    target = _target_missing_blob(scene, rel)
+    if rel == "supervisor/state_initialization.py":
+        monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+    snapshot = _local_work(scene.repo)
+    before = snapshot()
+    monkeypatch.setattr(control, "_refused_stop", lambda *_: pytest.fail("worker or service stop before qualification"))
+    if door == "replace":
+        status, body = scene.apply(target)
+    else:
+        status, body = control.rollback_through_door(target, door=door, request_restart=lambda: pytest.fail("restart"))
+        assert body["reason"] == "restore_not_applied"
+    assert (status, body["outcome"]) == (409, "not_applied"), body
+    assert body["reason"] == ("target_unreadable" if door == "replace" else "restore_not_applied")
+    assert rel in body["status"]["details"] and rel not in body["error"]
+    assert "could not read the selected version" in body["error"]
+    assert not scene.events["fenced"] and not scene.events["restarts"] and not scene.writer_fences
+    assert update_merge.read_update_tx_strict()[0] == "absent" and not git_ops._read_update_intent()
+    assert store_switch.no_switch_intent(scene.data) and snapshot() == before
+
+
+@pytest.mark.parametrize("door", ["ui_rollback", "replace"])
+def test_a_missing_reset_reader_is_a_proven_incompatibility(replace_scene, monkeypatch, door):
+    from ouroboros import launch_roots
+    from ouroboros.gateway import control
+
+    scene = replace_scene
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+    monkeypatch.setattr(control, "_refused_stop", lambda *_: pytest.fail("stop during an unfinished Reset"))
+    if door == "replace":
+        status, body = scene.apply(scene.target)
+    else:
+        status, body = control.rollback_through_door(scene.target, door=door, request_restart=lambda: pytest.fail("restart"))
+    assert (status, body["outcome"], body["reason"]) == (409, "not_applied", "reset_profile_unavailable_in_target")
+
+
+def test_replace_rechecks_a_new_reset_and_disarms_without_rollback(replace_scene, monkeypatch):
+    from ouroboros import launch_roots, store_switch
+    from ouroboros.gateway import control
+    from supervisor import update_merge
+
+    scene = replace_scene
+    snapshot = _local_work(scene.repo)
+    before = snapshot()
+    read, probes = store_switch.read_target_files, []
+
+    def observe(repo, sha, paths):
+        assert sha == scene.target
+        probes.extend(paths)
+        if "supervisor/state_initialization.py" in paths:
+            assert update_merge.read_update_tx_strict()[1]["phase"] == "applying_replace"
+            assert git_ops._read_update_intent()["target_sha"] == sha
+            raise store_switch.TargetReadError("reset reader unavailable")
+        return read(repo, sha, paths)
+
+    def stopped(_reason):
+        assert "supervisor/state_initialization.py" not in probes
+        assert "ouroboros/store_bindings.py" in probes and "ouroboros/store.py" in probes
+        monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+        return []
+
+    monkeypatch.setattr(store_switch, "read_target_files", observe)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", stopped)
+    monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_kw: pytest.fail("checkout"))
+    status, body = scene.apply(scene.target)
+    assert status == 409 and body["outcome"] == "not_applied" and body["abandoned"] and not body["rolled_back"]
+    assert "reset reader unavailable" in body["status"]["details"] and "reset reader unavailable" not in body["error"]
+    assert probes.count("supervisor/state_initialization.py") == 1
+    assert probes.count("ouroboros/store_bindings.py") == probes.count("ouroboros/store.py") == 1
+    assert scene.events == {"fenced": [], "respawned": 1, "restarts": []} and snapshot() == before
+    assert update_merge.read_update_tx_strict()[0] == "absent" and not git_ops._read_update_intent()
+    assert store_switch.no_switch_intent(scene.data)
 
 
 def _observe_boot_tree_doors(monkeypatch):
@@ -1316,6 +1707,9 @@ def test_a_pre_tree_refusal_whose_first_tx_unlink_met_a_busy_bootstrap_keeps_loc
     monkeypatch.setattr(evolution_lifecycle, "pause_evolution_campaign", lambda *_a: {})
 
     monkeypatch.setattr(git_ops, "_is_launcher_managed_repo", lambda: True)  # bootstrap may reset this tree
+    for reason in ("owner_restart", "agent_restart_request"):
+        ok, detail = git_ops.safe_restart(reason=reason, unsynced_policy="rescue_and_reset")
+        assert not ok and "replay skipped" in detail and snapshot() == before
     (ok, message), result = _next_boot(scene, monkeypatch)  # the real bootstrap checkout door runs
 
     assert not ok and "Reset blocked (" in message, message
@@ -1345,7 +1739,7 @@ def test_a_deferred_replace_whose_switch_was_refused_before_its_owner_keeps_loca
     """A store-less Replace records its switch intent, naming its attempt, and restarts. The seam refuses that intent
     before any switching owner: an unconfirmed worker stop at the restart exit, or a preflight refusal when the next
     boot resumes it. The next start reads this attempt's set-aside intent and abandons the Replace at its base: the
-    real bootstrap blocks over the dirty tree, the rollback is never selected, a first cleanup that met a busy
+    bootstrap leaves the dirty tree alone, the rollback is never selected, a first cleanup that met a busy
     bootstrap transition is simply repeated by the start after it, and a progress row that was never written changes
     nothing."""
     from ouroboros import store_switch
@@ -1356,7 +1750,7 @@ def test_a_deferred_replace_whose_switch_was_refused_before_its_owner_keeps_loca
     ensure_current_store(scene.data)
     snapshot = _local_work(scene.repo)
     before, owners = snapshot(), []
-    monkeypatch.setattr(store_switch, "switching_owner", lambda door: lambda _intent: owners.append(door) or (False, "x"))
+    monkeypatch.setattr(store_switch, "switching_owner", lambda door, **kw: lambda _intent: owners.append(door) or (False, "x"))
 
     status, body = scene.apply(scene.storeless)
 
@@ -1387,7 +1781,11 @@ def test_a_deferred_replace_whose_switch_was_refused_before_its_owner_keeps_loca
 
     (ok, message), result = _next_boot(scene, monkeypatch)
 
-    assert not ok and "Reset blocked (" in message, message  # the transaction was still active at bootstrap
+    if refused_at == "restart_exit_then_busy_cleanup":
+        # With only the transaction left the ordinary dirty-tree gate still blocks reset.
+        assert not ok and "Reset blocked (" in message, message
+    else:
+        assert ok, message  # a refused intent skips the whole checkout, even its branch cleanup
     assert result["abandoned"] is True and result["observed"] == {
         "outcome": "not_applied", "attempt_id": tx["attempt_id"], "commit": scene.base}, result
     assert update_merge.boot_outcome_notice(result)["text"] == "The last update was not applied."
@@ -1462,7 +1860,7 @@ def test_a_reached_switch_owner_keeps_the_rollback_beside_an_earlier_refusal_of_
 
     (ok, message), result = _next_boot(scene, monkeypatch)
 
-    assert not ok and "Reset blocked (" in message, message
+    assert ok, message  # the finalizer alone decides about rollback after the switching owner ran
     assert rollbacks == ["post_boot_smoke_failed"] and not result.get("abandoned"), result
     assert snapshot() == before
     assert [row["attempt_id"] for row in _rows(scene.data, "managed_update_replace_apply_abandoned")] == earlier_attempts

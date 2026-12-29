@@ -28,6 +28,7 @@ def target_repo(tmp_path):
     repo = tmp_path / "repo"
     (repo / "ouroboros").mkdir(parents=True)
     git(repo, "init", "-q")
+    (repo / "BIBLE.md").write_bytes(b"constitution\n")
     shutil.copy(REPO / "ouroboros" / "claudexor_runtime_pin.json", repo / "ouroboros" / "claudexor_runtime_pin.json")
     (repo / "ouroboros" / "task_results.py").write_text("# old\n", encoding="utf-8")
     git(repo, "add", "-A")

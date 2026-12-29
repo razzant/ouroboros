@@ -19,14 +19,15 @@ from typing import Any, Dict
 # The engine-pin teardown's modules, bound while this generation's checkout is on disk: a restore lands an older tree
 # before the restart, and a first import then would read it (``_stop_owned_daemon_for_new_pin``).
 from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, host_notice, remote_engines,
-                       store_switch)
-from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
+                       server_control, store_switch)
+from ouroboros.git_observation import TargetReadError, git_scan_env, git_scan_output, git_status_args, local_git_objects
 from ouroboros.launch_roots import packaged_body
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_notice,
 )
 from ouroboros.store_switch import capture_history_handoff, restart_preflight
+from ouroboros.tools.shell_process import exit_finalization
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 _RESTARTABLE_UPDATE_PHASES = frozenset({"pending_boot_smoke", "applying_replace"})
@@ -473,27 +474,25 @@ def _stop_owned_daemon(label: str) -> None:
 def _stop_owned_daemon_for_new_pin() -> None:
     """A restart replaces an off-pin daemon, but never downgrades a newer one.
 
-    Runs in the server lifespan teardown of every requested restart (planned self-restart, managed update or
-    rollback, and the owner's manual Restart, which no longer stops the daemon itself: owner 3A). It compares the
-    pin the next generation selects — ``load_runtime_pin`` reads the checkout that already landed, not this
-    process's cached pin — with the serving engine's handshake through the attach-only ``read_owned_gateway``. An
-    unprovisioned home, an unpublished or unreadable pin and an unreachable, foreign or stopped daemon leave the
-    existing handoff untouched: the next generation attaches. A lower release pin keeps the authenticated newer
-    daemon on every door: its data root may already require that engine's serving floor. This preserves live
-    availability, not cold-start compatibility after that daemon later exits: the log says so in Restore's words
-    (``engine_pin_lines``; the pins alone, against this process's pin, when the engine cannot be asked), and no Main
-    message (Accounts carries it: 07-managed-update-rule). Other version or build changes
-    make the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
-    that daemon served end with it, and the next generation's first custody pass and resumed parents close them as absent
-    (no invented spend). Its modules are bound at this module's import, and its words never decide: a failure while
-    wording the log skips neither the connected-computer check nor a stop the transition owes.
+    Both teardown paths for self-restart, Update, Restore and manual Restart (owner 3A) compare the next
+    generation's pin with the attach-only handshake. An unprovisioned home, unpublished or unreadable pin,
+    unreachable, foreign or stopped daemon leave the handoff untouched. A lower release pin keeps the newer
+    daemon serving because its data may already require that version. A later cold start may fail. Restore's
+    wording goes to the log (Accounts carries it, 07-managed-update-rule), comparing pins alone if the engine
+    cannot be asked. A wording failure changes no decision.
+
+    Other version or build changes require an attested stop so the next generation starts the pinned engine.
+    Its first custody pass and resumed parents close the ended runs as absent without inventing spend.
     """
     remote_engines.check_next_generation()  # connected computers first, before any engine or tunnel stops
-    if not claudexor_daemon.owned_daemon_provisioned():
+    if server_control.panic_termination_requested() or not claudexor_daemon.owned_daemon_provisioned():
         return
     pin = serving = None
     try:
-        pin = _next_generation_pin()
+        with exit_finalization(), local_git_objects():  # Only the pin read, never the handshake or stop.
+            pin = _next_generation_pin()
+        if server_control.panic_termination_requested():
+            return
         if pin is not None:
             with claudexor_daemon.read_owned_gateway() as gateway:
                 serving = (gateway.engine_version, gateway.engine_build_sha)
@@ -507,7 +506,7 @@ def _stop_owned_daemon_for_new_pin() -> None:
             log.warning("Planned restart: %s", " ".join(said))
     except Exception:
         log.warning("Planned restart could not word the engine pin; its decision stands", exc_info=True)
-    if transition["action"] != "replace":
+    if transition["action"] != "replace" or server_control.panic_termination_requested():
         return
     log.warning("Planned restart stops the owned Claudexor daemon: engine %s (%s) is serving while the "
                 "checkout pins %s (%s); the next generation starts the pinned engine and the runs "
@@ -517,22 +516,21 @@ def _stop_owned_daemon_for_new_pin() -> None:
 
 
 def _next_generation_pin():
-    """The engine pin the NEXT generation selects.
-
-    Ordinarily the landed checkout's own tracked pin file. When a store switch intent is
-    recorded, the restart exit's seam moves the checkout to the intent's target after this
-    cleanup: that target's pin is the answer (``store_switch.next_engine_pin``). When this
-    restart carries a bound body adoption whose switch changes that file, the next
-    generation boots the candidate commit: its pin is read from that commit
-    (``body_adoption.bound_candidate_file``), through the same validating parser.
+    """A pending store switch selects its target after cleanup, ahead of any adoption.
+    The landed pin applies only when no bound candidate changes it. A deleted or
+    unreadable candidate pin leaves the comparison unavailable.
     """
     if packaged_body(config.REPO_DIR):  # a switch or adoption an earlier checkout left in this data moves no package
         return claudexor_runtime.load_runtime_pin()
     intent = store_switch.read_switch_intent(DATA_DIR)
     if intent is not None:
         return store_switch.next_engine_pin(config.REPO_DIR, intent["target_sha"])
-    raw = body_adoption.bound_candidate_file(DATA_DIR, "ouroboros/" + claudexor_runtime._PIN_FILENAME)
-    return claudexor_runtime.load_runtime_pin() if raw is None else claudexor_runtime.load_runtime_pin(data=raw)
+    state, raw = body_adoption.candidate_file_state(DATA_DIR, "ouroboros/" + claudexor_runtime._PIN_FILENAME)
+    if state in ("none", "untouched"):
+        return claudexor_runtime.load_runtime_pin()
+    if state == "changed" and raw is not None:
+        return claudexor_runtime.load_runtime_pin(data=raw)
+    raise TargetReadError("Could not establish the adoption candidate's engine pin")
 
 
 def _live_running_task_ids(ctx: Any) -> list:

@@ -618,21 +618,6 @@ def _managed_update_active(data_dir: Any) -> bool:
         return True
 
 
-def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
-    """``rel_path`` as the NEXT generation will read it, when this restart carries a bound adoption
-    that changes it; ``None`` otherwise (the landed checkout's own file is then the answer).
-
-    For an exit-tail owner whose contract is "what the landed checkout selects" (the engine pin):
-    an adoption lands after this generation's exit, so its candidate commit is that checkout.
-    """
-    handoff = read(data_dir)
-    if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
-        return None
-    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
-        return None
-    return _candidate_bytes(handoff, rel_path)
-
-
 def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec

@@ -491,7 +491,7 @@ def test_a_failed_managed_update_is_recorded_once(tmp_path, monkeypatch, caplog,
     # Both pre-stop checks see a real checkout and Replace can inspect an actual target.
     repo = _repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
-    target = _commit(repo, "official", {"official.txt": "release\n"})
+    target = _commit(repo, "official", {"official.txt": "release\n", "BIBLE.md": "constitution\n"})
     _git(repo, "reset", "--hard", base)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     plan = {"available": True, "kind": "clean", "base_sha": base, "target_sha": target}
