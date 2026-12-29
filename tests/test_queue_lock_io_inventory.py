@@ -50,17 +50,11 @@ ALLOWED: Dict[Site, str] = {
         "manual Resume publishes queue companion documents and the next alive stamp",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename:queue_snapshot.json"):
         "manual Resume atomically publishes the installed grant before returning success; Q stays held",
-    ("supervisor/continuation_admission.py in admit_continuation", "store.write"):
-        "the successor's receipt (write_task_result) is written under the second hold with the row revalidated still "
-        "queued, so a replay under Q never meets a row without it and a Stop's record is never written over",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.write"):
         "the API admission's receipt itself, under the same hold (the launch and the Stop write under Q: one state)",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
         "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
         "terminal): the read of that record and the readback of the exact receipt, under the second hold",
-    ("supervisor/continuation_admission.py in _replay", "store.read"):
-        "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
-        "one state for the replay); its barrier runs outside Q; a residual named in the journal",
     ("supervisor/queue.py in enqueue_with_admission_receipt", "store.write"):
         "a host admission's scheduled receipt (task_admission._host_receipt), one short store transaction under the hold "
         "that finds its row still queued; a durable admission's queue barrier, and a restart list's wait for it, run "
@@ -250,6 +244,8 @@ def _drive_continue(tmp_path, monkeypatch) -> None:
     _interrupted(tmp_path)
     answer = admit_continuation("pred-1", action_nonce=NONCE)
     assert answer["ok"] is True, answer
+    replay = admit_continuation("pred-1", action_nonce=NONCE)
+    assert replay["ok"] and replay["replay"] and replay["successor_task_id"] == answer["successor_task_id"], replay
 
 
 def _own_queue(data, monkeypatch) -> None:

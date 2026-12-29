@@ -1,25 +1,9 @@
 /**
- * A work's model on its card (docs/DESIGN.md "A work's model on its card"): the first fact of the card's facts row, in
- * its own slot (`data-live-model`) just before the telemetry line, said from the server's published fact
- * (CLIENT_CONTRACT §5: `works[].lead`, and `active_chat_activities[].lead` for a direct turn). Because the slot is
- * separate from `data-live-meta`, a repaint of the telemetry line never touches the model fact, and an open sheet
- * keeps its anchor. A finished card or child names its known model in telemetry. A Main portal omits model details;
- * its work's model is on the card in the Project room.
- *
- * Where the server offers the work's `model` control the fact is the shared quiet control, `.btn.btn-sm.btn-ghost`
- * (`.btn-warn` on an unfinished fallback). It opens the Model sheet the composer's capsule opens (model_sheet.js): its
- * Main row is the one way to follow Main, and its facts say so; while the work runs on a fallback its exits stand above
- * the list: Return, Wait (when the turn's surface allows waits) and Keep; at its foot this work's processing tier, from
- * its next call. Each press is one `POST /api/tasks/{id}/model` (CLIENT_CONTRACT §5) whose answer says when it
- * applies; a tier press is its own act and moves nothing else. A refusal is said in the sheet in the owner's words,
- * and one whose decision the server saved (a 503) offers the same request again. Without the control the fact is plain
- * text: a control is the server's decision and is never guessed here. Inside a non-fallback fact stands the compact
- * tier word when not Standard (and the remote server glyph when on another computer). Beside it the face says only
- * what changes the reader's next step (DESIGN principle 7): a choice that is not inherited, what a fallback left and a
- * pending switch. What the newest call was asked, sent and served as is a receipt, never the face's: it stays whole in
- * the sheet's receipt line and Details' Processing row (`receiptWords`). The one receipt that reaches the face is a
- * repeat on Standard the server proved, a short mark of its own in the facts row (standard_retry.js). The basis of an
- * inherited model is the sheet's head, the fact's accessible name and Details' Agent row.
+ * A work's model on its card (docs/DESIGN.md "A work's model on its card", CLIENT_CONTRACT §5).
+ * The server's lead has its own slot so telemetry can repaint without disturbing the open Model sheet.
+ * Only an offered model control opens it. The Main row follows Main. Fallback exits and tier choices
+ * are separate acts. Confirmation and Retry keep the pressed routes and request id.
+ * Keep the latest call's receipt in the sheet and Details. Only a proved Standard retry reaches the face.
  */
 import { taskModel } from './api_client.js';
 import { renderLiveCardMeta } from './chat_activity.js';
@@ -54,11 +38,13 @@ export const APPLIED_WORDS = Object.freeze({
 // has answered, and no target where the receipt says none.
 const RETRY_WORDS = Object.freeze({
     return: {
+        saved: ['Your request to return to {model} was saved.', 'Your return request was saved.'],
         next_step: ['Will try {model} at the next step; the running call finishes.',
             'Will try again at the next step; the running call finishes.'],
         at_start: ['Will try {model} when it starts.', 'Will try again when it starts.'],
     },
     wait: {
+        saved: ['Your request to wait for {model} was saved.', 'Your wait request was saved.'],
         next_step: ['Waits for {model} through quota limits and temporary failures.',
             'Waits through quota limits and temporary failures.'],
     },
@@ -94,8 +80,7 @@ const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the se
     codex_content_policy_denied: 'An earlier model declined the request under the Codex content policy' });
 // The two causes the fact's own words already say: a fallback with no failure code, and the mind's own switch.
 const CAUSES_SAID = new Set(['configured fallback', 'switch_model']);
-// A refused act by the server's `reason_code`. The last three are 503s: the decision is saved and only its delivery
-// failed, so the same request may be sent again.
+// Only the three delivery failures at the end confirm that the choice was saved.
 const REFUSAL_WORDS = Object.freeze({
     task_model_invalid: 'This model was not accepted.',
     request_id_required: 'The request was incomplete. Try again.',
@@ -104,7 +89,11 @@ const REFUSAL_WORDS = Object.freeze({
     live_call_model_unsupported: 'A live call keeps the model it started with.',
     wait_model_unsupported: 'This turn cannot wait for a model.',
     not_a_root_task: 'A subagent keeps the model and tier it started with; a change on its work\'s card reaches only that work\'s next steps and its new subagents.',
-    model_control_unavailable: 'This work has no saved record yet, so its model cannot be changed.',
+    model_control_unavailable: 'This work’s model and tier cannot be changed right now.',
+    model_control_busy: 'This work is busy. Wait a moment, then retry the same request.',
+    model_request_conflict: 'This request ID belongs to a different change. Check the current model and tier.',
+    model_choice_changed: 'This work changed. Check the current model and tier.',
+    cancel_intent_projection_corrupt: 'The saved Stop requests could not be read. Repair the record before retrying.',
     cancel_pending: 'This work is stopping; its model stays as it is.',
     model_action_state: 'This work\'s model or fallback changed before your choice landed. Check the current model and try again.',
     model_recents_pending: 'Your choice is saved, but the list of recent models could not be updated yet.',
@@ -139,16 +128,18 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
         ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body), { ask, mediaScope, replay });
 }
 
-/**
- * A refused act in the owner's words: `{ words, authored, retry }`. `retry` is true for a 503, whose decision the server
- * saved: the same request id may be sent again. A code this page does not know keeps the server's sentence (`authored`).
- */
+// A lost reply and a 503 both allow replay with the original id. Neither proves the outcome.
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
+    const status = Number(error?.status);
+    if (!status || (status === 503 && (!code || code === 'model_control_unavailable'))) {
+        return { words: tr('model.choice.unconfirmed', 'Could not confirm whether your choice was saved. Retry sends the same request.'),
+            authored: false, retry: true };
+    }
     const known = REFUSAL_WORDS[code];
     const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
     return { words: known ? tr(key, known) : tx(error?.message || error, '', { said: 'server' }), authored: !known,
-        retry: Number(error?.status) === 503 };
+        retry: status === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
     const made = doc.createElement(tag);
@@ -242,11 +233,10 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     const leftName = primary ? (leftMain ? tx('Main') : primaryLabel) : '';
     // `primary` is history, `retry_target` the future: its basis `main` follows Main, another names its model. A
     // target without a basis stays named; without a target the primary answers.
-    const targeted = fallback && Boolean(normalizeRoute(lead.retry_target));
-    const retryBasis = targeted ? String(lead.retry_target.basis || '') : '';
-    const retryFollows = targeted ? retryBasis === 'main' : Boolean(leftMain);
-    const retry = targeted && retryBasis !== 'main' && describeRoute(index, lead.retry_target);
-    const retryMain = retryFollows && !retry;
+    const retryRoute = fallback && normalizeRoute(lead.retry_target);
+    const retryBasis = retryRoute ? lead.retry_target.basis : lead.primary?.basis;
+    const retryMain = retryBasis === 'main';
+    const retry = retryRoute && !retryMain && describeRoute(index, retryRoute);
     const retryPeer = retry && [primarySaid, said].find((other) => other?.short === retry.short && !sameRoute(other.route, retry.route));
     const retryName = retry ? qualifyShort(retry, retryPeer || retry.computer || retry.route.use_local, retryPeer)
         : retryMain ? tx('Main') : leftName;
@@ -278,7 +268,7 @@ export function leadView(lead, { index = null, since = '', queued = false, routi
     const nextStep = (choice) => fmt(queued ? 'At start: {choice}' : 'Next step: {choice}', { choice });
     return {
         said, basis, basisKey, fallback, primary, departed, repeated, primaryLabel, leftName, retryName, retryMain,
-        retryFollows, since, parts, nextCited,
+        retryFollows: retryMain, retryRoute: retryRoute || primary, retryBasis, since, parts, nextCited,
         cited: repeated ? null : primaryCited,
         pendingWhy: nextBasisWords ? nextStep(nextBasisWords) : '',
         name: parts.filter(Boolean).join(' · '),
@@ -399,13 +389,8 @@ export function disposeCardModel(record) {
     return removeFact(record, { teardown: true });
 }
 
-/** The room's repaint when its catalogue changes, so a descriptor or cross-lane collision that arrives late reaches
- *  mounted cards: one watch for the room's life, over the room's OWN live record map (`records`), each pass inside
- *  the room's stable-viewport seam (`viewport`, chat.js). Only a new catalogue can move a mark or cross-lane label,
- *  so the store's own watch says when: a pin press or a tier announce enters the seam no time. Only records the room
- *  still holds are repainted — its own teardown (disposeLiveCard: disposeCardModel, then the map's removal) took the
- *  disposed ones, and a card detached only for a remount or a reveal stays on the map and repaints. The same view
- *  object goes back in, so a repaint adopts no tiers (paintCardModel) and asks no read. Returns the disposer. */
+/** Repaint mounted cards inside the room's stable viewport on a catalogue or connection change.
+ *  A remount keeps its record. Disposal removes it. Reusing the view avoids adopting tiers or starting reads. */
 export function followCardCatalogue({ store = modelCatalog, records, viewport = (write) => write() } = {}) {
     if (!records || typeof store?.subscribe !== 'function') return () => {};
     const mounted = () => [...records.values()].filter((record) => Boolean(record?.cardModel?.view?.lead));
@@ -523,6 +508,7 @@ export function resayCardModel(record, retained) {
     if (!said) return;
     state.view = { ...view, said };  // an in-flight press can still hold the prior snapshot
     sayCardModel(record, state, said.said?.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
+    if (openPopover?.record === record) openPopover.paintRefusal();
 }
 
 function sayCardModel(record, state, where, retained) {
@@ -581,6 +567,8 @@ function sayCardModel(record, state, where, retained) {
 }
 
 const sameFact = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const sameLead = (now, before) => now?.target === before.target && sameFact(now.lead, before.lead)
+    && (!before.said.fallback || !before.said.retryMain || sameFact(now.main, before.main));
 const tierChoice = (processing) => [String(processing?.choice || ''), String(processing?.source || '')];
 
 /**
@@ -594,7 +582,7 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
     if (record.cardModel !== state || !now?.target || now.target !== before.target) return false;
     const next = { ...now };
     let took = false;
-    if (normalizeRoute(lead) && sameFact(now.lead, before.lead)) {
+    if (normalizeRoute(lead) && sameLead(now, before)) {
         Object.assign(next, { lead, sinceMs: lead.since === now.lead.since ? now.sinceMs : null });
         if (next.processing) {
             next.processing = { ...next.processing };
@@ -602,7 +590,7 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
         }
         took = true;
     }
-    const sameResolution = sameFact(now.lead, before.lead) && now.processing?.resolved === before.processing?.resolved;
+    const sameResolution = sameLead(now, before) && now.processing?.resolved === before.processing?.resolved;
     if (processing && typeof processing === 'object' && sameFact(tierChoice(now.processing), tierChoice(before.processing))
         && (processing.choice || sameResolution)) {
         // The receipt is the newest body's own: an answer says the work's tier, never what a call ran as.
@@ -633,13 +621,13 @@ export function openCardModel(record) {
     const title = nodeOf(doc, 'div', 'card-model-pop-title');
     title.dataset.i18nSkip = '';
     const acts = nodeOf(doc, 'div', 'card-model-acts');
-    // `Retry` stands beside a refusal only when the server saved the decision.
+    // The refusal and its Retry label translate together inside this skipped subtree.
     const refusal = nodeOf(doc, 'p', 'card-model-refusal');
     refusal.setAttribute('role', 'status');
     refusal.dataset.i18nSkip = '';
     refusal.hidden = true;
     const refusalText = nodeOf(doc, 'span', 'card-model-refusal-words');
-    const retry = nodeOf(doc, 'button', 'btn btn-sm btn-default card-model-retry', 'Retry');
+    const retry = nodeOf(doc, 'button', 'btn btn-sm btn-default card-model-retry');
     retry.setAttribute('type', 'button');
     refusal.append(refusalText, retry);
     // The hidden example sizes the slot; the actual receipt can scroll without moving the choices beneath it.
@@ -660,24 +648,17 @@ export function openCardModel(record) {
     let headKey = null;
     const unwatchHead = [];
     let sheet = null;
-    // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
+    // Retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
     // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
     // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
-    let transientRefusal = null;  // `refusalWords` of an act that is not offered again
+    let transientRefusal = null;
     function paintRefusal() {
-        if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
-        if (state.pendingRetry) {
-            write(refusalText, state.pendingRetry.words);
-            retry.hidden = false;
-            refusal.hidden = false;
-        } else if (transientRefusal) {
-            write(refusalText, transientRefusal.words);
-            retry.hidden = true;
-            refusal.hidden = false;
-        } else {
-            retry.hidden = true;
-            refusal.hidden = true;
-        }
+        if (state.pendingRetry && state.pendingRetry.origin.target !== state.view?.target) state.pendingRetry = null;
+        const error = state.pendingRetry?.error || transientRefusal;
+        if (error) write(refusalText, refusalWords(error).words);
+        if (state.pendingRetry) write(retry, tx('Retry'));
+        retry.hidden = !state.pendingRetry;
+        refusal.hidden = !error;
     }
     paintRefusal();
     let unsubscribe = () => {};
@@ -718,9 +699,11 @@ export function openCardModel(record) {
         });
     }
 
-    async function run(action, route = null, requestId = globalThis.crypto?.randomUUID?.() || `card-model-${Date.now()}-${++serial}`,
-        tier = undefined, retryOrigin = null, mediaScope = '') {
+    // Freeze the act at the press. Confirmation can add an answer, but Retry never rebuilds the act from a newer view.
+    async function run(body, { origin = view(), requestId = globalThis.crypto?.randomUUID?.() || `card-model-${Date.now()}-${++serial}`,
+        mediaScope = '', replay = false } = {}) {
         if (busy || closed) return;
+        const { action, processing: tier } = body;
         busy = true;
         const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
         state.pendingRetry = null;
@@ -729,44 +712,50 @@ export function openCardModel(record) {
         paintRefusal();
         sheet?.el.setAttribute('aria-busy', 'true');
         sheet?.paint();
-        const origin = retryOrigin || view();
+        let reply;
         try {
-            const reply = await sendAct(deps.act, origin.target, requestId, { action,
-                ...(route ? { model: route.model, use_local: route.use_local } : {}),
-                ...(action === 'processing' ? { processing: tier } : {}) }, { ask: deps.confirm, mediaScope, replay: Boolean(retryOrigin) });
+            reply = await sendAct(deps.act, origin.target, requestId, body, { ask: deps.confirm, mediaScope, replay });
             if (state.actSeq !== mySeq) return;
-            const kept = origin.said.said?.short;
+            if (reply?.ok !== true) throw new Error();  // an unreadable 200 also lost its receipt
+            const applied = tx(APPLIED_WORDS[reply.applied] || '');
             if (action === 'processing') {
                 const words = tier ? fmt('{tier} for this work.', { tier: tierWord(tier) }) : tr('model.tier.default_work', 'Default tier for this work.');
-                say(`${words} ${APPLIED_WORDS[reply?.applied] || ''}`.trim(), 'ok');
+                say(`${words} ${applied}`.trim(), 'ok', { translate: false });
                 // The answer's own tier stands on the card until the next state body says it again.
                 adoptAnswer(record, state, origin, { processing: reply?.processing });
                 return;
             }
-            const retried = RETRY_WORDS[action]?.[reply?.applied] || RETRY_WORDS[action]?.next_step;
-            const target = retried ? receiptTarget(reply?.lead, store.index()) : '';
-            const words = target ? fmt(retried[0], { model: target })
-                : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept }) : '';
-            const said = words || retried?.[1] || APPLIED_WORDS[reply?.applied] || 'The model was changed.';
-            if (!mediaScope) deps.toast(said, 'ok', { translate: !words });
+            if (!mediaScope) {
+                const historical = body.if_fallback && !sameLead(view(), origin);
+                const retried = RETRY_WORDS[action];
+                let words = applied || tx('The model was changed.');
+                if (action === 'keep') words = fmt(historical ? 'Your choice to keep {model} was saved.'
+                    : 'Stays on {model}: your choice from now on.', { model: origin.said.said.short });
+                if (retried) {
+                    const model = receiptTarget(reply.lead, store.index());
+                    const [named, bare] = historical ? retried.saved : retried[reply.applied] || retried.next_step;
+                    words = model ? fmt(named, { model }) : tx(bare);
+                }
+                deps.toast(words, 'ok', { translate: false });
+            }
             // The answer's own fact stands on the card until the next state body says it again.
             adoptAnswer(record, state, origin, { lead: reply?.lead });
             void store.readRecents();  // the server wrote this act into the recent models
             close({ focus: true });
             if (mediaScope) showMediaSharingSaved(state.fact, deps.toast);
         } catch (error) {
+            if (reply?.ok === true) throw error;  // a rendering error cannot reopen a confirmed act
             if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
-            state.pendingRetry = said.retry
-                ? { target: origin.target, action, route, requestId, tier, mediaScope, words: said.words, authored: said.authored, origin } : null;
+            state.pendingRetry = said.retry ? { body, requestId, mediaScope, error, origin, replay: true } : null;
             if (!closed) {
-                transientRefusal = said.retry ? null : said;
+                transientRefusal = said.retry ? null : error;
                 paintRefusal();
                 sheet?.reposition();
             } else if (said.retry && openPopover?.record === record) {
-                openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
+                openPopover.sync();  // sheet was already reopened while this request was in flight
             } else {
-                deps.toast(said.words, 'error', { translate: !said.authored || 'server' });  // its sheet went while the answer was on its way
+                deps.toast(said.words, 'error', { translate: false });  // refusalWords already translated it
             }
         } finally {
             busy = false;
@@ -783,10 +772,10 @@ export function openCardModel(record) {
     // server asks for one, and like any set it makes the route this work's own choice.
     const pick = (route) => {
         const choice = next();
-        if (!route) return choice.follows ? close({ focus: true }) : run('follow');
+        if (!route) return choice.follows ? close({ focus: true }) : run({ action: 'follow' });
         if (!choice.follows && !view().said.fallback && !choice.pending && sameRoute(route, choice.route)
             && !routeSource(route).startsWith('remote:')) return close({ focus: true });
-        return run('set', route);
+        return run({ action: 'set', model: route.model, use_local: route.use_local });
     };
 
     // What the sheet's head says, in lines of `[words, citation]`: a quotation stands on the line of the record it was
@@ -919,14 +908,24 @@ export function openCardModel(record) {
         const made = event.target?.closest?.('.card-model-act');
         if (made?.dataset.act === 'media') {
             const { route, explicit, pending } = next();
-            if (explicit && !pending && routeSource(route).startsWith('remote:')) run('set', route, undefined, undefined, null, 'work');
-        } else if (made) run(made.dataset.act);
+            if (explicit && !pending && routeSource(route).startsWith('remote:')) {
+                run({ action: 'set', model: route.model, use_local: route.use_local }, { mediaScope: 'work' });
+            }
+        } else if (made && view().said.fallback) {
+            const { lead, said, main } = view();
+            const action = made.dataset.act;
+            const shown = { ...said.said.route };
+            if (lead.role !== undefined) shown.role = lead.role;
+            if (action !== 'keep') {
+                shown.primary = { ...((said.retryMain && main) || said.retryRoute || main) };
+                if (said.retryBasis !== undefined) shown.primary.basis = said.retryBasis;
+            }
+            run({ action, if_fallback: shown });
+        }
     };
     const onRetry = () => {
         const pending = state.pendingRetry;
-        if (pending && pending.target === state.view?.target) {
-            run(pending.action, pending.route, pending.requestId, pending.tier, pending.origin, pending.mediaScope);
-        }
+        if (pending && pending.origin.target === state.view?.target) run(pending.body, pending);
     };
     function close({ focus = false } = {}) {
         if (closed) return;
@@ -943,7 +942,7 @@ export function openCardModel(record) {
         if (focus && state.pressable && state.fact.isConnected) state.fact.focus({ preventScroll: true });
     }
     const handle = {
-        record, close,
+        record, close, paintRefusal,
         get popup() { return sheet?.el || null; },
         // The work's fact changed under the open sheet: its acts and its chosen row follow, or it closes with the control.
         sync() {
@@ -976,7 +975,7 @@ export function openCardModel(record) {
                     { translate: error?.status === undefined || 'server' }));
             },
         },
-        tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,
+        tier: { onChoose: (tier) => run({ action: 'processing', processing: tier }), view: tierView,
             mainRoute: () => { const { follows, route } = next(); return follows ? route : null; } },
         onClose: () => { if (!closed) close({ focus: false }); },
     });

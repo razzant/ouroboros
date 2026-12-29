@@ -1762,8 +1762,14 @@ def work_card(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixt
     from starlette.testclient import TestClient
 
     from ouroboros.gateway import task_model
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as q
 
     save_owner(_settings())
+    # Only a live root with a durable row can ask for consent. Observe the act after that check.
+    task = {"id": "work-a", "type": "task", "root_task_id": "work-a"}
+    monkeypatch.setitem(q.RUNNING, "work-a", {"task": task, "attempt": 1})
+    write_task_result(isolated_runtime, "work-a", "running", root_task_id="work-a")
     acts = []
     monkeypatch.setattr(task_model, "request_model", lambda task_id, body: acts.append((task_id, dict(body))) or {
         "ok": True, "task_id": task_id, "applied": "next_step"})

@@ -311,38 +311,62 @@ the work's primary. It carries no fallback amber and no `pending` route unless a
 When model, locality or scope differs, `retry_target` names where Return and Wait go. A role such as `main` follows
 Settings. A `wait_card` basis or a missing basis fixes the destination.
 The original choice and citation stay on `primary`, including after a restart.
-A requested return stays fallback until the retry succeeds. Queued roots normally use their admitted carrier;
-a recorded follow reads Main now. A queued Rules start awaiting its choice carries
-`lead: {model:"",use_local:false,basis:"rules"}`. Show **By my rules** without a model name; `use_local:false` here makes
-no claim about where a call will run. The ordinary carrier remains available as its fallback. A carried decision or
-an explicit model choice can already name a lead. `pending` names the next route without changing the acting fact.
-Its `basis` names a known next scope (even on the same model if its binding changes); a Return or Wait can retry a
-primary with an unpublished override, so no next basis is asserted for that retry. Missing facts remain unknown.
+A requested return stays fallback until the retry succeeds.
+Queued roots normally use their admitted carrier. A recorded follow reads Main now. For a queued Rules start awaiting
+selection (`lead: {model:"",use_local:false,basis:"rules"}`), show **By my rules** without model or locality.
+The ordinary carrier remains its fallback. An inherited or explicit choice can already name a lead.
+`pending` names the next route, including a changed binding on the same model. Its `basis` gives the next scope
+when known. A retry alone need not carry a basis. A retry carrying a new primary can publish its own basis and citation.
 
-Running and queued queue-custodied text-loop roots with a durable record (including Place focus wakes and Presence
-text turns) offer `{action: "model", target: "<task_id>", can_wait?: false}` in `works[].controls` (`can_wait: false`
-marks turns whose surface cannot park on an owner wait card, such as Presence turns).
-`POST /api/tasks/{task_id}/model` accepts `{request_id, action: "set"|"follow"|"return"|"wait"|"keep"|"processing", model?, use_local?, processing?, recipient_confirmation?}`;
-only `set` takes model/locality, only `processing` takes `processing` (`""` Default, `standard`, `fast`, `economy`, `ultrafast`). A `set` or `keep` on a server engine this work's context has not consented to is refused before the act (§13 Remote engines); the route it is on, sent as a `set`, is where its own confirmation is given and, like any `set`, makes that route its own choice. `follow` checks standing remote consent for Main before switching and preserves the turn's role-based effort policy while following Main's route.
-The response is `200 {ok: true, task_id, applied: "next_step"|"at_start", lead}` (`processing` instead of `lead` for a tier act).
-A tier act is its own decision (`owner_processing`, `metadata.processing`): it applies from the next logical call and to
-new subagents without a tier of their own, which take the work's tier, Default's (Main's) included; started ones keep
-theirs. It never resets the primary, a fallback, a wait, an
-account or a window, and a model act never changes it. `ultrafast` is a room's, a work's, a subagent's or Main's tier,
-never the default one or another role's (`400:chat_processing_invalid`). It is sent natively only on a direct OpenAI
-connection's actual Responses API at OpenAI's own origin and on OpenRouter's public transport; other direct APIs,
-Anthropic included, get no native field (`processing_not_submitted`). An engine subscription may submit it as its own
-account and adapter state; neither its listing nor that submission is an entitlement or a receipt of the call's tier.
-An older build cannot read a saved Main `ultrafast`: choose Default or Standard for Main before rolling back.
-Set/keep make an owner primary and record a recent model; follow returns to Main. Return/wait/keep require a fallback.
-The durable record wins over mail order and saved routes; retry the same `request_id` for the same acknowledgement,
-including after another press (replays check saved receipts before remote preview). Unknown/finished work (`task_not_live`), children (`not_a_root_task`), realtime voice calls
-(`live_call_model_unsupported`; older builds sent `presence_model_unsupported`), wait-ineligible turns on `action: "wait"` (`wait_model_unsupported`), absent durable records (`model_control_unavailable`), invalid requests/models
-(`task_model_invalid`), missing ids (`request_id_required`) and incompatible state (`model_action_state`) are typed refusals.
-A failed wake/queue publication or recent-model write answers 503 with `model_wake_failed`,
-`model_queue_publish_failed` or `model_recents_pending`; the primary may already be saved, so reuse the request id.
-Direct turns without a durable record, standalone non-queue Presence rows, realtime calls and portals offer no model control. The agent browser cannot press
-this endpoint or `/api/owner/chat-model` outside unrestricted agency.
+Queued or running text roots with a durable record and queue custody, including Place wakes and Presence turns,
+offer `{action: "model", target: "<task_id>", can_wait?: false}` in `works[].controls`. Hide Wait when `can_wait: false`.
+`POST /api/tasks/{task_id}/model` takes `request_id` and `action` (`TaskModelRequest`).
+Only `set` takes top-level `model`, `use_local`. Only `processing` takes a tier (`""` Default, `standard`, `fast`, `economy`, `ultrafast`).
+`set` (even on the current route) and `keep` choose an owner primary, record it in recents and need remote consent
+(§13). A files-only confirmation (`media_scope: "work"`) preserves the choice.
+`follow` checks Main's standing consent and follows Main with the turn's role-based effort.
+
+Copy `if_fallback:{model,use_local,role?}` from `lead`, including any `role`. `keep` chooses that fallback.
+For `return` and `wait`, copy `if_fallback.primary:{model,use_local,basis?}` from `lead.retry_target` if present,
+else `lead.primary`. Include any `basis`. For `main` use Main's displayed model and locality.
+Without `basis` the server checks only the route. Without `if_fallback` it uses current routes.
+Confirm and retry unchanged with the same id. Never drop a condition after an older server's `400 task_model_invalid`.
+Saved presses replay before route or consent checks. On `409 model_action_state`, reread and offer a fresh choice.
+
+Returns `200 {ok: true, task_id, applied: "next_step"|"at_start"|"on_continue", lead}` (`processing` replaces `lead` for tiers).
+A tier (`owner_processing`, `metadata.processing`) applies from the next logical call and to new subagents without
+their own tier, including Default (Main's). Started helpers keep theirs. A model act preserves the tier. A tier act
+preserves the primary, fallback, wait, account and window. Only rooms, works, subagents and Main can choose `ultrafast`
+(never Default or another role, `400:chat_processing_invalid`). Native submission requires direct OpenAI Responses
+at OpenAI's origin or public OpenRouter. Other direct APIs including Anthropic omit it (`processing_not_submitted`).
+Engine subscriptions may submit it through their account and adapter. Listing or submission proves neither entitlement
+nor actual tier. Older builds cannot read Main `ultrafast`. Choose Default or Standard for Main before rollback.
+Bulk `set`, `follow` or `processing` takes one request per root with
+`if_current:{task_attempt,model,use_local,model_request_id,processing_request_id,source,tier}`.
+Read `GET /api/tasks/{task_id}`. Use physical `task_attempt` (first direct turn `0`), falling back to that task's
+`execution_owner.task_attempt`, then legacy `_attempt`, or `null` if unstarted and unstamped. Resolve the primary's
+followed role. Copy `owner_model.request_id`, `owner_processing.request_id` (absent means null) and
+`metadata.processing` (absent means `default`, `""`). On `409 model_choice_changed`, reread. A new attempt needs a
+fresh condition. A later choice wins even at equal values. Bulk skips holds, author waits and finalization
+(`task_held` or an attempt mismatch during handoff), unconfirmed admissions, Stops and ended work. Omit `if_current`
+for an explicit press. If the work moves during that press, check its new state before choosing again.
+
+With `restore_source`, conditional `processing` never wakes or resumes work. Pair `default` with `""`, or `room` or
+`owner` with `standard` or `economy`. For eligible ended roots `on_continue` updates the same choice and id for
+inheritance until enqueue. Show `owner_processing.ending` for the original choice and id. Retry
+`503 continuation_unconfirmed` after publication or withdrawal. Follow only `409 already_continued` with
+`successor_task_id`. Check that successor for inheritance and no local acts. Never replace a newer act
+or start Continue to restore a tier.
+
+Retry a lost reply or 503 unchanged. Wait on `model_control_busy`, repair `cancel_intent_projection_corrupt` first.
+`model_wake_failed`, `model_queue_publish_failed`, `model_recents_pending` report failure after saving.
+Receipts survive later choices. Request ids distinguish files from primary and bind the action with `if_fallback`.
+With `if_current` on either request the id binds act and condition across model, tier and `on_continue`
+(`409 model_request_conflict` on mismatch).
+Other refusals include `task_not_live`, `not_a_root_task`, `live_call_model_unsupported`, `wait_model_unsupported`,
+`model_control_unavailable`, `task_model_invalid` and `request_id_required`.
+No control on non-durable turns, standalone Presence, realtime calls or portals. Outside unrestricted agency the agent
+browser cannot press this endpoint or `/api/owner/chat-model`.
 
 - **Projects:** `projects` (a capped feed; all: `GET /api/projects?all=1`), `project_messages_revision` (opaque token of listable Project dates and sources, not Main/place-only messages; `null` while undated), `project_listable_count` (listable active/deleting rows; `null` when unreadable, and while `project_chat_ids` is `null`: with no rows in `projects`, keep the rows you show; rows it carries are the feed) and `project_chat_ids` (every reservation, tombstones too, for room isolation; `[]` is no Projects, `null` is a registry that names no room it can vouch for (unreadable, missing with prior evidence, or holding only invalid rows): keep the held set).
 - **Task bindings:** `task_bindings` (bound task → its project: each entry is `{project_id, chat_id}`; a Project's name is in `projects`, `GET /api/projects` and a census row's `project_name`, not here) and its opaque `task_bindings_revision`, a digest of the map as sent (`""` after a failed read, of the bindings or of a Projects registry that cannot be read: the map is unknown, not empty; keep the bindings shown and ask for the whole map on the next read). A registry that is lost or holds only invalid rows (`project_chat_ids: null`) leaves the map and its revision standing: the map names no Project. A body without the revision field (an older server) is applied as sent. `?bindings_since=<revision>` answers `task_bindings: null` and `task_bindings_unchanged: true` while a reader's map would be the same, across unrelated writes and a restart; without it the map always comes whole. A reader that reads nothing from the map may name a revision without holding it; one answered unchanged for a map it no longer holds reads again without the parameter.
@@ -730,7 +754,8 @@ For a mounted Main review editor without an attention offer (including automatic
 
 **Pause, continue, resume, hurry:**
 - **Pause:** `POST /api/tasks/{id}/pause` takes `{request_id}` and may declare who pressed: an interface sends `actor: "owner"` for the owner's own press, a caller acting for the owner may send `actor: "owner"` with a `reason`, and a caller acting for Ouroboros sends `actor: "ouroboros"` with one; the owner reads that sentence verbatim after the author's head (`You paused it: …`). The declaration only names the Pause's author and grants no power; an `actor` the core does not know declares nobody, and a Pause that declared nobody is never shown as the owner's. Any other field answers 400. `202` with `latch_pending` means the pause is recorded and still taking hold; repeat the same `request_id`. A live inline Presence turn the owner moved to a Project, carried as text, pauses like other work: its saved work waits in the queue under the same task id, survives a restart and continues on Resume. Any other live inline Presence turn (not moved, or a live call) has no Pause and nothing changes: `409 presence_pause_unsupported`, or `503 presence_liveness_unknown` while its stack cannot be read; `404 task_not_live` means no such live work.
-- **Continue:** `POST /api/tasks/{id}/continue` takes exactly `{action_nonce}` (on timeout retry the same one: it derives the successor id, no double start); a declared actor (settings headers) reads back as `continue_requester` (`owner`, `ouroboros`, `unknown`). `continuation_offer` covers a technical interruption or an author's unfinished stop (`cause: author_stop`), never an ordinary finish. An ordinary program-note opening keeps its author, source address and words apart from owner input. An interrupted local late-answer consideration offers no ordinary successor (`late_result_continue_unsupported`); its letter remains in the room.
+- **Continue:** `POST /api/tasks/{id}/continue` takes only `{action_nonce}` (string). Reuse it after timeout or `503` (including `queue_not_restored`). On `409 already_continued`, retry the returned nonce if `state: "bound"`, else follow `successor_task_id`. Successful replay confirms admission. Missing `held` means the current hold is unknown. Only `blockers` indicate a writer wait. A restored stop needs Resume.
+  Settings headers declare `continue_requester` (`owner`, `ouroboros`, `unknown`). See `continuation_offer` for interruptions, `author_stop` and eligible quota refusals. Program notes keep author, address and words apart from owner input. Interrupted local late-answer checks leave letters in the room (`late_result_continue_unsupported`).
 - **Resume:** `POST /api/tasks/{id}/resume` returns saved work from budget, owner or technical pause (`TaskResumeResponse`) after fresh control/money checks. If `409` offers `acceptable_unknown`, show every affected task/request from `blockers`: an unacknowledged start may act or spend; `read_only: true` means proven. To accept, send the unchanged IDs in `accept_unknown` with nonempty `reason` to the same endpoint. `accepted_start_risks` records the choice for this task/hold, without replay or proof of stopping; late activity can re-hold it. A saved/paused Continue whose remaining earlier work is all running or queued returns `ok`, `held: true` and its `blockers`; in that wait it offers no Resume and starts when work settles and the other checks pass. If saved blockers show only unbound predecessor starts (including carried starts), `controls` can offer a check, not proof. Running work, Stop and deadline take precedence. Only an individual non-Panic Resume can pass proven read-only starts; other unknowns refuse. A never-started Continue, or a repaired restart question wait without a working checkpoint, offers exact IDs after fresh proof. The choice binds this task and hold and survives a failed release. A Continue returning to its working checkpoint after a plain app stop instead keeps its earlier choice: the same starts must still be unbound and read-only. A list Resume neither offers nor reuses this choice; Panic and owner Restart are not app stops. Unknown effects and spend remain with the original. A proven pre-admission rejection for the exact request/store settles as sent and rejected; no proof stays unknown. Unreadable billing: 409 `code=billing_authority_unavailable`, cause `reason_code`, sentence `error`, not exhaustion. Optional `refusal_basis` names the check, changing neither decision nor retention. Not idempotent: refusal 409, absent from queue 404 `task_not_pending`; read the task after an unclear answer. Only this owner endpoint can release a moved Presence turn onto the ordinary Project budget once, retaining spend, tree/shared limits, deadline and Stop/Panic. The durable decision survives Stop, Continue and restart; failure to record it refuses without a move. Owner Resume of an own wake at its allowance may return `consciousness_resume` (`additional_usd` at grant, `available_now_usd` remaining under total, neither reserved); spend stays counted. Exhausted/unreadable allowance, hard cap, empty total (`budget_still_exhausted`; while the price of the next call is still being read, `tariff_reading` with `action: "resume_again"`: press Resume again in a moment), consciousness off or a newer stop (`selection_authority_changed`: reread) leave it parked. Show refusal `message`. Optional `project_admission_hold` names a separate check that Resume cannot release; show its `explanation` on success or `task_not_budget_paused` rather than promising dispatch. A malformed body answers `400` naming the field before any attempt. The supervisor's own store/authority refusals answer `503` marked `resume_refused: true` with their own `message`/`blockers`, said as a 409; a record may already be written, so the disk is not proven unchanged. An unmarked `503`, another 5xx or a lost answer is unknown — never a refusal, never auto-retried; read the task.
 
   Unreadable member accounting (`accounting_unavailable`) or root accounting (`root_accounting_unavailable`, with `action: "retry_or_cancel"`) returns a marked `503`. Proven exhaustion (`root_hard_cap_exhausted`) returns `409`.
@@ -1335,7 +1360,7 @@ An OpenRouter row may carry `price` (USD per 1M tokens, as its catalog states it
   - Project creation or folder change → 503 without `error_code: "project_folder_unsettled"` (§6);
   - settings writers → `saved: null`;
   - routing decisions → `dispatch_unconfirmed`;
-  - `POST /api/tasks/{id}/continue` → `continuation_unconfirmed`;
+  - Continue → `503` with `unconfirmed: true` (e.g. `continuation_unconfirmed`, `continuation_custody_busy`);
   - maintenance → `503` with `context.acceptance: "unknown"`, and account resets after a lost answer (resend the same key and body);
   - `/panic` → `503` `code: "panic_unconfirmed"`, bridge `unconfirmed`, an older launcher's bare `stopping` or an older core's bare `panic_accepted`: the stop runs, its saved stop is unconfirmed (it may still be saved);
   - a dropped connection during `/restart`, `/panic`, rollback, reset, a lifecycle-lane job or a local-model start.

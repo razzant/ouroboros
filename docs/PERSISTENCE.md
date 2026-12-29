@@ -462,13 +462,14 @@ Logical global quarantine changes generation visibility while retaining the inde
 Downgrade: old builds keep holds but lose `_resume_selection`; with a released latch children can dispatch without root-generation checks: **not Q9-equivalent**, no reverse export. Old bodies miss the Restart door and restore as after Quit. Old launchers can block auto-start after failed Panic unlink; explicit Start works. Gateway `stop`, `refusal`, `members.states` and model/external tails are optional observations, not authority.
 
 The continuation `route` block also retains one lead departure observation (`_lead_episode`, `_lead_cause`,
-`_lead_role`, `_lead_return_from`): route ids, chooser/cause strings, one timestamp and an optional bounded cite
-(1,024 Unicode characters, at most 4 KiB UTF-8), normally under 5 KiB, never an event history. `owner_wait.continuation_state` writes it; the next accepted primary reply or
+`_lead_role`, `_lead_return_from`): routes, chooser, cause and time. The episode and held return can each keep
+the departed primary's citation (up to 1,024 Unicode characters, 4 KiB UTF-8 per copy). `owner_wait.continuation_state` writes it. The next accepted primary reply or
 new departure replaces it, and the enclosing continuation's existing retirement removes it. The live `work_lead`
 frame folds onto one RUNNING/direct activity record and disappears with that record; readers add `pending`
 without persistence.
 
-`owner_model.admit` writes `metadata.lead` and task-document `owner_model` under the queue lock and mirrors only route
+`owner_model.admit` writes `metadata.lead` and task-document `owner_model` in one transaction. Under the queue lock
+it checks the live target and, after commit, mirrors only route
 metadata keys (`lead`, `started_recipient`, plus additive primary-identity keys `model_role`, `model`, `use_local_model`
 when present on the durable document; `admit_processing` mirrors only `processing`), never copying large
 focus blobs or overwriting `presence_request_waits`. Recents and their completion patch run outside that lock. In `cited`, an `owner_words` lead retains
@@ -477,23 +478,27 @@ source `mind`. `owner_model` holds the latest `request_id`/`action`, a `recent_r
 for the existing preferences writer, and `receipts` indexed by every accepted request id. A repeat, including an
 older id after a newer act, returns its original receipt and cannot replace the primary. One current lead keeps
 one full citation, sized by its text. Each new choice replaces it. Receipts grow with distinct owner presses (normally
-0.3–2 KB each, plus at most 4 KiB UTF-8 for a clipped cite; ids are at most 128 characters, a route as long as configured).
-They live with the task document, including terminal history; no independent remover
-or expiry drops idempotency. Existing task-document retention/archiving owns their lifetime. A tier act
-(`admit_processing`) writes `metadata.processing` (`{source, tier}` or `{source:"default"}`, under 80 B) and its
-`owner_processing` `{request_id, receipts}`, leaving `owner_model` alone. Admission can omit the carrier for separate
-Place work outside its Project's ordinary route. Continue copies it or records Default if absent. Presence moves
-(`saved_turn_record` / `adopt_saved_records`) and terminal merges keep both carriers and resets across stale copies.
-An older reader ignores `owner_processing` / `metadata.processing` (rolling back loses only the tiers chosen since); for a role-named root (such as a Consciousness wake) switched via `action: "follow"` (`lead: {source: "main"}` with preserved `model_role`), an older server that does not honor explicit Main leads before `model_role` falls back to `model_role` on Continue — set an explicit route before rolling back if that turn must stay pinned to Main's model.
+0.3–2 KB each, plus up to 4 KiB UTF-8 per citation on the departed and pending choices. Ids have at most 128
+characters. Routes keep their configured length. Receipts live through archival and keep their conditions.
+Return and Wait link to the choice they carry (`primary_request_id`, `_primary_request_id` in receipts), including
+an `own` choice. A retry preserves that link on an older receipt before replacing the current act.
+`admit_processing` writes `metadata.processing` (`{source, tier}` or `{source:"default"}`, under 80 B before any
+route binding) and `owner_processing` with the latest `request_id` and all `receipts`, independently of `owner_model`.
+Continue inherits only `metadata.processing`, including on 7.14.8. Absence (possible on separate Place work)
+passes Default. A correction after work ends replaces the carrier and any inherited copy on a withdrawn first
+card together. The first correction saves the original `{processing, request_id}` (null for either missing) in
+`owner_processing.ending`. Call receipts stand. Presence moves (`saved_turn_record` / `adopt_saved_records`),
+terminal merges and effective reads keep both carriers with their ids over stale copies. Servers predating tiers
+ignore them. A server that reads `model_role` before an explicit Main lead may Continue a role-named root
+(such as a Consciousness wake) on that role after `follow`. Pin the route before rollback if Main must stay.
 
-`KIND_OWNER_MODEL` (`owner_model`) adds a typed mailbox wake with the internal text `owner_model`, no route value
-or owner prose. Each append is normally under 300 bytes, plus its acknowledgement; exact retries may append the
-same id and the drain deduplicates it. The existing `task_custody.settle_task_mailbox` retirement above removes
-these rows with the task's settled mail. A wake reads the current durable decision before applying it. The route
-checkpoint adds only `_owner_model_applied_id` and `_owner_processing_applied_id` (each at most 128 characters), removed with that checkpoint. Even after
-the mail ACK and before a new checkpoint, restore rereads the document. Terminal worker merges preserve the
-carrier and decision; Continue copies the carrier. The live `work_lead.lead_request_id` acknowledgement retires
-the computed pending route and is discarded with RUNNING; it is not a public lead field or a second authority.
+`KIND_OWNER_MODEL` mail carries `owner_model` and an id. Tier and bulk changes do not wake sleepers. Conditional mail carries `host_carried.context_only`, understood by 7.14.8 too.
+Usually under 300 bytes plus ACK. Conditional retries check the id under the mail lock. The drain deduplicates ids.
+`task_custody.settle_task_mailbox` removes these rows with settled mail. A wake applies the current stored choice.
+Only `_owner_model_applied_id` and `_owner_processing_applied_id` (≤128 characters each) live and expire with the
+route checkpoint. Restore rereads the document even between ACK and checkpoint. The live `work_lead.lead_request_id`
+acknowledgement retires the computed pending route and is discarded with RUNNING; it is not a public lead field
+or a second authority.
 
 ## Reset ladder (summary)
 

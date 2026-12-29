@@ -391,6 +391,32 @@ def _still_awaits_dispatch(task_id: str, meta: Dict[str, Any]) -> bool:
     return (_pool().RUNNING.get(task_id) is meta and meta.get("worker_id") is None and not meta.get("_inline_bind"))
 
 
+def awaiting_retry_source(task_id: str, meta: dict) -> dict | None:
+    """Under Q: freeze a published direct retry for an off-lock source check. A handoff or move invalidates the read."""
+    from copy import deepcopy
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.project_placement import applied_placement
+    from ouroboros.terminal_time import execution_owner_attempt
+    from supervisor import queue
+
+    if (not conversation_row(meta) or "worker_id" not in meta or not _still_awaits_dispatch(task_id, meta)
+            or task_id in queue.ADMISSION_RESERVATIONS or meta.get("_unpublished") or meta.get("executor")
+            or "dispatched_at" in meta or "_terminal_file_recovery" in meta or meta.get("presence_handoff_refusal")
+            or not meta.get("phase_generation") or _placement_waiting(meta)):
+        return None
+    task, attempt = meta["task"], meta.get("attempt")
+    owner, recovery = task.get("_execution_owner"), task.get("_working_recovery")
+    if (task.get("id") != task_id or type(attempt) is not int or attempt < 2
+            or type(task.get("_attempt")) is not int or task["_attempt"] != attempt
+            or execution_owner_attempt(task_id, owner) != attempt or owner.get("kind") != "direct"
+            or owner.get("lane") != LANE_CONVERSATION or owner.get("executor") != EXECUTOR_WORKER
+            or governing_continuation(task) != "working" or not isinstance(recovery, dict)
+            or recovery.get("cause") != "worker_crash" or recovery.get("source_task_id") != task_id):
+        return None
+    return {"id": task_id, "_attempt": attempt, "_working_recovery": deepcopy(recovery),
+            "phase_generation": meta["phase_generation"], "placement_applied_at": applied_placement(task)}
+
+
 def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
     """Outside Q, once the admission transaction released it: the barrier, then this turn's carrier.
 

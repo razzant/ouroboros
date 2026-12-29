@@ -80,13 +80,9 @@ _FORCED_REASONS = frozenset({"startup", "pre_restart_exit", "server_shutdown"})
 _EXPORT_REASONS = frozenset({"pre_restart_exit", "server_shutdown"})
 #: A restored probe's own publication.
 _LOCATED_REASON = "legacy_park_receipt_located"
-#: Late writers. Once an export was taken while the process is ending (``_supervisor_stop``, set first by the teardown,
-#: a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded), a late one keeps that
-#: export's form: a restored probe's (a writer still open because the loop outlived the teardown's bounded join) and a
-#: durable admission's save or withdrawal (published outside Q, so it may land after an export taken meanwhile; it does
-#: so from when a returning stop names its returns, ``queue.RETURNS_NAMED``, before that stop's own exports), as does
-#: the mark of a host admission's row kept under Q, made after it (``queue.enqueue_with_admission_receipt``'s ``mark``).
-#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+#: After a process-ending export, a restored probe can outlive the loop's bounded join and an off-Q admission
+#: can still save, withdraw or mark a kept row. These late writers keep the export's form. Admissions do so
+#: from the return cut (``queue.RETURNS_NAMED``). Ordinary edits and restart preparation set no such rule.
 _ADMISSION_REASONS = frozenset({"agent_restart_admission", "agent_restart_admission_unconfirmed",
                                 "update_description_requested", "deep_self_review_enqueued", "evolution_task_enqueued"})
 _LATE_REASONS = frozenset({_LOCATED_REASON, *_ADMISSION_REASONS})
@@ -119,6 +115,8 @@ _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": N
 LOOP_CRASH_LIMIT = 3
 _PUBLISHER: Optional[threading.Thread] = None
 _PUBLISH_LOCK = threading.Lock()
+# Under Q, continuation_admission owns each id through preparation (False), enqueue (True) and release (exact row).
+CONTINUE_PUBLICATIONS: dict[str, bool | dict] = {}
 
 
 class _TickWriter:
@@ -614,6 +612,9 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                                                         ) if key in t}}),
             **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
         })
+        # Any newer capture can overtake the release barrier. Only the snapshot loses the live dispatch hold.
+        if t.get("_continuation_prepared") and CONTINUE_PUBLICATIONS.get(t.get("id")) is t:
+            pending_rows[-1]["task"]["_continuation_prepared"] = None
     running_rows = []
     for task_id, meta in running_items:
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}

@@ -208,6 +208,52 @@ def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
     return task
 
 
+def prepared_stop_policy(hold: dict | None, successor: str, *, projected: bool = False) -> dict:
+    """Only a dated stop of this unissued root can supersede its writer wait.
+    Derive the release from the door before comparing it with the recorded permission."""
+    from ouroboros.work_stop import record_policy
+
+    if (not isinstance(hold, dict) or hold.get("root_task_id") != successor
+            or not isinstance(hold.get("held_at"), str) or not hold["held_at"].strip()):
+        return {}
+    if not projected and hold.keys() & {"status", "auto_resume", "exact_continuation", "resume_policy"}:
+        return {}  # a queue decision cannot supply its own card flags
+    policy = record_policy({"reason": hold.get("reason"), "door": hold.get("door")})
+    if (policy["cause"] in {"app_stop", "panic"} and not policy.get("door_replaceable")
+            and hold.get("release") == policy["release"]):
+        return policy
+    return {}
+
+
+def restore_prepared_stop(task: dict, prior: dict | None, card: dict | None) -> None:
+    """A stop card may have landed after the saved wait. A fresh boot projection can miss the store."""
+    if (not task.get("_continuation_prepared") or not prior or not card
+            or "resource_limit" not in card or "continuation_admission" in card):
+        return
+    from ouroboros.work_stop import writer_wait
+    from supervisor.continuation_admission import card_stop
+
+    if prior.get("_continuation_prepared") != task["_continuation_prepared"]:
+        return
+    if prior.get("_budget_pause_hold") is not None and not writer_wait(prior):
+        return
+    try:
+        stop = card_stop(card, task["id"], prepared=prior)
+    except (KeyError, TypeError, ValueError):
+        return  # replay will refuse the conflicting evidence
+    # Only this boot could have made the queue stop. Keep a proved stop of equal authority
+    # if its replacement missed the card. Panic wins either way, even under a Pause.
+    held = task.get("_budget_pause_hold")
+    if held is None:
+        if card.get("owner_pause") and stop["release"] != "owner":
+            return  # Pause removed the ordinary member hold
+    elif not writer_wait(task):
+        release = prepared_stop_policy(held, task["id"]).get("release")
+        if not release or release == "owner" and stop["release"] != "owner":
+            return  # the receipt can bring the older card up to the queue's Panic
+    task["_budget_pause_hold"] = stop
+
+
 def hold_revoked_return(task: dict, root: Any) -> bool:
     """Under Q: turn a boot return back into a held row, with no new file reads or writes."""
     from supervisor.events_budget import budget_hold_fact
