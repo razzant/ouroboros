@@ -492,7 +492,7 @@ def test_source_switch_and_catalog_refresh_keep_focus_and_draft(role_ui):
     configure_mixed(ui)
     lane = api_lane(ui, 'openai')
     api_lane(ui, 'openrouter')
-    row = open_agent(ui, "native")
+    row = open_agent(ui, "native", settled=True)
     page = ui["page"]
     page.wait_for_function("""() => document.querySelector('[data-subagent-field="route"]')
         ?.querySelector('option[value="subscription:opaque-source"]')""")
@@ -590,7 +590,7 @@ def test_catalog_failure_recovery_and_empty_read_keep_an_agents_form_nodes_and_d
     from playwright.sync_api import expect
     ui = role_ui
     configure_mixed(ui)
-    row = open_agent(ui, "native")
+    row = open_agent(ui, "native", settled=True)
     page = ui["page"]
     page.wait_for_function("""() => document.querySelector('[data-subagent-field="route"]')
         ?.querySelector('option[value="subscription:opaque-source"]')""")

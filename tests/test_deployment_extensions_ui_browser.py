@@ -401,7 +401,11 @@ def test_the_loaded_error_tracker_widget_draws_what_each_process_observed(direct
 
 
 def _tracker_card(page, url):
-    page.goto(url + "/#skills", wait_until="domcontentloaded")
+    address = url + "/#skills"
+    if page.url == address:  # the address an open place stands at, given again, is a step Back out of it and no load
+        page.reload(wait_until="domcontentloaded")
+    else:
+        page.goto(address, wait_until="domcontentloaded")
     _open_installed(page)
     card = page.locator('.skills-card[data-skill="error_tracker"]')
     card.wait_for(state="visible", timeout=60_000)

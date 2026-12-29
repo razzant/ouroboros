@@ -231,7 +231,7 @@ SETTLE_JS = """() => Promise.race([document.fonts.ready.then(() => Promise.all(d
 
 
 PLACES_JS = "() => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.dataset.navPage))]"
-UNWALKED_JS = "(walked) => [...document.querySelectorAll('#content > .page[id^=\"page-\"]')].map((n) => n.id.slice(5)).filter((id) => !walked.includes(id))"
+UNWALKED_JS = "(walked) => [...document.querySelectorAll(':is(#content, #place-window) > .page[id^=\"page-\"]')].map((n) => n.id.slice(5)).filter((id) => !walked.includes(id))"
 
 
 def measure_pages(page: Any, viewport: str) -> list[dict]:

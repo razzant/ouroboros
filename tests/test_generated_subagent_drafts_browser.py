@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from tests._subscription_browser_shared import open_agent
 from tests.settings_browser_helpers import open_entry, open_settings, press_editor_save
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests.test_subscription_setup_browser import capture
@@ -76,10 +77,7 @@ def test_session_access_is_visible_and_preserved_by_the_real_editor(subscription
     ui, page = subscription_ui, subscription_ui["page"]
     page.set_viewport_size({"width": width, "height": 1000})
 
-    page.goto(ui["url"] + "/#settings")
-    open_settings(page, "agents")
-    open_entry(page, "codex")
-    access = page.locator('[data-subagent-field="access"]').first
+    access = open_agent(ui, "codex", settled=True).locator('[data-subagent-field="access"]')
     assert access.input_value() == "full"
     assert "Full system access" in access.inner_text()
     access.select_option("workspace_write")

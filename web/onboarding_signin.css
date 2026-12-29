@@ -36,6 +36,9 @@
 .sheet-body:has(> .signin-form) { --step-gap: 20px; padding-bottom: 16px; }
 .sheet-body:has(> .signin-local) { --step-gap: 20px; padding-bottom: 16px; }
 @container setup (min-width: 720px) { .sheet-body:has(> .signin-local), .sheet-body:has(> .signin-form), .sheet-body:has(> .signin-login) { padding-top: 70px; } }
+/* A plan offers as many models as it has: their title starts below the chip too, and a few stand in the middle as ever. */
+@container setup (min-width: 720px) { .sheet-body:has(> .sheet-act > [data-model-pick]) { padding-block: 70px 60px; } }
+@container setup (min-width: 720px) and (max-height: 640px) { .sheet-body:has(> .sheet-act > [data-model-pick]) { padding-bottom: 16px; } }
 .signin-said .key-check { min-height: 0; }
 .signin-form { gap: 12px; text-align: start; }
 .signin-key { display: flex; gap: 8px; width: 100%; }

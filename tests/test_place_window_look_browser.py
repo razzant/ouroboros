@@ -8,10 +8,10 @@ import pytest
 from tests._phone_touch import touch
 from tests.test_design_system_gate_browser import seed_page
 from tests.test_place_window_browser import CLOSED, DESK, PHONE, ROOMS, enter, press_icon, rows, subscription_ui
-from tests.test_shell_interactions_browser import CALL_MARK, _route_call_mark_assets, boot, evidence, shell_ui
+from tests.test_shell_interactions_browser import CALL_MARK, _route_call_mark_assets, boot, chromium_ui, evidence, shell_ui
 
 pytestmark = [pytest.mark.ui_browser]
-__all__ = ['shell_ui', 'subscription_ui']
+__all__ = ['chromium_ui', 'shell_ui', 'subscription_ui']
 
 LOOK = """() => {
     const box = (node) => { const b = node.getBoundingClientRect(); return {left: b.left, top: b.top, right: b.right, bottom: b.bottom, middle: b.top + b.height / 2}; };
@@ -117,16 +117,14 @@ def test_a_sheet_stands_under_a_strip_of_the_room_with_one_way_out_drawn(shell_u
 
 
 @pytest.mark.parametrize('over', ROOMS)
-def test_a_finger_pulls_the_sheet_down_and_never_the_list_out(shell_ui, tmp_path, over):
-    if shell_ui['engine'] != 'chromium':
-        pytest.skip('CDP Input.dispatchTouchEvent requires Chromium')
-    page = seed_page(shell_ui, *PHONE)
+def test_a_finger_pulls_the_sheet_down_and_never_the_list_out(chromium_ui, tmp_path, over):
+    page = seed_page(chromium_ui, *PHONE)
     rows(page)
     facts = {}
     state = """() => ({place: document.documentElement.dataset.placeOpen || '', drawer: document.body.classList.contains('nav-drawer-open'),
         project: document.body.classList.contains('project-panel-open'), top: Math.round(document.getElementById('place-window').getBoundingClientRect().top)})"""
     try:
-        room = enter(page, shell_ui, PHONE, over)
+        room = enter(page, chromium_ui, PHONE, over)
         press_icon(page, PHONE, 'circles', room)
         for name, start, by in (('sideways', (60, 400), (260, 0)), ('sideways on the strip', (60, 20), (260, 0)), ('a short pull', (180, 80), (0, 90))):
             touch(page, *start, 400, by)
@@ -144,12 +142,10 @@ def test_a_finger_pulls_the_sheet_down_and_never_the_list_out(shell_ui, tmp_path
     assert (facts['closed']['place'], facts['closed']['drawer'], facts['closed']['project']) == ('', False, over == 'project'), facts
 
 
-def test_the_name_of_files_pulls_its_sheet_down_too(shell_ui, tmp_path):
-    if shell_ui['engine'] != 'chromium':
-        pytest.skip('CDP Input.dispatchTouchEvent requires Chromium')
-    page = seed_page(shell_ui, *PHONE)
+def test_the_name_of_files_pulls_its_sheet_down_too(chromium_ui, tmp_path):
+    page = seed_page(chromium_ui, *PHONE)
     try:
-        boot(page, shell_ui)
+        boot(page, chromium_ui)
         press_icon(page, PHONE, 'files')
         at = page.evaluate('''() => { const head = document.querySelector('#page-files > .app-page-header').getBoundingClientRect();
             for (let x = 20; x < 220; x += 4) { const y = head.top + head.height / 2, hit = document.elementFromPoint(x, y);

@@ -7,6 +7,7 @@ go on living under the window, and on a phone, where they rest under a sheet. Us
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -172,8 +173,9 @@ def test_a_key_a_menu_and_a_reload_meet_the_window_as_it_stands(shell_ui, tmp_pa
         evidence(tmp_path, f'place-meets-{shell_ui["engine"]}', facts)
         page.close()
     assert [facts['closing'][name] for name in ('inside', 'moving', 'free')] == [False, False, True], facts
-    # WebKit's Tab goes from field to field, and none comes after the message.
-    assert facts['closing']['room'] == (shell_ui['engine'] == 'chromium'), facts
+    # To its Send; on a Mac WebKit's Tab goes from field to field, and none comes after the message.
+    fields_only = (shell_ui['engine'], sys.platform) == ('webkit', 'darwin')
+    assert facts['closing']['room'] != fields_only, facts
     assert facts['closing']['name'] != 'chat-input', ('the key went on from the message, which had the focus', facts)
     assert [facts['opening'][name] for name in ('inside', 'free')] == [True, False], facts
     assert facts['menu'] == ['files', 0], facts
@@ -212,7 +214,7 @@ TURN = """(place) => new Promise((told) => {
         moving.forEach((one) => one.pause());
         Object.assign(facts, {moving: moving.length, box: round(box), start: at(0), middle: at(170), end: at(340)});
         at(170);
-        moving.forEach((one) => one.play());
+        moving.forEach((one) => { one.updatePlaybackRate(0.1); one.play(); });  // the key comes on the way on a slow computer too
         requestAnimationFrame(() => {
             window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
             const since = performance.now(), sizes = [];
