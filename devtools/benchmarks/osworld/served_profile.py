@@ -1,6 +1,6 @@
 """What the operator's bench server serves, held to the settings file it was started on.
 
-Both OSWorld launchers submit to a server someone else started, so a local file or environment
+The OSWorld 1.0 bridge submits to a server someone else started, so a local file or environment
 cannot configure it. ``served_profile`` reads the server at the launcher's ``--ouroboros-url``
 back through ``common.run_profile.observe_server`` (a direct request: no proxy, no redirect) and
 compares every value the settings file names. Only typed public values come back: no response

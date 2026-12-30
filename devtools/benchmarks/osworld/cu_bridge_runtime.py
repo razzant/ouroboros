@@ -27,6 +27,21 @@ def _api(server: str, method: str, path: str, body: dict[str, Any] | None = None
     return json.loads(raw) if raw.strip().startswith(("{", "[")) else {"raw": raw}
 
 
+def amend_task_manifest(base_manifest: dict[str, Any], *, output_paths: dict[str, Any],
+                        extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the per-task manifest: the ONE early-built manifest plus late facts.
+
+    The clean-seed/provenance gate lives in ``benchmark_run_manifest`` itself, so the
+    manifest has to be built BEFORE the first paid step; the outcome-time facts
+    (output paths, counters, evaluator status) are merged in here instead of building
+    a second manifest after the money is spent.
+    """
+    manifest = dict(base_manifest)
+    manifest["output_paths"] = {**(manifest.get("output_paths") or {}), **output_paths}
+    manifest["extra"] = {**(manifest.get("extra") or {}), **(extra or {})}
+    return manifest
+
+
 def _text_declares_infeasible(value: Any) -> bool:
     return isinstance(value, str) and any(
         line.strip() == "TASK_INFEASIBLE" for line in value.splitlines()

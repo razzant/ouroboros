@@ -9,12 +9,10 @@ runtime core and are not packaged as app runtime code.
 - `terminal_bench/` — Harbor installed-agent adapter for Terminal-Bench 2.1.
   Use `run_tb.py` for leaderboard-shaped k-trial runs and submission layout;
   use `run_harbor_smoke.py` for small local smoke runs.
-- `osworld/` — OSWorld 2.0-aligned step-loop adapter (pinned
-  `xlang-ai/OSWorld-V2@c261cb57`, 500-step budget, official `show_result.py`
-  result layout, VM-state-aware prompting + terminal `final_answer` audit
-  capture) plus logs-only audit tooling; runnable against a local
-  vmware/docker OSWorld checkout, cloud providers and checkpoint curves not
-  implemented — see `osworld/METHODOLOGY.md`.
+- [OSWorld](osworld/README.md) runs Ouroboros or Codex inside each VM with
+  the official `osworld-v2.1` runner, 108 tasks, simulated users, model
+  evaluation and optional Ouroboros checkpoints. The separate
+  OSWorld-Verified 1.0 computer-use bridge keeps its published methodology.
 - `swe_bench_pro/` — SWE-bench Pro patch capture/grading. Frozen prepared
   repos use `pro_predictions.py`; persistent evolutionary runs use
   `e1v2/run_pro.py` / `e1v2/auto_run.py`.
@@ -72,12 +70,12 @@ CALL) — NEVER STAY SILENT.**
   official command shape, output paths, model slots, the canonical Available-subagents
   projection where the launcher owns it, source commit, dirty-state counts, and hashes.
   Defaults are adapter-specific (`run_manifest.json`,
-  `<predictions>.run_manifest.json`, or `osworld_preflight.run_manifest.json`).
+  `<predictions>.run_manifest.json`, or `task_run_manifest.json`).
 - Result ledgers are denominator-preserving Ouroboros JSONL files. They record
   every requested instance, including setup failures, timeouts, and empty
   patches, even when the official benchmark prediction/submission format only
   accepts successful rows. Defaults are adapter-specific (`result_index.jsonl`,
-  `<predictions>.ledger.jsonl`, or `osworld_preflight.ledger.jsonl`). A row's
+  or `<predictions>.ledger.jsonl`). A row's
   `official_eval_status` is `unreported` unless its adapter states one;
   `not_run` is an explicit claim that the official evaluator never ran.
 

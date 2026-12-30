@@ -1,11 +1,8 @@
-# Operator patches for the external OSWorld checkout
+# Operator patch for the external OSWorld-Verified 1.0 checkout
 
-OSWorld (`xlang-ai/OSWorld-V2`) is a THIRD-PARTY checkout obtained separately and
-nothing here is vendored. We never fork it and never commit into it: host-side
-adjustments live in this directory as unified diffs, applied by the operator on
-top of a clean checkout at the pinned commit (`ALIGNED_UPSTREAM` in
-`../run_step_agent.py`; currently
-`c261cb57a699bd18db128787ca4e71b749141762`).
+This historical Docker provider patch belongs to the computer-use bridge
+series. Record the external OSWorld commit and whether the patch was applied.
+Keep the separate OSWorld 2.1 checkout clean. Its hybrid runner uses AWS.
 
 **Never patch the benchmark's tasks, evaluators/getters, `evaluate()`, or the
 `show_result.py` scoring layout.** Patches here may only touch host/provider
@@ -34,7 +31,7 @@ patch -p0 < /path/to/repo/devtools/benchmarks/osworld/operator_patches/<file>
 
    **This patch is HALF the fix, and deliberately so** (owner decision: do
    both). The other half lives on our side and needs no patch:
-   `run_step_agent.construct_desktop_env()` retries the `DesktopEnv`
+   `cu_bridge_env.construct_desktop_env()` retries the `DesktopEnv`
    *constructor*, so a lane that still loses the lock race (or hits any other
    transient boot failure) retries instead of burning the task — that retry is
    the benefit being claimed. Each failed attempt is also torn down, because a

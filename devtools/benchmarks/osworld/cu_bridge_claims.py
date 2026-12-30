@@ -1,7 +1,6 @@
-"""Cross-lane task claims and the scored-claim ledger for OSWorld runs.
+"""Cross-lane task claims and the scored-claim ledger for OSWorld 1.0 bridge runs.
 
-Verbatim extraction from ``run_step_agent.py``: claim-directory
-confinement, the claim key, staleness, acquisition and release, plus the
+Claim-directory confinement, the claim key, staleness, acquisition and release, plus the
 durable unconfirmed/scored markers that make overlapping lanes, resumes and
 retry passes safe over one shared results tree (METHODOLOGY §7.9).
 """
@@ -9,12 +8,19 @@ retry passes safe over one shared results tree (METHODOLOGY §7.9).
 from __future__ import annotations
 
 import os
+import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from devtools.benchmarks.common.run_roots import assert_outside_repo, repo_root_from_devtools
-from devtools.benchmarks.osworld.step_agent_common import _safe_slug
+
+
+def _safe_slug(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-._")
+    return cleaned[:80] or uuid.uuid4().hex[:8]
+
 
 class ClaimDirNotConfined(ValueError):
     """The claim directory would put lock/marker files inside repo/ or the live data root."""
