@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -68,7 +69,11 @@ def _existing_store(root: Path) -> Optional[ChronicleStore]:
     return store if store.log_path.exists() else None
 
 
-def _room(ctx: Any, root: Path, room_id: Any) -> str:
+class _RoomUnavailable(OSError):
+    """The call named no room and the work's current address cannot be proved."""
+
+
+def _room(ctx: Any, root: Path, room_id: Any, *, writing: bool = True) -> str:
     """An explicit room, else this task's own room; chat id 0 is an address, not absence.
 
     A room is its chat id as text (or ``legacy``, the old memory's mixed room): a name such
@@ -81,8 +86,12 @@ def _room(ctx: Any, root: Path, room_id: Any) -> str:
                              "memory_read and my memory view print it (or 'legacy' for the old memory)")
         return room
     from ouroboros.dialogue_evidence import own_room_chat  # D15->D06 is lazy-only
+    from ouroboros.store import StoreError
 
-    own = own_room_chat(ctx, root)
+    try:
+        own = own_room_chat(ctx, root, strict=writing)
+    except (StoreError, OSError, ValueError, sqlite3.Error) as exc:
+        raise _RoomUnavailable(f"Could not read this work's room ({type(exc).__name__}).") from exc
     if own is None:
         raise ValueError("room_id is required: this task has no room address")
     return str(own)
@@ -100,6 +109,8 @@ def _arg_error(ctx: Any, message: str) -> str:
 
 
 def _failure(ctx: Any, exc: BaseException) -> str:
+    if isinstance(exc, _RoomUnavailable):
+        return _refused(ctx, "task_room_unavailable", str(exc))
     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
                                                 text=f"⚠️ TOOL_ERROR: chronicle unavailable: {type(exc).__name__}: {exc}"))
 

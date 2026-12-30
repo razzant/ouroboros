@@ -48,7 +48,7 @@ from ouroboros.agent_startup_checks import (
     verify_restart,
     verify_system_state,
 )
-from ouroboros.agent_task_pipeline import build_review_context, emit_task_results
+from ouroboros.agent_task_pipeline import apply_post_task_skip, build_review_context, emit_task_results
 from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields, unregistered_exception_answer,
 )
@@ -114,14 +114,13 @@ def _worker_immediate_stop(error: BaseException, waiter: Any) -> bool:
 
 
 def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, drive_logs: pathlib.Path,
-                             *, keep_terminal: bool = False, answer_delivery: dict | None = None):
+                             *, keep_terminal: bool = False, answer_delivery: dict | None = None, winner: dict | None = None):
     """Project captured loop evidence, or its explicit absence, without recovery.
 
     A failed cold-source read is never permission to read unverified checkpoint
     bytes as usage. The loop tally stays in loop_outcome; top-level money and
-    counters remain the existing ledger reconstruction's answer. ``keep_terminal``
-    (the worker's ``handle_task`` boundary) never replaces a row that is already
-    truly terminal: a late exception does not rewrite an earlier outcome.
+    counters remain the existing ledger reconstruction's answer. At the worker's
+    ``handle_task`` boundary (``keep_terminal``) no result pipeline follows.
     """
     captured_usage = getattr(exc, "_ouroboros_loop_usage", None)
     captured_trace = getattr(exc, "_ouroboros_loop_trace", None)
@@ -140,24 +139,49 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     })
     try:
         from ouroboros.outcomes import collect_trace_refs, derive_loop_outcome
-        from ouroboros.agent_task_pipeline import build_trace_summary
-        from ouroboros.task_results import STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
+        from ouroboros.agent_task_pipeline import build_trace_summary, exception_result
+        from ouroboros.post_task_checkpoint import is_root_post_task, result_placement
+        from ouroboros.task_results import STATUS_FAILED, task_result_ended, write_task_result
 
+        # A caught loop error is already the attempt's end, even if the worker dies
+        # before choosing its delivery. A skipped phase still needs the same handoff.
+        skip = task.get("_skip_post_task_synthesis")
+        root = is_root_post_task({**task, "_skip_post_task_synthesis": False})
+        handoff = root and not keep_terminal
+        if handoff:
+            usage["_exception_end"] = None  # if this write raises, the final write must claim the end itself
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
-        write_task_result(
+        place = result_placement(env, task) if handoff and not skip else None
+        attempt = source_task_attempt(task)
+        accepted = False
+
+        def first(txn, current, document):
+            nonlocal accepted
+            document = exception_result(task, None, current, document)
+            if document is not None and place:
+                document = place(txn, current, document)
+            accepted = document is not None
+            return document
+
+        stored = write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
-                                               else admitted_opening(task, row, new)),
+            _field_projector=lambda row, new: None if task_result_ended(row) else admitted_opening(task, row, new),
+            _last_word=first if handoff or (root and skip) else None,
+            **({"ts": utc_now_iso(), "_is_direct_chat": bool(task.get("_is_direct_chat"))} if place else {}),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
-            **({"task_attempt": n} if (n := source_task_attempt(task)) is not None else {}),
+            **({"task_attempt": attempt} if attempt is not None else {}),
             outcome_axes=loop_outcome.get("outcome_axes") or infra_failed_axes(
                 "task_exception", review_trigger="agent_exception"),
             trace_summary=build_trace_summary(llm_trace),
             trace_refs=loop_outcome.get("trace_refs") or collect_trace_refs(usage, llm_trace),  # the one stored copy: the saved ``loop_outcome`` carries none
             **effort_result_fields(task), **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}), **terminal_result_fields(usage, title=task.get("title"), metadata=task.get("metadata"), task_contract=task.get("task_contract")),
         )
+        if handoff:
+            usage["_exception_end"] = (stored["task_id"], stored["terminal_time"]) if accepted else False
+            if not accepted and winner is not None:
+                winner.update(stored)  # the same transaction's winner, never put the row in usage
     except Exception:
         log.debug("Failed to persist task exception projection", exc_info=True)
     return text, usage, llm_trace
@@ -1258,8 +1282,15 @@ class OuroborosAgent:
                         # Empty events leave its queue slot/project owned until
                         # supervisor cancellation kills and settles this task.
                         return []
-                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs,
+                    _sync_task_project_scope(task, ctx)
+                    apply_post_task_skip(task, ctx)
+                    winner = {}
+                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs, winner=winner,
                         answer_delivery=unregistered_exception_answer(task, None, will_enqueue=self._event_queue is not None))
+                    if usage.get("_exception_end") is False:
+                        from ouroboros.agent_task_pipeline import retained_end_events
+
+                        return retained_end_events(task, winner)
                     try:
                         from ouroboros.task_continuation import capture_review_continuation_from_state
                         capture_review_continuation_from_state(

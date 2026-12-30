@@ -828,7 +828,8 @@ _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lin
          "project_words": "my human's words in this room", "origin": "my human's words that started this work",
          "note": "my notes", "notes": "my notes", "room_record": "this room's records", "told_records": "this room's records",
          "room_rows": "this room's rows by count", "conversation_gist": "far works' gists"}
-_PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
+_PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks",
+           "room_gap": "room placement gaps"}
 _RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
 _UNTOLD = {"room_row", "work", "task_fact", "task_gist"}  # this room's rows and works that no telling holds, dated by their source
 ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "

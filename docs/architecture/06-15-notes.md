@@ -24,7 +24,7 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
-**Bindings** in `state/current.sqlite` place tasks in Projects. Unbound tasks follow their parents. The host reads with `strict=True` so a failed read cannot send an answer to Main. The answer stays owed, deletion waits and new starts are refused. Each task keeps its Project row from admission through every retry because the folder can change.
+**Bindings** in `state/current.sqlite` place a task by its own entry, then ancestors, then its admitted Project chat. Grouping can borrow a missing child's parent from another row. Indexed reads use each row's own links, with one map for selection and membership. With `strict=True`, failed reads keep answers owed rather than routing to Main, delay deletion, refuse starts and implicit chronicle writes, and leave a gap in plans. Retries keep the admitted row because folders can change.
 
 Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`.
 
@@ -54,15 +54,17 @@ Code: `project_placement.py`.
 
 ### Memory of a Project
 
-The **journal** is a list of dated milestones, and the **workpad** is one free text. My identity, my world map and my scratchpad stay common to all Projects.
+The **journal** holds dated milestones, the **workpad** one text. Identity, world map and scratchpad span all Projects.
 
-Any top-level focus of mine may read the journal and the workpad of every Project, and so may an outside chat whose place (§12.1) is confirmed. A helper as a rule reads only those of its own Project. With these tools a focus writes only in its own Project; a top-level focus outside all Projects, such as a turn in Main, may write in any it names, but work for an outside chat may not. Helpers normally cannot write there; in Cyber Pro (§6.1) an acting helper may, in its own Project. In that mode my general file tools can also change the memory files of any Project, which leaves no row in their history.
+Top-level foci and confirmed outside chats (§12.1) may read every Project's journal and workpad. These tools write only in the focus's Project. A top-level focus outside Projects may name any, except when working for an outside chat. Helpers normally read only their own and cannot write. In Cyber Pro (§6.1) an acting helper may write in its Project and general file tools can change any Project's memory without a history entry.
 
-In a Project each request that integrates carries the workpad whole and the newest milestones, as of the start of the focus. The workpad has no shorter form, so one too large for the window stops every fresh start of a turn or a top-level task there. A focus outside the Projects can still make it shorter (`workpad_write` with `project_id`).
+Each integrating request carries the Project's newest milestones and whole workpad as of the focus's start. A workpad too large for the window prevents new turns and top-level tasks there. I can shorten it from outside Projects (`workpad_write` with `project_id`).
 
-When a top-level task ends normally, the host writes its outcome into the journal and copies the blockers, questions and contracts of its tree, if it can, because the tree's own notes are pruned later. Facts and decisions are not copied, and a turn in the Project's chat leaves nothing, so I write down myself what has to last. Main usually hears of a new Project, of its own work that moved to one and of a finished top-level task (`project_started`, `project_handoff`, `project_completion_summary`). The outcome itself is read from the result of the task (§10.1).
+Before a root starts on a separate drive the host saves its id so it can find the result even if an older version copies it back and closes the card. At a normal root finish the installation's binding places the result in the room its Project has now. Without a binding the admitted Project is used and the result keeps its chat. An older root with neither takes the Project of its folder, unless it chose none or came from Presence. If placement fails, the card (§3) and Main's copy wait for a retry. The answer has its own delivery check (§5.1). Once placed, a result can reach both rooms even if the journal or last-result pointer still needs a retry (`project_letters`, PERSISTENCE). A retry adds only missing journal rows and never replaces a newer result's pointer. Chat turns advance only the pointer. Other roots record the outcome in the journal and try to copy blockers, questions and contracts before tree notes expire. I save lasting facts and decisions myself.
 
-Code: `tools/project_journal.py`, `memory_texts.py`.
+Main usually hears of a new Project, a move from Main and a finished root (`project_started`, `project_handoff`, `project_completion_summary`). Read the outcome from the result (§10.1).
+
+Code: `post_task_checkpoint.py`, `obligations.py`, `tools/project_journal.py`, `memory_texts.py`.
 
 ### Knowledge notes, identity and the world map
 

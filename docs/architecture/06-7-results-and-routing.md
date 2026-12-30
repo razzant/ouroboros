@@ -42,7 +42,7 @@ Code: `answer_facts.py`, `owner_words.py`.
 
 ### What I know of other live work
 
-With `update_focus` an independent work publishes one line of at most 280 characters about what it is doing. Other roots and my human see it, marked as written by a model; it is never an order. Unless I am a helper, my context lists the other live works with their room, state, open questions and focus, and a note `[INDEPENDENT_ROOTS]` says later only what has changed. What could not be read is named and counts as unknown, never as absent.
+With `update_focus` an independent work tells my human and other roots what it is doing in up to 280 characters. Its line is marked as model-authored and gives no orders. Unless I am a helper I see other live works, their rooms, states, open questions and focus. The list reads bindings together, then room names (§6.15). It names gaps. Later `[INDEPENDENT_ROOTS]` notes report only changes.
 
 My human's turn and a wake also get hints for choosing a target: in Main the Projects, live roots, recent messages and works, in a Project only its own roots. Code picks no target from these lists.
 
@@ -78,7 +78,7 @@ Code: `tools/verify.py`; the receipts are in `task_results/artifacts/<task_id>/v
 - **Off** refuses the call for everybody, in Cyber Pro too. Reviews of changes stay available.
 - **Required:** the host checks a root's answer before it goes out and, as a rule, wants a review if something was produced. It collects a running review or asks the whole pool once; a settled review of an earlier version counts, so nothing is bought twice. My own stop and an ending forced by a limit buy no review.
 
-**What the reviewers see.** The host freezes the subject at the call: the request, the claims, my human's words, my reply, what the task produced and the checks that the host recorded, with the marks of my memory in force. What cannot be read is named as unread. Objections still open on the plan and the trace of my calls are not shown. Files that I was given and mere promises do not count as produced. An engine on another computer gets the subject, the saved copies it names and, if the task changed a project in Git, a copy of the project.
+**What the reviewers see.** The host freezes the request, claims, my human's words, my reply, what the task produced, recorded checks and marks in force. It names gaps, including late reviews whose sources stay on another drive. Open objections to the plan and my call trace stay out. Files I received and mere promises do not count as produced. A remote engine gets the subject, its named copies and, if the task changed a Git project, a copy of that project.
 
 **How a round is decided.** It has a verdict once no reviewer is still at work and enough have answered: the only one, both of two, or any two of more. The verdict is FAIL if one of them says FAIL, otherwise PASS. A reviewer whose call failed, or whose answer holds no readable verdict, has not answered, and advisers from outside the pool are heard but not counted. A helper's review of its own result never counts for the task that started it.
 

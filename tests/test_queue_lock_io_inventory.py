@@ -108,7 +108,7 @@ _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "patch_document", "store.write"),
                 ("ouroboros.task_store", "patch_document", "store.write"),  # direct writers, e.g. the pause CAS
                 ("ouroboros.store_bindings", "_current", "store.read:bindings_projection"),
-                ("ouroboros.store_bindings", "task_row", "store.read"),
+                ("ouroboros.store_bindings", "_read", "store.read:binding_selection"),
                 ("ouroboros.store_bindings", "bind", "store.write"))
 _CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".so", ".dylib", ".pth", ".zip")
 _INTERPRETER = tuple(pathlib.Path(p).resolve() for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})
@@ -755,16 +755,18 @@ def test_binding_projection_cache_hit_is_not_store_io(tmp_path, audited, store_s
     def prepared_read():
         with queue.bindings_before_q(root), queue._queue_lock:
             assert store_bindings.projection(root) is current
+            assert store_bindings.slim_rows(root, ["warm"]) == {}
 
     def ordinary_read():
         with queue._queue_lock:
             assert store_bindings.projection(root) is current  # same map, but rechecks SQLite revision
+            assert store_bindings.slim_rows(root, ["warm"]) == {}
 
     prepared_read()
     ordinary_read()
-    event = "store.read:bindings_projection"
-    assert ("tests/test_queue_lock_io_inventory.py in prepared_read", event) not in audited
-    assert ("tests/test_queue_lock_io_inventory.py in ordinary_read", event) in audited
+    for event in ("store.read:bindings_projection", "store.read:binding_selection"):
+        assert ("tests/test_queue_lock_io_inventory.py in prepared_read", event) not in audited
+        assert ("tests/test_queue_lock_io_inventory.py in ordinary_read", event) in audited
 
 
 def test_every_row_names_a_reason():

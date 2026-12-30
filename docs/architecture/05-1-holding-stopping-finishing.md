@@ -60,9 +60,9 @@ Code: `supervisor/queue_timeouts.py`, `supervisor/task_reaper.py` (the kill), `s
 
 **Working steps** are saved by one thread, so a slow disk does not stop the loop. A step not saved yet is shown already but cannot be answered. Unsaved rows wait in memory, where room is limited: an ordinary stop tries to save them, a crash or Panic as a rule loses them.
 
-**An answer is owed before it is sent.** The host saves its text and its room in the outbox, `state/terminal_deliveries.json`. If that fails, the answer is as a rule sent anyway, but a crash could lose it. A message whose delivery is not confirmed is as a rule sent again for about an hour; then the host keeps the text and calls the delivery unconfirmed. An answer waits until the earlier steps of its work are saved or given up.
+**An answer is owed before it is sent.** The host saves the text and room in `state/terminal_deliveries.json`. If saving fails, it usually still sends, but a crash could lose the answer. After earlier steps are saved or given up, a named final, even in a direct chat, checks the Project's registered room (§6.15) unless pinned to a room. A failed lookup keeps it owed. A receipt records the room reached, even after a later move. A Stop cannot retire a notice whose room it cannot verify.
 
-**What a failed send means.** If the first send failed and nobody can tell whether it had an effect, these repeats are left out, because the message may already be in the chat, and the card says so. After a crash the host may not know that a send had begun; then the message goes out again and may arrive twice.
+**What a failed send means.** The host usually retries for about an hour, then keeps the text and marks delivery unconfirmed. If the first send failed with unknown effect, it skips retries because the message may already be in the chat, and the card says so. A crash can hide that a send began; then a retry can deliver twice.
 
 Code: `supervisor/progress_writer.py` and `dialogue_retry.py` (steps), `supervisor/terminal_delivery.py` (the outbox), `supervisor/progress_delivery.py` (the order).
 
@@ -74,7 +74,9 @@ Code: `supervisor/progress_writer.py` and `dialogue_retry.py` (steps), `supervis
 
 **If a worker dies after its answer was registered** and before the result is stored, the task ends as failed with that answer and does not run again. An outbox that cannot be read counts as registered, because a second run could answer twice. An answer that was never registered and is lost is not sent again, and the card says that delivery is unconfirmed.
 
-Code: `agent_task_pipeline.py`, `headless.py` (files), `supervisor/events_task_done.py`.
+On an exception the first write records the ending and its Project duty (§6.15). Only that attempt can complete the same failure report, without replacing a Stop or reopening synthesis. Orphan repair also records the duty with the ending. Publication waits for the files; a missing start can leave the time unknown.
+
+Code: `agent_task_pipeline.py`, `headless.py` (files), `task_status.py` (repair), `supervisor/events_task_done.py`.
 
 ### Cancellation
 

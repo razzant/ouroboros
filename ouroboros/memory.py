@@ -774,12 +774,13 @@ class Memory:
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
         stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
-        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "",
+        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "", room_resolver: Any = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
         Explicit recall requests the whole biography. Room consumers supply their
-        room address so filtering never reads another room's history first.
+        room address so filtering never reads another room's history first. A capture can lend
+        its checked ``room_resolver`` across streams.
         ``newest`` (a whole-stream read without A2A and without a predicate): only that many rows, the newest in
         reading order (``chat_chain.reading_tail``) less the newest ``skip``, with the whole order's count in
         ``matched_rows`` and ``coverage["reading_tail"]["total"]``; a timed room without its reading index reads
@@ -810,7 +811,7 @@ class Memory:
             elif room_id is None:
                 source = ds.iter_rows(self.drive_root, "chat", upper=upper)
             else:
-                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown)
+                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown, resolver=room_resolver)
             entries = []
             for entry in source:
                 if (not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))

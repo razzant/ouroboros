@@ -1,32 +1,15 @@
 """Host-listed independent roots, as a worker reads them (owner decision 6C/6=A).
 
-A task may message any active independent root the host lists -- pooled,
-Swarm, project or headless (``chat_id`` 0) roots included -- and the list is
-read from the supervisor's own durable projection, never rebuilt by the
-worker: every root, the owner's conversation turns included, is a row of
-``state/queue_snapshot.json`` (the same file the cancel and scheduling receipts
-already read, dated by ``task_status.queue_snapshot_observation``).  No roster
-service, cache or timer: each read is one small JSON read.
+The queue snapshot lists the independent roots, including direct turns and hidden work.
+The Presence census adds live authors moved to Projects. Every listed root can take a
+message. Work that outlives its root is visible separately and grants no such address.
 
-Beside id, title, room and queue status a row carries only facts the host
-already recorded, each absent when unrecorded: the suggested name, the start,
-the typed origin (``dialogue_provenance.run_origin``: provenance, never
-authority), the waits the root's durable result names -- each dated by its OWN
-start, never the task's, and named by what its record says it is (an owner
-answer, a review, model access, the model's own sleep with its recorded mode
-and wake sources, the owner's Pause with the author it declared, a monetary
-pause; an unrecognized reason stays ``unknown`` with that reason) -- for a root
-that waits, its ``tails`` (what of its tree still runs, typed and worded as the
-owner's card says it, ``gateway/work_status.py``) -- for a queued root another
-tree keeps out of its folder's lane, that holder, the lane, the folder and its Project as its
-published queue row says (``lane_wait``, ``dispatch_choice.lane_waits``) -- and the dated authored
-focus of any root that has not settled.  The task result is read per row; the
-open delegated runs are one custody read per roster.  A source a row's read could not
-open is named on that row (``unavailable``): the facts it holds are unknown at
-that read, never absent, and its queue facts stay.
+Results, open runs, placements and Project names come from separate batch reads.
+Queue facts survive a failed read. ``unavailable`` names gaps on a row and ``incomplete``
+also covers stale or partial observations. Focus and origin give no authority.
 
-A note tells the mind what the roster says now and its request does not yet (``_roster_news``); the addressability
-gate consults every row.  Notes append as ``[System task message]`` TAIL rows, never rewriting sent rows.
+The catalogue revision is ``roster_fingerprint``. The note appended to the model's
+request reports what it has yet to see (``_roster_news``), leaving sent rows intact.
 """
 
 from __future__ import annotations
@@ -39,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row, host_row_intact
 from ouroboros.focus import compact_focus, focus_fingerprint
-from ouroboros.live_works import works_said
+from ouroboros.live_works import name_work_rooms, root_present_fields, work_bindings, works_said
 from ouroboros.task_status import SETTLED_STATUSES, _load_queue_snapshot, queue_snapshot_observation
 from ouroboros.task_carrier import execution_kind
 from ouroboros.task_results import load_task_results
@@ -528,11 +511,7 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
         row["origin"] = origin
     # A settled root waits on nothing, whatever a lagging snapshot still lists.
     settled = str(stored.get("status") or "") in SETTLED_STATUSES
-    from ouroboros.live_works import root_present_fields
-    present = root_present_fields(canonical_root, task_id, task, stored, settled=settled)
-    if "unavailable" in present:
-        row.setdefault("unavailable", {}).update(present.pop("unavailable"))
-    row.update(present)
+    row.update(root_present_fields(task, stored, settled=settled))
     attempt = queue_row.get("attempt") or task.get("_attempt")
     stop_record = _roster_stop_record(task, stored, attempt) if status == "pending" else stored
     from ouroboros.work_stop import stop_presentation
@@ -592,19 +571,28 @@ def independent_roots(drive_root: pathlib.Path) -> Dict[str, Any]:
                 seen.add(task_id)
                 listed.append((task_id, task, status_key, row))
     from ouroboros.conversation_lease import resolved_presence_turns
-    from ouroboros.store_bindings import one_read
 
     # Live Presence authors moved to a Project join the ONE read of every listed root's result (B10 L3).
     presence = resolved_presence_turns(root)
-    moved = [fact["task_id"] for fact in presence["roots"] if fact["state"] == "running" and fact["task_id"] not in seen]
-    results = load_task_results(root, [task_id for task_id, *_rest in listed] + moved)
-    handoffs = _handoff_reader(root, {*(task_id for task_id, *_rest in listed), *moved})  # the rows this list draws
-    with one_read():  # every listed root's room from one read of the bindings, never one per root
-        rows: List[Dict[str, Any]] = [
-            _compact_root(task_id, task, status=status, canonical_root=root, queue_row=queue_row, trees=trees, results=results,
-                          handoffs=handoffs)
-            for task_id, task, status, queue_row in listed]
-        rows += _moved_presence_roots(root, presence, seen, trees, gaps, results=results, handoffs=handoffs)
+    if not presence["complete"]:
+        gaps.append("presence_observation_incomplete")
+    authors = {fact["task_id"]: fact["row"] for fact in presence["roots"]
+               if fact["state"] == "running" and fact["task_id"] not in seen}
+    ids = [task_id for task_id, *_rest in listed] + list(authors)
+    results = load_task_results(root, ids)
+    handoffs = _handoff_reader(root, set(ids))
+    bound, unavailable = work_bindings(root, ids)
+    if authors.keys() & unavailable.keys():
+        gaps.append("presence_binding_unreadable")
+    listed.extend((tid, task, "running", {}) for tid, task in authors.items() if tid in bound)
+    rows = []
+    for tid, task, status, queue_row in listed:
+        row = _compact_root(tid, task, status=status, canonical_root=root, queue_row=queue_row,
+                            trees=trees, results=results, handoffs=handoffs)
+        if tid in authors:
+            row["inline_presence"] = True
+        rows.append(row)
+    name_work_rooms(root, rows, bound, unavailable)
     return {
         "roots": rows,
         "presence_turns": presence["roots"],
@@ -613,40 +601,12 @@ def independent_roots(drive_root: pathlib.Path) -> Dict[str, Any]:
     }
 
 
-def _moved_presence_roots(root: pathlib.Path, presence: Dict[str, Any], seen: set, trees: Dict[str, Any],
-                          gaps: List[str], *, results: Optional[Dict[str, Any]] = None,
-                          handoffs: Any = None) -> List[Dict[str, Any]]:
-    """Live inline Presence authors a move bound to a Project, wherever they run (``resolved_presence_turns``):
-    Project works addressed like any root. An unmoved turn stays its place's, never a roster row."""
-    from ouroboros.projects_registry import project_id_for_task
-
-    if not presence["complete"]:
-        gaps.append("presence_observation_incomplete")
-    rows = []
-    for fact in presence["roots"]:
-        task_id = fact["task_id"]
-        if task_id in seen or fact["state"] != "running":
-            continue
-        try:
-            moved = project_id_for_task(root, task_id, strict=True)
-        except Exception:
-            gaps.append("presence_binding_unreadable")
-            continue
-        if moved:
-            seen.add(task_id)
-            rows.append({**_compact_root(task_id, fact["row"], status="running", canonical_root=root, trees=trees,
-                                         results=results, handoffs=handoffs),
-                         "inline_presence": True})
-    return rows
-
-
 def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, Any]]:
     """Live work whose own root is not a listed root: helpers that outlived their ended lead (the queue's running
     and waiting counts), and what of the tree still runs as the owner's card types it (``tails``: helpers its
     Pause has not parked, external runs, review work, runs nobody can confirm). Facts only, never a tell_task
     target (``independent_roots`` stays the address book). Never raises; an unreadable source yields no rows (the
     roster discloses freshness)."""
-    from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import stop_presentation
 
@@ -658,27 +618,24 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, 
         snapshot = {}
     rows = []
     live = _live_trees(root, snapshot)
-    handoffs = _handoff_reader(root, live.keys() - set(listed))  # one read for every unlisted tree, when one asks
-    for root_id, tree in sorted(live.items()):
-        if root_id in listed:
-            continue
-        if not (tree["running"] or tree["pending"] or tree["runs"]):
-            # An entry this read made only to ANSWER the tree's start set (the root's own row) keeps no work of
-            # its own running: no phantom row (#3428).
-            continue
+    # A start alone keeps no work running (#3428).
+    ids = sorted(tid for tid, tree in live.items() if tid not in listed
+                 and (tree["running"] or tree["pending"] or tree["runs"]))
+    handoffs = _handoff_reader(root, ids)
+    bound, errors = work_bindings(root, ids)
+    for root_id in ids:
+        tree = live[root_id]
         unavailable = {}
         try:
             stored = load_task_result(root, root_id, strict=True) or {}
         except Exception as exc:
             stored, unavailable = {}, {"task_result": type(exc).__name__}
-        try:  # a moved root's tree lives in its Project, whatever room its own row still names
-            binding = project_binding_for_task(root, root_id, strict=True) or {}
-        except Exception as exc:
-            binding, unavailable = {}, {**unavailable, "project": type(exc).__name__}
+        if root_id in errors:
+            unavailable["project"] = errors[root_id]
         view = stop_presentation({**stored, "id": root_id}, {"owner": stored.get("owner_pause") or {}})
         rows.append({"work_id": root_id, "title": str(stored.get("suggested_name") or stored.get("title") or ""),
-                     "room": {"chat_id": binding.get("project_chat_id") or stored.get("chat_id"),
-                              "project_id": str(binding.get("project_id") or stored.get("project_id") or "")},
+                     "room": bound.get(root_id) or {"chat_id": stored.get("chat_id"),
+                                                    "project_id": str(stored.get("project_id") or "")},
                      **({"waiting": waiting} if (waiting := _queue_hold_facts({"id": root_id}, stored, [], view=view)) else {}),
                      **({"stop": view["stop"], "release": view["release"], "refusal": view["refusal"]}
                         if view["stop"] or view["refusal"] else {}),
@@ -719,7 +676,7 @@ def independent_message_target(
     Presence stays outside the owner-addressable roster. Its retained RUNNING
     record admits a peer write, not a claim that another process is alive or has
     read it; the shared execution observation travels with the write receipt.
-    A moved author is listed (``_moved_presence_roots``) yet answers as this same mailbox.
+    A moved author is listed (``independent_roots``) yet answers as this same mailbox.
     """
     listed = host_listed_independent_root(drive_root, task_id)
     if listed is not None and not listed.get("inline_presence"):
@@ -758,9 +715,7 @@ def roster_fingerprint(roster: Dict[str, Any], *, exclude: str = "") -> tuple:
          _facts_fingerprint(row))
         for row in roster.get("roots") or [] if row["task_id"] != exclude
     ))
-    # Host timestamps are observations, not content.  They must not churn the
-    # note/catalogue fingerprint on every heartbeat; only a real gap state is
-    # part of the content revision.
+    # Host timestamps must not change the catalogue revision on every heartbeat.
     return rows + (("__projection_health__", bool(roster.get("incomplete"))),)
 
 
@@ -771,7 +726,7 @@ _WAIT_DETAILS = ("quiz_id", "reason", "text", "by", "release", "role", "mode", "
 # What a source this read could not open (``row["unavailable"]``) leaves unknown on its row, never absent.
 _UNAVAILABLE_MEANS = {"task_result": "its waits, open questions and settlement are unknown, not ended",
                       "unbound_starts": "the list of unconfirmed delegate starts could not be read, whole or at all",
-                      "project": "its project binding is unknown"}
+                      "project": "its Project address or name could not be read"}
 
 
 def _detail_text(value: Any) -> str:

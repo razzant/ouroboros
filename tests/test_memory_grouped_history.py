@@ -216,11 +216,13 @@ def _late_missing_child_rows():
     return early, stamped, sibling
 
 
-@pytest.mark.parametrize("full_first", [False, True], ids=["view-first", "full-first"])
-def test_late_lineage_and_reserved_task_rooms_reopen_rows_sealed_in_main(root, monkeypatch, full_first):
+@pytest.mark.parametrize("full_first, parent", [(False, "moved-root"), (True, "moved-root"), (False, "missing-middle")],
+                         ids=["view-first", "full-first", "missing-middle"])
+def test_late_lineage_and_reserved_task_rooms_reopen_rows_sealed_in_main(root, monkeypatch, full_first, parent):
     project = create_project(root, "moved-work")
     chat = project["chat_id"]
     early, stamped, sibling = _late_missing_child_rows()
+    stamped["parent_task_id"] = parent
     reserved = _row(3, "A reply written to Main before it found its room.", direction="out", task_id="reserved-work")
     _put(root, early, stamped, sibling, reserved)
     _seal(root, 1, early, stamped, sibling, reserved)
@@ -229,7 +231,7 @@ def test_late_lineage_and_reserved_task_rooms_reopen_rows_sealed_in_main(root, m
     bind_task_to_project(root, "moved-root", project["id"], origin={"absent": "mid_task_no_origin"})
     seed_result(root, "reserved-work", {"chat_id": chat, "status": "completed"})
 
-    # A missing child has no stored lineage to warm. Only its middle row carries the now-bound parent;
+    # A missing child has no stored lineage to warm. Only its middle row names the now-bound root;
     # the first stays sealed in Main and the last follows the room answer established in this pass.
     view, text, _, readbacks, grouped = _parity(
         root, monkeypatch, chat, readbacks=[(chat, _addr(row)) for row in (stamped, sibling, reserved)],
@@ -245,6 +247,307 @@ def test_late_lineage_and_reserved_task_rooms_reopen_rows_sealed_in_main(root, m
     for row in (early, sibling, reserved):
         physical, _ = chat_chain.resolve_row(root, _addr(row))
         assert physical == row
+
+
+@pytest.mark.parametrize("status", ["requested", "completed"])
+def test_a_messages_own_parent_completes_partial_task_lineage_even_after_a_bare_read(root, status):
+    outer, nearer = (create_project(root, name)["chat_id"] for name in ("outer", "nearer"))
+    bind_task_to_project(root, "top", "outer", origin={"absent": "system"})
+    bind_task_to_project(root, "middle", "nearer", origin={"absent": "system"})
+    seed_result(root, "child", {"status": status, "root_task_id": "top", "metadata": {"parent_task_id": "middle"}})
+    row = _row(1, "Nested note", direction="out", task_id="child", parent_task_id="middle", root_task_id="top")
+    _put(root, row)
+    facts = inventory.membership_facts(root)
+    assert facts.rooms("child") == outer
+    assert chat_chain.room_keys(root, nearer, strict=True)[2](row)
+    assert inventory.rooms_of_row(inventory.row_meta(row), facts) == {str(nearer)}
+    assert [entry.row["text"] for entry in chat_chain.room_rows(root, nearer)] == [row["text"]]
+    assert not list(chat_chain.room_rows(root, outer))
+    assert facts.rooms("child") == outer
+
+
+def test_a_borrowed_root_is_deferred_and_its_missing_parent_is_rechecked(root):
+    outer, nearer = (create_project(root, name)["chat_id"] for name in ("outer", "nearer"))
+    bind_task_to_project(root, "top", "outer", origin={"absent": "system"})
+    bind_task_to_project(root, "middle", "nearer", origin={"absent": "system"})
+    display = projects_registry.RoomResolver(root)
+    with pytest.raises(RuntimeError, match="abandoned"):
+        with display.defer_answers():
+            assert display("child", "missing", "top") == display("child") == outer
+            raise RuntimeError("abandoned")
+    assert projects_registry.RoomResolver(root)("child") == 0
+    with display.defer_answers():
+        assert display("child", "missing", "top") == outer
+        assert projects_registry.RoomResolver(root)("child") == 0
+    assert projects_registry.RoomResolver(root)("child") == outer
+    seed_result(root, "missing", {"status": "running", "parent_task_id": "middle"})
+    assert projects_registry.RoomResolver(root)("child") == nearer
+    seed_result(root, "child", {"status": "requested"})
+    assert projects_registry.RoomResolver(root)("child") == 0
+    assert projects_registry.RoomResolver(root)("child", root_task_id="top") == outer
+    assert projects_registry.RoomResolver(root)("child") == 0
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_full_answer_cache_never_splits_a_missing_childs_history(root, monkeypatch, deferred):
+    chat = bind_task_to_project(root, "moved-root", "garden", origin={"absent": "system"})["project_chat_id"]
+    monkeypatch.setattr(projects_registry, "_TASK_LINEAGE", {})
+    monkeypatch.setattr(projects_registry, "_ROOM_ANSWERS", {})
+    monkeypatch.setattr(projects_registry, "_TASK_LINEAGE_LIMIT", 1)
+    assert projects_registry.RoomResolver(root)("moved-root") == chat  # fills the shared space
+    facts = inventory.membership_facts(root)
+    early, stamped, sibling = map(inventory.row_meta, _late_missing_child_rows())
+    assert inventory.rooms_of_row(early, facts) == {"1"}
+    with pytest.raises(RuntimeError, match="abandoned"):
+        with facts.rooms.defer_answers():
+            assert inventory.rooms_of_row(stamped, facts) == {str(chat)}
+            raise RuntimeError("abandoned")
+    assert inventory.rooms_of_row(sibling, facts) == {"1"}
+    with facts.rooms.defer_answers() if deferred else nullcontext():
+        assert inventory.rooms_of_row(stamped, facts) == {str(chat)}
+        assert inventory.rooms_of_row(sibling, facts) == {str(chat)}
+    assert inventory.rooms_of_row(sibling, facts) == {str(chat)}
+    assert facts.rooms("missing-child", history=False) == 0
+    assert projects_registry.RoomResolver(root, current=True)("missing-child") == 0
+    assert len(projects_registry.RoomResolver(root).answers) == 1
+    seed_result(root, "missing-child", {"status": "requested"})
+    assert projects_registry.RoomResolver(root)("missing-child") == 0
+
+
+def test_a_moved_row_stays_in_one_room_when_only_an_address_read_succeeded(root, monkeypatch):
+    import json
+    from ouroboros import store, store_bindings
+    from ouroboros.gateway.history import _assemble_history_response, _project_history_context
+
+    chat = create_project(root, "garden")["chat_id"]
+    row = _row(1, "Before the move", direction="out", task_id="reader01")
+    _put(root, row)
+    before = store_bindings.projection(root)
+    with monkeypatch.context() as writer:  # The move happened in another worker.
+        writer.setattr(store_bindings, "_HELD", {})
+        bind_task_to_project(root, "reader01", "garden", origin={"absent": "system"})
+    assert projects_registry.project_chat_for_task(root, "reader01") == chat
+    assert store_bindings.last_known(root) is before and "reader01" not in before
+
+    def where():
+        return [room for room in (1, chat) if any(entry.row == row for entry in chat_chain.room_rows(root, room))]
+
+    def busy(*_args):
+        raise store.StoreBusy("busy", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        shown = where()
+        facts = inventory.membership_facts(root)
+        print("Moved row during contention, then after recovery:", shown, end=" ")
+        for room in (1, chat):
+            _, _, candidates, membership, _ = _project_history_context(root, room)
+            assert membership.bindings is before and not membership.complete
+            assert membership("reader01") == candidates.get("reader01", 0) == 0, shown
+            page = json.loads(_assemble_history_response(root, room, 20, 20))
+            assert not page["window"]["complete"] and not page.get("after_cursor")
+            gaps = set()
+            list(chat_chain.room_rows(root, room, gaps=gaps))
+            assert "rooms_unreadable_bindings" in gaps
+            assert chat_chain.ROOM_RULE_GAPS["rooms_unreadable_bindings"] in _memory_read(_reader(root), room_id=room, rows=True)
+    after = where()
+    print(after)
+    assert shown == [1] and after == [chat]
+    assert facts.rooms("reader01") == facts.bindings.get("reader01", 0) == 0
+    assert inventory.membership_facts(root).rooms("reader01") == chat
+
+
+def test_a_stale_map_names_the_gap_even_when_the_destination_lost_every_row(root, monkeypatch):
+    from ouroboros import owner_words, store, store_bindings
+
+    chat = create_project(root, "garden")["chat_id"]
+    _put(root, _row(1, "A moved reply", direction="out", task_id="moved"))
+    store_bindings.projection(root)
+    with monkeypatch.context() as writer:
+        writer.setattr(store_bindings, "_HELD", {})
+        bind_task_to_project(root, "moved", "garden", origin={"absent": "system"})
+
+    def busy(*_args):
+        raise store.StoreBusy("busy", reason="contention")
+
+    def view(room, grouped=True):
+        return mv.capture_memory_view(root, {}, mv.ViewSpec("integrator", room_id=room, other_conversations=grouped))
+
+    kind = "rooms_unreadable_bindings"
+    detail = chat_chain.ROOM_RULE_GAPS[kind]
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        snapshot = view("1")
+        assert snapshot.active and not snapshot.conversations
+        assert "A moved reply" in mv.render_room(snapshot)
+        assert detail in mv.render_room(snapshot)
+        assert detail in mv.render_room(view(None))
+        grouped = mv.render_room(view(str(chat)))
+        assert "Nothing open" not in grouped and "no open rows;" not in grouped
+        assert "no open rows observed" in grouped and grouped.count(detail) == 1
+        for mode in ("*", "conversations"):
+            head, page, body = _memory_read(_reader(root), room_id=mode).split("\n", 2)
+            assert "incomplete" in head and detail in head and kind not in head
+            assert page.startswith("chars 0") and detail not in body
+        for rendered in (mv.render_room(view(str(chat), grouped=False)),
+                         _memory_read(_reader(root), room_id=chat, members=True),
+                         owner_words.project_words(root, chat)[0]["line"]):
+            assert detail in rendered and kind not in rendered
+    restored = mv.render_room(view(str(chat)))
+    assert "A moved reply" in restored and detail not in restored
+    for mode in ("*", "conversations"):
+        assert detail not in _memory_read(_reader(root), room_id=mode)
+
+
+@pytest.mark.parametrize("kept", ["note", "work"])
+def test_a_room_kept_without_rows_cannot_prove_absence_during_a_binding_gap(root, monkeypatch, kept):
+    import json
+    from ouroboros import context_view_facts, memory_room_activity, store, store_bindings
+    from ouroboros.tools.chronicle import _chronicle_write
+
+    chat = str(create_project(root, "garden")["chat_id"])
+    if kept == "note":
+        note = _chronicle_write(_reader(root), kind="note", room_id=chat, text="Check the seeds")
+        assert json.loads(note)["room_id"] == chat
+    else:
+        monkeypatch.setattr(memory_room_activity, "running_by_room", lambda *args: {chat: ["gardener"]})
+    _put(root, _row(1, "A separate conversation in Main.", direction="out"))
+    store_bindings.projection(root)
+
+    def busy(*args):
+        raise store.StoreBusy("busy", reason="contention")
+
+    def view():
+        return mv.capture_memory_view(root, {}, mv.ViewSpec("integrator", room_id="1"))
+
+    detail = chat_chain.ROOM_RULE_GAPS["rooms_unreadable_bindings"]
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        snapshot = view()
+        room = _room(snapshot, chat)
+        assert not room["facts"]["rows"] and room["facts"]["placement_incomplete"]
+        text = mv.render_room(snapshot)
+        assert text.count(detail) == 1 and "no open rows;" not in text and "A separate conversation in Main." in text
+        assert "no open rows observed" in mv._rooms_line([room])
+        _, kinds, rooms = context_view_facts.kind_chars(snapshot)
+        assert kinds["room placement gaps"] > 0
+        assert any(r["room_id"] is None and r["kinds"].get("room placement gaps") for r in rooms)
+        for mode in ("*", "conversations"):
+            head, page, body = _memory_read(_reader(root), room_id=mode).split("\n", 2)
+            assert detail in head and page.startswith("chars 0") and detail not in body
+            assert "no open rows;" not in body
+    restored = view()
+    assert not _room(restored, chat)["facts"].get("placement_incomplete")
+    assert "no open rows;" in mv._rooms_line([_room(restored, chat)]) and detail not in mv.render_room(restored)
+
+
+@pytest.mark.parametrize("keep_chat", [True, False], ids=["with-chat", "header-only"])
+def test_a_plans_progress_names_a_child_whose_lineage_could_not_be_read(root, monkeypatch, keep_chat):
+    import json
+    from ouroboros import store
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue, dialogue_view
+
+    ctx = _reader(root)
+    chat = create_project(root, "garden")["chat_id"]
+    bind_task_to_project(root, ctx.task_id, "garden", origin={"absent": "system"})
+    seed_result(root, "child", {"status": "running", "parent_task_id": ctx.task_id})
+    if keep_chat:
+        _put(root, _row(1, "Keep the chat", chat_id=chat))
+    dialogue_store.append(root, "progress", _row(2, "Child progress", direction="out", task_id="child"))
+    read = projects_registry.capture_lineage
+
+    def busy(txn, tasks):
+        if "child" in tasks:
+            raise store.StoreBusy("busy", reason="contention")
+        return read(txn, tasks)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(projects_registry, "capture_lineage", busy)
+        own = attach_own_dialogue(ctx, root, {}, "ask")["own_dialogue"]
+    assert ("Keep the chat" in own["text"]) == keep_chat and "Child progress" not in own["text"]
+    kind = "rooms_unreadable_bindings"
+    expected = [{"kind": kind, "detail": chat_chain.ROOM_RULE_GAPS[kind]}]
+    assert own["coverage"]["progress"]["gaps"] == expected
+    header = json.loads(own["text"].partition("\n")[0])
+    assert header["coverage"]["progress"]["gaps"] == expected
+    if keep_chat:
+        assert not header["coverage"]["chat"]["gaps"]
+    else:
+        assert header["rows"] == 0
+    rendered = dialogue_view(own)[1]
+    assert chat_chain.ROOM_RULE_GAPS[kind] in rendered and kind not in rendered
+    assert own["locator"] in rendered
+    assert own["coverage"]["progress"]["gaps"] == expected
+    fresh = attach_own_dialogue(ctx, root, {}, "later")["own_dialogue"]
+    assert "Child progress" in fresh["text"] and not fresh["coverage"]["progress"]["gaps"]
+
+
+def test_an_implicit_note_and_new_plan_need_current_bindings_after_a_large_roster(root, monkeypatch):
+    import json
+    from ouroboros import peer_roster, store, store_bindings
+    from ouroboros.tools.chronicle import _chronicle_write
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    ctx = _reader(root)
+    chat = create_project(root, "garden")["chat_id"]
+    peers = [f"peer-{n}" for n in range(257)]
+    rows = {tid: {"task_id": tid, "project_id": "garden", "project_chat_id": chat} for tid in peers}
+    save_bindings(root, {"bindings": rows})
+    _put(root, _row(1, "Before the move", direction="out", task_id=ctx.task_id))
+    store_bindings.projection(root)
+    with monkeypatch.context() as writer:
+        writer.setattr(store_bindings, "_HELD", {})
+        bind_task_to_project(root, ctx.task_id, "garden", origin={"absent": "system"})
+    write_queue_document(root / "state/queue_snapshot.json", {"ts": utc_now_iso(),
+        "pending": [{"id": tid, "task": {"id": tid, "chat_id": 1}} for tid in [ctx.task_id, *peers]]})
+    roster = peer_roster.independent_roots(root)
+    assert len(roster["roots"]) == 258 and roster["roots"][0]["chat_id"] == chat
+    assert ctx.task_id not in store_bindings.last_known(root)
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("busy", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        fault.setattr(store_bindings, "_read", busy)
+        before = ChronicleStore(root).log_path.read_bytes()
+        note = json.loads(_chronicle_write(ctx, kind="note", text="A note for my room"))
+        held = attach_own_dialogue(ctx, root, {}, "ask", persist=True)["own_dialogue"]
+        print("Project, note outcome, plan room, plan gap:", chat, note["reason"], held.get("chat_id"), held.get("gap"))
+        assert not note["ok"] and note["reason"] == "task_room_unavailable" and "StoreBusy" in note["detail"]
+        assert ChronicleStore(root).log_path.read_bytes() == before
+        assert held["chat_id"] is None and held["gap"] and not held["text"] and not held.get("source_ref"), held
+        explicit = _chronicle_write(ctx, kind="note", room_id=str(chat), text="An addressed note")
+        assert json.loads(explicit)["room_id"] == str(chat)
+    assert json.loads(_chronicle_write(ctx, kind="note", text="After recovery"))["room_id"] == str(chat)
+    fresh = attach_own_dialogue(ctx, root, {}, "ask")["own_dialogue"]
+    assert fresh["chat_id"] == chat and "Before the move" in fresh["text"]
+
+
+def test_live_labels_marks_and_plan_rooms_neither_take_nor_give_history_hints(root):
+    from types import SimpleNamespace
+    from ouroboros.dialogue_evidence import own_room_chat
+    from ouroboros.mark_anchors import _room_key
+    from ouroboros.tools.plan_dialogue import related_rooms
+    from supervisor.message_origin import message_origin
+
+    chat = create_project(root, "outer", name="Outer")["chat_id"]
+    bind_task_to_project(root, "top", "outer", origin={"absent": "system"})
+    assert projects_registry.RoomResolver(root)("child", "top") == chat
+    ctx = SimpleNamespace(task_id="child", current_chat_id=1, task_metadata={})
+    assert (message_origin(root, 1, "child"), own_room_chat(ctx, root), _room_key(ctx, root),
+            related_rooms(ctx, root, 1)) == ({}, 1, 0, [])
+    ctx.task_metadata = {"parent_task_id": "top"}
+    for name, read, expected in (
+        ("label", lambda: message_origin(root, 1, ctx.task_id, event=ctx.task_metadata), {"label": "Outer"}),
+        ("room", lambda: own_room_chat(ctx, root), chat),
+        ("mark", lambda: _room_key(ctx, root), chat),
+    ):
+        ctx.task_id = name
+        assert read() == expected
+        assert projects_registry.RoomResolver(root)(name) == 0
 
 
 @pytest.mark.parametrize(("failed_fetch", "warm"), [(1, False), (2, False), (2, True), (None, False)],

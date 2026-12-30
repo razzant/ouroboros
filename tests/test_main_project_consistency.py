@@ -252,7 +252,7 @@ def test_admission_and_revalidation_read_bindings_once_per_operation(host, monke
     from supervisor.task_admission import revalidate_project_holds
 
     reads = []
-    current, display, task_row = store_bindings._current, store_bindings.display, store_bindings.task_row
+    current, display, selection = store_bindings._current, store_bindings.display, store_bindings._read
 
     def counted(root, key):
         reads.append("current")
@@ -262,13 +262,13 @@ def test_admission_and_revalidation_read_bindings_once_per_operation(host, monke
         reads.append("last_known")
         return display(root)
 
-    def counted_row(root, task_id):
-        reads.append("row")
-        return task_row(root, task_id)
+    def counted_selection(*args, **kwargs):
+        reads.append("selection")
+        return selection(*args, **kwargs)
 
     monkeypatch.setattr(store_bindings, "_current", counted)
     monkeypatch.setattr(store_bindings, "display", counted_display)
-    monkeypatch.setattr(store_bindings, "task_row", counted_row)
+    monkeypatch.setattr(store_bindings, "_read", counted_selection)
     for i in range(8):
         row = {"id": f"main-{i}", "type": "task", "chat_id": 1, "root_task_id": f"main-{i}",
                "origin_message_ref": {"chat_id": 1, "client_message_id": f"origin-{i}"}}

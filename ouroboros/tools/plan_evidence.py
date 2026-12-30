@@ -24,9 +24,11 @@ import pathlib
 import json
 import os
 import re
+import sqlite3
 import stat
 from typing import Any, Callable, Iterable, Optional
 
+from ouroboros.store import StoreError
 from ouroboros.tools.plan_spec import (
     _TASK_LOCATOR_PREFIX,
     _is_url,
@@ -43,6 +45,7 @@ from ouroboros.tools.review_helpers import (
 EVIDENCE_PER_ITEM_BYTES = 40_000
 EVIDENCE_TOTAL_BYTES = 120_000
 EVIDENCE_HASH_BYTES_LIMIT = 8 * 1024 * 1024  # never stream/hash a source above this (too_large)
+SOURCE_READ_ERRORS = (StoreError, OSError, ValueError, sqlite3.Error)
 
 _SELECTOR_RE = re.compile(
     r"^(?P<locator>.+)::(?:(?:lines=(?P<line_start>[1-9][0-9]*)-(?P<line_end>[1-9][0-9]*))|"
@@ -366,7 +369,7 @@ def resolve_evidence(
                 continue
             try:
                 source = reader(source_locator.split(":", 1)[1].strip())
-            except (OSError, ValueError) as exc:
+            except SOURCE_READ_ERRORS as exc:
                 omissions.append({"locator": locator, "reason": f"{kind}_unreadable:{type(exc).__name__}"})
                 continue
             text = source.get("text") if isinstance(source, dict) else source

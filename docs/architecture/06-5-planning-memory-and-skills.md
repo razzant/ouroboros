@@ -30,7 +30,7 @@ For a plan that changes my body the host adds `BIBLE.md`, the invariants (§10),
 
 **Live files or a copy.** A reviewer that may write gets a private copy of a Git folder, frozen for this ask. Any other reviewer with tools, and in a folder without Git every reviewer with tools, reads the live files, so what I change meanwhile reaches it. While a reviewer may still be working in its copy, a new ask that would let it write skips this reviewer and records it as not sent.
 
-**The room:** a reviewer gets the newest rows that fit, with my human's answers on cards. Other rooms are only named, and I may attach one. In a managed deployment the host copies the room, the evidence and the books to the engine, but only for the reviewers that it sends there.
+**The room:** chat, progress, retained openings and my human's Project words share one placement read. Live chat attachments use the same checks. An unverified address leaves a gap beside the confirmed rows. The positions of those rows establish authorship without a second room selection. `chat:<id>@<sha256>` reads the saved copy. Reviewers get the newest rows that fit, including card answers. Other rooms are named unless attached. Managed engines get the room, evidence and books only for their reviewers.
 
 **Independent first.** Nobody sees what others answered to the current ask; the next ask carries the replies that a reviewer has not had yet. A reviewer may have lost what it was told before, so I repeat what matters.
 

@@ -259,6 +259,8 @@ def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_roo
             group["label"] = conversation_label(label, place, [meta for _a, meta, _p in in_hand[room]])
         facts = memory_inventory.room_facts(store, room, entries, lineage, len(notes.get(room, ())),
                                             classes=[cls for _entry, cls in classed])
+        if not membership.rooms.complete:  # the view and directory each name this capture's gap once
+            facts["placement_incomplete"] = True
         latest = str(facts.get("latest") or "")
         group["latest"] = max(group["latest"], latest)
         group["running"] = sorted({*group["running"], *running.get(room, ())})

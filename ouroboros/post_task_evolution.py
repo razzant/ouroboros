@@ -447,10 +447,15 @@ def maybe_promote(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[st
     # A project-scoped task never triggers GLOBAL self-evolution (defense in
     # depth; the post-task pipeline also gates this). Project work stays isolated.
     # Its globalized view is asked: the id it keeps is bound to the Project, its scope is not there.
-    from ouroboros.project_facts import resolve_project_id
+    if not (task.get("metadata") or {}).get("globalized_from_project_task"):
+        from ouroboros.project_facts import unbound_project_id
+        from ouroboros.store_bindings import observe_result_project
 
-    if not (task.get("metadata") or {}).get("globalized_from_project_task") and resolve_project_id(task):
-        return None
+        if task.get("project_id"):
+            return None
+        bound, error = observe_result_project(env.drive_root, str(task.get("id") or task.get("task_id") or ""))
+        if bound or error or unbound_project_id(task):
+            return None
     cadence = get_post_task_evolution_cadence()
     if cadence == "off":
         return None
