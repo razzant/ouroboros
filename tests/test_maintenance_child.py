@@ -386,6 +386,8 @@ def _setup_job(name, data, monkeypatch):
         evidence = data / "task_results" / "artifacts" / "settled" / "delegated_runs" / "run" / "evidence" / "out.log"
         evidence.parent.mkdir(parents=True)
         evidence.write_bytes(b"a finished record compresses where the filesystem can\n" * 4096)
+    elif name == "call_records":
+        store_import.ensure_current_store(data, body_sha="a" * 40)  # it asks which version runs: the first one only names itself
     elif name == "dialogue_import":
         from ouroboros import dialogue_import
         from tests._dialogue import seed
@@ -856,8 +858,8 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
     assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
                                      "promotion": ("child_ref_promotion",), "body_git": ("body_git",),
-                                     "drives": ("drive_settlement",)}
-    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion", "body_git", "drives")
+                                     "drives": ("drive_settlement",), "call_records": ("call_records",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion", "body_git", "drives", "call_records")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
     own = {job for jobs in maintenance.OWN_LANES.values() for job in jobs}
     assert not own & set(maintenance.lane_jobs("ordinary"))
@@ -935,7 +937,7 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
                 lane._thread.join(10)
     assert sorted(spawns) == expected and unit.live_children() == []
     unit.request()
-    assert [lane._lane for lane in unit._lanes if lane.owed()] == ["ordinary", "trash", "promotion", "body_git"]
+    assert [lane._lane for lane in unit._lanes if lane.owed()] == ["ordinary", "trash", "promotion", "body_git", "call_records"]
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [

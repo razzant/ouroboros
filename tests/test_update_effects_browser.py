@@ -37,6 +37,8 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
     preflight = {"merge_plan": plan, "effects": effects}
     calls, impact_queries = [], []
     # Restore's engine paragraph is the server's sentence (engine_pin_policy.engine_pin_lines), never Apply's lines.
+    records_said = ["That version cannot read the saved model and tool calls of 4,100 finished tasks until you update again: "
+                    "they are compressed. Nothing is lost."]
     engine_said = ["Claudexor 4.6.1 is serving now. The selected version pins the older 4.5.0, so 4.6.1 keeps serving.",
                    "Main runs on this engine, so Main does not answer while it cannot start."]
 
@@ -66,7 +68,8 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
             body = preflight
         elif path == "/api/update/remote-impact":
             impact_queries.append(urlparse(route.request.url).query)
-            body = {"target": base, "supported": True, "lines": [], "engine": {"lines": engine_said}}
+            body = {"target": base, "supported": True, "lines": [], "engine": {"lines": engine_said},
+                    "records": {"lines": records_said}}
             if plan["kind"] == "conflicting":
                 body.update(target=target, supported=False, lines=["build-box: running sessions stop"])
         elif path == "/api/update/apply" and route.request.post_data_json["strategy"] == "assisted":
@@ -107,6 +110,7 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                                  "forward-only", "3.10.19", "3.50.4", "3.10.22", "3.53.1"]:
                         assert fact in text
                     assert engine_said[0] not in text, "Apply and Replace keep their own engine paragraph"
+                    assert (records_said[0] in text) == (strategy == "replace"), "a merge keeps what reads the saved calls"
                     assert impact_queries and "engine=1" not in impact_queries[-1], "Update pays no engine handshake"
                     before = len([path for path, _body in calls if path == "/api/update/apply"])
                     dialog.get_by_role("button", name="Cancel", exact=True).click()
@@ -139,6 +143,7 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                 assert "Nothing will be pushed" in text and "Engine data cannot be downgraded" not in text
                 assert f"Claudexor on this computer after this change\n{engine_said[0]}\n{engine_said[1]}" in text, \
                     "Restore names both versions under their heading before the press"
+                assert records_said[0] in text, "the calls that version cannot read"
                 assert "engine=1" in impact_queries[-1], "Restore alone asks for this computer's engine"
                 for apply_only in ("Running tasks stop", "3.10.19", "Currently active engine work"):
                     assert apply_only not in text
@@ -250,6 +255,7 @@ def _conflict_choices(page, url, status, preflight, calls, engine, width, output
                      "d7448760", matches[0]["subject"], "Git ignores whitespace",
                      "28f5bdd8", matches[1]["subject"], "author time only", "keeps the serving engine", "build-box"):
             assert fact in text, fact
+        assert "cannot read the saved" not in text, "a merge keeps what reads the saved calls"
         shot(f"conflict-{theme}")
         if theme == "dark":
             _reconnect_during_question(page, dialog, status, focus=alternate)
@@ -267,7 +273,8 @@ def _conflict_choices(page, url, status, preflight, calls, engine, width, output
         end = confirm.bounding_box()
         assert start["x"] + start["width"] < end["x"], (start, end)
         for fact in ("aaaaaaaa → bbbbbbbb", "all local work", "commits with no match", "rescue copy", "working files",
-                     "staged version can be lost", "If the local branch", "end all its active runs", "build-box"):
+                     "staged version can be lost", "If the local branch", "end all its active runs", "build-box",
+                     "cannot read the saved model and tool calls"):
             assert fact in dialog.inner_text()
         assert reads == calls, "the same preflight and remote effects, no second read or Apply"
         shot(f"replace-{theme}")

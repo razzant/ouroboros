@@ -270,6 +270,15 @@ class Fold:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
+def leave(conn: sqlite3.Connection, version: int) -> None:
+    """Inside the caller's write transaction, its ordinary rows written again: the container is of VERSION, as before."""
+    for table in _TABLES:
+        conn.execute(f"DROP TABLE main.{table}")
+    conn.execute("DELETE FROM main.meta WHERE key = 'origin'")
+    conn.execute("INSERT OR REPLACE INTO main.meta (key, value) VALUES ('schema_version', ?)", (str(version),))
+    conn.execute("PRAGMA user_version = 0")
+
+
 # ---- by hand ---------------------------------------------------------------------------------
 
 class _Reader(sqlite3.Connection):

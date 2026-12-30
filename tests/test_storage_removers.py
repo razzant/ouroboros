@@ -295,7 +295,8 @@ def test_the_projection_and_query_data_read_the_same_removers(data, monkeypatch)
     projected = storage.count.projection(data)["removers"]
     assert projected == storage_removers.place_removers(data)
     assert set(projected) <= {place_id for place_id, _group, _spec in storage.PLACES}
-    assert "model_calls" not in projected, "nothing removes model calls: the place names no remover"
+    assert "memory_skills" not in projected, "nothing removes memory: the place names no remover"
+    assert projected["model_calls"] == [{"id": "call_records", "state": "never", "at": None}], "calls are compressed, never removed"
     [evidence, retirement, saved_states] = projected["task_results"]
     assert retirement["id"] == "runtime_retirement", "Task results names the job that retires call journals"
     assert saved_states["id"] == "saved_states", "and the pass that retires saved states for exact return"
@@ -382,6 +383,21 @@ def test_archives_names_compression_and_reads_its_log_plane_with_its_hold_and_no
         assert fact["compressed"] == compressed and not {"holds", "held", "released"} & set(fact), place
     assert storage_fact(data)["holds"] == {"record_compression": {"at": logs["at"], "holds": [hold]}}, \
         "the mind reads the hold once, without a zero for a count the job does not keep"
+
+
+def test_model_calls_name_their_compression_that_waits_for_the_next_version_runs_and_what_it_could_not_read(data):
+    def place():
+        return storage_removers.place_removers(data, engine=False)["model_calls"][0]
+
+    maintenance_jobs.record(data, "call_records", first_body="a" * 40)
+    assert (place()["id"], place()["state"]) == ("call_records", "never") and "compressed" not in place()
+    hold = {"class": "record_unreadable", "count": 1, "example": "task", "since": "2026-12-29T09:00:00Z"}
+    maintenance_jobs.record(data, "call_records", state="pending", holds=[hold], totals={"calls": {"compressed": 41, "saved_bytes": 7_000}})
+    fact = place()
+    assert (fact["state"], fact["compressed"], fact["saved_bytes"], fact["held"], fact["held_since"]) == (
+        "pending", 41, 7_000, 1, hold["since"]) and "released" not in fact
+    maintenance_jobs.record(data, "call_records", state="done", unsupported="no_file_locks")
+    assert place()["state"] == "unsupported" and "holds" not in place(), "a drive it cannot work on, not a pass's report"
 
 
 def test_the_custody_sweep_records_the_engine_pass_once_and_the_runtime_fact_reads_that_row(data, monkeypatch):
