@@ -259,16 +259,13 @@ class _CapabilityPolicyMixin:
             rows = model_catalog_rows(resp.json())
             from ouroboros.response_limits import record_catalog_limits
             from ouroboros.capability_evidence import canonical_evidence_root
-            record_catalog_limits(canonical_evidence_root(),
-                [(m.get("id"), (m.get("top_provider") or {}).get("max_completion_tokens")) for m in rows],
-                provider="openrouter", base_url="https://openrouter.ai/api/v1",
-                field="top_provider.max_completion_tokens", source="OpenRouter")
-            context_lengths, recorded = {}, {}
+            # Finish parsing every row before replacing evidence from the last successful read.
+            parameters, context_lengths, recorded = {}, {}, {}
             for m in rows:
                 mid = m.get("id") or ""
                 sp = m.get("supported_parameters")
                 if mid and isinstance(sp, list) and sp:
-                    cls._SUPPORTED_PARAMS_CACHE[mid] = set(sp)
+                    parameters[mid] = set(sp)
                     recorded.setdefault(mid, {})["supported_parameters"] = sorted(str(name) for name in sp)
                 # Context window (provider_metadata Capability Evidence source).
                 cl = m.get("context_length")
@@ -276,6 +273,11 @@ class _CapabilityPolicyMixin:
                     context_lengths[mid] = recorded.setdefault(mid, {})["context_length"] = int(cl)
                 if mid and isinstance(m.get("pricing"), dict):  # the tariff a display reads without a fetch (``llm_pricing``)
                     recorded.setdefault(mid, {})["pricing"] = m["pricing"]
+            record_catalog_limits(canonical_evidence_root(),
+                [(m.get("id"), (m.get("top_provider") or {}).get("max_completion_tokens")) for m in rows],
+                provider="openrouter", base_url="https://openrouter.ai/api/v1",
+                field="top_provider.max_completion_tokens", source="OpenRouter")
+            cls._SUPPORTED_PARAMS_CACHE.update(parameters)
             cls._CONTEXT_LENGTH_CACHE, cls._CONTEXT_LENGTH_OBSERVED_AT = context_lengths, utc_now_iso()
             # Image input is a fact about this exact route: one parser, stored
             # under the OpenRouter route scope with this response's time, so any
