@@ -176,7 +176,7 @@ def test_a_subagents_final_admission_rereads_the_lineage_it_was_prepared_for(hos
     for tid in ("parent", "root"):
         seed_result(host.root, tid, {"status": "running", "type": "task", "delegation_role": "root"})
     registry.bind_task_to_project(host.root, "root", "target", origin=MOVED)  # a farther ancestor's room
-    # What preparation read (``_admitted_child_project``): parent, its retry ids, its parent, root; ``parent``
+    # What preparation read (``_admitted_child_project``): parent, its parent, root; ``parent``
     # is unbound, so the nearest bound identity is ``root``.
     lineage = ["parent", "root"]
     basis = registry.project_admission_view(host.root, "target", frozen=True)

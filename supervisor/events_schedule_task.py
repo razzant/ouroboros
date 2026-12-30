@@ -348,12 +348,10 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     (``host_unscoped``), none; a record that only lacks one proves no scope. A parent's basis is the child's only
     for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
     for new work, and an absence it recorded is nothing to lend: what the registry says of that id is read anew (the
-    parent's lease stays). The lineage is the parent's own: its confirmed retry, parent and root from its running row
-    or, once it has left RUNNING, its stored record. A parent still RUNNING is authoritative, so its saved row is
-    not read; metadata retry labels never decide either. Its actual ancestor IDs are returned separately for event
-    ordering. Without a record only the parent id is known; an event's suggested root establishes no room."""
-    from ouroboros.project_admission import (ProjectAdmissionError, child_project_lineage, host_unscoped,
-                                         is_root_retry, lineage_project)
+    parent's lease stays). The lineage is the parent's own, as ``_child_project`` reads it: its parent and root from
+    its running row or stored record. Its actual ancestor IDs are returned separately for event ordering. Without a
+    record only the parent id is known; an event's suggested root establishes no room."""
+    from ouroboros.project_admission import ProjectAdmissionError, child_project_lineage, host_unscoped, lineage_project
     from ouroboros.projects_registry import project_admission_view, validate_project_admission
     from ouroboros.task_results import load_task_result
 
@@ -366,17 +364,10 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     parent = (running.get(str(parent_id)) or {}).get("task") or {}
     lineage = [parent_id] if parent_id else []
     try:
-        # A parent still RUNNING is authoritative: its saved record is not read. Only a parent gone
-        # from RUNNING supplies its saved record, whose top-level lineage is authoritative.
-        facts = parent or (gated(load_task_result, str(parent_id), strict=True)
-                           if parent_id and not parent else None) or {}
-        if is_root_retry(parent_id, facts):
-            # A root retry has no physical parent, and its metadata may carry a client-written
-            # parent/predecessor: the progress chain is just the physical parent itself.
-            ancestors = (str(parent_id),)
-        else:
-            ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
-        lineage = child_project_lineage(parent_id, facts)
+        facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
+        ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
+        meta = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
+        lineage = child_project_lineage(parent_id, meta, row=facts)
         bound = gated(lineage_project, lineage)
         basis = facts.get("_project_admission") if isinstance(facts.get("_project_admission"), dict) else {}
         # The parent's room now, as its producer read it: a binding of its lineage, else its own assigned one.

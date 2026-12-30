@@ -64,12 +64,16 @@ def _schedule(monkeypatch, repo, drive, *, scope="", by="parent", lineage=None):
     return answer, (events[0] if events else None), prepared
 
 
-def _admit(drive, event, *, by="parent", running=None):
+def _admit(drive, event, *, by="parent", running=None, stored=None):
+    """Admit ``event`` with its parent ``by`` still running on its row, or gone with only the record ``stored``."""
     from supervisor import events
 
     supervisor = _supervisor(drive)
     lineage = {"parent_task_id": "parent", "root_task_id": "parent"} if by == "kid" else {"root_task_id": "parent"}
-    supervisor.RUNNING.update({by: {"task": {"id": by, **lineage, **(running or {})}}})
+    if stored is None:
+        supervisor.RUNNING.update({by: {"task": {"id": by, **lineage, **(running or {})}}})
+    else:
+        seed_result(drive, by, {"status": "running", "type": "task", **stored})
     events._handle_schedule_task(event, supervisor)
     return supervisor
 
@@ -133,169 +137,76 @@ def test_an_unmoved_lineage_keeps_its_workers_scope(tmp_path, monkeypatch, scope
     assert task.get("_project_admission") == (admitted or None)  # the parent's own admission, unchanged
 
 
+@pytest.mark.parametrize("where", ["running", "stored"])
 @pytest.mark.parametrize("labels", [
     {"original_task_id": "parent"},
     {"timeout_retry_from": "parent"},
     {"original_task_id": "parent", "timeout_retry_from": "parent"},
-], ids=["original-only", "timeout-only", "matching-labels"])
-def test_client_retry_labels_do_not_move_a_helper_to_another_project(tmp_path, monkeypatch, labels):
-    """The API admits an unbound root in room-a. Its metadata names an unrelated task bound to room-b."""
+    {"original_task_id": "parent", "timeout_retry_from": "other"},
+], ids=["original-only", "timeout-only", "matching-labels", "conflicting-labels"])
+def test_client_retry_labels_do_not_move_a_helper_to_another_project(tmp_path, monkeypatch, where, labels):
+    """An unbound root works in room-a. Its client labels name an unrelated task bound to room-b."""
     repo, drive = _tree(tmp_path)
     metadata = {"root_task_id": "caller", "delegation_role": "root", **labels}
     answer, event, prepared = _schedule(monkeypatch, repo, drive, by="caller", scope="room-a", lineage=metadata)
     assert event is not None and event["project_id"] == "room-a" and prepared == ["room-a"], answer
 
-    supervisor = _admit(drive, event, by="caller", running={
-        "project_id": "room-a", "root_task_id": "caller", "delegation_role": "root", "metadata": metadata})
-    [task] = supervisor.PENDING
+    row = {"root_task_id": "caller", "delegation_role": "root", "project_id": "room-a", "metadata": metadata}
+    [task] = _admit(drive, event, by="caller", **{where: row}).PENDING
     assert task["project_id"] == task["_project_admission"]["project_id"] == "room-a"
     assert task["_prepared_lineage"] == ["caller"]
 
 
-@pytest.mark.parametrize(("retry_from", "room", "expected"), [
-    ("previous", "room-b", ["retry", "previous", "parent"]),
-    ("other", "room-a", ["retry", "parent"]),
-], ids=["root-retry", "conflicting-names"])
-def test_only_a_confirmed_root_retry_follows_the_previous_attempt(tmp_path, monkeypatch, retry_from, room, expected):
-    repo, drive = _tree(tmp_path, bound_to="room-a")
-    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
-    lineage = {"root_task_id": "parent", "delegation_role": "root",
-               "original_task_id": "previous", "timeout_retry_from": retry_from}
-    # The worker's saved record carries the host-written retry names; preparation reads it.
-    seed_result(drive, "retry", {"status": "running", "type": "task", **lineage})
-    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", lineage=lineage)
-    assert event is not None and event["project_id"] == room and prepared == [room], answer
-
-    supervisor = _admit(drive, event, by="retry", running=lineage)
-    [task] = supervisor.PENDING
-    assert task["project_id"] == task["_project_admission"]["project_id"] == room
-    assert task["_prepared_lineage"] == expected
-
-
-def test_a_restored_root_retry_ignores_client_retry_labels_after_it_leaves_running(tmp_path, monkeypatch):
-    """A paused historical root retry restored by Resume keeps its saved lineage.
-
-    Its saved record names only the logical root (the previous attempt), while the worker's metadata carries
-    client-written retry names for another room. A helper is prepared from it, then the parent leaves RUNNING.
-    Preparation and admission must agree on the saved Project, and only the physical parent (the retry itself)
-    is a progress ancestor.
-    """
-    repo, drive = _tree(tmp_path, bound_to="room-b")
+@pytest.mark.parametrize(("where", "named"), [("running", "previous"), ("stored", "other")],
+                         ids=["running-with-host-labels", "stored-with-client-labels"])
+def test_a_root_retrys_helper_joins_the_room_of_the_attempt_it_repeats(tmp_path, monkeypatch, where, named):
+    """An old automatic retry runs a root again under a new id, and its root is the attempt it repeats. That attempt was
+    moved to room-b while the retry works in room-a: the retry's helper joins room-b through that root, by its running
+    row with the labels its host wrote, and by the record it left with a client's labels, which name a task of room-a.
+    The retry is its helper's only progress ancestor."""
+    repo, drive = _tree(tmp_path, bound_to="")
     registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
     registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
-    seed_result(drive, "retry", {
-        "status": "running", "type": "task", "delegation_role": "root",
-        # The saved record names the previous attempt as the logical root and nothing else.
-        "root_task_id": "previous",
-    })
-    metadata = {"root_task_id": "previous", "delegation_role": "root",
-               "original_task_id": "other", "timeout_retry_from": "other"}
-    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
-                                       lineage=metadata)
-    assert event is not None, answer
-    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
+    lineage = {"root_task_id": "previous", "delegation_role": "root"}
+    labels = {"original_task_id": named, "timeout_retry_from": named}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-a",
+                                        lineage={**lineage, **labels})
+    assert event is not None and event["project_id"] == "room-b" and prepared == ["room-b"], answer
 
-    # The parent leaves RUNNING: admission reads only its saved record.
-    from supervisor import events
-
-    supervisor = _supervisor(drive)
-    events._handle_schedule_task(event, supervisor)
-    [task] = supervisor.PENDING
+    row = {**lineage, "project_id": "room-a", **(labels if where == "running" else {"metadata": labels})}
+    [task] = _admit(drive, event, by="retry", **{where: row}).PENDING
     assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
     assert task["_prepared_lineage"] == ["retry", "previous"]
-    assert "other" not in task["_prepared_lineage"]
     assert task["_progress_ancestors"] == ("retry",)
-    assert "other" not in task["_progress_ancestors"]
 
 
-def test_a_worker_with_an_unreadable_saved_task_ignores_client_retry_labels(tmp_path, monkeypatch):
-    """A worker whose saved task cannot be read must not fall back to client-written metadata retry labels.
+def test_only_a_parent_gone_from_running_has_its_saved_task_read_for_a_room(tmp_path, monkeypatch):
+    """A worker knows its own lineage and a running parent's row holds it: preparation and admission find the moved room
+    without the saved task, which may be stale or unreadable. A parent gone from RUNNING gives its lineage from that
+    record alone, read once and strictly."""
+    from types import SimpleNamespace
 
-    The worker is a restored root retry: its saved record names only the logical root (previous, room-b)
-    and no predecessor, while its metadata carries client-written retry names for another room (other,
-    room-a). With the saved row unreadable, preparation must still use the worker's own root, and admission
-    (the parent now leaves RUNNING) must agree from the saved record, with only the physical parent as
-    progress ancestor.
-    """
-    repo, drive = _tree(tmp_path, bound_to="room-b")
-    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
-    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
-    seed_result(drive, "retry", {
-        "status": "running", "type": "task", "delegation_role": "root",
-        # The saved record names the logical root (previous) and no predecessor itself.
-        "root_task_id": "previous",
-    })
-    metadata = {"root_task_id": "previous", "delegation_role": "root",
-               "original_task_id": "other", "timeout_retry_from": "other"}
+    from ouroboros.tools.control_scheduling import _child_project
+    from supervisor.events_schedule_task import _admitted_child_project
 
-    real_load = load_task_result
-    state = {"fail": True}
+    repo, drive = _tree(tmp_path)
+    reads = []
 
-    def guarded(root, task_id, *args, **kwargs):
-        if str(task_id) == "retry" and state["fail"]:
-            raise OSError("the saved task is unreadable")
-        return real_load(root, task_id, *args, **kwargs)
+    def spy(root, task_id, **options):
+        reads.append((task_id, options))
+        return load_task_result(root, task_id, **options)
 
-    monkeypatch.setattr("ouroboros.task_results.load_task_result", guarded)
-    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
-                                       lineage=metadata)
-    assert event is not None, answer
-    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
-    state["fail"] = False
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", spy)
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="parent", project_id="room-a",
+                      task_metadata={"root_task_id": "parent"})
+    room, refusal, _acting = _child_project(ctx, ctx.task_metadata, "parent", drive)
+    assert (room, refusal, reads) == ("room-b", "", [])
 
-    # The parent leaves RUNNING: admission reads only its saved record.
-    from supervisor import events
-
-    supervisor = _supervisor(drive)
-    events._handle_schedule_task(event, supervisor)
-    [task] = supervisor.PENDING
-    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
-    assert task["_prepared_lineage"] == ["retry", "previous"]
-    assert "other" not in task["_prepared_lineage"]
-    assert task["_progress_ancestors"] == ("retry",)
-    assert "other" not in task["_progress_ancestors"]
-
-
-def test_a_running_root_retry_admission_uses_its_running_row_not_the_saved_one(tmp_path, monkeypatch):
-    """A parent still RUNNING decides its room from its running row: its saved record is not read, so a stale
-    saved retry cannot redirect admission, and its client metadata labels are not used either."""
-    repo, drive = _tree(tmp_path, bound_to="room-b")
-    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
-    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
-    # Prep reads the saved row (the parent is not running yet) and follows its saved logical root.
-    seed_result(drive, "retry", {
-        "status": "running", "type": "task", "delegation_role": "root",
-        "root_task_id": "previous",
-    })
-    metadata = {"root_task_id": "previous", "delegation_role": "root",
-               "original_task_id": "other", "timeout_retry_from": "other"}
-    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
-                                       lineage=metadata)
-    assert event is not None, answer
-    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
-
-    # The parent is now RUNNING in room-b. Its saved record is replaced with one pointing at room-a, and any
-    # read of it would fail loudly: admission must use the running row, not the saved one.
-    seed_result(drive, "retry", {
-        "status": "running", "type": "task", "delegation_role": "root",
-        "root_task_id": "other",
-    })
-    real_load = load_task_result
-
-    def guarded(root, task_id, *args, **kwargs):
-        if str(task_id) == "retry":
-            raise AssertionError("admission read the saved parent while it was RUNNING")
-        return real_load(root, task_id, *args, **kwargs)
-
-    monkeypatch.setattr("ouroboros.task_results.load_task_result", guarded)
-    stale_running = {"project_id": "room-b", "root_task_id": "previous", "delegation_role": "root",
-                    "metadata": metadata}
-    supervisor = _admit(drive, event, by="retry", running=stale_running)
-    [task] = supervisor.PENDING
-    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
-    assert task["_prepared_lineage"] == ["retry", "previous"]
-    assert "other" not in task["_prepared_lineage"]
-    assert task["_progress_ancestors"] == ("retry",)
+    row = {"id": "parent", "root_task_id": "parent", "project_id": "room-a"}
+    for running, expected in (({"parent": {"task": row}}, []), ({}, [("parent", {"strict": True})])):
+        room, _basis, refusal, _lineage, _ancestors = _admitted_child_project(
+            {"project_id": "room-b"}, SimpleNamespace(RUNNING=running, DRIVE_ROOT=drive), None, "parent")
+        assert (room, refusal, reads) == ("room-b", None, expected)
 
 
 def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypatch):
@@ -352,7 +263,7 @@ def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_pa
     project_id, basis, refusal, lineage, ancestors = _admitted_child_project(
         event, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "kid-2")
     assert refusal is None and project_id == basis["project_id"] == "room-b"
-    assert lineage == ["kid-2", "parent"]
+    assert lineage == ["kid-2", "parent"]  # its parent is also its root
     assert ancestors == ("kid-2", "parent")
 
 
@@ -421,15 +332,10 @@ def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_do
 
 def _parent_elsewhere(drive, where, event, room):
     """Admit ``event`` with its parent running in ``room``, or gone from RUNNING with its record naming ``room``."""
-    from supervisor import events
-
     if where == "running":
         admitted = registry.project_admission_view(drive, room, frozen=True) if room else None
         return _admit(drive, event, running={"project_id": room, **({"_project_admission": admitted} if room else {})})
-    seed_result(drive, "parent", {"status": "running", "type": "task", "delegation_role": "root", "project_id": room})
-    supervisor = _supervisor(drive)
-    events._handle_schedule_task(event, supervisor)
-    return supervisor
+    return _admit(drive, event, stored={"delegation_role": "root", "project_id": room})
 
 
 def _refused(drive, supervisor, event):
