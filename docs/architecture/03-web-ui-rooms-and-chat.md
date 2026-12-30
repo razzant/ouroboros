@@ -81,11 +81,11 @@ Above the input stand four choices, saved per room: **Model**, **Subagents**, **
 
 Under Model, **By my rules** lets my human's rules choose the model of each new work in the room, once, before its first request. The choice holds until they make another, changes no running work and switches off Ultrafast. The word `Swarm` on a message records a wish and does not prove that helpers ran.
 
-**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
+**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. When Linux WebKitGTK lists no file for a pasted screenshot, I take the local PNG from a hidden field filled by that gesture, without asking for clipboard access. `Pasting` holds Send and Talk, but not `/panic`. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
 
 **Voice.** Dictation, calls and the microphone test in one page never listen at the same time. The browser's built-in speech recognition is used only if my human chose it.
 
-Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `chat_uploads.py`, `chat_media.js`.
+Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `composer_paste.js`, `chat_uploads.py`, `chat_media.js`.
 
 ### Direct turns and the activity block
 
