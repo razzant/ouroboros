@@ -887,7 +887,7 @@ def hold_budget_row(task: Dict[str, Any], *, reason: str, detail: str = "",
 def hold_result_fields(record: dict, code: str) -> dict:
     """The card and a Continue receipt project the queue's decision. Only a writer wait can clear itself."""
     limit = {"status": "budget_hold", "auto_resume": False, "exact_continuation": False}
-    if code != HOLD_CONTINUATION_WRITER:
+    if not writer_wait({BUDGET_HOLD_KEY: record}):
         limit["resume_policy"] = "explicit_selection_same_seam"
     return {"reason_code": code, "resource_limit": {**limit, **record}}
 
@@ -902,6 +902,9 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
     def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if (existing_result_only and not current) or (still is not None and not still(current)):
             return None
+        # A saved wait can predate a Panic on the card, even after the receipt landed.
+        if prepared and policy["cause"] == "app_stop" and record_policy(current.get("resource_limit"))["cause"] == "panic":
+            return None
         if prepared and policy["cause"] in {"app_stop", "panic"} and "continuation_admission" not in current:
             from supervisor.continuation_admission import PREPARED_STOP_FIELDS, card_stop, stopped_seed
 
@@ -912,9 +915,7 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
             if not current:
                 incoming.update(stopped_seed(prepared, record))
             elif "prepared_stop" in link or "resource_limit" in current:
-                prior = card_stop(current, task_id, prepared=prepared)
-                if record_policy(prior)["release"] == "owner" and policy["release"] != "owner":
-                    return None
+                card_stop(current, task_id, prepared=prepared)
                 if "prepared_stop" in link:
                     proof = {**link["prepared_stop"], **{k: record[k] for k in PREPARED_STOP_FIELDS}}
                     incoming["metadata"] = {**metadata, "continuation": {**link, "prepared_stop": proof}}
@@ -948,11 +949,9 @@ def project_writer_wait(result_root: pathlib.Path, task_id: str, wait: Dict[str,
 
 def resume_into_writer_wait(q: Any, task: Dict[str, Any], writers: Any, *, predecessor: str,
                             result_root: pathlib.Path, root_task_id: str) -> Dict[str, Any]:
-    """The explicit Resume of a held Continue whose earlier attempt's writers all observably run: the stop it
-    selected gives way to the Continue's own writer hold, which releases it once they settle and every other check
-    passes again. Nothing dispatches now and no child is selected. Queue lock held. The owner's own Resume of a moved
-    Presence turn decides first (#2566), while only the stop is on disk, so a refusal has nothing to withdraw and no
-    crash can restore a wait it refused. The wait stands only once its row is on disk, or the row returns as it was."""
+    """Under Q, explicit Resume trades a stop for a wait on proven running writers. No child is selected.
+    A moved Presence turn decides first (#2566), so a crash cannot restore a refused wait. Restore the row
+    if publication fails. Once the writers settle, the ordinary checks still apply."""
     from ouroboros.presence_carrier import owner_resume_lift
     from supervisor.budget_resume import take_back_owner_resume_lift
 

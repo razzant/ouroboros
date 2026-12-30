@@ -27,7 +27,7 @@ def observed(monkeypatch):
     for mod in (pc, pl):
         monkeypatch.setattr(mod, "process_group_id", lambda pid: state["group"])
         monkeypatch.setattr(mod, "pid_is_alive", lambda pid: not state["gone"])
-    monkeypatch.setattr(pl, "pid_provably_gone", lambda pid: state["gone"])
+        monkeypatch.setattr(mod, "pid_provably_gone", lambda pid: state["gone"])
     monkeypatch.setattr(identity, "process_kernel_birth", lambda pid: state["birth"])
     monkeypatch.setattr(identity, "observe_process", lambda pid: (state["birth"], state["live"]))
     monkeypatch.setattr(pc, "process_fingerprint", lambda *a: {"start_time": START, "cmd_sha256": "a" * 64})
@@ -184,8 +184,11 @@ def test_an_old_group_leader_does_not_add_a_storage_hold(tmp_path, monkeypatch, 
 def test_independent_group_obligation_survives_leader_exit(tmp_path, monkeypatch, observed, purpose):
     _legacy(tmp_path, purpose)
     observed.update(live=False, gone=True)
+    monkeypatch.setattr(pc, "pid_is_zombie", lambda pid: pytest.fail("zombie probe of a gone PID"))
     monkeypatch.setattr(pc, "process_group_has_live_members", lambda pgid: pgid == PID)
     assert _selected(tmp_path) == ["live"]
+    monkeypatch.setattr(pc, "process_group_has_live_members", lambda pgid: False)
+    assert _selected(tmp_path) == []
 
 
 @pytest.mark.parametrize("holder,expected", [(WINDOWS, ["live"]), ("win-filetime:133485408000000002", [])])

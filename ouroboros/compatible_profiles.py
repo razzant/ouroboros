@@ -30,18 +30,18 @@ def target_profile(provider: str, get, connection: str) -> dict:
     return target
 # --- Subscription pin provenance and per-role exclusion ownership (shared across D01/D02/D03/D09/D12) ---
 class _SettingsBindingPin(str):
-    __slots__ = ("settings_binding", "verified_retry", "restore_none", "ignored_slot", "unresolved_hold", "unsettled_provisional", "follow_settings", "acting_pin", "incompatible_reason")
-    def __new__(cls, pin: str, binding: tuple[str, bool, str] | None, verified_retry: bool = False, restore_none: bool = False, ignored_slot: tuple = (), unresolved_hold: bool = False, unsettled_provisional: bool = False, follow_settings: bool = True, acting_pin: bool | None = None, incompatible_reason: str = ""):
+    __slots__ = ("settings_binding", "verified_retry", "restore_none", "ignored_slot", "unresolved_hold", "unsettled_provisional", "follow_settings", "acting_pin", "incompatible_reason", "admitted_repair")
+    def __new__(cls, pin: str, binding: tuple[str, bool, str] | None, verified_retry: bool = False, restore_none: bool = False, ignored_slot: tuple = (), unresolved_hold: bool = False, unsettled_provisional: bool = False, follow_settings: bool = True, acting_pin: bool | None = None, incompatible_reason: str = "", admitted_repair: bool = False):
         obj = super().__new__(cls, str(pin or ""))
         obj.settings_binding = (str(binding[0] or ""), bool(binding[1]), str(binding[2] or "")) if binding is not None else None
         obj.verified_retry, obj.restore_none, obj.ignored_slot = bool(verified_retry), bool(restore_none), (ignored_slot if isinstance(ignored_slot, _ExclusionSlot) else tuple(ignored_slot or ()))
-        obj.unresolved_hold, obj.unsettled_provisional, obj.follow_settings, obj.acting_pin, obj.incompatible_reason = bool(unresolved_hold), bool(unsettled_provisional), bool(follow_settings), acting_pin, str(incompatible_reason or "")
+        obj.unresolved_hold, obj.unsettled_provisional, obj.follow_settings, obj.acting_pin, obj.incompatible_reason, obj.admitted_repair = bool(unresolved_hold), bool(unsettled_provisional), bool(follow_settings), acting_pin, str(incompatible_reason or ""), bool(admitted_repair)
         return obj
     def __deepcopy__(self, _memo): return self
-def settings_pin(pin: Optional[str], binding: tuple[str, bool, str] | None, *, verified_retry: bool = False, restore_none: bool = False, ignored_slot: tuple = (), unresolved_hold: bool = False, unsettled_provisional: bool = False, follow_settings: bool = True, acting_pin: bool | None = None, incompatible_reason: str = "") -> Optional[str]:
-    return None if pin is None else _SettingsBindingPin(str(pin), binding, verified_retry, restore_none, ignored_slot, unresolved_hold, unsettled_provisional, follow_settings, acting_pin, incompatible_reason)
+def settings_pin(pin: Optional[str], binding: tuple[str, bool, str] | None, *, verified_retry: bool = False, restore_none: bool = False, ignored_slot: tuple = (), unresolved_hold: bool = False, unsettled_provisional: bool = False, follow_settings: bool = True, acting_pin: bool | None = None, incompatible_reason: str = "", admitted_repair: bool = False) -> Optional[str]:
+    return None if pin is None else _SettingsBindingPin(str(pin), binding, verified_retry, restore_none, ignored_slot, unresolved_hold, unsettled_provisional, follow_settings, acting_pin, incompatible_reason, admitted_repair)
 def _rewrap_pin(pin: Any, ignored_slot: tuple, *, acting: Any = None, verified: Any = None, binding: Any = None, follow: Any = None) -> Any:
-    return settings_pin(str(pin or ""), getattr(pin, "settings_binding", None) if binding is None else binding, verified_retry=bool(getattr(pin, "verified_retry", False)) if verified is None else bool(verified), restore_none=bool(getattr(pin, "restore_none", False)), ignored_slot=ignored_slot, unsettled_provisional=bool(getattr(pin, "unsettled_provisional", False)), follow_settings=getattr(pin, "follow_settings", True) if follow is None else bool(follow), acting_pin=getattr(pin, "acting_pin", None) if acting is None else acting, incompatible_reason=str(getattr(pin, "incompatible_reason", "") or ""))
+    return settings_pin(str(pin or ""), getattr(pin, "settings_binding", None) if binding is None else binding, verified_retry=bool(getattr(pin, "verified_retry", False)) if verified is None else bool(verified), restore_none=bool(getattr(pin, "restore_none", False)), ignored_slot=ignored_slot, unsettled_provisional=bool(getattr(pin, "unsettled_provisional", False)), follow_settings=getattr(pin, "follow_settings", True) if follow is None else bool(follow), acting_pin=getattr(pin, "acting_pin", None) if acting is None else acting, incompatible_reason=str(getattr(pin, "incompatible_reason", "") or ""), admitted_repair=bool(getattr(pin, "admitted_repair", False)))
 class _ExclusionSlot(tuple):
     def __new__(cls, items: tuple, wait_key: tuple[str, str] | None = None, origin_gen: int = 0):
         obj = super().__new__(cls, items)
@@ -797,14 +797,23 @@ def reprepare_wait_call(context: Any, step: Any, src_err: BaseException, attempt
         raise
 def publish_wait_entry(waiter: Any, row: dict, check_control: Any, before_retry: Any = None) -> None:
     import time; from ouroboros import config, llm_route_options
+    wid, lock = row.get("wait_id"), (getattr(waiter, "lock", None) or contextlib.nullcontext())
+    tracking = waiter.__dict__.setdefault("_tracking_publish_ids", set()) if hasattr(waiter, "__dict__") else None
+    if tracking is not None and wid:
+        with lock: tracking.add(wid)
     try:
         while llm_route_options.publish_unless_busy(waiter._publish, row)[1]:
             check_control(); time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC); check_control()
             if before_retry is not None: before_retry()
     except BaseException:
-        if row.get("wait_id") not in (getattr(waiter, "_canonical_published_ids", None) or ()):
+        if wid not in (getattr(waiter, "_canonical_published_ids", None) or ()):
             row["state"] = "resolved"; waiter.quota_leave(row["wait_id"], str(row.get("_slot_id") or ""))
         raise
+    finally:
+        if wid:
+            with lock:
+                if tracking is not None: tracking.discard(wid)
+                if isinstance(pub := getattr(waiter, "_canonical_published_ids", None), set): pub.discard(wid)
 def _read_unsettled_row(waiter: Any, item: Mapping) -> tuple[dict | None, bool]:
     from ouroboros.store import StoreBusy
     if not (wait_id := str(item.get("wait_id") or "")): return None, False
