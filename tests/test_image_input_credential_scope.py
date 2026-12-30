@@ -127,7 +127,9 @@ def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkey
         assert catalog[0]["vendor/m"]["context_length"] == 80000
         assert gateway.recorded == [""]
         for payload in ({"error": "refused"}, {"error": "refused", "data": [{"id": "other/m"}]},
-                        {}, {"data": None}, {"data": [{"name": "no ID"}]}):
+                        {}, {"data": None}, {"data": [{"name": "no ID"}]},
+                        {"data": [{"id": "other/m", "supported_parameters": ["temperature"]},
+                                  {"id": "vendor/m", "supported_parameters": [{}]}]}):
             answer.json = lambda: payload
             LLMClient._read_openrouter_catalogue()
             assert LLMClient._CAPABILITIES_FETCH_OK is False and LLMClient._CAPABILITIES_FAILED_AT
