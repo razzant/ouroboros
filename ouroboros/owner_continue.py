@@ -1168,9 +1168,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
 
 
 def continuation_room(drive_root: Any, predecessor_task_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
-    """The current Project binding outranks the interrupted row's old room; the original words and folder stay.
-
-    Unreadable or changed facts required for an offer refuse before the claim (B4=A)."""
+    """A strict binding outranks admission, including while the result's Project write is pending."""
     from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.task_finalization import moved_presence_quota_project
 
@@ -1189,8 +1187,7 @@ def continuation_room(drive_root: Any, predecessor_task_id: str, result: Dict[st
 
 
 def carried_execution_fields(binding: Dict[str, Any]) -> Dict[str, Any]:
-    """The successor result's copy of the work's budget before any attempt of it starts (#939):
-    a Continue of a successor that never ran hands the same closed total on."""
+    """A successor carries the work's closed budget even when continued before its first attempt."""
     if "execution_timeout_sec" not in binding:
         return {}
     from ouroboros.model_wait import execution_opening

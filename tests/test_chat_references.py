@@ -8,10 +8,12 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_references import reference_from_row, resolve_reply
 from ouroboros.model_wait import TaskModelWait
 from supervisor import message_bus
-from tests import _dialogue as dialogue_test
+from tests import _chat_delivery, _dialogue as dialogue_test
 from tests._bindings import save_bindings
 from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests.test_chat_attachments import _history, _web_bridge
+
+host = _chat_delivery.host
 
 
 def test_reply_is_host_resolved_and_replay_uses_the_same_address(tmp_path, monkeypatch, healthy_main):
@@ -261,6 +263,45 @@ def test_automatic_reply_follows_source_visibility_in_the_selected_room(tmp_path
             assert "reply_to" not in projection
         else:
             assert projection["reply_to"] == reference_from_row(row)
+
+
+@pytest.mark.parametrize("old,retained", [("garden", False), ("main", False), ("shed", False), ("shed", True)])
+def test_final_quote_follows_the_registered_project(host, old, retained):
+    from ouroboros.chat_references import visible_source_reply
+    from ouroboros.gateway.history import _assemble_history_response
+    from ouroboros.owner_relay import origin_snapshot, owner_row_source
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, terminal_delivery
+
+    root = host.root
+    rooms = {"main": 1, **{name: create_project(root, name)["chat_id"] for name in ("garden", "shed")}}
+    opening = {"direction": "in", "chat_id": 1, "source": "web", "client_message_id": "garden",
+               "ts": "2024-04-08T13:45:00Z", "text": "Count the seedlings"}
+    if not retained:
+        dialogue_store.append(root, "chat", opening)
+    ref, text = owner_row_source(opening)
+    binding = {"task_id": "count", "project_id": "garden", "project_chat_id": rooms[old],
+               "source_ref": ref, "source_text": text, "source_projectable": True}
+    save_bindings(root, {"bindings": {"count": binding}})
+    meta = {"origin_message_snapshot": origin_snapshot(opening, root, include_reply=True)} if retained else {}
+    write_task_result(root, "count", "running", chat_id=1, task_attempt=2, origin_message_ref=ref, metadata=meta)
+    event = {"type": "send_message", "task_id": "count", "chat_id": 1, "task_attempt": 2, "text": "Forty",
+             "delivery_id": terminal_delivery.delivery_id_for("count", "Forty"), "terminal_origin": "model_final"}
+    assert terminal_delivery.register_pending_delivery(root, event)
+    assert events_chat_delivery._handle_send_message(event, host.ctx)
+    [live] = [frame for frame in host.frames if frame.get("content") == "Forty"]
+    [stored] = [row for row in dialogue_test.chat_rows(root) if row.get("text") == "Forty"]
+    history = json.loads(_assemble_history_response(root, rooms["garden"], 20, 0))
+    [replay] = [row for row in history["messages"] if row.get("text") == "Forty"]
+    quote = reference_from_row(opening)
+    assert live["chat_id"] == stored["chat_id"] == rooms["garden"] and live["project_thread"] is True
+    assert live["reply_to"] == stored["reply_to"] == replay["reply_to"] == quote
+    assert visible_source_reply(root, ref, rooms["shed"], reply=quote) == {}
+    # A missing registration must not grant the quote to the room with the old number.
+    missing = {**binding, "project_id": "missing", "project_chat_id": rooms["shed"]}
+    save_bindings(root, {"bindings": {"count": missing}})
+    assert visible_source_reply(root, ref, rooms["shed"], reply=quote) == {}
 
 
 @pytest.mark.parametrize("client_id", ["garden", ""], ids=["named", "idless"])

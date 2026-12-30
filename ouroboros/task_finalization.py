@@ -422,8 +422,8 @@ def presence_root_project_room(env_drive_root: Any, task: Dict[str, Any]) -> int
 
     try:
         root = pathlib.Path(task.get("budget_drive_root") or env_drive_root)
-        return int(RoomResolver(root, strict=True)(task.get("id"), task.get("parent_task_id"),
-                                                  task.get("root_task_id")) or 0)
+        return int(RoomResolver(root, strict=True, prove_absence=True)(
+            task.get("id"), task.get("parent_task_id"), task.get("root_task_id")) or 0)
     except Exception:
         log.warning("Project room of Presence root %s unreadable; its final stays owed for the room rule",
                     task.get("id"), exc_info=True)

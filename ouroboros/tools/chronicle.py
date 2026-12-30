@@ -673,7 +673,8 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     if gaps:
         from ouroboros.room_appearances import GAP_DETAILS
 
-        head += "".join(f"; incomplete: {GAP_DETAILS[kind]}" for kind in sorted(gaps))
+        details = {**GAP_DETAILS, **chat_chain.ROOM_RULE_GAPS}
+        head += "".join(f"; incomplete: {details[kind]}" for kind in sorted(gaps))
     if alone and not kept:  # one row asked by itself, absent from this room's selection (not from the page)
         head += f"; this reading of room {room} did not return that row"
 
@@ -867,35 +868,36 @@ def _read_source(ctx: Any, root: Path, ref: Any, start: int, limit: int) -> str:
                    lambda end: f"memory_read(source_ref=<same>, start={end})")
 
 
-def _groups(root: Path, store: ChronicleStore) -> List[Dict[str, Any]]:
-    """Every conversation with an open room, as the block of a focus without a room captures it."""
+def _groups(root: Path, store: ChronicleStore, *, lost: Optional[dict] = None) -> List[Dict[str, Any]]:
+    """Every conversation with an open room. Placement gaps belong to the capture, even when no group remains."""
     from ouroboros import memory_view as mv, memory_view_conversations as conversations
     from ouroboros.projects_registry import list_projects
 
     with capture(root, view_plan=memory_inventory.tail_read_plan()):
         notes, projects = mv._notes_by_room(store), list_projects(root)
         collected = dict(gaps={}, quiet={}, sealed={}, ordered_seals=set())
-        rows = memory_inventory.open_rows_by_room(root, sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects), **collected)
+        rows = memory_inventory.open_rows_by_room(root, lost=lost, **collected,
+                                                  sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
         return conversations.capture(store, root, mv.ViewSpec("integrator"), mv.room_labeler(root), rows, notes,
                                      row_lineage(root), projects=projects, **collected)
 
 
-def _read_owed(root: Path, store: ChronicleStore, start: int, limit: int) -> str:
-    """The conversations whose words no page holds (``memory_waiting.owed_listing``), oldest first."""
+def _read_rooms(root: Path, store: ChronicleStore, start: int, limit: int, *, room_id: str = "*") -> str:
+    """Open rooms by conversation, or the conversations awaiting a page, oldest first. Offsets address the body."""
+    from ouroboros.memory_view_events import catalogue_lines
     from ouroboros.memory_waiting import owed_listing
 
-    return _window(*owed_listing(_groups(root, store)), start, limit, lambda n: f"memory_read(room_id='conversations', start={n})")
-
-
-def _read_rooms(root: Path, store: ChronicleStore, start: int, limit: int) -> str:
-    """Every open room, by conversation: the block's own capture (``memory_view_conversations``), one line a room."""
-    from ouroboros.memory_view_events import catalogue_lines
-
-    groups = _groups(root, store)
-    lines = [line for group in groups for line in catalogue_lines(group)]
-    count = sum(len(group["rooms"]) for group in groups)
-    return _window(f"Open rooms: {count} in {len(groups)} conversations", "\n".join(lines), start, limit,
-                   lambda n: f"memory_read(room_id='*', start={n})")
+    lost = {}
+    groups = _groups(root, store, lost=lost)
+    if room_id == "conversations":
+        head, body = owed_listing(groups)
+    else:
+        count = sum(len(group["rooms"]) for group in groups)
+        head = f"Open rooms: {count} in {len(groups)} conversations"
+        body = "\n".join(line for group in groups for line in catalogue_lines(group))
+    if gap := lost.get("room_gap"):
+        head += f"; incomplete: {chat_chain.ROOM_RULE_GAPS[gap]}"
+    return _window(head, body, start, limit, lambda n: f"memory_read(room_id='{room_id}', start={n})")
 
 
 def _read_story(root: Path, store: ChronicleStore, start: int, limit: int) -> str:
@@ -1002,10 +1004,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                            work_words_text(ctx), start, limit, lambda n: f"memory_read(owner_words=true, start={n})")
         elif story:
             text = _read_story(root, store, start, limit)
-        elif str(room_id) == "*":
-            text = _read_rooms(root, store, start, limit)
-        elif str(room_id) == "conversations":
-            text = _read_owed(root, store, start, limit)
+        elif str(room_id) in {"*", "conversations"}:
+            text = _read_rooms(root, store, start, limit, room_id=str(room_id))
         elif str(room_id) in {"late_reviews", "notes"}:
             from ouroboros.late_review_marks import mark_landing, mark_outcome
             from ouroboros.memory_view import _notes_by_room, room_labeler
@@ -1022,10 +1022,10 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             text, read_at = _read_node(root, str(node_id), start, limit, str(revision or ""))
             note_node(ctx, node_id, text, start, read_at)
         elif rows:
-            text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period, "untold": untold},
+            text = _read_rows(root, _room(ctx, root, room_id, writing=False), {**bounds, "task_id": task_id, "period": period, "untold": untold},
                               start, limit, ctx, fingerprint)
         else:
-            text, listed = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
+            text, listed = _read_records(root, _room(ctx, root, room_id, writing=False), after_seq, limit)
             note_listed(ctx, listed)  # each record this page holds whole is read once the page is delivered
     except _NotActivated as exc:
         return _not_activated(ctx, exc)

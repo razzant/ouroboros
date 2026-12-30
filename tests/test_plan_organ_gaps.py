@@ -6,10 +6,9 @@ from __future__ import annotations
 
 import json
 
-from ouroboros import plan_record
+from ouroboros import dialogue_store, plan_record
 from ouroboros.review_records import ReviewActorRecord
 from ouroboros.tools import plan_ask, plan_packet
-from ouroboros.utils import append_jsonl
 from tests.test_plan_task_tool import CLEAN, _call, _record, _reply, _slots, _user_text, _write, harness as _harness
 
 harness = _harness  # noqa: F811 - pytest fixture re-export
@@ -22,9 +21,10 @@ CAUSE = "the harness could not start a session for this profile"
 
 def _room(harness, ctx):
     ctx.current_chat_id = 1
-    chat = harness.drive / "logs" / "chat.jsonl"
-    append_jsonl(chat, {"direction": "in", "chat_id": 1, "ts": "2026-10-15T10:00:00Z", "text": "Use the agreed outline"})
-    append_jsonl(chat, {"direction": "out", "chat_id": 1, "ts": "2026-10-15T10:01:00Z", "text": "Option A is faster"})
+    dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "ts": "2026-10-15T10:00:00Z",
+                                                  "text": "Use the agreed outline"})
+    dialogue_store.append(harness.drive, "chat", {"direction": "out", "chat_id": 1, "ts": "2026-10-15T10:01:00Z",
+                                                  "text": "Option A is faster"})
 
 
 def _frames(harness, ask_id):

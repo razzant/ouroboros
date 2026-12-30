@@ -1578,7 +1578,11 @@
         },
         "suggested_name": "Own time",
         "reason_code": "final_message",
-        "continuation_offer": null,
+        "continuation_offer": {
+          "eligible": false,
+          "cause": "",
+          "refusal": "predecessor_live"
+        },
         "accounted_upper_bound_usd": null
       }
     ],

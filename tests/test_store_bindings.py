@@ -74,6 +74,7 @@ def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store
         assert txn.meta("schema_version") == 14
         assert not sb._present(txn) and txn.meta(sb.EPOCH) is None
     assert sb.projection(old) == {}, "a store that predates the table holds no binding"
+    assert sb.slim_rows(old, ["t1"]) == {} and _meta(old, "schema_version") == 14
     with pytest.raises(StoreMigrating):
         _bind(old, _row("t1"))  # a bind never writes past an unprepared store
     sb.prepare(old)
@@ -81,6 +82,7 @@ def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store
         assert txn.meta("schema_version") == store.SCHEMA_VERSION
         assert txn.meta(sb.EPOCH) and txn.meta("probe") == 1
     assert _bind(old, _row("t1"))[1] == "inserted"
+    assert sb.slim_rows(old, ["t1"]) == {"t1": _row("t1")}
 
 
 def test_the_bind_inserts_once_enriches_one_way_and_refuses_another_project(root):
@@ -185,6 +187,9 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     with pytest.raises(store.StoreBusy):
         sb.projection(root)  # cannot answer now: never "b is unbound"
     assert sb.display(root) is held is sb.last_known(root), "a display may show the last map it read"
+    with pytest.raises(store.StoreBusy):
+        registry.project_chat_for_task(root, "a", strict=True)
+    assert registry.project_chat_for_task(root, "a") == 101
 
     def untyped(*args, **kwargs):  # a read-only report's immutable reader raises SQLite's own errors
         raise sqlite3.OperationalError("unable to open database file")
@@ -193,8 +198,49 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     with pytest.raises(sqlite3.OperationalError):
         sb.projection(root)  # an effect read still fails loudly
     assert sb.display(root) is held, "a display shows its last map on a stand-in reader's untyped error too"
+    assert registry.project_chat_for_task(root, "a") == 101
     monkeypatch.setattr(store, "open_store", real)
     assert list(sb.projection(root)) == ["a", "b"]
+
+
+def test_a_recent_address_survives_contention_without_becoming_a_map(root, monkeypatch):
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("busy", reason="contention")
+
+    _bind(root, _row("before"))
+    whole = sb.projection(root)
+    _bind(root, _row("moved", origin_absent="system"))
+    _bind(root, _row("no-chat", chat=0))
+    selected = sb.slim_rows(root, ["moved", "no-chat"])
+    assert selected["moved"]["project_id"] == "room-a" and not selected["no-chat"]["project_chat_id"]
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "open_store", busy)
+        assert registry.project_id_for_task(root, "moved") == "room-a"
+        assert registry.project_id_for_task(root, "no-chat") == ""
+        assert registry.RoomResolver(root).binding_chat("no-chat") == 0
+        assert sb.display(root) is whole and "moved" not in whole
+        with pytest.raises(store.StoreBusy):
+            registry.project_id_for_task(root, "moved", strict=True)
+        with sb.read_before(root, 0):
+            fault.setattr(sb, "_identity", lambda *_: pytest.fail("file read under Q"))
+            assert registry.project_chat_for_task(root, "moved") == 0
+            assert registry.RoomResolver(root)("moved") == 0
+            with pytest.raises(store.StoreBusy):
+                registry.project_chat_for_task(root, "moved", strict=True)
+    _bind(root, _row("moved", ref=_ref(), text="retained"))
+    assert sb.slim_rows(root, ["moved"])["moved"]["source_ref"] == _ref()
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "open_store", busy)
+        rooms = registry.RoomResolver(root)
+        assert rooms.binding_chat("moved") == 0 and rooms.bindings is whole and not rooms.complete
+        assert sb.slim_rows(root, ["moved"], strict=False)["moved"] == {"project_id": "room-a", "project_chat_id": 101}
+    new = sb.projection(root)
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "open_store", busy)
+        assert sb.slim_rows(root, ["moved"], strict=False)["moved"] == new["moved"]
+        assert "source_ref" in new["moved"] and "source_text" not in new["moved"]
+        sb.forget(root)
+        assert registry.project_chat_for_task(root, "moved") == 0
 
 
 def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallback(root, monkeypatch):
@@ -216,11 +262,15 @@ def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallba
             sb.projection(root)
         assert len(waits) == 3 and waits[1] > 0 and waits[2] > 0, "contention is transient: never remembered"
         assert sb.display(root) is held
+    assert sb.slim_rows(root, ["a"], strict=False) == {"a": held["a"]} and waits[-1] == 0
     waits.clear()
     with sb.one_read(), sb.read_before(root, 0):  # read before a lock, inside a pass: contention is its answer
         for _ in range(2):
             with pytest.raises(store.StoreBusy):
                 sb.projection(root)  # under the lock: raised again with no store wait
+            with pytest.raises(store.StoreBusy):
+                sb.slim_rows(root, ["a"])
+            assert sb.slim_rows(root, ["a"], strict=False) == {"a": held["a"]}
     assert waits == [0.0], waits
     monkeypatch.setattr(store, "open_store", real)
     from tests._bindings import break_bindings, heal_bindings
@@ -232,20 +282,24 @@ def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallba
         monkeypatch.setattr(store, "open_store", busy)
         with pytest.raises(StoreMigrating):
             sb.projection(root)  # remembered: raised again with no second read
+        with pytest.raises(StoreMigrating):
+            sb.slim_rows(root, ["a"])
         monkeypatch.setattr(store, "open_store", real)
     heal_bindings(root)
     with sb.one_read():
         current = sb.projection(root)
         monkeypatch.setattr(store, "open_store", busy)
         assert sb.projection(root) is current and sb.display(root) is current, "one current read per operation"
+        assert sb.slim_rows(root, ["a", "missing"]) == {"a": current["a"]}
     monkeypatch.setattr(store, "open_store", real)
     with sb.one_read():
         assert list(sb.projection(root)) == ["a", "b"]
         _bind(root, _row("c", origin_absent="system"))
+        assert sb.slim_rows(root, ["c"]) == {"c": _row("c", origin_absent="system")}
         assert list(sb.projection(root)) == ["a", "b", "c"], "the operation's own bind is seen by its later reads"
 
 
-def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from_the_old_map(root):
+def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from_the_old_map(root, monkeypatch):
     statements = []
     with store.open_store(root, write=False) as txn:
         txn.conn.set_trace_callback(statements.append)
@@ -260,10 +314,20 @@ def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from
         source.backup(target)  # the store at revision 1
     _bind(root, _row("b", origin_absent="system"))
     assert list(sb.projection(root)) == ["a", "b"]  # held at revision 2
+    _bind(root, _row("selected"))
+    assert registry.project_chat_for_task(root, "selected") == 101
     store.close_connections(path)
     for suffix in ("-wal", "-shm"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     copy.replace(path)  # a restored copy: another file
+    with monkeypatch.context() as fault:
+        def busy(*args, **kwargs):
+            raise store.StoreBusy("busy", reason="contention")
+        fault.setattr(store, "open_store", busy)
+        assert registry.project_chat_for_task(root, "b") == 0
+        assert registry.project_chat_for_task(root, "selected") == 0
+        rooms = registry.RoomResolver(root)
+        assert rooms.binding_chat("b") == rooms.binding_chat("selected") == 0
     _bind(root, _row("c", origin_absent="system"))  # revision 2 again, another history
     assert list(sb.projection(root)) == ["a", "c"], "the same (epoch, seq) of another file is read anew"
 
@@ -350,7 +414,7 @@ def test_a_sealed_page_never_silently_omits_a_founding_message_while_the_binding
     heal_bindings(root)
 
 
-def _traced(monkeypatch):
+def _traced(monkeypatch, *, steps=None):
     """Every statement the store's transactions run while patched (``store.open_store``)."""
     import contextlib
 
@@ -360,9 +424,13 @@ def _traced(monkeypatch):
     def traced(*args, **kwargs):
         with real(*args, **kwargs) as txn:
             txn.conn.set_trace_callback(seen.append)
+            if steps is not None:
+                txn.conn.set_progress_handler(lambda: steps.append(1) or 0, 1)
             try:
                 yield txn
             finally:
+                if steps is not None:
+                    txn.conn.set_progress_handler(None, 0)
                 txn.conn.set_trace_callback(None)
 
     monkeypatch.setattr(store, "open_store", traced)
@@ -376,7 +444,7 @@ def test_one_bind_runs_the_same_statements_over_ten_rows_as_over_thousands(tmp_p
 
     from tests._bindings import save_bindings
 
-    shapes = []
+    shapes, reads = [], []
     for count in (10, 2000):
         root = tmp_path / str(count)
         registry.create_project(root, "alpha", name="alpha")  # the registry first: a binding row is its evidence
@@ -386,6 +454,15 @@ def test_one_bind_runs_the_same_statements_over_ten_rows_as_over_thousands(tmp_p
             registry.bind_task_to_project(root, "fresh", "alpha", origin={"absent": "system"})
         shapes.append([re.sub(r"'[^']*'|\b\d+\b", "?", statement) for statement in seen])
         sb.forget(root)
+        with monkeypatch.context() as scoped:
+            # A full scan can return the same two rows in the same one statement.
+            steps = []
+            _traced(scoped, steps=steps)
+            selected = sb.slim_rows(root, ["fresh", "not-bound", "seed-0"])
+        assert list(selected) == ["seed-0", "fresh"]
+        reads.append(len(steps))
+        sb.forget(root)
+    assert 0 < reads[0] and 0 < reads[1] <= 2 * reads[0], reads
     assert shapes[0] == shapes[1], "the same statements over 10 and 2,000 rows"
     assert not any("FROM task_bindings b" in shape and "WHERE" not in shape for shape in shapes[1]), shapes[1]
 
@@ -434,14 +511,41 @@ def test_a_bind_commits_inside_the_registry_hold_a_deletion_waits_for(root, monk
         holder.close()
 
 
-def test_room_rows_and_supplied_rows_carry_their_copies(root):
+def test_room_rows_and_supplied_rows_carry_their_copies(root, monkeypatch):
     _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
     _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))
     _bind(root, _row("c", chat=101, origin_absent="system"))
     assert [(row["task_id"], row.get("source_text")) for row in sb.room_rows(root, 101)] == [
         ("a", "for room a"), ("c", None)]
+    with monkeypatch.context() as patch:
+        statements = _traced(patch)
+        addressed = sb.slim_rows(root, ["c", *(f"miss-{i}" for i in range(1100)), "b", "c"])
+    assert sum("FROM task_bindings" in sql for sql in statements) == 1
+    assert not any("binding_texts" in sql for sql in statements)
     slim = sb.projection(root)
+    assert addressed == {"b": slim["b"], "c": slim["c"]}
     assert [row.get("source_text") for row in sb.with_texts(root, [slim["b"], slim["c"]])] == ["for room b", None]
+
+
+def test_room_openings_use_the_table_key_and_the_captured_placement(root):
+    from ouroboros.gateway.history import _origin_fallback_rows
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from tests._bindings import save_bindings
+
+    def opening(tid):
+        ref = build_owner_message_ref(chat_id=1, client_message_id=tid, ts="2026-01-01T00:00:00Z", text=tid)
+        return _row(tid, ref=ref, text=tid, source_projectable=True)
+
+    old = opening("legacy")
+    old.pop("task_id")
+    save_bindings(root, {"bindings": {"legacy": old, "enriched": _row("enriched", origin_absent="system")}})
+    captured = sb.projection(root)
+    _bind(root, opening("enriched"))
+    _bind(root, opening("added"))
+    before = _origin_fallback_rows(root, 101, [], bindings=captured)
+    after = _origin_fallback_rows(root, 101, [], bindings=sb.projection(root))
+    assert [row["text"] for row in before] == ["legacy"]
+    assert {row["text"] for row in after} == {"legacy", "enriched", "added"}
 
 
 def test_the_boot_import_merges_archives_and_removes_the_older_lock(tmp_path):

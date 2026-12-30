@@ -1,7 +1,6 @@
 """A named answer waits for its predecessors at the actual chat/outbox boundary."""
 
 import sqlite3
-from collections import OrderedDict, deque
 from itertools import count
 from pathlib import Path
 from threading import Event, Thread
@@ -13,39 +12,10 @@ import pytest
 from ouroboros import dialogue_retry as retry, dialogue_store, store, task_finalization, utils
 from ouroboros.task_results import write_task_result
 from supervisor import events_chat_delivery as delivery, message_bus, progress_delivery, terminal_delivery as td
-from supervisor.event_observation import ObservedEventQueue
-from tests._dialogue import chat_rows, confirm_first_use, progress_rows
+from tests._chat_delivery import host as _host
+from tests._dialogue import chat_rows, progress_rows
 
-
-@pytest.fixture
-def host(tmp_path, monkeypatch):
-    confirm_first_use(tmp_path)
-    dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "text": "seed", "ts": "2026-01-01T00:00:00Z"})
-    frames = []
-    bridge = message_bus.LocalChatBridge({})
-    bridge._broadcast_fn = frames.append
-    wire = ObservedEventQueue()
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
-    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
-    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
-    monkeypatch.setattr(utils, "_log_sink", None)
-    monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
-    monkeypatch.setattr(delivery, "_ACTIVE_DELIVERIES", set())
-    monkeypatch.setattr(delivery, "_DEFERRED_DELIVERIES", set())
-    monkeypatch.setattr(progress_delivery, "_fences", {})
-    monkeypatch.setattr(progress_delivery, "_unconfirmed", {})
-    monkeypatch.setattr(retry, "_rows", OrderedDict())
-    monkeypatch.setattr(retry, "_bytes", 0)
-    monkeypatch.setattr(retry, "_offer_seq", 0)
-    monkeypatch.setattr(retry, "_in_flight", None)
-    monkeypatch.setattr(retry, "_retry_after", 0)
-    monkeypatch.setattr(retry, "_counts", dict.fromkeys(retry._counts, 0))
-    monkeypatch.setattr(retry, "_requested", Event())
-    monkeypatch.setattr(retry, "_wake", None)
-    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=wire,
-                          send_with_budget=message_bus.send_with_budget, append_jsonl=utils.append_jsonl)
-    return SimpleNamespace(root=tmp_path, ctx=ctx, wire=wire, frames=frames)
+host = _host
 
 
 def _step(host, tid, *, line="earlier step", ancestry=("project-root",), lineage=()):
@@ -652,7 +622,7 @@ def test_completion_between_stop_probe_and_effect_withdraws_the_volatile_stop(ho
         assert td.pending_deliveries(host.root) == []
 
     update = td.update_json_locked
-    resolve = delivery._bound_project_chat_id
+    resolve = delivery.terminal_project_room
 
     def before_register(path, mutate, **kwargs):
         assert td.pending_deliveries(host.root) == []  # the claimant has already read absence
@@ -662,14 +632,14 @@ def test_completion_between_stop_probe_and_effect_withdraws_the_volatile_stop(ho
 
     def before_send(*args):
         assert [row["delivery_id"] for row in td.pending_deliveries(host.root)] == [did]
-        monkeypatch.setattr(delivery, "_bound_project_chat_id", resolve)
+        monkeypatch.setattr(delivery, "terminal_project_room", resolve)
         complete()
         return resolve(*args)
 
     if boundary == "register":
         monkeypatch.setattr(td, "update_json_locked", before_register)
     else:
-        monkeypatch.setattr(delivery, "_bound_project_chat_id", before_send)
+        monkeypatch.setattr(delivery, "terminal_project_room", before_send)
     assert _sweep(host) == [] and crossed == [True]
     assert td.pending_deliveries(host.root) == [] and _chat(host, event) == [] and host.frames == []
     assert delivery.unsaved_deferred_delivery_count(host.root) == 0

@@ -29,7 +29,7 @@ _MAX_METADATA = 16 * 1024 * 1024
 _HANDOFF_SECONDS = 2
 READ_PATH = ContextVar("room_history_read_path", default=None)  # optional observer for local acceptance instrumentation
 _DIAGNOSTICS = {
-    ("ouroboros.projects_registry", "readable_rooms"): "The Project registry vouches for no room; Main's saved history is withheld",
+    ("ouroboros.projects_registry", "warn_unreadable_rooms"): "The Project registry vouches for no room; Main's saved history is withheld",
     ("ouroboros.gateway.history", "_collect_chat_rows"): "Failed to read chat history",
     ("ouroboros.gateway.history", "_collect_progress_rows"): "Failed to read progress log",
     ("ouroboros.gateway.history_paging", "show_rows"): "A history row could not be shown",

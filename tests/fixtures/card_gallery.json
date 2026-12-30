@@ -7798,7 +7798,11 @@
             {
               "_is_direct_chat": false,
               "cancelable": true,
-              "continuation_offer": null,
+              "continuation_offer": {
+                "cause": "",
+                "eligible": false,
+                "refusal": "predecessor_live"
+              },
               "convertible_to_project": false,
               "history_id": "progress:511",
               "history_position": {
@@ -8196,7 +8200,11 @@
             {
               "_is_direct_chat": false,
               "cancelable": true,
-              "continuation_offer": null,
+              "continuation_offer": {
+                "cause": "",
+                "eligible": false,
+                "refusal": "predecessor_live"
+              },
               "convertible_to_project": false,
               "history_id": "progress:513",
               "history_position": {

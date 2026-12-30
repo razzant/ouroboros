@@ -213,14 +213,14 @@ def membership_facts(root: Any) -> MembershipFacts:
 
 def _membership_facts(root: Any) -> MembershipFacts:
     from ouroboros.project_dialogue import _source_ref_identity, physical_origin_refs  # D15->D17 is lazy-only
-    from ouroboros.projects_registry import all_task_bindings, list_reserved_projects, project_task_bindings, RoomResolver
+    from ouroboros.projects_registry import all_task_bindings, list_reserved_projects, RoomResolver
 
     projects = frozenset(int(project["chat_id"]) for project in list_reserved_projects(root))
     by_key: Dict[Tuple[Any, ...], set] = {}
-    bound = []
-    for binding in project_task_bindings(root).values():
+    bound, rooms = [], RoomResolver(root)
+    for binding in rooms.bindings.values():
         try:
-            chat = int(binding.get("project_chat_id") or 0)
+            chat = int(binding.get("project_chat_id") or 0) if isinstance(binding, dict) else None
         except (TypeError, ValueError):
             continue
         if chat in projects:
@@ -230,8 +230,8 @@ def _membership_facts(root: Any) -> MembershipFacts:
         key = _source_ref_identity(ref) if ref else None
         if key is not None:
             by_key.setdefault(key, set()).add(chat)
-    facts = MembershipFacts(projects, dict(all_task_bindings(root)),
-                            {key: frozenset(chats) for key, chats in by_key.items()}, RoomResolver(root))
+    facts = MembershipFacts(projects, all_task_bindings(root, rooms.bindings),
+                            {key: frozenset(chats) for key, chats in by_key.items()}, rooms)
     if proof := capture_memo(root, "membership_proof", lambda: None):
         proof.enter_context(facts.rooms.defer_answers())
     return facts
@@ -538,11 +538,6 @@ def tail_filling(memo):
                if key in ("tail", "terminal_tail", "view_pages") or isinstance(key, tuple) and key[0] == "terminal_tail")
 
 
-def _authority(store: ChronicleStore) -> int:
-    """The chronicle authority the facts read now reflect: the append-only journal's size projects one index."""
-    return store.journal_size()
-
-
 def _active_frontier(store: ChronicleStore) -> Optional[Dict[str, Any]]:
     """The legacy frontier, or ``None`` before activation (a reader never creates the chronicle)."""
     if not store.log_path.exists():
@@ -568,6 +563,7 @@ def conversation_seal_rooms(notes, projects) -> set[str]:
 def open_rows_by_room(root: Any, gaps: Optional[Dict[str, set]] = None,
                       quiet: Optional[Dict[str, List[Entry]]] = None,
                       sealed: Optional[Dict[str, List[Entry]]] = None, *,
+                      lost: Optional[dict] = None,
                       ordered_seals: Optional[set[str]] = None,
                       sealed_rooms: Optional[AbstractSet[str]] = None) -> Dict[str, List[Entry]]:
     """The open rows of every room that has one: after the frontier, outside the room's sealed set, in
@@ -577,7 +573,8 @@ def open_rows_by_room(root: Any, gaps: Optional[Dict[str, set]] = None,
     from the same tail; they can consider earlier words, never seal them. ``sealed`` collects sealed rows in dialogue
     coordinate order for rooms whose latest row has Place provenance. With ``sealed_rooms`` real Places get full
     seals only for that set, open rooms, reply gaps and possible binding destinations; inactive ones supply gists.
-    Main and Projects supply selected conversation facts. ``ordered_seals`` names monotone full histories."""
+    Main and Projects supply selected conversation facts. ``ordered_seals`` names monotone full histories.
+    ``lost`` collects gaps affecting the entire capture, even a room with no remaining rows."""
     store = ChronicleStore(root)
     with capture(root, view_plan=tail_read_plan()):
         frontier = _active_frontier(store)
@@ -586,7 +583,7 @@ def open_rows_by_room(root: Any, gaps: Optional[Dict[str, set]] = None,
         facts = membership_facts(root)
         pages = (_view_tail_once(root, frontier).pages if capture_memo(root, "view_tail", lambda: False)
                  else [_projection_rows(root, frontier)])
-        return _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms)
+        return _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms, lost)
 
 
 def _addressed_fact(fact):
@@ -612,7 +609,7 @@ def _in_reader_order(entries: List[Entry]) -> List[Entry]:
 
 
 @timed_section("memory_view.open_rows")
-def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms):
+def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms, lost):
     from ouroboros.memory_sealing import LocalSealFacts, WholeRows, materialize_seals
     from ouroboros.room_appearances import REPLY_TARGET_UNREADABLE  # D15->D17 is lazy-only
     from ouroboros.room_membership import capture_reply_targets, unknown_target_rooms
@@ -675,6 +672,8 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
             opened, considered = whole.entries(opened, considered)
         for room in missing:
             gaps.setdefault(str(room), set()).add(REPLY_TARGET_UNREADABLE)
+        if lost is not None and not facts.rooms.complete:
+            lost["room_gap"] = "rooms_unreadable_bindings"
         for room, entries in considered.items():
             quiet.setdefault(room, []).extend(entries)
         # Preserve first appearance order: a gist with equal positions can appear in more than one room.
@@ -929,7 +928,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
     if not store.log_path.exists():
         return []
     root = pathlib.Path(root)
-    authority, facts = _authority(store), membership_facts(root)
+    authority, facts = store.journal_size(), membership_facts(root)  # the append-only journal's size projects one index
     from ouroboros import dialogue_store as ds
     ds.require_imported(root, "chat")
     key = (authority, facts[:3])  # the registry facts themselves: equal values, the same verdicts

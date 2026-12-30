@@ -13,6 +13,8 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any, Callable, FrozenSet, List, Mapping, Optional
 
+from ouroboros.store_binding_rows import binding_address, room_address
+
 # ``chat_references.reference_from_row`` stamps what decides a Reply target's room, read at
 # Reply time from the target row itself: its task's room ("work": a later binding moves the
 # link with the task), the room it was written in ("room"), or none (host receipts and
@@ -34,6 +36,168 @@ TARGET_UNKNOWN, TARGET_ABSENT, GAP_KEY = "unknown", "absent", "gap:"
 # erase): outside that key's range, so only this rule's catch-up closes it, both keys together.
 CURRENT_GAP_KEY = "gap2:"
 GAP_KEYS = (CURRENT_GAP_KEY, GAP_KEY)
+
+
+class HistoryReservations:
+    """One indexed read's identities, including closed and deleted rooms. Never used to send.
+
+    A display can still show a healthy room beside a bad row. Neither a repeated id nor
+    a repeated chat proves a binding's destination. Keep such claims distinct from absence.
+    """
+
+    def __init__(self, rows, *, stamp=None):
+        self.by_id, self.by_chat = {}, {}
+        self.stamp = stamp
+        self.direct_only = False
+        self._selection = None
+        for row in rows:
+            pid, chat = row["id"], row["chat_id"]
+            if chat in self.by_chat:
+                if other := self.by_chat[chat]:
+                    self.by_id[other["id"]] = None
+                self.by_chat[chat] = self.by_id[pid] = None
+            else:
+                self.by_id[pid] = None if pid in self.by_id else row
+                self.by_chat[chat] = row
+
+    @classmethod
+    def display(cls, records):
+        """Keep the claims of even an unreadable neighbour on a readable id or chat.
+        A bad row by itself establishes no room. Check only its keys after the pass.
+        """
+        from ouroboros.project_admission import display_row
+
+        damaged = []
+
+        def readable():
+            for raw in records:
+                if (row := display_row(raw)) is not None:
+                    yield row
+                elif isinstance(raw, dict):
+                    damaged.append((raw.get("id"), raw.get("chat_id")))
+
+        index = cls(readable())
+        for pid, chat in damaged:
+            if isinstance(pid, str) and pid in index.by_id:
+                index.by_id[pid] = None
+            if type(chat) is int and (row := index.by_chat.get(chat)):
+                index.by_id[row["id"]] = index.by_chat[chat] = None
+        return index
+
+    def room(self, chat):
+        from ouroboros.store import StoreError
+
+        row = self.by_chat.get(chat)
+        if chat in self.by_chat and (row is None or self.by_id.get(row["id"]) is not row):
+            raise StoreError("Ambiguous Project reservation")
+        return row
+
+    def select(self, bindings, chat, *, destinations=None, gaps=None, subset=False):
+        """One pass for the room's probes, references and copies. A new map invalidates the selection."""
+        from ouroboros.store import StoreError
+
+        self.room(chat)
+        selected = self._selection
+        if destinations is not None or selected is None or selected.snapshot is not bindings or selected.chat != chat:
+            selected = HistoryBindings(bindings, self.by_id, chat, destinations=destinations, direct_only=self.direct_only)
+            if not subset:  # a quoted source may need just a few tasks; keep the page's selection
+                self._selection = selected
+        if selected.unavailable:
+            if gaps is None:
+                raise StoreError("Project binding has no unique reservation")
+            gaps.add("rooms_unreadable_bindings")
+        return selected
+
+    def openings(self, root, chat):
+        """A physical read can stop at a gap. Join only the rows it selected, even
+        if the store can now supply a newer binding map than the display had."""
+        from ouroboros.store_bindings import projection
+
+        if self._selection is not None and self._selection.chat == chat:
+            return self._selection
+        return self.select(projection(root) if self.room(chat) else {}, chat)
+
+
+def history_reservations(root, reserved=None, strict=False):
+    """Borrow a reader's verified reservations, or take its one identity snapshot."""
+    from ouroboros.project_admission import _registry_snapshot
+    from ouroboros.projects_registry import reserved_rooms
+    from ouroboros.store_bindings import history_index
+
+    if isinstance(reserved, HistoryReservations):
+        return reserved
+    if reserved is not None:
+        return HistoryReservations(row if "id" in row else {"id": pid, **row} for pid, row in reserved.items())
+    if strict:
+        return HistoryReservations(reserved_rooms(root))
+    return history_index(root, lambda: HistoryReservations.display(_registry_snapshot(root, allow_missing=True)[0]["projects"]))
+
+
+def opening_address(value):
+    """A history-only chat number. Conversion does not authorize a task move."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def history_address(row, reserved, *, opening=False, direct_only=False):
+    """Return the registered chat of an explicit placement, zero without a usable
+    address. A numeric string can name a physical opening but never move a task.
+    A missing or competing reservation cannot give another Project the old number.
+    """
+    if not isinstance(row, dict):
+        return 0
+    raw = row.get("project_chat_id")
+    if not room_address(opening_address(raw) if opening and isinstance(raw, str) else raw):
+        return 0
+    pid, _ = binding_address(row)
+    project = reserved.get(pid)
+    chat = room_address(project.get("chat_id")) if project else 0
+    if not chat:
+        # An unclassified address can still show a row where it was written. Honour
+        # readable moves and refuse competing claims, never use a binding's old number.
+        if direct_only and pid not in reserved:
+            return 0
+        from ouroboros.store import StoreError
+        raise StoreError("Project binding has no unique reservation")
+    return chat
+
+
+class HistoryBindings:
+    """The task probes and all opening candidates of one Project from one immutable map.
+    A page also takes the explicit destinations for its cursor in this same pass.
+    """
+
+    def __init__(self, bindings, reserved, chat, *, destinations=None, direct_only=False):
+        from ouroboros.store import StoreError
+
+        self.snapshot, self.chat = bindings, chat
+        self.unavailable = self.malformed = False
+        self.tasks, self.openings = {}, {}
+        if direct_only and not reserved:
+            return
+        for tid, row in bindings.items():
+            try:
+                placed = history_address(row, reserved, opening=True, direct_only=direct_only)
+            except StoreError:
+                # A broken neighbour cannot take a healthy room down. The row predicate still
+                # refuses if the task is reached by another probe, e.g. its written chat.
+                self.unavailable |= opening_address(row.get("project_chat_id")) == chat
+                self.malformed = True
+                continue
+            if not placed:
+                self.malformed = True
+                continue
+            if room_address(row["project_chat_id"]):
+                if destinations is not None:
+                    destinations[tid] = placed
+                if placed == chat:
+                    self.tasks[tid] = row
+            else:
+                self.malformed = True  # a checked reader reports the task gap beside a usable opening
+            if placed == chat and isinstance(row.get("source_ref"), dict):
+                self.openings[tid] = row
 
 
 def _ref_chat(ref: Mapping[str, Any]) -> int:

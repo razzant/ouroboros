@@ -27,7 +27,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso  # one compact JSON text: key order kept, facts round-trip
-from ouroboros import store_bindings, store_checkpoint, store_connections, store_empty, store_hot_facts, store_task_cards, store_timing
+from ouroboros import store_binding_rows, store_checkpoint, store_connections, store_empty, store_hot_facts, store_task_cards, store_timing
 from ouroboros.store_connections import (  # noqa: F401 -- store facade, including pool diagnostics
     StoreBusy, StoreError, _CONNECTION_GUARD, _CONNECTION_POOLS, _close_cached, close_connections,
     close_connections_under, drained_connections_under, thread_read_connections,
@@ -110,7 +110,7 @@ CREATE TABLE custody_outbox (event_id TEXT PRIMARY KEY, run_id TEXT, task_id TEX
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """ + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + PRESENCE_BINDING_INDEX + "".join(
     f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n" for column in FLAG_COLUMNS.values()
-) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_bindings.SCHEMA + store_hot_facts.SCHEMA
+) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_binding_rows.SCHEMA + store_hot_facts.SCHEMA
 
 
 class StoreMigrating(StoreError):
@@ -1339,7 +1339,7 @@ class Txn:
             held = int(self.meta(key) or 1)
             store_hot_facts.upgrade(self, held, int(value))
             store_task_cards.upgrade(self, held, int(value))
-            store_bindings.upgrade(self, held, int(value))
+            store_binding_rows.upgrade(self, held, int(value))
             if held < PRESENCE_BINDING_VERSION <= int(value):
                 self.conn.execute(PRESENCE_BINDING_INDEX)
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
