@@ -347,12 +347,20 @@ _PREPARED_ROOT_BILLING: contextvars.ContextVar = contextvars.ContextVar("prepare
 
 
 def prepare_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Ordinary admissions turn every unavailable authority into a refusal, never a group."""
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable
+
+    try:
+        return read_root_billing(task)
+    except BillingAuthorityUnavailable as exc:
+        return {"billing_authority_unavailable": exc.kind}
+
+
+def read_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The whole-work binding of a ROOT about to be admitted, resolved OFF the queue lock.
 
-    The lookup may read the money ledger (its own cross-process lock; in a cold
-    process a full parse), so a caller that holds ``_queue_lock`` for its own
-    admission transaction resolves this first, inside ``prepared_root_billing``.
-    ``None`` for a child: nothing to resolve.
+    Keep the ledger's typed failure for Restart's one preparation probe.
+    A child has no binding to resolve here.
     """
     root_id = str(task.get("id") or "").strip()
     if not root_id or str(task.get("root_task_id") or root_id) != root_id:
@@ -360,15 +368,10 @@ def prepare_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     from ouroboros.config import runtime_setting
     from ouroboros.usage_admission import task_billing_fields
 
-    from ouroboros.usage_ledger import BillingAuthorityUnavailable
-
     limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
-    try:
-        return task_billing_fields(task, root_id, limit if limit > 0 else None,
-                                   task.get("budget_drive_root") or DRIVE_ROOT, pin_initial=True,
-                                   persist_initial=False)
-    except BillingAuthorityUnavailable as exc:
-        return {"billing_authority_unavailable": exc.kind}  # admission blocks typed, never a group
+    return task_billing_fields(task, root_id, limit if limit > 0 else None,
+                               task.get("budget_drive_root") or DRIVE_ROOT, pin_initial=True,
+                               persist_initial=False)
 
 
 _UNRESOLVED = object()
@@ -864,7 +867,11 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     # A required receipt's row is held from its append until its outcome is proved: a reader off Q (Evolution's status)
     # never sees it queued while its receipt is still being written (#2799). Q-holding readers see no change.
     held = receipt_required and not restoring
-    with capture_admitted_closure(task) as admitted_closure, prepared_root_billing(task), _queue_lock:
+    # A conversation transfer can already hold this task's off-Q reads so it can retry
+    # a busy preparation without ever repeating the append or its receipt.
+    inputs = _PREPARED_ROOT_BILLING.get() if transfer_from is not None else None
+    billing = contextlib.nullcontext() if inputs and inputs[0] == task["id"] else prepared_root_billing(task)
+    with capture_admitted_closure(task) as admitted_closure, billing, _queue_lock:
         # An optional receipt keeps its former synchronous sequence (an update's resolver, under its own Q):
         # enqueue_task's own barrier, then the receipt; a refused barrier answers its old block, never a hold.
         admitted = enqueue_task({**task, ADMISSION_RECEIPT_HOLD: token} if held else task,

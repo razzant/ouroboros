@@ -473,11 +473,31 @@ def prepare_waiting_project(root, task: dict) -> None:
         from ouroboros.project_admission import project_admission_view
         from ouroboros.workspace_admission import room_lens_applies
 
-        # The queue checks this basis at append, then freezes it, including the empty folder.
-        basis = task.get("_project_admission") or project_admission_view(root, pid, frozen=not room_lens_applies(task))
+        # A move supersedes the admitted opening. Only an uncaptured default still needs fencing at append.
+        basis = (task.get("_project_admission") or (task.get(PREPARE_KEY) or {}).get("project")
+                 or project_admission_view(root, pid, frozen=not room_lens_applies(task)))
         if basis["project"]["chat_id"] != task["chat_id"]:
             raise ValueError("The Project does not match the opening's room.")
         task["_project_admission"] = basis
+
+
+def _unstarted_opening(task: dict, reads: ExitStack) -> bool:
+    """Prepare a copy and hold its admission reads until the queue takes the turn."""
+    from ouroboros.store_bindings import projection
+    from ouroboros.task_results import load_task_result
+    from supervisor import queue, update_quiz_turn
+    from supervisor.worker_chat_lane import _deferred_quiz_source
+
+    root = queue.DRIVE_ROOT
+    prepare_waiting_project(root, task)  # even the first card read can meet contention
+    if _deferred_quiz_source(task["metadata"]):
+        if update_quiz_turn.WINDOW not in task["metadata"]:
+            update_quiz_turn.remember_answer(root, task, update_quiz_turn._opening(root, task))
+    elif load_task_result(root, task["id"], strict=True):
+        return False  # ordinary words keep the existing result's own return rules
+    reads.enter_context(queue.prepared_root_billing(task, resolved=queue.read_root_billing(task)))
+    projection(root)  # surface any error cached by bindings_before_q before the append
+    return True
 
 
 def queue_unstarted_turns() -> None:
@@ -489,12 +509,15 @@ def queue_unstarted_turns() -> None:
     an unapplied binding before launch. A tuple already applied here must be copied intact.
     A Stop arriving during transfer follows the id into PENDING. Restart selection and dispatch
     check it there, so changes to other tasks' Stops cannot invalidate the transfer.
+    A busy preparation gets one immediate probe per turn, separate from the move. The queue
+    alone decides the outcome once an append or receipt might have landed.
     """
     from ouroboros.project_placement import applied_placement
     from ouroboros.server_control import panic_termination_requested
-    from ouroboros.task_results import load_task_result
-    from supervisor import queue, update_quiz_turn
-    from supervisor.worker_chat_lane import _deferred_quiz_source
+    from ouroboros.store import StoreBusy, acquisition_budget
+    from ouroboros.usage_ledger import BillingAuthorityBusy
+    from supervisor import queue
+    from supervisor.workspace_preparation import store_contention
 
     if _queue_lock._is_owned() or not queue.owns_live_queue(_pool().DRIVE_ROOT):
         return
@@ -503,33 +526,46 @@ def queue_unstarted_turns() -> None:
                    if meta.get("fresh_identity") and meta["attempt"] == 1
                    and not meta["task"].get("admission_author") and resumes_on_lane(meta["task"])]
     for meta in waiting:
-        tid, root = meta["task"]["id"], queue.DRIVE_ROOT
+        tid = meta["task"]["id"]
         try:
             def current(row):
                 return (not panic_termination_requested() and _still_awaits_dispatch(tid, meta)
                         and applied_placement(row) == applied_placement(meta["task"]))
 
-            for _ in range(2):  # the task can acquire its immutable Project binding once during preparation
+            moved = False
+            prior = None
+            while True:
                 if panic_termination_requested():
                     return
                 with _queue_lock:
                     if not _still_awaits_dispatch(tid, meta):
                         break
-                    task = dict(meta["task"], drive_root=str(root), metadata=dict(meta["task"].get("metadata") or {}))
-                if tid in _held_by_a_stop([meta]):
-                    break
-                if _deferred_quiz_source(task["metadata"]):
-                    if update_quiz_turn.WINDOW not in task["metadata"]:
-                        update_quiz_turn.remember_answer(root, task, update_quiz_turn._opening(root, task))
-                elif load_task_result(root, tid, strict=True):
-                    break  # ordinary words keep the existing result's own return rules
-                prepare_waiting_project(root, task)
-                saved = queue.enqueue_with_admission_receipt(task, durable=True, prepare_admission=current,
-                                                             transfer_from=meta)
-                if saved.get("_admission_blocked") != "admission_preparation_failed":
-                    if saved.get("_admission_blocked") or saved.get("_admission_uncertain"):
-                        log.warning("Restart could not confirm the queued opening of turn %s", tid)
-                    break
+                    live = meta["task"]
+                    task = dict(live, drive_root=str(queue.DRIVE_ROOT), metadata=dict(live.get("metadata") or {}))
+                # A probe must present the original default (even no folder) to the
+                # queue's guard. A move brings its own complete execution tuple.
+                if prior is not None and "_project_admission" in prior and applied_placement(prior) == applied_placement(task):
+                    task["_project_admission"] = prior["_project_admission"]
+                with ExitStack() as reads:
+                    try:
+                        with acquisition_budget(0) if prior is not None else nullcontext():
+                            if tid in _held_by_a_stop([meta]) or not _unstarted_opening(task, reads):
+                                break
+                    except (StoreBusy, BillingAuthorityBusy) as busy:
+                        ledger_busy = isinstance(busy, BillingAuthorityBusy) and busy.rollback_confirmed is True
+                        if prior is not None or not (store_contention(busy) or ledger_busy):
+                            raise
+                        prior = task
+                        continue  # reread the exact row, Stop and Panic without another store wait
+                    saved = queue.enqueue_with_admission_receipt(task, durable=True, prepare_admission=current,
+                                                                 transfer_from=meta)
+                if (not moved and saved.get("_admission_never_admitted")
+                        and saved.get("_admission_blocked") == "admission_preparation_failed"):
+                    moved = True  # the task can acquire its immutable Project binding once
+                    continue
+                if saved.get("_admission_blocked") or saved.get("_admission_uncertain"):
+                    log.warning("Restart could not confirm the queued opening of turn %s", tid)
+                break
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             log.warning("Restart could not save the opening of turn %s", tid, exc_info=True)
 
@@ -709,6 +745,7 @@ def live_turn_count() -> int:
 
 def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "", quiet: bool = False,
                reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False,
+               opening_project: dict | None = None,
                claim: Optional[Callable[[Callable[[], dict]], dict | None]] = None) -> Dict[str, Any] | None:
     """Under Q and the repo-writer gate lock (the caller's): the RUNNING row, marked, awaiting its barrier.
 
@@ -730,6 +767,8 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     task_id = str(task["id"])
     stamp_conversation_seed(task, client_message_id, quiet=quiet, reply_expected=reply_expected,
                             census={"direct_turns_at_entry": live_turn_count()})
+    if opening_project is not None:  # admission fixes the folder choice, even no folder. The carrier still binds.
+        task[PREPARE_KEY]["project"] = {**opening_project, "frozen": True}
     # The host-only fresh-identity mark rides the dispatched copy, never the published row.
     row_task = {key: value for key, value in task.items() if key != "_fresh_identity"}
     meta = _awaiting_row(row_task, attempt=1, client_message_id=client_message_id, reply_expected=reply_expected,
