@@ -210,7 +210,7 @@ def test_nonwork_reply_tries_readable_progress_before_disposing_of_chat_error(tm
 
 
 def test_hidden_progress_preview_waits_for_readable_visibility(tmp_path, monkeypatch):
-    from ouroboros import project_admission
+    from ouroboros import projects_registry
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
     from tests._dialogue import confirm_first_use
 
@@ -223,7 +223,7 @@ def test_hidden_progress_preview_waits_for_readable_visibility(tmp_path, monkeyp
     def busy(_root):
         raise dialogue_store.StoreBusy("registry read busy", reason="contention")
 
-    monkeypatch.setattr(project_admission, "reserved_rooms", busy)
+    monkeypatch.setattr(projects_registry, "reserved_rooms", busy)
     with pytest.raises(dialogue_store.StoreBusy):
         refs.resolve_reply(tmp_path, address, strict_transient=True)
     assert refs.resolve_reply(tmp_path, address) == unresolved

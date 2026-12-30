@@ -509,6 +509,20 @@ test('a helper\'s end is one line of its card and keeps its report, whichever of
     }
 });
 
+for (const [how, live] of [['live', true], ['after a reload', false]]) test(`a helper whose end carries its review ends once, ${how}, and the room goes on`, async (t) => {
+    const end = { ...said('kid', '', 9), subagent_event: 'completed', status: 'completed', result: 'Two shelves are empty.',
+        review_projection: { panels: [{ panel_id: 'p1', surface: 'task_acceptance', aggregate_signal: 'PASS', reason: 'It holds.', actors: [] }] } };
+    const page = helperRoom(t, () => ({ messages: [rootRow(), row(said('kid', 'I count the shelves', 1), 2), ...(live ? [] : [row(end, 3)])] }));
+    await page.refresh();
+    if (live) page.chat(end);
+    page.chat(said('next', 'I read the invoices', 10));
+    const kid = page.record('kid');
+    assert.deepEqual([kid.finished, page.chip('kid'), page.line('kid')], [true, 'Done', 'Two shelves are empty.']);
+    assert.equal(kid.items.filter((item) => item.report).length, 1, 'told once');
+    assert.equal(page.card('kid').querySelector('[data-live-review-summary]').textContent, 'Reviews 1');
+    assert.equal(page.line('next'), 'I read the invoices');
+});
+
 test('an older server sends none of it: a helper says what this page heard, else its state', async (t) => {
     const room = helperRoom(t, () => ({ messages: [rootRow(), row(said('kid', 'I read the store.', 5, { task_attempt: undefined }), 5)] }));
     await room.refresh();

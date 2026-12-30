@@ -8,10 +8,12 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_references import reference_from_row, resolve_reply
 from ouroboros.model_wait import TaskModelWait
 from supervisor import message_bus
-from tests import _dialogue as dialogue_test
+from tests import _chat_delivery, _dialogue as dialogue_test
 from tests._bindings import save_bindings
 from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests.test_chat_attachments import _history, _web_bridge
+
+host = _chat_delivery.host
 
 
 def test_reply_is_host_resolved_and_replay_uses_the_same_address(tmp_path, monkeypatch, healthy_main):
@@ -261,6 +263,45 @@ def test_automatic_reply_follows_source_visibility_in_the_selected_room(tmp_path
             assert "reply_to" not in projection
         else:
             assert projection["reply_to"] == reference_from_row(row)
+
+
+@pytest.mark.parametrize("old,retained", [("garden", False), ("main", False), ("shed", False), ("shed", True)])
+def test_final_quote_follows_the_registered_project(host, old, retained):
+    from ouroboros.chat_references import visible_source_reply
+    from ouroboros.gateway.history import _assemble_history_response
+    from ouroboros.owner_relay import origin_snapshot, owner_row_source
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, terminal_delivery
+
+    root = host.root
+    rooms = {"main": 1, **{name: create_project(root, name)["chat_id"] for name in ("garden", "shed")}}
+    opening = {"direction": "in", "chat_id": 1, "source": "web", "client_message_id": "garden",
+               "ts": "2024-04-08T13:45:00Z", "text": "Count the seedlings"}
+    if not retained:
+        dialogue_store.append(root, "chat", opening)
+    ref, text = owner_row_source(opening)
+    binding = {"task_id": "count", "project_id": "garden", "project_chat_id": rooms[old],
+               "source_ref": ref, "source_text": text, "source_projectable": True}
+    save_bindings(root, {"bindings": {"count": binding}})
+    meta = {"origin_message_snapshot": origin_snapshot(opening, root, include_reply=True)} if retained else {}
+    write_task_result(root, "count", "running", chat_id=1, task_attempt=2, origin_message_ref=ref, metadata=meta)
+    event = {"type": "send_message", "task_id": "count", "chat_id": 1, "task_attempt": 2, "text": "Forty",
+             "delivery_id": terminal_delivery.delivery_id_for("count", "Forty"), "terminal_origin": "model_final"}
+    assert terminal_delivery.register_pending_delivery(root, event)
+    assert events_chat_delivery._handle_send_message(event, host.ctx)
+    [live] = [frame for frame in host.frames if frame.get("content") == "Forty"]
+    [stored] = [row for row in dialogue_test.chat_rows(root) if row.get("text") == "Forty"]
+    history = json.loads(_assemble_history_response(root, rooms["garden"], 20, 0))
+    [replay] = [row for row in history["messages"] if row.get("text") == "Forty"]
+    quote = reference_from_row(opening)
+    assert live["chat_id"] == stored["chat_id"] == rooms["garden"] and live["project_thread"] is True
+    assert live["reply_to"] == stored["reply_to"] == replay["reply_to"] == quote
+    assert visible_source_reply(root, ref, rooms["shed"], reply=quote) == {}
+    # A missing registration must not grant the quote to the room with the old number.
+    missing = {**binding, "project_id": "missing", "project_chat_id": rooms["shed"]}
+    save_bindings(root, {"bindings": {"count": missing}})
+    assert visible_source_reply(root, ref, rooms["shed"], reply=quote) == {}
 
 
 @pytest.mark.parametrize("client_id", ["garden", ""], ids=["named", "idless"])
@@ -1075,6 +1116,7 @@ def test_c4_room_binding_discards_turn_and_root_marks():
     bridge = message_bus.LocalChatBridge()
     bridge.activate_update_transport({"chat_id": 42, "source": "skill:telegram", "transport": {
         "kind": "telegram", "conversation_id": "42", "host_address": "reply", "exact_reply": {},
+        "message": {"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}},
         "telegram_root": {"kind": "telegram", "host_address": "root"}}})
     assert bridge.chat_transport(42) == {"kind": "telegram", "conversation_id": "42"}
 
@@ -1261,13 +1303,63 @@ def test_selected_web_attachment_source_keeps_only_the_author_caption(tmp_path, 
 
 
 @pytest.mark.parametrize("excerpt", [None, {}, {"text": " ", "start_utf16": 0},
-                                     {"text": "a", "start_utf16": False}, {"text": "a", "start_utf16": -1},
+                                     {"text": "a", "start_utf16": False}, {"text": "a", "start_utf16": -1}, {"text": "a", "start_utf16": 1.5},
                                      {"text": "a", "start_utf16": 2**53}, {"text": "\ud800", "start_utf16": 1}])
 def test_invalid_excerpt_never_downgrades_to_an_ordinary_reply(excerpt):
     from ouroboros.chat_references import reply_identity
 
     with pytest.raises(ValueError, match="reply_excerpt"):
         reply_identity({"reply_to": "row:1@2026-10-01T00:00:00Z#0123456789ab", "reply_excerpt": excerpt})
+
+
+@pytest.mark.parametrize("stream, fields, whole", [
+    ("progress", {"is_progress": True, "text": "Checking the harbor logs now."}, "Checking the harbor logs now."),
+    ("chat", {"type": "quiz", "text": "Which harbor?", "quiz": {"quiz_id": "q1", "question": "Which harbor?", "state": "open",
+                                                                "options": [{"label": "North"}, {"label": "South"}]}}, "South"),
+    ("chat", {"type": "relay_entry", "text": "Passing the harbor on.", "relay": {"relay_id": "r1", "quotes": [
+        {"text": "Ship to the north harbor", "source": {"label": "Main"}}]}}, "Ship to the north harbor"),
+    ("chat", {"direction": "system", "role": "system", "text": "The harbor report is saved."}, "The harbor report is saved."),
+], ids=["progress", "question", "relay", "notice"])
+def test_a_passage_without_its_place_stands_beside_the_ordinary_reply_to_a_row_nobody_may_quote(tmp_path, stream, fields, whole):
+    """A chat can name the words the owner selected and not where they stand in the stored text (``start_utf16: null``). The
+    Reply is then what it would have been without them: its work, its whole text. With a place it is refused, as before."""
+    from ouroboros.chat_references import ReplyExcerptNotAuthored, ReplyExcerptUnavailable, ingress_reply, reply_target
+    from ouroboros.dialogue_provenance import relation_text
+
+    row = dialogue_store.append(tmp_path, stream, {"chat_id": 1, "direction": "out", "role": "assistant", "task_id": "t1",
+                                                   "ts": "2026-10-04T10:01:00+00:00", **fields}).row
+    ask, passage = {"reply_to": format_address(row_address(row))}, {"text": "harbor", "start_utf16": None}
+    for route_work in (False, True):
+        plain = ingress_reply(tmp_path, ask, route_work=route_work)
+        kept = ingress_reply(tmp_path, {**ask, "reply_excerpt": passage}, route_work=route_work)
+        assert kept == {**plain, "excerpt": passage}
+        with pytest.raises((ReplyExcerptNotAuthored, ReplyExcerptUnavailable)):
+            ingress_reply(tmp_path, {**ask, "reply_excerpt": {**passage, "start_utf16": 0}}, route_work=route_work)
+    assert "work_task_id" in kept or kept["ordinary"] is True
+    assert stream == "chat" or kept["work_task_id"] == "t1"
+    read, told = (reply_target(tmp_path, reference, with_source=True) for reference in (plain, kept))
+    assert told == {**read, "excerpt": passage, "role": fields.get("role", "assistant")} and whole in told["text"]
+    assert '"harbor"' in relation_text({"reply_to": kept}), "the mind reads the passage either way"
+
+
+def test_a_passage_without_its_place_is_quoted_of_authored_words_and_never_opens_a_letters_status(tmp_path, monkeypatch):
+    from ouroboros.chat_references import ingress_reply, reply_identity
+    from ouroboros.peer_letter_reply import PeerLetterReplyInvalid
+
+    _web_bridge(tmp_path, monkeypatch)
+    placed, reported = {"text": "harbor", "start_utf16": 8}, {"text": "harbor", "start_utf16": None}
+    ask = {"reply_to": format_address(row_address(message_bus.log_chat("out", 1, 0, "A quiet harbor.")))}
+    whole, passage = (ingress_reply(tmp_path, {**ask, "reply_excerpt": excerpt}) for excerpt in (placed, reported))
+    assert passage == {**whole, "excerpt": reported} and passage["text"] == "A quiet harbor."
+    assert reply_identity({**ask, "reply_excerpt": reported}) == {"address": ask["reply_to"], "excerpt": reported}
+    gone = {"reply_to": "row:1@2026-10-01T00:00:00Z#0123456789ab"}
+    assert ingress_reply(tmp_path, {**gone, "reply_excerpt": reported}) == {**ingress_reply(tmp_path, gone), "excerpt": reported}
+    status = dialogue_store.append(tmp_path, "progress", {
+        "chat_id": 1, "direction": "out", "role": "assistant", "is_progress": True, "system_type": "peer_letter", "task_id": "t2",
+        "ts": "2026-10-04T10:02:00+00:00", "text": "Letter to the harbor", "peer_letter_card": {"letter_id": "l1", "to": "Peer"}}).row
+    for more in ({}, {"reply_excerpt": reported}):
+        with pytest.raises(PeerLetterReplyInvalid):
+            ingress_reply(tmp_path, {"reply_to": format_address(row_address(status)), **more}, route_work=True, web_chat_id=1)
 
 
 def test_excerpt_of_project_answer_keeps_runtime_citation_and_whole_authored_source(tmp_path, monkeypatch):

@@ -14,17 +14,17 @@ import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { MODEL_RULES_CARD, bindModelRulesCard } from './settings_model_rules.js';
 import { READ_STATE, bindReadState } from './settings_read_state.js';
 import { setResult } from './ui_primitives.js';
-import { parseModelSource, apiConnections, configuredApiProviders, MODEL_ACCOUNTS_KEY, routeKeyProblem,
+import { MODEL_PROCESSING_PREFERENCES_KEY, processingSelectHtml, optionsOf, parseModelSource, apiConnections, configuredApiProviders, MODEL_ACCOUNTS_KEY, routeKeyProblem,
     keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
 import { routeMark, routeWords, windowWords } from './chat_model_routes.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
-import { confirmMainUltrafast, tierNamed, tierWord } from './processing_choice.js';
+import { confirmMainUltrafast, searchTierWords, tierNamed, tierWord } from './processing_choice.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { engineConnectionRows, readRemoteEngines } from './settings_engine_connections.js';
 import { SHELL_ICONS } from './page_icons.js';
-import { MODEL_CONTEXT_KEY, FALLBACK_KEYS, fallbackBody, fallbackEntries, fallbackState, modelRoleMap, modelRoleRows, roleSaveBase,
-    roleSummaryWords, usesLocalSuffix, boundRoute, canon, prepareRoleSave, modelSaveFailure, modelSaveOutcome,
-    searchSaveFits, roleOptionsRead, writeModelKeys, isSkillSource, normalizeSearchSource } from './model_role_values.js';
+import { MODEL_CONTEXT_KEY, FALLBACK_KEYS, fallbackBody, fallbackConditions, fallbackEntries, fallbackFastGuard, fallbackState, modelRoleMap, modelRoleRows, roleSaveBase,
+    roleSummaryWords, usesLocalSuffix, boundRoute, prepareRoleSave, modelSaveFailure, modelSaveOutcome,
+    SEARCH_KEYS as settingsKeys, searchChanges, searchTierOffer, writeSearch, roleOptionsRead, writeModelKeys, isSkillSource, normalizeSearchSource } from './model_role_values.js';
 import { createModelRolesEditor, modelRolesHost, MAIN_FOLLOW_NOTE } from './model_roles.js';
 import { patchMarkupRows, writeHtml, writeText } from './kept_rows.js';
 import { restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
@@ -143,7 +143,7 @@ function mountModels(container, { path, ctx }) {
     const foldHost = container.querySelector('[data-models-fold]');
     const entryResult = container.querySelector('[data-entry-result]');
     let fold = null;
-    let shown = '', ids = [];   // the fallbacks as drawn: a press acts on the list it was made on
+    let shown = {}, ids = [];   // the fallbacks as drawn: a press acts on the list it was made on
     const drafts = fallbackDrafts.get(ctx) || new Map();
     fallbackDrafts.set(ctx, drafts);
     const addId = () => `fallback/${ids.length + 1}`;
@@ -185,7 +185,7 @@ function mountModels(container, { path, ctx }) {
     // arrives late; an unchanged result writes nothing (and no row or focused button is redrawn for it).
     const mainMetaHtml = (value, account, local, note, sources = heldSources(), connections = mainPainted?.connections) => {
         if (note) return `<span>${escapeHtml(note)}</span>`;
-        const words = routeWords(value, { account, local, modelSources: sources, connections });
+        const words = routeWords(value, { account, local, modelSources: sources, connections, engines: mainPainted?.engines });
         return `${routeMark(value, { local, modelSources: sources })}<span>${sourceWordsHtml(words)}</span>`;
     };
     function paintCatalogMeta() {
@@ -251,7 +251,7 @@ function mountModels(container, { path, ctx }) {
     }
     function revealReturnedStatus({ detail }) {
         const left = shownPath;
-        shownPath = detail?.place === 'settings' ? detail.path || '' : '';
+        shownPath = detail?.path || '';
         // A direct link opens the parent and its child in one turn. Only the destination was on screen.
         if (shownPath === path) queueMicrotask(() => {
             if (mounted && ctx.onScreen?.(path) !== false) notice();
@@ -289,9 +289,11 @@ function mountModels(container, { path, ctx }) {
         const pageRows = modelRoleRows(settings, Object.values(slots));
         const roleSummary = (slot) => roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route,
             routeWords, tierNamed, tierWord, windowWords, sources: heldSources(), engines });
+        const inactiveNote = role => role === 'main' && settings._meta?.main_ultrafast_withheld ? 'Route default · Ultrafast needs confirmation'
+            : settings._meta?.role_fast_withheld?.includes(role) ? 'Fast · inactive' : '';
         const mainNote = labels.length ? fmt('Choose the key it uses: {keys} or {last}.', { keys: labels.slice(0, -1).join(', '), last: labels.at(-1) })
-            : keyWords(mainValue, local('main'));
-        mainPainted = { value: mainValue, account: accounts.main || '', local: mainLocal, note: mainNote, connections };
+            : keyWords(mainValue, local('main')) || inactiveNote('main');
+        mainPainted = { value: mainValue, account: accounts.main || '', local: mainLocal, note: mainNote, connections, engines };
         mainMetaShown = mainMetaHtml(mainPainted.value, mainPainted.account, mainPainted.local, mainPainted.note);
         // The answer is one row: the model, under it the source with its own mark (or what is wrong with its key), and
         // the chevron of a row that opens a level. The role's name is the object's title above. Its node outlives reads (#3345).
@@ -301,14 +303,15 @@ function mountModels(container, { path, ctx }) {
             <span class="ui-row-actions">${doorSign('models/role/main')}</span></button>`]);
         const list = fallbackEntries(settings), twins = new Map();
         ids = list.map((entry) => JSON.stringify(entry)).map((id) => `${id}#${twins.set(id, (twins.get(id) ?? -1) + 1).get(id)}`);
-        shown = fallbackState(settings);
+        shown = { state: fallbackState(settings), withheld: settings._meta?.role_fast_withheld,
+            revisions: settings._meta?.connections, tokens: settings._meta?.tokens };
         // Until a read says how many fallbacks there are, Add would open the place of the first of them: it stays unlit
         // until the first list is drawn (DESIGN principle 5: what is not yet known is not faded into a guess).
         addButton.disabled = false;
         const localFallback = truthy(settings.USE_LOCAL_FALLBACK);
         // Each head is its entry's (its key, kept here and never in the page: the entry, and which of its equal ones): its nodes go with it (#3345).
         const heads = list.map((entry, index) => {
-            const note = keyWords(entry.value, localFallback);
+            const note = keyWords(entry.value, localFallback) || inactiveNote(`fallback:${index}`);
             const words = routeWords(entry.value, { account: entry.account, local: localFallback, modelSources: heldSources(), engines, connections });
             // A lone fallback has no order to change: its head keeps its chevron and Remove (owner decision, 27.11.2026).
             const order = list.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-fallback-move="-1" aria-label="Move fallback ${index + 1} up" ${index ? '' : 'disabled'}>${SHELL_ICONS.orderUp}</button>
@@ -326,7 +329,7 @@ function mountModels(container, { path, ctx }) {
         for (const slot of ROLE_ORDER) {
             const words = roleSummary(slot);
             say(`models:${slot}`, slot === 'safety' && words.follows ? followedWords(words.name.split(' · ')) : words.name, words.follows, !words.follows && !local(slot));
-            warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
+            warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)) || inactiveNote(slot));
         }
         const searchSource = normalizeSearchSource(settings.OUROBOROS_WEBSEARCH_BACKEND) || 'auto', listed = skillSources(settings);
         const skill = isSkillSource(searchSource), skillItem = listed.find(item => item.id === searchSource);
@@ -334,7 +337,7 @@ function mountModels(container, { path, ctx }) {
         const name = skill ? skillName(skillItem || { id: searchSource }, listed) : Object.fromEntries(SEARCH_SOURCES)[searchSource] || searchSource;
         say('models:websearch', gone ? fmt('{name} (not available)', { name }) : name, false, skill);
         warn('models:websearch', gone ? 'This source is not available now. Open it to see why.'
-            : skillItem?.status === 'needs_confirmation' ? 'Needs your confirmation before it gets search queries.' : '');
+            : skillItem?.status === 'needs_confirmation' ? 'Needs your confirmation before it gets search queries.' : inactiveNote('websearch'));
         say('models:context', CONTEXT_WORDS[String(settings.OUROBOROS_CONTEXT_MODE || '').toLowerCase()] || String(settings.OUROBOROS_CONTEXT_MODE || ''));
         // The fold's rows are drawn once their values are read.
         if (!fold) {
@@ -355,9 +358,9 @@ function mountModels(container, { path, ctx }) {
     let mounted = true;  // `false` once this page left: a press that was out then finishes its write, and reads nothing more here
     let latestPress = 0;
     // The fallbacks as one write onto the list as pressed (`seen`, under the lock too); true when it landed, else a fresh press.
-    const writeFallbacks = async (button, seen, change, saved) => {
-        const press = ++latestPress;
-        const [local, , list] = JSON.parse(seen), selected = change(list);
+    const writeFallbacks = async (button, { state: seen, revisions, withheld, tokens }, change, saved) => {
+        const press = ++latestPress, stillPressed = () => press === latestPress && mounted;
+        const [local, , list] = JSON.parse(seen), selected = change([...list]);
         const wanted = JSON.stringify([Boolean(selected.length && local), false, selected]);
         const onObserved = (observed) => {
             if (press !== latestPress) return;
@@ -374,9 +377,14 @@ function mountModels(container, { path, ctx }) {
             const recovered = pending && !modelWritePending('models:fallbacks');
             const current = fresh && fallbackState(fresh);
             if (recovered && current === wanted) outcome = modelSaveOutcome('observed');
-            else if (current === seen) {
-                outcome = await writeModelKeys('models:fallbacks', fallbackBody(fresh, selected), fresh,
-                    { ask: ctx.ask, unless: FALLBACK_KEYS, roleOptions: 'fallback', replyFirst: true, observer, onObserved });
+            else if (current === seen && (!withheld || list.every((_, i) =>
+                withheld.includes(`fallback:${i}`) === fresh._meta?.role_fast_withheld?.includes(`fallback:${i}`)))) {
+                const body = fallbackBody(fresh, selected, Boolean(withheld));
+                outcome = await writeModelKeys('models:fallbacks', body, fresh,
+                    { ask: ctx.ask, unless: FALLBACK_KEYS, roleOptions: 'fallback', replyFirst: true, observer, current: stillPressed, onObserved,
+                        ...(withheld && { extra: { fallback_from: selected.map(row => list.indexOf(row)) }, resend: ['OUROBOROS_MODEL_FALLBACKS'],
+                            held: fallbackConditions(tokens) }),
+                        fast: fallbackFastGuard(revisions, fresh, body) });
             }
         } catch (error) { outcome = modelSaveFailure('models:fallbacks', error); }
         const words = outcome.state === 'changed_elsewhere' ? LIST_MOVED : saveWords(outcome, saved);
@@ -386,8 +394,8 @@ function mountModels(container, { path, ctx }) {
         // change that landed meanwhile). A landed write already started that read on `ouro:settings-updated`
         // (settings_main_memory.js): this press joins it. A refused or moved one forces a fresh one, since the shown
         // list may be stale; an observed write still needs it if the comparison alone saw the new list.
-        if (mounted && (outcome.state !== 'observed' || shown !== wanted)) await read({ fresh: !landed(outcome) });
-        return press === latestPress && shown === wanted && landed(outcome);
+        if (mounted && (outcome.state !== 'observed' || shown.state !== wanted)) await read({ fresh: !landed(outcome) });
+        return press === latestPress && shown.state === wanted && landed(outcome);
     };
     let pressed = null;  // where a pointer's press began: one a read replaced meanwhile lands its click on an ancestor, no one's
     const onPress = (event) => { pressed = event.target; };
@@ -498,7 +506,7 @@ function mountRole(container, { path, ctx }, slot, index) {
             const asRead = editor.entry(), readFallbacks = fallbackState(settings);
             const changedChoice = slot === 'fallback' ? (base.fallbackChoice ? !base.fallbackChoice(settings)
                 : ['value', 'local', 'account', 'context', 'processing'].some(field => base.asRead?.[field] !== asRead?.[field]))
-                : ['value', 'local', 'account', 'context', 'processing', 'tier', 'optionSource', 'accountSource']
+                : ['value', 'local', 'account', 'context', 'processing', 'tier', 'optionSource', 'accountSource', 'ultrafastWithheld']
                 .some(field => base.asRead?.[field] !== asRead?.[field]);
             if (changedChoice && landed({ state: resultState })) { resultState = ''; say({}); notice(); }
             base = { asRead, readRoute: asRead && boundRoute(settings, asRead.slot), readFallbacks,
@@ -515,6 +523,7 @@ function mountRole(container, { path, ctx }, slot, index) {
         let entry = editor.entry(), shown = { ...base, edits };
         const openedDraft = discarded;
         if (!entry || !shown.asRead || entry.errors.length) { say({ text: entry?.errors[0] || 'This role is not shown yet.', tone: 'danger' }); return; }
+        const remoteUltrafast = entry.processing === 'ultrafast' && entry.optionSource.startsWith('remote:');
         // A retained tier may already be marked chosen on load. An untouched form has made no new pick.
         if (!dirty && entry.tierChosen) entry = { ...entry, tierChosen: false };
         notice();
@@ -523,7 +532,7 @@ function mountRole(container, { path, ctx }, slot, index) {
         // or the account changed since; one stored and left as read never asks.
         let outcome = modelSaveOutcome('changed_elsewhere'), confirmedEarlier = null;
         let moved = '';  // why the save was not sent: its binding moved under this page
-        const typed = () => edits !== shown.edits;
+        const typed = () => edits !== shown.edits, stillPressed = () => !typed() && openedDraft === discarded;
         const applied = (answer, settings, proof = null) => {
             base = roleSaveBase(shown, entry, settings, answer, proof);
             if (MODEL_CONTEXT_KEY in (answer.settled || answer.wrote || {})) editor.savedWindow(base.asRead);
@@ -552,9 +561,11 @@ function mountRole(container, { path, ctx }, slot, index) {
                 comparison = await compare();
                 if (!comparison) return;
             }
-            if (shown.confirmedTier && entry.processing === shown.asRead.processing) entry = { ...entry, tierChosen: false };
+            // A receipt for Fast on one connection cannot confirm a pick on another made while Save was pending.
+            if (shown.confirmedTier && entry.processing === shown.asRead.processing
+                && (entry.processing !== 'fast' || entry.optionSource === shown.asRead.optionSource)) entry = { ...entry, tierChosen: false };
             if (entry.processing === 'ultrafast' && editor.ultrafastUnasked(shown.asRead)) {
-                const carry = shown.asRead.processing === 'ultrafast';
+                const carry = shown.asRead.processing === 'ultrafast' && !shown.asRead.ultrafastWithheld;
                 const no = carry || editor.ultrafastOffered()
                     ? !(await editor.confirmUltrafast(carry)) && { text: 'Not saved: Ultrafast was not confirmed.', tone: 'muted' }
                     : { text: `Not saved: Ultrafast is not offered for this model here. ${editor.ultrafastWords()} Choose another tier for Main, or Default.`.replace(/\s+/g, ' '), tone: 'warn' };
@@ -577,12 +588,12 @@ function mountRole(container, { path, ctx }, slot, index) {
                     else draftChanged();
                     if (!saving) ctx.releaseAside?.(path);
                 };
-                return writeModelKeys(path, body, fresh, { ...guards, ask: ctx.ask, replyFirst: true, onObserved, observer });
+                return writeModelKeys(path, body, fresh, { ...guards, ask: ctx.ask, replyFirst: true, onObserved, observer, current: stillPressed });
             };
             // A settings read can reconcile a sibling edit, but only the catalog can verify the pinned account.
             const pinnedUltrafast = planned?.ultrafast && entry.account;
             outcome = await send(planned, fresh);
-            if (slot !== 'fallback' && !pinnedUltrafast && outcome.refusedBeforeWrite) {
+            if (slot !== 'fallback' && !planned?.roleFast && !pinnedUltrafast && !remoteUltrafast && outcome.refusedBeforeWrite) {
                 fresh = await compare();
                 if (!fresh) return;
                 planned = prepare(fresh);
@@ -592,7 +603,7 @@ function mountRole(container, { path, ctx }, slot, index) {
                 const proof = outcome.observedRead || (outcome.wrote ? null : fresh);
                 applied(outcome, proof || fresh, proof);
             }
-            if (pinnedUltrafast && outcome.state === 'changed_elsewhere' && !observer.disposed) {
+            if (pinnedUltrafast && !remoteUltrafast && outcome.state === 'changed_elsewhere' && !observer.disposed) {
                 editor.invalidateAccountCatalog(entry);
                 void refreshModelCatalog();  // refreshes the general evidence and tells the role to reread its scope
             }
@@ -603,9 +614,10 @@ function mountRole(container, { path, ctx }, slot, index) {
         if (!moved && outcome.state === 'changed_elsewhere' && dirty) moved = slot === 'fallback'
             ? 'Not saved. The fallbacks changed on another device. Discard changes to see them.'
             : 'Not saved. It changed on another device. Discard changes to see it.';
-        const result = () => moved ? { text: moved, tone: 'warn' } : sinceWords(outcome, dirty && typed());
+        const result = () => moved ? { text: moved, tone: 'warn' } : sinceWords(outcome, dirty && typed(), outcome.tierWarning);
         report(result(), outcome.earlierUnknown ? 'unknown' : outcome.state);
-        if (!['refused', 'unknown'].includes(outcome.state)) void read();
+        if (remoteUltrafast && outcome.state === 'changed_elsewhere' && !observer.disposed) void catchUp(true);
+        else if (!(remoteUltrafast && outcome.observedRead) && !['refused', 'unknown'].includes(outcome.state)) void read();
     };
     const onClick = (event) => {
         const hit = (selector) => event.target.closest?.(selector);
@@ -635,7 +647,7 @@ function mountRole(container, { path, ctx }, slot, index) {
         void editor.refreshCatalogs({ force });
     }).finally(() => { reading = null; }));
     const onShown = (event) => {
-        if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
+        if (event.detail?.path !== path) return;
         if (ctx.onScreen?.(path) !== false) notice();
         draw(settingsSnapshot());  // includes what a Save proved while this role was away
         void catchUp(shownOnce);
@@ -715,10 +727,9 @@ async function approveSkillSource(backend, stored, listed, ask, signal, onScreen
 
 /** Web search's page: its source and model with their own Save, and the sources a search would try, in order. */
 function mountWebSearch(container, { path, ctx }) {
-    const settingsKeys = ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'];
     const [sourceKey, modelKey] = settingsKeys;
     const id = 'models:websearch', observer = {};
-    const lifetime = new AbortController();  // ends an open destination question with the page
+    const lifetime = new AbortController(); observer.signal = lifetime.signal;  // ends an open question with the page
     const onScreen = () => container.isConnected && ctx.onScreen?.(path) !== false;
     const notice = bindSaveNotice(container, ctx, path, 'Web search');
     container.innerHTML = `<p class="settings-page-lead">${escapeHtml(wordsOf('models:websearch').meta)}</p>
@@ -728,13 +739,32 @@ function mountWebSearch(container, { path, ctx }) {
             <label class="ui-field"><span>Model</span><input id="s-websearch-model" class="ui-control" type="text" placeholder="Recommended for each source" autocomplete="off" spellcheck="false">
                 <span class="ui-field-help" data-websearch-model-help>Only the built-in web search uses it. Empty follows the model Ouroboros recommends for each source.</span></label>
             <label class="ui-field" hidden><span>Key</span><select id="s-websearch-key" class="ui-control" hidden></select>
-                <span class="ui-field-help">DeepSeek search takes no model: choose the key it uses.</span></label></div>
+                <span class="ui-field-help">DeepSeek search takes no model: choose the key it uses.</span></label>
+            <label class="ui-field" hidden><span>Processing</span>
+                ${processingSelectHtml('id="s-websearch-processing" disabled', '')}
+                <span class="ui-field-help" data-search-connection></span></label></div>
             <div class="ui-field-help" data-websearch-preview role="status"></div>
             ${SAVE_ROW}</section>`;
     const [source, model, preview, save, discard] = ['#s-websearch-source', '#s-websearch-model', '[data-websearch-preview]', '[data-editor-save]', '[data-editor-discard]'].map((selector) => container.querySelector(selector));
     const modelUnused = container.querySelector('[data-websearch-model-unused]'), modelField = model.closest('label');
     // DeepSeek takes no model: under it the Key field, with its own help, stands in for Model (owner decision, 11 Nov 2026).
     const key = container.querySelector('#s-websearch-key');
+    const tierKey = MODEL_PROCESSING_PREFERENCES_KEY;
+    const processing = container.querySelector('#s-websearch-processing');
+    const connection = container.querySelector('[data-search-connection]');
+    let offered = null, picked = null;
+    // Search resolves Auto on the server. Bind a choice to the displayed leg until Save or Discard.
+    const offerTier = data => {
+        if (picked) return;
+        offered = dirty ? null : searchTierOffer(drawn, data, source.value, savedModel, readTokens);
+        processing.closest('label').hidden = !offered;
+        if (!offered) return;
+        const { tier, spare } = offered, inactive = Boolean(offered.withheld || spare);
+        writeHtml(processing, optionsOf(processingSelectHtml('', tier, { withheld: inactive, ...(spare && { choices: [] }) })));
+        Object.assign(processing, { value: inactive ? 'withheld' : tier, disabled: Boolean(saving) });
+        sayConnection(inactive);
+    };
+    const sayConnection = (inactive) => { connection.textContent = searchTierWords(offered, inactive, apiProviderLabel(offered.id, searchKeys.providerProfiles, searchKeys.connections)); };
     let searchKeys = {};  // the DeepSeek keys of Accounts the Key select offers
     let dirty = false, edits = 0, saves = 0, discarded = 0, saving = null, stale = false;  // `stale`: Discard's reread failed (#3345)
     let resultState = '', observed = null, acknowledged = null;
@@ -744,6 +774,8 @@ function mountWebSearch(container, { path, ctx }) {
         const unread = settings ? '' : settingsReadMessage();
         holdActions(container, Boolean(saving));  // held while a Save is out, else released; unread stays disabled in the same paint
         [source, model, key, ...(saving ? [] : [save, discard])].forEach((control) => { control.disabled = Boolean(unread); });
+        if (picked) source.disabled = model.disabled = key.disabled = true;
+        processing.disabled = Boolean(unread || saving || !offered);
         if (needsRead() && !dirty) save.disabled = true;
         preview.hidden = Boolean(unread);
     };
@@ -776,6 +808,8 @@ function mountWebSearch(container, { path, ctx }) {
     };
     const showPreview = async () => {
         const mine = ++previews;
+        if (picked) return;
+        if (dirty || needsRead() || (offered && [...settingsKeys, tierKey].some(k => offered.tokens[k] !== readTokens[k]))) offerTier(null);
         if (needsRead() && !dirty) { writeText(preview, ''); return; }
         try {
             const choice = selection(), skill = isSkillSource(choice.backend);
@@ -783,10 +817,11 @@ function mountWebSearch(container, { path, ctx }) {
             const drafted = dirty && (choice.backend !== asRead?.[sourceKey] || (!skill && choice.model !== savedModel));
             const data = await apiClient.webSearchPreview(!drafted ? {} : skill ? { backend: choice.backend } : choice);
             if (mine !== previews) return;
+            offerTier(data);
             if (data?.extension_source) { writeHtml(preview, skillPreview(data.extension_source, skillSources(drawn))); return; }
             const open = preview.querySelector('details')?.open, { main, details } = data?.error ? { main: String(data.error) } : searchPreviewWords(data);
             if (writeHtml(preview, `${data?.error ? `<span data-i18n-authored>${escapeHtml(main)}</span>` : escapeHtml(main)}${details ? ` <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(details)}</details>` : ''}`) && open) preview.querySelector('details')?.setAttribute('open', '');
-        } catch { if (mine === previews) writeText(preview, 'Search routes could not be checked. Your choices are kept.'); }
+        } catch { if (mine === previews) { offerTier(null); writeText(preview, 'Search routes could not be checked. Your choices are kept.'); } }
     };
     const adopt = (settings, reset = false, refresh = true) => {
         if (!settings) { source.value = ''; paintReadState(); return; }
@@ -819,7 +854,7 @@ function mountWebSearch(container, { path, ctx }) {
         notice();
         acknowledged = null;
         resultState = 'saving'; say({ text: 'Saving…' }); draftChanged();
-        const pressed = edits, wanted = draft(), openedDraft = discarded, previous = observed;
+        const pressed = edits, wanted = draft(), tierPick = picked, openedDraft = discarded, previous = observed, stillPressed = () => edits === pressed && openedDraft === discarded;
         let modelEdit = modelEdited;
         let was = asRead, bound = readTokens, priorModel = savedModel;
         let outcome;
@@ -835,18 +870,10 @@ function mountWebSearch(container, { path, ctx }) {
                 [was, bound, priorModel] = [asRead, readTokens, savedModel];
             }
             const selected = { ...wanted, [modelKey]: selection(wanted, modelEdit, was, priorModel).model };
-            // A skill's source takes no model: a Save under one leaves the saved model as it is.
-            const skill = isSkillSource(selected[sourceKey]);
-            const touched = settingsKeys.filter(key => !(skill && key === modelKey) && selected[key] !== (key === modelKey ? priorModel : was?.[key]));
-            const theirs = settingsKeys.some((key) => !touched.includes(key)
-                && canon(key, key === modelKey ? priorModel : was?.[key]) !== canon(key, fresh[key]));
-            const keyChoice = touched.includes(modelKey) && wanted[sourceKey] === 'deepseek';
-            const resulting = (key) => (touched.includes(key) ? selected[key] : fresh[key]);
-            // Merge before checking the pair (below); a pair that cannot stand together is not asked about.
-            const clash = Boolean(touched.length && theirs && !searchSaveFits(resulting(sourceKey), resulting(modelKey), keyChoice));
+            const { touched, clash } = searchChanges(selected, was, priorModel, fresh);
             // A skill's source gets queries only once its destination is confirmed, when chosen or saved again.
             const stored = normalizeSearchSource(fresh[sourceKey]);
-            const approval = !clash && (touched.includes(sourceKey) || selected[sourceKey] === stored)
+            const approval = !tierPick && !clash && (touched.includes(sourceKey) || selected[sourceKey] === stored)
                 ? await approveSkillSource(selected[sourceKey], stored, skillSources(fresh), ctx.ask || openConfirmDialog, lifetime.signal, onScreen) : {};
             if (approval.deferred) {
                 resultState = modelWritePending(id) ? 'unknown' : '';
@@ -856,7 +883,6 @@ function mountWebSearch(container, { path, ctx }) {
             // A confirmed source that did not change is written again, alone, so the owner writer takes the confirmation.
             const changed = approval.resend ? [sourceKey] : touched;
             const body = Object.fromEntries(changed.map(key => [key, selected[key]]));
-            const sent = changed.filter(key => canon(key, body[key]) !== canon(key, fresh[key]));
             const backend = body[sourceKey] ?? stored;
             // Rebase only the pressed fields, never a neighbour still shown as before, nor later typing.
             const applied = (answer, proof) => {
@@ -875,6 +901,7 @@ function mountWebSearch(container, { path, ctx }) {
                     syncFields();
                 }
                 if (modelEdited <= pressed) modelEdited = 0;
+                if (tierPick && tierPick === picked) { picked = null; offerTier(null); }
                 dirty &&= edits !== pressed; discard.hidden = !dirty;
                 // Recovery already read the full pair. Once clean, show its actual peer and bind both tokens,
                 // even if the display refresh fails. The usual preview/read path still owns its requests.
@@ -888,16 +915,7 @@ function mountWebSearch(container, { path, ctx }) {
                 draftChanged();
                 if (!saving) ctx.releaseAside?.(path);
             };
-            // Guard the unedited peer on this read, and edited fields on the original read. Passing both tokens to the
-            // existing locked writer closes the race between this read and Save. A confirmation of an unchanged source
-            // is its own write: a lost reply to it cannot be proven from tokens that do not move.
-            outcome = approval.refused ? modelSaveOutcome('refused', approval.refused)
-                : clash ? modelSaveOutcome('changed_elsewhere')
-                : await writeModelKeys(id, body, fresh, { ask: ctx.ask, unless: settingsKeys,
-                    roleOptions: 'websearch', held: Object.fromEntries(sent.map((key) => [key, bound[key]])), replyFirst: true,
-                    // Confirmation alone leaves no observer to claim its POST was seen on a later read.
-                    ...(!approval.resend && { onObserved, observer }), resend: approval.resend ? [sourceKey] : [],
-                    extra: approval.token ? { websearch_confirmation_token: approval.token } : null });
+            outcome = await writeSearch(id, body, fresh, { ask: ctx.ask, onObserved, observer, current: stillPressed, tierPick, approval, clash, bound });
             // A read can show that the source is ready without establishing which confirmation took effect.
             if (approval.resend && outcome.observed) outcome = modelSaveOutcome('unknown');
             if (landed(outcome) || outcome.state === 'unchanged') {
@@ -910,7 +928,7 @@ function mountWebSearch(container, { path, ctx }) {
         } catch (error) { outcome = modelSaveFailure(id, error); }
         const words = outcome.state === 'changed_elsewhere'
             ? { text: dirty ? 'Not saved. It changed on another device. Discard changes to see it.' : 'Not saved. It changed on another device.', tone: 'warn' }
-            : sinceWords(outcome, dirty && edits !== pressed);
+            : sinceWords(outcome, dirty && edits !== pressed, outcome.tierWarning);
         resultState = outcome.earlierUnknown ? 'unknown' : outcome.state;
         say(words); notice(words);
         if (landed(outcome) && !dirty) void showPreview();
@@ -922,17 +940,18 @@ function mountWebSearch(container, { path, ctx }) {
         if (event.target.closest?.('[data-editor-discard]') && settingsSnapshot()) {
             discarded += 1;
             const mine = ++edits, when = saves;
-            dirty = false; resultState = ''; acknowledged = null; modelEdited = 0; discard.hidden = true;
+            dirty = false; picked = null; resultState = ''; acknowledged = null; modelEdited = 0; discard.hidden = true;
             say({}); notice(); adopt(settingsSnapshot(), true); draftChanged();
             return void discardRead(read, () => mine === edits && when === saves, say);
         }
         if (!event.target.closest?.('[data-editor-save]') || (needsRead() && !dirty)) return;
         saving = write().finally(() => { saving = null; paintReadState(settingsReadSnapshot()); ctx.releaseAside?.(path); });
+        processing.disabled = true;
         holdActions(container, true);
         return saving;
     };
     const onShown = (event) => {
-        if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
+        if (event.detail?.path !== path) return;
         if (ctx.onScreen?.(path) !== false) notice();
         if (settingsSnapshot() !== drawn) follow(settingsSnapshot());
         void read();
@@ -943,6 +962,12 @@ function mountWebSearch(container, { path, ctx }) {
     const onSource = () => editModel(isSkillSource(source.value) ? model.value : searchModelAfterSourceSwitch(source.value, model.value));
     const onKey = () => editModel(searchModelForKey(key.value, model.value));
     const onModel = () => { modelEdited = edits + 1; edited(); };
+    const onTier = () => {
+        if (!offered || processing.disabled || processing.value === 'withheld') return;
+        picked = { ...offered, value: processing.value };
+        sayConnection(false); edited();
+    };
+    processing.addEventListener('change', onTier);
     source.addEventListener('change', onSource);
     key?.addEventListener('change', onKey);
     model.addEventListener('input', onModel);
@@ -956,6 +981,7 @@ function mountWebSearch(container, { path, ctx }) {
         discarded += 1;
         lifetime.abort();
         forgetModelObserver(id, observer);
+        processing.removeEventListener('change', onTier);
         source.removeEventListener('change', onSource); key?.removeEventListener('change', onKey); model.removeEventListener('input', onModel);
         offRead(); offStatus(); offRetry(); ++previews; container.removeEventListener('click', onClick); globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
     } };

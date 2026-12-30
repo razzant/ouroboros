@@ -6,34 +6,24 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { createClaudexorStatusStore, familyLabel } from '../modules/claudexor_status_store.js';
+import { createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
 import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
-import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
 import { overlaid } from './helpers/overlay_page.js';
-import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
     MALFORMED_RECEIPT_CODE,
-    accessRowState,
-    agentsOnlyAccess,
-    agentsOutcomeText,
-    agentsStepHtml,
     completionFailureNotice,
     connectedHarnesses,
     createAgentsStep,
     familyListHtml,
     readCompletionAttempt,
     familyStatusText,
-    followKeptFallback,
     heldModelPreview,
-    keptLocalFallback,
-    mainSourceReason,
     onboardingSettingsDraft,
     ownChanges,
     readCompletionAnswer,
-    setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
 } from '../modules/onboarding_agents_step.js';
@@ -51,16 +41,14 @@ function snapshotWith(harnesses) {
     return {
         daemon: { state: 'running' },
         reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
-        harnesses: [{ id: 'claude' }, { id: 'codex' }, { id: 'cursor' }, { id: 'agy' }],
-        // The unified roster: a connected family is a verified named row (the
-        // engine's migrated default login), with `enabled` absent (fail-open).
+        harnesses: ['claude', 'codex', 'cursor', 'agy'].map((id) => ({ id, enabled: true })),
         profiles: {
             profiles: harnesses.map((harness) => ({
-                profile: { harness_id: harness, profile_id: `${harness}-default` },
+                profile: { harness_id: harness, profile_id: `${harness}-default`, enabled: true, credential_kind: 'config_dir_login' },
                 status: { verification: 'passed', verification_source: 'vendor' },
             })),
             harnessAccounts: [],
-            accountPools: [],
+            accountPools: harnesses.map((harness_id) => ({ harness_id, next_up: { kind: 'none' } })),
         },
         quota: [],
     };
@@ -69,55 +57,53 @@ function snapshotWith(harnesses) {
 test('Setup can use an enabled managed login for a model while other verified profiles still run agents', () => {
     const roster = snapshotWith(['claude']);
     roster.profiles.profiles[0].profile.credential_kind = 'oauth_token';
-    const sources = [{ id: 'claude', label: 'Claude Code', credentialHarness: 'claude' }];
     const connected = connectedHarnesses(roster);
     assert.deepEqual(connected, ['claude']);
-    const tokenOnly = connectedHarnesses(roster, { models: true });
-    assert.deepEqual(tokenOnly, []);
-    assert.equal(agentsOnlyAccess(connected, sources, tokenOnly), true);
-    assert.match(mainSourceReason(connected, sources, { models: tokenOnly }), /signed in through Claudexor/);
+    assert.deepEqual(connectedHarnesses(roster, { models: true }), []);
     const login = snapshotWith(['claude']).profiles.profiles[0];
     Object.assign(login.profile, { profile_id: 'personal', credential_kind: 'config_dir_login', enabled: false });
     roster.profiles.profiles.push(login);
     assert.deepEqual(connectedHarnesses(roster, { models: true }), []);
     login.profile.enabled = true;
-    const both = connectedHarnesses(roster, { models: true });
-    assert.deepEqual(both, ['claude']);
-    assert.equal(agentsOnlyAccess(connected, sources, both), false);
+    assert.deepEqual(connectedHarnesses(roster, { models: true }), ['claude']);
 });
 
-test('the step renders one card with one row per family, its sign-in and its outcome', () => {
-    const html = agentsStepHtml();
-    const rows = familyListHtml(snapshotWith([]));
+test('a helper is a row: its name in words, what it does, one press; who thinks is not among them', () => {
+    const label = (harness, name) => (harness === 'codex' ? 'ChatGPT' : name);
+    const rows = familyListHtml(snapshotWith([]), { nameOf: label });
+    for (const family of AGENT_FAMILIES) assert.ok(rows.includes(`data-agent-connect="${family.harness}"`), family.harness);
+    assert.match(rows, />ChatGPT</);
+    assert.doesNotMatch(rows, /Codex|harness-identity|<svg/, 'names, not marks');
+    assert.match(rows, /Cursor<\/b>\s*<small[^>]*>Does tasks and checks the work</);
+    assert.match(rows, /Antigravity<\/b>\s*<small[^>]*>Does tasks</, 'it reviews nothing, so nothing is promised');
+    assert.doesNotMatch(familyListHtml(snapshotWith(['codex']), { omit: 'codex' }), /data-agent-family="codex"/);
+    // The engine's own name for a family, from a current catalog alone.
+    const renamed = { ...snapshotWith([]), harnesses: [{ id: 'claude', display_name: 'Claude Code Max' }] };
+    assert.match(familyListHtml(renamed, { catalogKnown: true }), />Claude Code Max</);
+    assert.doesNotMatch(familyListHtml(renamed), /Claude Code Max/);
+});
 
-    assert.equal(html.match(/class="panel-card"/g).length, 1);
-    for (const family of AGENT_FAMILIES) {
-        const label = familyLabel(family.harness, null, { catalogKnown: false });
-        assert.ok(rows.includes(label), label);
-        assert.ok(rows.includes(`data-agent-connect="${family.harness}"`), family.harness);
-        assert.ok(rows.includes(`data-harness-identity="${family.harness}"`), family.harness);
-    }
-    assert.ok(html.includes('id="agents-login-host"'));
-    assert.ok(html.includes('id="agents-outcome"'));
-    // Continue stays non-blocking on this step; final completion validates the
-    // canonical draft once it has been previewed.
-    assert.doesNotMatch(html + rows, /\srequired(?:\s|>)/);
+test('a helper whose sign-in is under way says what it waits for and offers Cancel in place of its press', () => {
+    const row = codexRow(familyListHtml(snapshotWith([]), { waiting: { harness: 'codex', words: 'Waiting for Codex', busy: false } }));
+    assert.match(row, /data-shape="moving"[\s\S]*Waiting for Codex[\s\S]*data-agent-cancel>Cancel</);
+    assert.doesNotMatch(row, /data-agent-connect/);
 });
 
 test('a family whose program the running engine reads as absent says so, and its one press installs and connects', () => {
     const absent = { installable: true, failed: false, byHand: false };
     const row = (html, harness) => html.slice(html.indexOf(`data-agent-family="${harness}"`)).split('data-agent-family=')[1];
     const rows = familyListHtml(snapshotWith([]), { programMissing: (harness) => (harness === 'agy' ? absent : null) });
-    assert.match(row(rows, 'agy'), /Not installed where Claudexor runs/);
+    assert.match(row(rows, 'agy'), /Does tasks · Not on this computer yet/);
+    assert.match(row(familyListHtml(snapshotWith([]), { here: false, programMissing: () => absent }), 'agy'), /Not on this server yet/);
     assert.match(row(rows, 'agy'), /data-agent-connect="agy">\s*Install &amp; connect\s*</);
-    assert.match(row(rows, 'codex'), /No account connected[\s\S]*data-agent-connect="codex">\s*Connect\s*</, 'a program not read as absent keeps Connect');
+    assert.match(row(rows, 'codex'), /data-agent-connect="codex">\s*Connect\s*</, 'a program not read as absent keeps Connect');
     // Where the engine cannot install it here, the row offers no press: its program line says why and offers Check again.
     const unable = familyListHtml(snapshotWith([]), { programMissing: () => ({ installable: false, failed: false, byHand: true }) });
     assert.doesNotMatch(unable, /data-agent-connect=/);
-    // A listed account keeps the row's words and its Add another.
+    // A signed-in account keeps the row's word; another one is added in Settings.
     const listed = familyListHtml(snapshotWith(['agy']), { programMissing: () => absent });
-    assert.match(row(listed, 'agy'), /Signed in[\s\S]*data-agent-connect="agy">\s*Add another/);
-    assert.doesNotMatch(row(listed, 'agy'), /Not installed/);
+    assert.match(row(listed, 'agy'), /Signed in/);
+    assert.doesNotMatch(row(listed, 'agy'), /Not on this|data-agent-connect/);
 });
 
 test('a program the engine reads absent and cannot install leaves its family no press, whatever the roster says', () => {
@@ -129,20 +115,18 @@ test('a program the engine reads absent and cannot install leaves its family no 
         programLine: (harness) => (harness === 'agy' ? '<span data-check-again>Check again</span>' : ''),
     });
     // Roster unread: no press at all — the ordinary unknown-roster Connect would install the program the engine has just
-    // refused to install. The row keeps its own words (its status is the roster's gap, not a claim) and its line keeps the
+    // refused to install. Its line keeps the
     // reason and Check again; a family whose program was not read has no missing fact and keeps its press.
     const unread = agy(snapshotWith([]), unable, { accountsKnown: false });
-    assert.match(row(unread, 'agy'), /Not checked/);
     assert.match(row(unread, 'agy'), /data-check-again/, 'the line keeps the reason and Check again');
     assert.doesNotMatch(row(unread, 'agy'), /data-agent-connect/);
     assert.match(row(unread, 'codex'), /data-agent-connect="codex">\s*Connect\s*</, 'an unread program is no missing fact');
-    // Signed in already: Add another would need that same program, so it is gone too; its account stays listed.
+    // Signed in already: its account stays listed.
     const listed = agy(snapshotWith(['agy']), unable);
     assert.match(row(listed, 'agy'), /Signed in/);
     assert.doesNotMatch(row(listed, 'agy'), /data-agent-connect/);
-    // The engine still offering an install — a failed one included — keeps both presses: only a refused install removes them.
+    // The engine still offering an install — a failed one included — keeps the press: only a refused install removes them.
     assert.match(row(agy(snapshotWith([]), able, { accountsKnown: false }), 'agy'), /data-agent-connect="agy">\s*Connect\s*</);
-    assert.match(row(agy(snapshotWith(['agy']), able), 'agy'), /data-agent-connect="agy">\s*Add another/);
 });
 
 // ---------------------------------------------------------------------------
@@ -156,16 +140,6 @@ const savedRow = (harness, profileId, { enabled = true, verification = 'not_run'
 });
 const roster = (rows) => ({ profiles: { profiles: rows, harnessAccounts: [], accountPools: [] } });
 const codexRow = (html) => html.slice(html.indexOf('data-agent-family="codex"')).split('data-agent-family=')[1];
-
-test('a family the engine declares a model source for says it serves models too', () => {
-    const row = (html, harness) => html.slice(html.indexOf(`data-agent-family="${harness}"`)).split('data-agent-family=')[1];
-    const plain = familyListHtml(snapshotWith([]));
-    assert.match(row(plain, 'claude'), /agent-family-purpose">Agents</);
-    const served = familyListHtml(snapshotWith([]), { modelFamilies: ['codex', 'claude'] });
-    assert.match(row(served, 'claude'), /agent-family-purpose">Models \+ agents</);
-    assert.match(row(served, 'codex'), /agent-family-purpose">Models \+ agents · Recommended</);
-    assert.match(row(served, 'cursor'), /agent-family-purpose">Agents</);
-});
 
 test('an unread roster never carries a remembered profile into the press (the stale account)', () => {
     const snapshot = roster([savedRow('codex', 'fixture-saved')]);
@@ -266,124 +240,26 @@ test('an account Google refuses where it runs is listed unavailable, never the p
 // Zero / one / several connected accounts.
 // ---------------------------------------------------------------------------
 
-test('nothing connected: no declaration, and no outcome sentence repeating the rows and the reason beside Continue', () => {
+test('nothing connected: no declaration', () => {
     const snapshot = snapshotWith([]);
     assert.deepEqual(connectedHarnesses(snapshot), []);
     assert.deepEqual(subscriptionDeclaration({ connected: [] }), {
         subscriptionsConnected: false, skipSubscriptionPresets: false,
     });
-    assert.equal(agentsOutcomeText([]), '');
 });
 
-test('agent-only subscriptions are told what they run and what Main needs; an unread or serving source is not', () => {
-    const codex = [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
-    const blank = mainSourceReason([], codex);
-    assert.match(blank, /^Connect Codex, enter an API key/);
-
-    // The engine named its model sources and none of the connected accounts is one: a fact, with the way forward.
-    for (const [connected, names] of [[['claude'], /^Claude Code can run agents; /], [['claude', 'cursor'], /^Claude Code and Cursor can run agents; /],
-        [['claude', 'cursor', 'agy'], /^Claude Code, Cursor and Antigravity can run agents; /]]) {
-        assert.equal(agentsOnlyAccess(connected, codex), true);
-        const reason = mainSourceReason(connected, codex, { snapshot: snapshotWith(connected) });
-        assert.match(reason, names);
-        assert.match(reason, /Ouroboros itself still needs a model\. Connect Codex, add an API key, or choose a local model\./);
-        assert.doesNotMatch(reason, /Retry|discovery|confirm/i, 'nothing here can be retried');
-    }
-    // The sources in the sentence are the engine's own names for them, and several are alternatives.
-    const two = [{ id: 'managed', label: 'Managed models', credentialHarness: 'claude' }, { id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
-    assert.match(mainSourceReason(['cursor'], two), /Connect Managed models or Codex,/);
-
-    // Unknown sources (an unread list) and a connected account that IS a source keep the retryable reason.
-    for (const [connected, sources] of [[['claude'], []], [['claude'], undefined], [['codex'], codex], [['claude', 'codex'], codex]]) {
-        assert.equal(agentsOnlyAccess(connected, sources), false);
-        assert.match(mainSourceReason(connected, sources), /^Could not confirm that a connected account can run .*Retry model discovery,/);
-    }
-    assert.equal(agentsOnlyAccess([], codex), false, 'nothing connected is not an agents-only install');
-});
-
-test('the access row never offers what Continue refuses, and calls the API section Optional only when it is', () => {
-    const codex = [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
-    const row = (facts) => accessRowState({ sources: codex, ...facts });
-    // A preview that failed while Continue is blocked asks for a Retry alone; with Continue open it offers both.
-    assert.match(row({ connected: ['claude'], previewError: 'Down.', continueBlocked: true }).note, /prepared: Down\. Retry\.$/);
-    assert.match(row({ connected: ['codex'], previewError: 'Down.' }).note, /Retry, or Continue to choose models yourself\.$/);
-    // Agents-only accounts: no badge; nothing connected, an unread or a failed list: one of the ways forward the
-    // reason names, so Optional; a known model account: Optional; entered access: Configured.
-    assert.equal(row({ connected: [] }).badge, 'Optional');
-    assert.equal(row({ connected: ['claude'] }).badge, '');
-    assert.equal(row({ connected: ['claude'], sources: [], read: 'not_read' }).badge, 'Optional');
-    assert.equal(row({ connected: ['codex'], sources: [], read: 'failed' }).badge, 'Optional');
-    assert.equal(row({ connected: ['codex'] }).badge, 'Optional');
-    assert.equal(row({ connected: ['claude'], configured: true }).badge, 'Configured');
-    // A key entered and not answered yet is not Configured, yet it is access the list can be read again for.
-    const entered = { connected: ['claude'], configured: true, proven: false };
-    assert.deepEqual([row(entered).badge, row(entered).retryHidden], ['', false]);
-    // Retry: hidden with nothing connected and after a healthy agents-only read; a failed preview brings it back.
-    assert.equal(row({ connected: [] }).retryHidden, true);
-    assert.equal(row({ connected: ['claude'] }).retryHidden, true);
-    assert.equal(row({ connected: ['claude'], previewError: 'Down.' }).retryHidden, false);
-    assert.equal(row({ connected: ['codex'] }).retryHidden, false, 'a healthy read can still be read again');
-    // The read state in a person's words, never its internal name ("failed", "transport").
-    for (const [read, words] of [['failed', 'could not be read'], ['transport', 'could not be read'],
-        ['partial', 'is incomplete'], ['stale', 'is out of date'], ['not_read', 'is not available yet']]) {
-        assert.equal(row({ connected: ['codex'], sources: [], read, readErrors: 'Offline.' }).note,
-            `The model list ${words}. Offline. Your choices are kept.`, read);
-    }
-    assert.equal(row({ connected: ['codex'], checking: true }).note, 'Checking model sources…');
-});
-
-test('the limits warning stands under the rows in every state, before any connection', () => {
-    const html = agentsStepHtml();
-    const [rows, warning, login] = ['id="agents-family-list"', 'Subscription limits still apply.', 'id="agents-login-host"'].map((part) => html.indexOf(part));
-    assert.ok(rows >= 0 && rows < warning && warning < login, 'rows, then the warning, then any sign-in');
-    assert.match(html, /does not enable paid credits or change your provider's spending limits\./);
-    assert.doesNotMatch(html, /agent-limits-note"[^>]*\bhidden\b/);
-});
-
-test('one connected account declares the preset request and promises nothing certain', () => {
+test('one connected account declares the preset request', () => {
     const snapshot = snapshotWith(['claude']);
     assert.deepEqual(connectedHarnesses(snapshot), ['claude']);
     assert.deepEqual(subscriptionDeclaration({ connected: ['claude'] }), {
         subscriptionsConnected: true, skipSubscriptionPresets: false,
     });
 
-    const text = agentsOutcomeText(['claude']);
-    assert.match(text, /Signed in to Claude Code/);
-    assert.match(text, /can also move commit, plan, skill and result review\./);
-    assert.match(text, /Available subagents/);
-    // The preview proposes the rows before Start, and Start saves the list as left (an emptied one too): nothing is
-    // promised for after Start.
-    assert.match(text, /Start saves the list you leave there\./);
-    assert.doesNotMatch(text, /When you finish|will try to|will add/);
-    // What Main still needs is said once, beside Continue, and only while true: this paragraph cannot know of a key.
-    assert.doesNotMatch(text, /Main still needs|still needs a model/);
-    assert.doesNotMatch(text, /guarantee|always/i);
-});
-
-test('an Antigravity-only setup promises task actors but no reviewer migration', () => {
-    const snapshot = snapshotWith(['agy']);
-    assert.deepEqual(connectedHarnesses(snapshot), ['agy']);
-    const text = agentsOutcomeText(['agy'], { snapshot });
-    assert.match(text, /Signed in to Antigravity/);
-    assert.match(text, /Models → Available subagents/);
-    assert.match(text, /task-only/);
-    assert.match(text, /does not change reviewer routes/);
-    assert.doesNotMatch(text, /move commit review|scope pass|advisory pre-review/);
-});
-
-test('a mixed reviewer-capable and task-only setup names each capability separately', () => {
-    const snapshot = snapshotWith(['codex', 'agy']);
-    const text = agentsOutcomeText(['codex', 'agy'], { snapshot });
-    assert.match(text, /Signed in to Codex and Antigravity/);
-    assert.match(text, /Codex can also move commit, plan, skill and result review\./);
-    assert.match(text, /Antigravity is task-only/);
-    assert.doesNotMatch(text, /Antigravity can also move commit review/);
 });
 
 test('several accounts are named in family order and the rows count their logins', () => {
     const snapshot = snapshotWith(['cursor', 'claude']);
     assert.deepEqual(connectedHarnesses(snapshot), ['claude', 'cursor']);
-    assert.match(agentsOutcomeText(['claude', 'cursor']), /Signed in to Claude Code and Cursor/);
 
     // Two accounts in ONE family is the rotation case the owner asked about.
     const twoInOne = snapshotWith([]);
@@ -418,7 +294,6 @@ test('family sign-in counts stay independent of enabled-only preset admission', 
     ];
     assert.deepEqual(connectedHarnesses(oneOn), ['codex']);
     assert.deepEqual(familyStatusText(oneOn, 'codex'), { tone: 'ok', text: '2 accounts signed in' });
-    assert.match(familyListHtml(oneOn), /2 accounts signed in/);
     const unknown = snapshotWith([]);
     unknown.profiles.profiles = [{ profile: { harness_id: 'codex', profile_id: 'a', enabled: true },
         status: { verification: 'not_run', availability: 'unknown' } }];
@@ -426,67 +301,61 @@ test('family sign-in counts stay independent of enabled-only preset admission', 
 
     // Absent stays connected: the fail-open default, exactly like the panel.
     const absent = snapshotWith(['claude']);
+    delete absent.profiles.profiles[0].profile.enabled;
     assert.deepEqual(connectedHarnesses(absent), ['claude']);
 });
 
-test('a family the engine renames is spoken in the engine words, never as a raw id', () => {
-    // The step used to keep its OWN map of three families and fall through to
-    // the harness id, while the Agents tab preferred the engine's display_name.
-    // Two authorities is how an owner ends up reading "claude" in a sentence.
-    // Both now go through the store's `familyLabel`, so a renamed family — or a
-    // fourth one the engine adds — reaches this text spelled properly.
-    const renamed = snapshotWith(['claude']);
-    renamed.harnesses = [{ id: 'claude', display_name: 'Claude Code Max' },
-                         { id: 'codex' }, { id: 'cursor' }];
-    const text = agentsOutcomeText(['claude'], { snapshot: renamed, catalogKnown: true });
-    assert.match(text, /Signed in to Claude Code Max/);
-    assert.doesNotMatch(text, /\bclaude\b/);
-
-    // A family with no product name of its own is still never printed raw...
-    const fourth = snapshotWith([]);
-    fourth.harnesses = [{ id: 'gemini_cli', display_name: 'Gemini CLI' }];
-    assert.match(agentsOutcomeText(['gemini_cli'], { snapshot: fourth, catalogKnown: true }),
-                 /Signed in to Gemini CLI/);
-
-    // A retained snapshot after a failed catalog read is useful for controls,
-    // but its daemon label is no longer fresh evidence.
-    assert.match(agentsOutcomeText(['claude'], { snapshot: renamed }), /Signed in to Claude Code/);
-    assert.doesNotMatch(agentsOutcomeText(['claude'], { snapshot: renamed }), /Claude Code Max/);
-
-    // ...and with no payload at all the bootstrap product names still apply,
-    // which is exactly what every surface printed before the two merged.
-    assert.match(agentsOutcomeText(['claude', 'cursor']), /Signed in to Claude Code and Cursor/);
-});
-
 test('an unread account facet claims nothing — a gap is not a zero', () => {
-    // The known read renders both claims, so the negative below can fail.
-    const known = familyListHtml(snapshotWith(['claude']));
-    assert.match(known, /No account connected/);
-    assert.match(known, /Signed in/);
-    const rows = familyListHtml(snapshotWith(['claude']), { accountsKnown: false });
-    assert.ok(rows.includes('Not checked'));
-    assert.doesNotMatch(rows, /No account connected|Signed in/);
-    // Why they were not read is the note's one sentence above the rows, never said a second way under them.
-    assert.equal(agentsOutcomeText([], { accountsKnown: false }), '');
-    // A recovering engine's accounts are read by themselves later: no failed check and no Refresh is named.
-    assert.equal(agentsOutcomeText([], { accountsKnown: false, recovering: true }), 'Your draft is kept.');
-    // Beside Continue: until an access is confirmed, waiting is one of the ways, whatever was read of the accounts.
-    for (const connected of [[], ['codex']]) {
-        const reason = mainSourceReason(connected, [], { recovering: true });
-        assert.match(reason, /^Wait until Claudexor is ready, enter an API key, or choose a local model/);
-        assert.notEqual(mainSourceReason(connected, []), reason);
-    }
+    // The known read renders the claim, so the negative below can fail.
+    assert.match(familyListHtml(snapshotWith(['claude'])), /Signed in/);
+    assert.doesNotMatch(familyListHtml(snapshotWith(['claude']), { accountsKnown: false }), /No account connected|Signed in/);
 });
 
 test('the owner skip produces a declaration that asks for NO preset', () => {
     assert.deepEqual(subscriptionDeclaration({ connected: ['claude', 'codex'], skipPresets: true }), {
         subscriptionsConnected: true, skipSubscriptionPresets: true,
     });
-    const text = agentsOutcomeText(['claude'], { skipPresets: true });
-    assert.match(text, /skip the automatic subscription preset/i);
-    assert.match(text, /saved exactly as you edit it/i);
-    assert.match(text, /Available subagents draft/i);
-    assert.doesNotMatch(text, /subagents stay on your API access/i);
+});
+
+test('an explicit omission survives a page poll that does not see a program the server saw', () => {
+    const declare = (connected) => subscriptionDeclaration({ connected, leftOut: ['cursor'] });
+    for (const [connected, asked] of [[['codex'], true], [['codex', 'cursor'], true], [['cursor'], false]]) {
+        assert.deepEqual(declare(connected), { subscriptionsConnected: asked, skipSubscriptionPresets: false, skipSubscriptionPresetsFor: ['cursor'] },
+            'nothing is asked of the engine when every program is left out');
+    }
+});
+
+test('a subscription declaration follows changes to the verified seat and program, independently of sign-in and quota', async (t) => {
+    const snapshot = snapshotWith(['claude']);
+    const [account] = snapshot.profiles.profiles, [program] = snapshot.harnesses;
+    const store = createClaudexorStatusStore({ fetchImpl: async () => json(200, structuredClone(snapshot)), doc: fakeDom().doc });
+    const previews = [];
+    const step = createAgentsStep({ store, doc: fakeDom().doc, previewTransport: async (draft) => {
+        previews.push(draft.subscriptionsConnected);
+        return { available_subagents: { enabled: true, items: [] } };
+    } });
+    t.after(() => { step.detach(); store.dispose(); });
+    step.mount();
+    await flush();
+    const expect = async (requested) => {
+        await store.refresh();
+        await flush();
+        assert.deepEqual([step.connected, step.declaration().subscriptionsConnected, previews.at(-1)], [['claude'], requested, requested]);
+    };
+    account.profile.credential_kind = 'api_key';
+    await expect(false);
+    account.profile.credential_kind = 'oauth_token';
+    await expect(true);  // pool says none, an enabled subscription still counts
+    account.status.availability = 'missing';
+    await expect(false);
+    account.status.availability = 'available';
+    await expect(true);
+    program.enabled = false;
+    await expect(false);
+    program.enabled = true;
+    await expect(true);
+    snapshot.profiles.accountPools = [];
+    await expect(false);
 });
 
 test('preview and completion can share one open provider/local/model draft', () => {
@@ -513,24 +382,6 @@ test('preview and completion can share one open provider/local/model draft', () 
 
 // Settings' local-only Fallback is named untouched until an edit of its route (model_roles `route`) makes the text the
 // owner's; the text itself never tells. While kept, it shows what the server reads from the choice.
-test('a kept local-only Fallback is named untouched and shows what the server reads from the choice', () => {
-    const main = 'claudexor::codex=fixture-main';
-    const state = { localFallbackOnly: true, mainModel: main, fallbackModel: `${main} (local)` };
-    const adopted = [];
-    const follow = (localOn) => followKeptFallback(state, localOn, (patch) => adopted.push(patch));
-    assert.deepEqual(keptLocalFallback(state), ['OUROBOROS_MODEL_FALLBACKS']);
-    follow(true);
-    assert.deepEqual(adopted, [], 'the label already shown is not drawn again');
-    follow(false);  // the Fallback lane off: the saved blank, never a key's default
-    state.mainModel = 'claudexor::codex=fixture-next (local)';
-    follow(true);  // a new Main, labelled once
-    assert.deepEqual(adopted, [{ OUROBOROS_MODEL_FALLBACKS: '' }, { OUROBOROS_MODEL_FALLBACKS: 'claudexor::codex=fixture-next (local)' }]);
-    state.localFallbackOnly = false;  // a route edit: the text is the owner's from now on, the label included
-    follow(false);
-    assert.deepEqual([keptLocalFallback(state), adopted.length, state.fallbackModel], [[], 2, 'claudexor::codex=fixture-next (local)']);
-    assert.deepEqual(keptLocalFallback({ fallbackModel: `${main} (local)` }), [], 'a text no choice stands behind is never named');
-});
-
 test('a cleared GPU Layers field drafts the default -1, never the processor-only 0', () => {
     const layersOf = (localGpuLayers) => onboardingSettingsDraft({ state: { localGpuLayers } }).LOCAL_MODEL_N_GPU_LAYERS;
     assert.deepEqual(['', ' ', undefined, null, '-1', -1, '0', 0, '12'].map(layersOf), [-1, -1, -1, -1, -1, -1, 0, 0, 12]);
@@ -604,23 +455,20 @@ test('a late status settle invalidates preview on model/account facts, not times
 // A typed completion failure.
 // ---------------------------------------------------------------------------
 
-test('a typed refusal keeps its real reason and offers the escape it was given', () => {
+test('a typed refusal keeps its real reason beside the constant sentence', () => {
     const error = new Error('The agent accounts were connected, but their models could not be verified right now, so nothing was saved.');
     error.code = 'daemon_unavailable';
     error.detail = 'The agent engine is unreachable (connect_failed: boom)';
-    error.canSkip = true;
 
     const notice = completionFailureNotice(error);
     assert.equal(notice.code, 'daemon_unavailable');
-    assert.equal(notice.canSkip, true);
     // BOTH halves reach the owner: the constant sentence AND the engine's own.
     assert.match(notice.text, /could not be verified/);
     assert.match(notice.text, /connect_failed: boom/);
 });
 
-test('an untyped failure is not dressed up as a skippable preset problem', () => {
+test('an untyped failure is said as it is', () => {
     const notice = completionFailureNotice(new Error('HTTP 500'));
-    assert.equal(notice.canSkip, false);
     assert.equal(notice.saved, false);
     assert.equal(notice.text, 'HTTP 500');
 });
@@ -634,8 +482,8 @@ test('setup sends the access level and a limit only when this page changed them,
 
 test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was saved"', () => {
     // The shared bounded writer answers `saved: null` when the save body outlives
-    // its bound: the bytes may already be on disk. Collapsing null to false used
-    // to offer the skip (a second write) over a transaction that may have landed.
+    // its bound: the bytes may already be on disk. Collapsing null to false would
+    // offer a second write over a transaction that may have landed.
     const read = readCompletionAnswer({
         status: 503, ok: false, parsed: true,
         data: { error: 'the settings save is still running in the server', code: 'settings_save_timeout', saved: null, can_skip: true },
@@ -644,7 +492,6 @@ test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was save
     const notice = completionFailureNotice(read.failure);
     assert.equal(notice.saved, null);
     assert.equal(notice.saveUnknown, true);
-    assert.equal(notice.canSkip, false);
     assert.match(notice.text, /still running in the server/);
     assert.match(notice.text, /unknown/);
     assert.match(notice.text, /Check status/);
@@ -662,16 +509,12 @@ test('a failure AFTER the bytes reached disk never claims nothing was saved', ()
     const error = new Error('Onboarding completion failed.');
     error.saved = true;
     error.stage = 'supervisor_start';
-    error.canSkip = true;
 
     const notice = completionFailureNotice(error);
     assert.equal(notice.saved, true);
     assert.match(notice.text, /settings WERE written/i);
     assert.match(notice.text, /supervisor_start/);
     assert.doesNotMatch(notice.text, /nothing was saved/i);
-    // And the escape hatch is withdrawn: with bytes on disk, "finish without
-    // agent defaults" would be a SECOND write, not an alternative to the first.
-    assert.equal(notice.canSkip, false);
 
     // The `stage` above was hand-built, so it proved the PROSE and not the
     // reader. This is the envelope `post_commit_failure_response` really sends
@@ -740,6 +583,13 @@ test('a typed refusal keeps every field the wizard renders', () => {
         message: 'models could not be verified', status: 503, code: 'daemon_unavailable',
         detail: 'engine unreachable', canSkip: true, saved: false, stage: '',
     });
+    const programs = [{ harness: 'cursor', reason: 'empty', detail: 'The engine listed no models for cursor.' }];
+    const named = (data) => readCompletionAnswer({ status: 503, ok: false, parsed: true, data }).failure;
+    assert.deepEqual([named({ programs, can_exclude: true }).programs, named({ programs, can_exclude: true }).canExclude], [programs, true]);
+    assert.equal(named({ programs }).canExclude, false, 'only the server says the others make a set');
+    const mixed = [['claude', 'incompatible'], ['cursor', 'unreadable'], ['agy', 'empty']].map(([harness, reason]) => ({ harness, reason, detail: '' }));
+    assert.deepEqual(named({ programs: mixed }).programs.map((row) => row.harness), ['agy', 'cursor', 'claude'], 'in the order the causes are said');
+    for (const data of [{ programs: [], can_exclude: true }, { can_exclude: true }, { programs: [{ ...programs[0], reason: 'unheard' }] }]) assert.equal('programs' in named(data), false, 'nobody is blamed');
 });
 
 // ---------------------------------------------------------------------------
@@ -770,7 +620,7 @@ function fakeDom() {
         return node;
     };
     for (const id of [
-        'agents-family-list', 'agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome',
+        'agents-family-list', 'agents-status-row', 'agents-status-note', 'agents-retry',
         'agents-login-host', 'onboarding-available-subagents',
     ]) {
         nodes.set(id, make(id));
@@ -818,11 +668,7 @@ test('the step reads the shared store — it never fetches the status endpoint i
     assert.deepEqual(urls, ['/api/claudexor/status']);
     assert.deepEqual(step.connected, ['codex']);
     assert.deepEqual(seen, [['codex']]);
-    assert.deepEqual(step.declaration(), {
-        subscriptionsConnected: true, skipSubscriptionPresets: false,
-    });
     assert.ok(dom.nodes.get('agents-family-list').innerHTML.includes('Codex'));
-    assert.match(dom.nodes.get('agents-outcome').textContent, /Signed in to Codex/);
 
     assert.equal(await step.dispose(), 'released');
     step.detach();
@@ -832,7 +678,7 @@ test('the step reads the shared store — it never fetches the status endpoint i
     store.dispose();
 });
 
-test('accounts that could not be read are said once, with Try again that reads them; a gap nobody tried to read offers none', async (t) => {
+test('accounts that could not be read are said once, with Try again that reads them; a list nobody asked for yet reports nothing', async (t) => {
     const unread = (daemon, accounts, error = null) => ({ ...snapshotWith([]), daemon, profiles: {},
         reads: { catalog: accounts, accounts, quota: accounts }, facets: { accounts: { observed_at: null, stale: false, error } } });
     let settle, reads = 0;
@@ -844,20 +690,19 @@ test('accounts that could not be read are said once, with Try again that reads t
     const dom = fakeDom();
     const step = createAgentsStep({ doc: dom.doc, store, previewTransport: async () => { throw new Error('not asked here'); } });
     t.after(() => { step.detach(); store.dispose(); });
-    const [row, note, retry, outcome] = ['agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome'].map((id) => dom.nodes.get(id));
+    const [row, note, retry] = ['agents-status-row', 'agents-status-note', 'agents-retry'].map((id) => dom.nodes.get(id));
     const read = async (status, body) => { const settled = store.refresh(); settle(json(status, body)); await settled; await flush(); };
 
     step.mount();
-    assert.deepEqual([retry.hidden, note.textContent, outcome.textContent], [true, 'Reading your agent accounts…', ''], 'the first read is out');
+    const silent = (why) => assert.deepEqual([row.hidden, retry.hidden, note.textContent], [true, true, ''], why);
+    silent('the first read is out');
     settle(json(200, unread({ state: 'not_provisioned', runtime: { state: 'missing' } }, 'not_read')));
     await flush();
-    assert.match(note.textContent, /were not read for this view/);
-    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a first launch: no engine yet, so no check failed');
+    silent('a first launch: no engine yet, so no check failed');
     await read(200, unread({ state: 'stale', self_started: true, runtime: { state: 'ready' } }, 'not_read'));
-    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'the engine the first Connect is starting: not asked yet');
+    silent('the engine the first Connect is starting: not asked yet');
     await read(200, unread({ state: 'running', self_started: true }, 'not_read'));
-    assert.match(note.textContent, /were not read for this view/);
-    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a read the host discarded for a sign-in made meanwhile did not fail either');
+    silent('a read the host discarded for a sign-in made meanwhile did not fail either');
 
     // Our own engine runs, and its handshake for this read got no answer: that read did fail.
     await read(200, unread({ state: 'unreachable', self_started: true }, 'not_read', 'daemon_timeout'));
@@ -866,7 +711,7 @@ test('accounts that could not be read are said once, with Try again that reads t
 
     await read(200, unread({ state: 'running' }, 'failed', 'daemon_unreachable'));
     assert.match(note.textContent, /could not be read \(daemon_unreachable\)/);
-    assert.deepEqual([row.hidden, retry.hidden, outcome.textContent], [false, false, ''], 'one sentence, with its way on');
+    assert.deepEqual([row.hidden, retry.hidden], [false, false], 'one sentence, with its way on');
 
     const before = reads;
     const pressed = retry.onclick({ currentTarget: retry });
@@ -874,12 +719,13 @@ test('accounts that could not be read are said once, with Try again that reads t
     settle(json(200, snapshotWith(['codex'])));
     await pressed;
     assert.deepEqual([row.hidden, retry.hidden, retry.disabled], [true, true, false], 'read: the row takes no room');
-    assert.match(outcome.textContent, /Signed in to Codex/);
 
     await read(503, { error: 'no answer' });
     assert.equal(retry.hidden, false, 'a server that did not answer can be asked again');
+    assert.equal(step.declaration().subscriptionsConnected, true, 'a failed read keeps the last request to check subscriptions');
     await read(200, unread({ state: 'running', servingMode: 'recovery_only' }, 'failed', 'daemon_recovery_only'));
-    assert.deepEqual([retry.hidden, outcome.textContent], [true, 'Your draft is kept.'], 'a recovering engine is read by itself');
+    assert.match(note.textContent, /recovering after its start/);
+    assert.deepEqual([row.hidden, retry.hidden], [false, true], 'a recovering engine is read by itself');
 });
 
 test('the generated onboarding draft shows a credentialed one-harness API scout and stays editable', async () => {
@@ -936,192 +782,8 @@ test('the generated onboarding draft shows a credentialed one-harness API scout 
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /Generated draft/);
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /aria-label="Subagent 1 reviews" checked/);
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /Reviewers: 1/);
-    assert.deepEqual(step.validateSubagents(), []);
-
     step.detach();
     store.dispose();
-});
-
-test('a generated draft whose rows carry no Reviewer mark is refused, never finished as an empty pool', async () => {
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async () => ({
-            source: 'onboarding_default',
-            diagnostics: [],
-            available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] },
-        }),
-    });
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        assert.deepEqual(step.validateSubagents(), [
-            'No row is marked Reviewer. Mark at least one row, or tick “Save without reviewers”.',
-        ]);
-        assert.equal(step.allowEmptyReviewPool, false);
-        assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML,
-            /No row is marked Reviewer, so the main model reviews alone: one model, no second opinion\./);
-    } finally {
-        step.detach();
-        store.dispose();
-    }
-});
-
-// Start sends "Save without reviewers" beside the roster it confirms; a preview sent that roster carries the same
-// confirmation, so the server judges the list Start saves and picks no reviewer for it (`keeps_posted`).
-test('a preview sent the roster carries its confirmed empty pool, as Start does', async () => {
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
-    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-    const previews = [];
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async (payload) => {
-            previews.push(payload);
-            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] } };
-        },
-    });
-    const sent = () => ['OUROBOROS_SUBAGENTS', ALLOW_EMPTY_REVIEW_POOL].map((key) => key in previews.at(-1));
-    try {
-        assert.equal(step.subagentsLoaded, false, 'before the first read the list is a placeholder, no zero');
-        step.mount();
-        await flush();
-        await flush();
-        assert.equal(step.subagentsLoaded, true);
-        assert.deepEqual(sent(), [false, false], 'a generated draft is not sent back');
-        editor.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited research.');
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, false], 'unconfirmed, the roster goes alone');
-        assert.equal(previews.at(-1).OUROBOROS_SUBAGENTS.items[0].recommended_use, 'Edited research.');
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, true]);
-        assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true);
-        editor.toolbar.allowEmpty.toggle(false);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, false], 'a withdrawn confirmation is not sent');
-    } finally {
-        step.detach();
-        store.dispose();
-    }
-});
-
-// Skip agent defaults after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
-// The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
-test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
-    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
-    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
-    for (const [returned, kept] of [[[scout], true], [[scout, planner], false]]) {
-        const store = createClaudexorStatusStore({
-            fetchImpl: async () => json(200, snapshotWith([])),
-            doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-            pollMs: 5000,
-        });
-        const dom = fakeDom();
-        const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
-        dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-        const previews = [];
-        let items = [scout];  // null: the preview is refused
-        const step = createAgentsStep({
-            doc: dom.doc,
-            store,
-            previewTransport: async (payload) => {
-                previews.push(payload);
-                if (!items) throw new Error('Automatic assignments unavailable.');
-                return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
-            },
-        });
-        try {
-            step.mount();
-            await flush();
-            await flush();
-            editor.toolbar.allowEmpty.toggle(true);
-            items = null;
-            await step.refreshSubagentsPreview({ force: true });
-            assert.ok(step.previewError, 'the preview was refused');
-            assert.equal(step.allowEmptyReviewPool, true, 'a refused preview leaves the confirmation as it was');
-            items = returned;
-            assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-            assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true, 'Skip sends the team shown with its confirmation');
-            assert.equal(step.availableSubagents.items.length, returned.length);
-            assert.equal(step.allowEmptyReviewPool, kept);
-            assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
-            if (kept) assert.deepEqual(step.validateSubagents(), []);
-            else assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
-            await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
-            assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
-        } finally {
-            step.detach();
-            store.dispose();
-        }
-    }
-});
-
-// Reload saved agents drops the draft with its "Save without reviewers": a team saved meanwhile elsewhere is asked
-// again once its last reviewer is switched off, and the next request does not carry the old confirmation.
-test('Reload saved agents does not carry an old Save without reviewers to the team read back', async () => {
-    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
-    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const editor = accessEditorDom();
-    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-    const previews = [];
-    let items = [scout];
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async (payload) => {
-            previews.push(payload);
-            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
-        },
-    });
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        assert.equal(await step.reloadSavedAgents(), true);  // explicit Reload also drops consent for an identical list
-        assert.equal(step.allowEmptyReviewPool, false);
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        items = [{ ...scout, review_eligible: true }, planner];  // the saved team, changed meanwhile in another window
-        assert.equal(await step.reloadSavedAgents(), true);
-        assert.equal(step.availableSubagents.items.length, 2);
-        editor.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);  // its last reviewer off
-        assert.equal(step.allowEmptyReviewPool, false);
-        assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), false);
-    } finally {
-        step.detach();
-        store.dispose();
-    }
 });
 
 test('a model change regenerates a clean onboarding draft and invalidates the older receipt', async () => {
@@ -1353,8 +1015,7 @@ test('each family row carries its program line, read only while the engine runs 
     await flush();
     assert.deepEqual(asked, [], 'a stopped engine is not asked');
     assert.doesNotMatch(list.innerHTML, /harness-model-program|Not installed|Install &amp; connect/);
-    // Said once: Connect installs a missing program first; the owner's press, which says it starts the daemon, lists them.
-    assert.match(list.innerHTML, /data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span><button[^>]*data-program-action="find">Show programs to install \(prepares and starts the agent daemon\)</);
+    assert.match(list.innerHTML, /data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span><\/div>/);
     assert.ok(!urls.includes('/api/claudexor/wake'), 'showing the step starts nothing');
 
     daemon = 'running';
@@ -1410,7 +1071,7 @@ test('a family whose program the running engine lacks installs and connects from
     await store.refresh();
     await flush();
     const row = () => list.innerHTML.slice(list.innerHTML.indexOf('data-agent-family="agy"'));
-    assert.match(row(), /Not installed where Claudexor runs/);
+    assert.match(row(), /Not on this computer yet/);
     assert.match(row(), /data-agent-connect="agy">\s*Install &amp; connect/);
     assert.doesNotMatch(row().split('agent-other-programs')[0], /harness-model-program/, 'nothing to say beside the row\'s own press');
     // The engine's other programs: one compact line, each its own Install, no sign-in or model promised.
@@ -1442,7 +1103,7 @@ test('a missing program is a family row\'s own press only where no second accoun
         profile: { harness_id: 'agy', profile_id: id }, status: { verification, verification_source: 'vendor' } })) } });
     // Read empty: Install & connect, a first sign-in; the line does not install it twice.
     let out = html(snapshotWith([]));
-    assert.match(row(out, 'agy'), /Not installed where Claudexor runs[\s\S]*data-agent-connect="agy">\s*Install &amp; connect/);
+    assert.match(row(out, 'agy'), /Not on this computer yet[\s\S]*data-agent-connect="agy">\s*Install &amp; connect/);
     assert.doesNotMatch(row(out, 'agy'), /data-agent-profile/);
     assert.deepEqual(lines.find(([harness]) => harness === 'agy')[1], { install: false });
     // Its one account, saved before an install that failed: the press signs that one in again, no second is made.
@@ -1459,7 +1120,7 @@ test('a missing program is a family row\'s own press only where no second accoun
     lines.length = 0;
     out = html(snapshotWith([]), false);
     assert.match(row(out, 'agy'), /data-agent-connect="agy">\s*Connect\s*</);
-    assert.doesNotMatch(row(out, 'agy'), /data-agent-profile|Not installed/);
+    assert.doesNotMatch(row(out, 'agy'), /data-agent-profile|Not on this/);
     assert.deepEqual(lines.find(([harness]) => harness === 'agy')[1], { install: true });
     // Its one account with the program present: Connect signs that one in again; with two, the saved
     // accounts become an explicit choice — the press starts exactly the account the reader names,
@@ -1472,10 +1133,10 @@ test('a missing program is a family row\'s own press only where no second accoun
     assert.match(two, /<option value="work" data-i18n-authored>/);
     assert.match(two, /<option value="home" data-i18n-authored>/);
     assert.doesNotMatch(two, /data-agent-profile=/);
-    // Connected already: Add another, and the line installs the program alone.
+    // Connected already: the line installs the program alone.
     lines.length = 0;
     out = html(named(['work'], 'passed'));
-    assert.match(row(out, 'agy'), /Add another/);
+    assert.doesNotMatch(row(out, 'agy'), /data-agent-connect/);
     assert.deepEqual(lines.find(([harness]) => harness === 'agy')[1], { install: true });
 });
 
@@ -1530,7 +1191,7 @@ test('Antigravity on a fictitious engine: name, saved account, failed install, r
     await store.refresh();
     await flush();
     assert.match(list.innerHTML, /data-agent-connect="agy" data-agent-profile="work">\s*Install &amp; connect/, 'retried on the saved name');
-    assert.match(list.innerHTML, /data-agent-family="codex"[\s\S]*Add another/, 'the earlier account keeps its place');
+    assert.match(list.innerHTML, /data-agent-family="codex"[\s\S]*Signed in/, 'the earlier account keeps its place');
     presses.at(-1)();
     await flush();
     assert.deepEqual(posts, [{ harness: 'agy', login_flow: 'device_auth', profile_id: 'work' }], 'no second account is made');
@@ -1571,6 +1232,29 @@ test('the Models step mounts the same step without family rows, and asks the eng
         await flush();
         assert.deepEqual(asked.map((query) => [query.harness, query.checkLatest]), [['', false]]);
     } finally { step.detach(); store.dispose(); }
+});
+
+test('the end of setup does not wait for a sign-in the host has not begun, and still cancels one it begins', async (t) => {
+    let answer = null, cancels = 0;
+    const fetchImpl = async (url, init) => {
+        const u = String(url), method = init?.method || 'GET';
+        if (u === '/api/claudexor/login' && method === 'POST') return new Promise((resolve) => { answer = resolve; });
+        if (u.startsWith('/api/claudexor/login') && method === 'DELETE') { cancels += 1; return json(200, { job: { state: 'cancelled', phase: 'cancelled' } }); }
+        return json(200, snapshotWith([]));
+    };
+    const store = createClaudexorStatusStore({ fetchImpl, doc: { hidden: false, addEventListener() {}, removeEventListener() {} }, pollMs: 5000 });
+    const step = createAgentsStep({ doc: fakeDom().doc, store, fetchImpl });
+    t.after(() => { step.detach(); store.dispose(); });
+    step.mount();
+    await flush();
+    void step.signIn('codex');
+    await flush();
+    assert.ok(answer, 'the start is out and has no answer');
+    void step.leaveLogin();
+    assert.equal(await Promise.race([step.disposeForCompletion(), flush().then(() => 'waited')]), 'unknown');
+    answer(json(200, { job_id: 'j1', job: { state: 'running' } }));
+    await flush(); await flush();
+    assert.ok(cancels >= 1, 'a sign-in that began after all is given up');
 });
 
 test('unknown sign-in cleanup stays retryable until explicit local detach', async (t) => {
@@ -1737,22 +1421,20 @@ test('pagehide binds to Window, preserves bfcache, and detaches late work synchr
     store.dispose();
 });
 
-test('the skip choice is reflected in the outcome the owner reads before finishing', async () => {
+test('the skip choice stands in what the preview is asked with', async () => {
     const store = createClaudexorStatusStore({
         fetchImpl: async () => json(200, snapshotWith(['claude'])),
         doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
         pollMs: 5000,
     });
     const dom = fakeDom();
-    const step = createAgentsStep({ doc: dom.doc, store });
+    const asked = [];
+    const step = createAgentsStep({ doc: dom.doc, store, previewTransport: async (payload) => { asked.push(payload); return {}; } });
     step.mount();
     await flush();
 
-    await step.setSkipPresets(true);
-    assert.match(dom.nodes.get('agents-outcome').textContent, /skip the automatic subscription preset/i);
-    assert.deepEqual(step.declaration(), {
-        subscriptionsConnected: true, skipSubscriptionPresets: true,
-    });
+    await step.setWithout({ skip: true });
+    assert.deepEqual([asked.at(-1).subscriptionsConnected, asked.at(-1).skipSubscriptionPresets], [true, true]);
     step.detach();
     store.dispose();
 });
@@ -1790,7 +1472,7 @@ test('the skip choice refreshes a failed subscription preview before completion'
     await flush();
     assert.equal(step.generatedPreviewReady, false);
 
-    assert.equal(await step.setSkipPresets(true), true);
+    assert.equal(await step.setWithout({ skip: true }), true);
     assert.equal(previews.at(-1).skipSubscriptionPresets, true);
     assert.equal(step.generatedPreviewReady, true);
     assert.equal(step.availableSubagents.items[0].subagent_id, 'api-scout');
@@ -1799,12 +1481,10 @@ test('the skip choice refreshes a failed subscription preview before completion'
     store.dispose();
 });
 
-test('preview status exposes the typed cause and explicit recovery replacement lasts one request', async () => {
+test('preview status exposes the typed cause until an answer replaces it', async () => {
     const dom = fakeDom();
-    const calls = [];
     const notices = [];
     let fail = true;
-    const response = { source: 'api_default', diagnostics: [], available_subagents: { enabled: true, items: [] } };
     const step = createAgentsStep({
         doc: dom.doc,
         previewPayload: () => ({ OUROBOROS_MODEL: 'claudexor::codex=owner-main' }),
@@ -1812,44 +1492,71 @@ test('preview status exposes the typed cause and explicit recovery replacement l
             if (fail) throw Object.assign(new Error('Generic failure; see detail below.'), {
                 body: { code: 'models_unavailable', detail: 'The selected account returned no models.', can_skip: true },
             });
-            return response;
+            return { source: 'api_default', diagnostics: [], available_subagents: { enabled: true, items: [] } };
         },
         onPreviewStatus: () => notices.push({ pending: step.previewPending, error: step.previewError }),
-        onSetupPreview: (_, { replaceReviewers }) => calls.push(replaceReviewers),
     });
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
         detail: 'The selected account returned no models.' });
-    assert.deepEqual(notices.at(-1), { pending: false, error: 'The selected account returned no models.' });
+    assert.deepEqual([step.refusal, notices.at(-1)], [null, { pending: false, error: 'The selected account returned no models.' }], 'it names nobody, and nobody is signed in to go on without');
     fail = false;
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(calls, [true, false]);
+    assert.equal(await step.setWithout({ skip: true }), true);
+    assert.deepEqual([step.previewFailure, notices.at(-1)], [null, { pending: false, error: '' }]);
     step.detach();
 });
 
-test('explicit reviewer recovery sends the visible clean roster and adopts the returned owner draft', async () => {
+test('the list is asked for anew under what setup goes on without and is never sent back; the next generation follows too', async () => {
     const dom = fakeDom(), requests = [];
-    const actor = { subagent_id: 'original', recommended_use: 'Inspect the task.',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=original' }, effort: 'high' };
-    const recoveryActor = { ...actor, subagent_id: 'main-reviewer',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=main' } };
-    const generated = { enabled: true, items: [actor] };
-    const recovered = { enabled: true, items: [actor, recoveryActor] };
+    const actor = (id) => ({ subagent_id: id, recommended_use: 'Inspect the task.', review_eligible: true,
+        route: { kind: 'api_model', target_id: `claudexor::codex=${id}` }, effort: 'high' });
+    const lists = ['defaults', 'factory', 'factory-of-a-new-main'].map((id) => ({ enabled: true, items: [actor(id)] }));
     const step = createAgentsStep({ doc: dom.doc,
-        previewTransport: async (payload) => {
-            requests.push(payload);
-            return { source: 'onboarding_default', available_subagents:
-                requests.length === 2 || requests.length === 4 ? recovered : generated };
-        } });
+        previewTransport: async (payload) => { requests.push(payload); return { source: 'onboarding_default', available_subagents: lists[requests.length - 1] }; } });
     assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[1].OUROBOROS_SUBAGENTS, generated, 'clean visible actors are part of explicit recovery');
-    assert.deepEqual(step.availableSubagents, recovered);
+    assert.equal(await step.setWithout({ skip: true }), true);
+    assert.deepEqual(step.availableSubagents, lists[1]);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(step.availableSubagents, recovered, 'ordinary generation cannot remove the owner recovery actor');
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[3].OUROBOROS_SUBAGENTS, recovered, 'reprepare includes the already authored roster');
+    assert.deepEqual(step.availableSubagents, lists[2], 'the list without them still follows Main');
+    assert.deepEqual(requests.map((request) => ['OUROBOROS_SUBAGENTS' in request, request.skipSubscriptionPresets]), [[false, false], [false, true], [false, true]]);
+    step.detach();
+});
+
+test('two presses for one draft join one read, and whoever waits hears of the newest draft, even when the older read fails last', async () => {
+    let main = 'first';
+    const replies = [];
+    const step = createAgentsStep({ doc: fakeDom().doc, previewPayload: () => ({ OUROBOROS_MODEL: main }),
+        previewTransport: () => new Promise((resolve, reject) => replies.push({ resolve, reject })) });
+    const first = step.refreshSubagentsPreview({ force: true }), second = step.refreshSubagentsPreview({ force: true });
+    assert.equal(replies.length, 1, 'two presses on the same draft');
+    main = 'second';
+    const current = step.refreshSubagentsPreview();
+    replies[1].resolve({ source: 'onboarding_default', available_subagents: { enabled: true, items: [] } });
+    assert.equal(await current, true);
+    replies[0].reject(Object.assign(new Error('late'), { body: { programs: [{ harness: 'cursor', reason: 'empty', detail: '' }], can_exclude: true } }));
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    assert.deepEqual([step.refusal, step.generatedPreviewReady], [null, true]);
+    step.detach();
+});
+
+test('an edit that leaves the draft as it was asked for, or as the answer completed it, retires no answer', async () => {
+    let draft = { OUROBOROS_MODEL: '' }, fail = false;
+    const step = createAgentsStep({ doc: fakeDom().doc, previewPayload: () => ({ ...draft }),
+        onSetupPreview: (answer) => { draft = { ...draft, ...answer.model_settings }; },
+        previewTransport: async () => { if (fail) throw new Error('Down.'); return { source: 'onboarding_default', model_settings: { OUROBOROS_MODEL: 'proposed' }, available_subagents: { enabled: true, items: [] } }; } });
+    const reading = step.refreshSubagentsPreview();
+    step.invalidateGeneratedPreview();
+    assert.equal(step.previewPending, true, 'still the draft that is being asked about');
+    assert.equal(await reading, true);
+    step.invalidateGeneratedPreview();
+    assert.deepEqual([draft.OUROBOROS_MODEL, step.generatedPreviewReady], ['proposed', true]);
+    fail = true;
+    await step.refreshSubagentsPreview({ force: true });
+    step.invalidateGeneratedPreview();
+    assert.equal(step.previewError, 'Down.', 'a failure about this very draft stands');
+    draft = { OUROBOROS_MODEL: 'another' };
+    step.invalidateGeneratedPreview();
+    assert.deepEqual([step.previewError, step.generatedPreviewReady], ['', false]);
     step.detach();
 });
 
@@ -1871,9 +1578,9 @@ test('a late preview settlement cannot notify or apply after the wizard detaches
 });
 
 // An answer compiled for another draft (`heldPreview`: a role the draft keeps was proposed over) lands only its
-// proposals, with the roster and limits of the draft asked again as held, under the same staleness checks. An engine that
-// did not answer stands for a draft edited while it was out; a stale refusal of the draft itself is asked again.
-test('a held ask gives the roster, a stale one is asked again, and an engine that did not answer stands', async () => {
+// proposals, with the roster and limits of the draft asked again as held. What was asked for a draft edited since, its
+// answer or its refusal, says nothing of the new one: the next way forward asks for that.
+test('a held ask gives the roster; an answer or a refusal of a draft edited since is dropped', async () => {
     const dom = fakeDom(), asked = [], answers = [], applied = [];
     const roster = (id) => ({ enabled: true, items: [{ subagent_id: id, recommended_use: `${id} roster`,
         route: { kind: 'api_model', target_id: `claudexor::codex=${id}` } }] });
@@ -1902,29 +1609,16 @@ test('a held ask gives the roster, a stale one is asked again, and an engine tha
     const second = step.refreshSubagentsPreview({ force: true });
     answers.shift().resolve(proposal);
     await flush();
-    draft = 'edited'; step.invalidateGeneratedPreview({ refresh: true });  // an edit while the held ask is out
+    draft = 'edited'; step.invalidateGeneratedPreview();  // an edit while the held ask is out
     answers.shift().resolve(plain('stale'));
     assert.equal(await second, false);
     assert.equal(step.availableSubagents.items[0].subagent_id, 'held', 'the stale held answer is dropped');
-    assert.equal(asked.at(-1).draft, 'edited', 'and the edited draft is asked');
-    answers.shift().resolve(plain('edited'));
-    await flush();
 
     const third = step.refreshSubagentsPreview({ force: true });
-    draft = 'edited again'; step.invalidateGeneratedPreview({ refresh: true });
+    draft = 'edited again'; step.invalidateGeneratedPreview();
     const before = asked.length;
     answers.shift().reject(refusal('daemon_unavailable'));
-    assert.equal(await third, false);
-    assert.equal(asked.length, before, 'an engine that did not answer is not asked again for the edited draft');
-    assert.equal(step.previewFailure?.code, 'daemon_unavailable', 'its refusal stands for that draft');
-
-    const fourth = step.refreshSubagentsPreview({ force: true });
-    draft = 'corrected'; step.invalidateGeneratedPreview({ refresh: true });
-    answers.shift().reject(refusal('invalid_onboarding_settings'));
-    assert.equal(await fourth, false);
-    assert.equal(asked.at(-1).draft, 'corrected', 'a stale refusal of the draft itself is asked again for the edit');
-    answers.shift().resolve(plain('corrected'));
-    await flush();
+    assert.deepEqual([await third, asked.length, step.previewFailure], [false, before, null]);
     for (const unusable of ['refused', 'recompiled']) {
         const retained = step.availableSubagents;
         const adopted = applied.length;
@@ -1951,94 +1645,24 @@ test('a held ask gives the roster, a stale one is asked again, and an engine tha
 test('a held ask follows the tier map Start sends on the proposed routes beside a kept old tier', () => {
     const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
     const TIERS = MODEL_PROCESSING_PREFERENCES_KEY;
-    const retained = { tier: 'fast', launch: { main: 'standard' } };
-    const picked = { main: 'standard', vision: 'economy' };  // the roles editor's map: a Vision tier picked, nothing filled
-    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: picked }, contract.modelSlots, null,
-        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['vision'] });
+    const retained = { tier: 'fast', launch: { main: 'ultrafast' } };
+    const reset = {};  // Review cleared Main's Ultrafast.
+    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: reset }, contract.modelSlots, null,
+        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['main'] });
     const send = sent(retained);
     const held = { OUROBOROS_MODEL: 'claudexor::codex=main', OUROBOROS_MODEL_LIGHT: '' };
     const mayPropose = new Set(['OUROBOROS_MODEL_LIGHT']);
     const request = send(held);
-    assert.deepEqual(request[TIERS], picked, 'Light blank in the scout follows Main: nothing filled there');
+    assert.deepEqual(request[TIERS], reset, 'Light blank in the scout follows Main: nothing filled there');
     const own = { model_settings: { OUROBOROS_MODEL_LIGHT: 'claudexor::codex=light' } };
     const again = heldModelPreview(request, own, held, mayPropose, [], send);
-    assert.deepEqual(again[TIERS], { ...picked, light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
+    assert.deepEqual(again[TIERS], { light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
     assert.deepEqual([again.OUROBOROS_MODEL_LIGHT, again.role_tiers_if_unchanged], ['claudexor::codex=light', 'tiers-read']);
     assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
         'a Light left following Main changes no tier: the answer stands');
     assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
 });
 
-// Summary says Main changed after Skip agent defaults when this binding moved since (onboarding_summary.js `recoveryMain`).
-test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
-    const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
-        retainedTier: { tier: 'fast', launch: {} } };
-    const prepared = setupMainBinding(state);
-    assert.equal(prepared, JSON.stringify(['claudexor::codex=main', '', 'fast']));
-    state.tierChoices.push('vision');
-    assert.equal(setupMainBinding(state), prepared, 'a tier picked for another role leaves Main as prepared');
-    state.tierChoices.push('main');  // Default picked for Main: the old tier no longer fills it
-    assert.equal(setupMainBinding(state), JSON.stringify(['claudexor::codex=main', '', '']));
-    assert.equal(setupMainBinding({ ...state, tierChoices: [], modelProcessingPreferences: { main: 'standard' } }),
-        JSON.stringify(['claudexor::codex=main', '', 'standard']), 'the launch map first');
-});
-
-test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {
-    // docs/DESIGN.md §7: a source is CHOSEN. The wizard's keys are typed on the
-    // Accounts step, so the provider list is derived from the CURRENT draft on
-    // every entry into a step that shows these rows — never once at
-    // construction, when no key exists yet.
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const draft = { OUROBOROS_MODEL: 'openai/gpt-5.6-sol' };
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        setupContract: { providerProfiles: { openai: { label: 'OpenAI' } } },
-        previewPayload: () => ({ ...draft }),
-        previewTransport: async () => ({
-            source: 'onboarding_default',
-            diagnostics: [],
-            available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] },
-        }),
-    });
-
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        const html = () => dom.nodes.get('onboarding-available-subagents').innerHTML;
-        // No key typed yet: the group offers nothing but the pointer to Accounts,
-        // and the row's own OpenRouter spelling is rescued rather than swapped.
-        assert.match(html(), /<option value="" disabled>Add a key in Accounts for more<\/option>/);
-        assert.doesNotMatch(html(), /value="api:openai"/);
-        assert.match(html(), /value="api:openrouter" selected>OpenRouter \(no key\)</);
-
-        // The owner types an OpenAI key on Accounts and comes back: the provider
-        // is offered now, under the setup contract's name for it.
-        draft.OPENAI_API_KEY = 'sk-not-a-secret';
-        step.mount();
-        await flush();
-        assert.match(html(), /<option value="api:openai">OpenAI<\/option>/);
-        assert.doesNotMatch(html(), /value="api:anthropic"/);
-    } finally {
-        // A failed assertion must not leave the store polling: the runner would
-        // wait for that timer instead of reporting the failure.
-        step.detach();
-        store.dispose();
-    }
-});
-
-// W3 (2026-11-26): the first-run Codex row did not keep the account the owner picked. Widening the list replaces
-// its markup wholesale, and the <select> carried no memory of the answer, so an unrelated program row's own press
-// (More programs -> Install) made a chosen `studio-b` silently become the first option again.
 test('a rebuilt multiple-account row keeps the pick and never falls back to the first account', () => {
     const two = roster([savedRow('codex', 'studio-a'), savedRow('codex', 'studio-b')]);
     // A fresh row starts on nothing at all, and its press cannot act until an account is named.
@@ -2157,13 +1781,10 @@ test('an account and a server\'s refusal are never asked of the translator in se
     const snapshot = roster([savedRow('codex', 'quill@private.test'), savedRow('codex', 'Settings')]);
     const failed = await readCompletionAttempt('a1', async () => ({ ok: false, status: 409, json: async () => ({ error: 'quill holds the lock' }) }));
     assert.equal(failed.text, 'Could not check the save status: quill holds the lock. Try again in a moment.');
-    const lines = () => [accessRowState({ connected: ['codex'], read: 'partial', readErrors: 'quill: HTTP 503', previewError: 'quill is away' }).note,
-        accessRowState({ connected: ['codex'], read: 'partial' }).note,
-        completionFailureNotice({ message: 'quill refused', detail: 'at /Users/quill', saved: true, stage: 'agents' }).text];
+    const lines = () => [completionFailureNotice({ message: 'quill refused', detail: 'at /Users/quill', saved: true, stage: 'agents' }).text];
     const { page, asked } = overlaid(() => familyListHtml(snapshot) + lines().map((line) => `<p>${line}</p>`).join(''));
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
     assert.deepEqual(page.querySelector('[data-agent-account]').children.map((option) => option.textContent), ['Account…', 'quill@private.test', 'Settings'], 'an account may be called Settings');
-    for (const key of ['Account…', 'The model list is incomplete. {errors} Your choices are kept.', 'The model list is incomplete. Your choices are kept.',
-        'Automatic assignments could not be prepared: {error} Retry, or Continue to choose models yourself.',
+    for (const key of ['Account…',
         'Your settings WERE written — the step that failed afterwards was {stage}. Restart Ouroboros to pick them up rather than filling this in again.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

@@ -326,7 +326,7 @@ test('a file shown alone gives focus to its Back, unless the caller names a cont
         document: { activeElement: null, body: {} }, lastFocus: null, listScroll: 0, previewEl,
         layoutEl: { dataset: { filesView: 'list' }, contains: () => false }, sidebarEl: {},
         listEl: { querySelectorAll: () => [row] }, page: { querySelector: () => back, contains: () => false },
-        placeStatus() {}, singlePane: () => true, syncLayer() {}, folderFilters: [{ hidden: false }, { hidden: false }],
+        placeStatus() {}, singlePane: () => true, panesShown: () => 1, syncLayer() {}, folderFilters: [{ hidden: false }, { hidden: false }],
     });
     vm.runInContext(source.match(/    function showPane\(view, focusTarget = null\) \{[\s\S]+?\n    \}/)[0], context);
     const filters = () => context.folderFilters.map((control) => control.hidden);
@@ -354,7 +354,7 @@ test('focus on the round Back goes to the file\'s row when both panes come back 
         layoutEl: { dataset: { filesView: 'file' }, contains: (el) => el === row || el === editor }, sidebarEl: {},
         listEl: { querySelectorAll: () => [row] },
         page: { querySelector: () => (backShown ? back : null), contains: (el) => backShown ? pageNodes.has(el) : el !== back && pageNodes.has(el) },
-        placeStatus() {}, singlePane: () => false,
+        placeStatus() {}, singlePane: () => false, panesShown: () => 2,
         // The wide layout owes no Back: its layer ends and the shell takes the button away.
         syncLayer(open) { if (!open) backShown = false; },
         folderFilters: [{ hidden: true }, { hidden: true }],

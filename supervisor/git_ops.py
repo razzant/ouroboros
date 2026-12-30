@@ -349,7 +349,7 @@ def _run_git_process_bounded(
     Stop closes admission or stops the child; generation Stop exempts only ``exit_finalization``. Bytes ride a file.
     ``require_settled`` reports abnormal/unknown ends (including ``stop_code``) with ``tree_ended``.
     ``raise_start_failure`` preserves the proven nonstart exception; other callers get rc 127."""
-    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
     from ouroboros.process_containment import seconds_left
     from ouroboros.work_domain_commands import stdin_source
     from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, _stream_text,
@@ -375,7 +375,7 @@ def _run_git_process_bounded(
                     stdin=source if piped is None else subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=text, env=env,
-                    **subprocess_new_group_kwargs(),
+                    **merge_hidden_kwargs(subprocess_new_group_kwargs()),
                 )
                 if stop_code is not None and getattr(proc, "_ouroboros_job", None) is not None:
                     proc._ouroboros_stop_exit = (stop_code,)

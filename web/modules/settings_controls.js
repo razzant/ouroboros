@@ -1,14 +1,16 @@
 import { APP_SETTINGS_ORIGIN, apiClient, withinRequestLifetime } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './consciousness_api.js';
+import { withRecovery } from './processing_recovery.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
-import { isDoorId, settingsDoorName } from './settings_pages.js';
+import { isDoorId, leadsToRoom, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
 import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
 import { installedPackage, removalWords } from './settings_policy.js';
 import { fmt, tx } from './i18n.js';
 import { failureSentence } from './harness_presentation.js';
+import { formatLimitUsd } from './storage_format.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -87,23 +89,6 @@ export function settingsWriteFailure(error, label = 'Settings') {
     return { unknown: true, text: `${label} outcome is unknown: ${detail}` };
 }
 
-/* The one Settings section recipe (DESIGN.md principle 7; the 06.11 convergence): a title, one authored lead in
-   owner words, right under it the one Details disclosure that holds the section's former copy unchanged (so it opens
-   next to the line it explains, not screens below in a long section), then the controls. Quiet actions dock in the title row. Every page's sections come from here, so they
-   read as one scheme. `titleId` lets a lone control name itself by the title; `card: false` is a section
-   that already sits inside a card (setup's step), which a second card would outline (DESIGN principle 2). */
-export function settingsSection({ title, lead = '', details = '', body = '', actions = '', id = '', titleId = '', className = '', attrs = '', card = true }) {
-    const h3 = `<h3${titleId ? ` id="${titleId}"` : ''}>${title}</h3>`;
-    const head = actions ? `<div class="settings-section-head">${h3}<div class="settings-toolbar">${actions}</div></div>` : h3;
-    return `
-        <div class="form-section${card ? ' ui-card' : ''}${className ? ` ${className}` : ''}"${id ? ` id="${id}"` : ''}${attrs ? ` ${attrs}` : ''}>
-            ${head}
-            ${lead ? `<p class="settings-section-lead">${lead}</p>` : ''}
-            ${details ? `<details class="ui-disclosure settings-section-details"><summary>Details</summary><div class="settings-section-copy">${details}</div></details>` : ''}
-            ${body}
-        </div>`;
-}
-
 /* ---- Rows that save themselves (settings_rows.js describes a row; this draws it and is its one writer) ------------
    A row's write in flight, the value waiting behind it and its last outcome live here, keyed by row id, never in the
    page's DOM: a page torn down before the answer and bound again shows what happened and sends nothing twice. */
@@ -116,6 +101,7 @@ let settingsFlight = null;       // only an in-flight read of the shared documen
 let readFailed = false;          // a shared read failed and none was accepted since; only cold rows return to Reading… on another attempt
 const ROW_STATES = new Map();    // row id -> write queue, outcome and draft
 const BOUND = new Map();         // row id -> the painters of that row on screen
+const SAID = new WeakMap();      // a row's node -> the outcome it was last painted with
 const ENTRY_QUEUES = new Map();  // list key -> the tail of its entry writes
 const SETTINGS_READS = new Set();
 const INTERVAL_WRITES = new Map();  // saved subject -> latest interval press and the timed-out choices still able to land
@@ -130,17 +116,14 @@ export function onSettingsRead(listener, failed) {
 
 // A settled Models row is metadata. Only an unresolved job needs the write proof and a live editor's callback.
 const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: row.keys, receiptKeys: row.receiptKeys,
-    codec: row.codec, roleOptions: row.roleOptions } : row;
+    codec: row.codec, roleOptions: row.roleOptions } : row.processingRecovery ? { ...row, processingRecovery: {} } : row;
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, over: '', unit: null, reread: false, sent: undefined, left: null });
+        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, at: null, over: '', unit: null, reread: false, sent: undefined, left: null });
     }
     return ROW_STATES.get(row.id);
 }
-/** The token of the value a typed row's field shows, or was typed over: painting a value brings its token with it, so a sum
- *  typed over one that has changed since is never sent as if it went over the newer one. */
-export const shownToken = (row) => rowState(row).over;
 const repaintRow = (id) => BOUND.get(id)?.forEach((paint) => paint());
 const isSecret = (row) => row?.control?.kind === 'secret';
 /** What a write settled: its row's typed text is no draft any more. A secret's stays one until that very text is saved. */
@@ -263,8 +246,12 @@ export function keyInDoubt(id) {
 }
 /** Whether a stored key's last save was held back because no read said what stands there. */
 export const keyUnread = (id) => ROW_STATES.get(id)?.outcome?.code === 'settings_unread';
+/** Whether what was typed into a row was refused: its text stands in the field, with why beside it. */
+export const rowRefused = (id) => { const state = ROW_STATES.get(id); return state?.outcome?.state === 'refused' && state.typed !== null; };
 /** Whether `text` is what the row's write that is landing now sent: its event (`ouro:settings-updated`) carries no value. */
 export const landedText = (id, text) => ROW_STATES.get(id)?.job?.value === text;
+/** No settings were ever read and the last read of them failed: the rows cannot be used until one lands. */
+export const settingsFailed = () => readFailed && !lastSettings;
 /** Keep a failed confirmation read actionable even when a previous document still supplies the visible settings. */
 export const settingsReadMessage = (needsRead = false, pendingWrite = false) => {
     if (readFailed && (!lastSettings || needsRead || pendingWrite)) return 'Could not be read';
@@ -362,6 +349,35 @@ function effectOf(row) {
     return EFFECT_ORDER[ranks.length ? Math.max(...ranks) : 3];
 }
 
+const CONNECTION_REV_RE = /^[0-9a-f]{24}$/;
+
+/** Advance displayed connection revisions only from this writer's committed Fast receipt verified against `proof`. */
+export function receiptConnectionRevisions(connections, receipt, { proof = null, tierKey = '', beforeToken = '' } = {}) {
+    if (!Array.isArray(connections) || !receipt || typeof receipt !== 'object' || receipt.observed
+        || receipt.saved === false || receipt.saved === null || receipt.no_changes === true
+        || receipt.state === 'unchanged' || receipt.code === 'no_changes') return connections;
+    const transitions = receipt.connectionRevisions ?? receipt.connection_revisions, changes = receipt.changes;
+    const tierToken = tierKey ? changes?.[tierKey]?.token : '';
+    if (!transitions || typeof transitions !== 'object' || Array.isArray(transitions)
+        || !changes || typeof changes !== 'object' || Array.isArray(changes)
+        || !tierKey || typeof tierToken !== 'string' || !tierToken
+        || (beforeToken && tierToken === beforeToken)
+        || proof?._meta?.tokens?.[tierKey] !== tierToken) return connections;
+    let moved = false;
+    const next = [];
+    for (const row of connections) {
+        const id = String(row?.id || ''), current = String(row?.revision || '');
+        const step = id && Object.hasOwn(transitions, id) ? transitions[id] : undefined;
+        if (step === undefined) { next.push(row); continue; }
+        const replacement = typeof step?.new === 'string' ? step.new : '';
+        if (!current || step?.old !== current || replacement === current || !replacement.startsWith(`${id}#`)
+            || !CONNECTION_REV_RE.test(replacement.slice(id.length + 1))) return connections;
+        moved = true;
+        next.push({ ...row, revision: replacement });
+    }
+    return moved ? next : connections;
+}
+
 /** The server's answer to a write that landed, as an Outcome. `changes` is the receipt (old, new, token per key);
  *  without it (an older server, `receipt: 'unavailable'`) the outcome carries no old value and no token. */
 function savedOutcome(row, value, data = {}) {
@@ -383,6 +399,9 @@ function savedOutcome(row, value, data = {}) {
         withheld: entries.find((entry) => entry?.withheld)?.withheld || '' };
     if (row.codec === 'modelKeys') outcome.changes = changes;
     if (typeof data.connection_edit === 'string') outcome.connectionEdit = data.connection_edit;
+    if (data?.connection_revisions && typeof data.connection_revisions === 'object' && !Array.isArray(data.connection_revisions)) {
+        outcome.connectionRevisions = data.connection_revisions;
+    }
     if (receipt && !outcome.withheld) {
         // A key the receipt does not name did not change: it was what the last read showed, and nothing of it landed.
         const now = currentValue(row);
@@ -417,7 +436,7 @@ function failureOutcome(row, value, error) {
     const details = bare(words.details) && bare(words.details) !== bare(words.text) ? words.details : '';
     const base = { effect: effectOf(row), withheld: '', message: said, details, code };
     if (error?.status === 409 && code === 'settings_changed_elsewhere') return { ...base, state: 'changed_elsewhere',
-        code: body.reason_code || code, refusedBeforeWrite: body.saved === false };
+        code: body.reason_code || code, refusedBeforeWrite: body.saved === false && !error.riskAsked };
     if (settingsWriteFailure(error).unknown) return { ...base, state: 'unknown' };
     if (body.saved !== true) return { ...base, state: 'refused' };
     const failed = body.post_commit_failed ? fmt('The {step} step failed afterwards.', { step: body.post_commit_failed }) : said;
@@ -430,18 +449,26 @@ function failureOutcome(row, value, error) {
 const refusal = (row, message, code = 'invalid_value') => ({ state: 'refused', effect: effectOf(row), withheld: '', message, code });
 const unchanged = (row) => ({ state: 'unchanged', effect: effectOf(row), withheld: '', message: '', code: '' });
 // A declined confirmation cannot retire the fields of an explicit form.
-const declined = (row) => row.codec === 'modelKeys' || row.keepDraftOnDecline
+const declined = (row, error) => row.codec === 'modelKeys' || row.keepDraftOnDecline || error?.keepDraft
     ? refusal(row, tx('Confirmation was cancelled.'), 'confirmation_declined') : unchanged(row);
 
 async function attempt(row, value, call) {
     try { return savedOutcome(row, value, await call()); } catch (error) {
-        return error?.declined ? declined(row) : failureOutcome(row, value, error);
+        return error?.declined ? declined(row, error) : failureOutcome(row, value, error);
     }
 }
 // A save the server answers with what it sends to a server engine asks with its preview, then goes again with the
 // owner's answer (recipient_disclosure.js); `ask` is the shared confirm dialog.
 const answered = (send, ask) => withRecipients(send, { ask: (preview) => confirmRecipients({ preview, dialog: ask }) });
 const saveAsApp = (body) => apiClient.saveSettings(body, { headers: APP_SETTINGS_ORIGIN });
+
+// Only a model connection's save asks about an unfinished update (processing_recovery.js): a row that says so, and every
+// Models row. What was pressed stands while the row has no newer press and its own form has neither moved nor left.
+function recoveryOf(row, press, ask) {
+    const own = row.processingRecovery || (row.codec === 'modelKeys' ? {} : null);
+    return own && { ask, signal: own.signal || row.observer?.signal, current: () => rowState(row).press === press
+        && !row.observer?.disposed && own.current?.() !== false };
+}
 
 // An owner endpoint (or the desktop's bridge) answers `ok: true` once it wrote; any other answer wrote nothing.
 function ownerResult(result, fallback) {
@@ -470,7 +497,7 @@ const preconditionOf = (row, token) => (!token ? null : typeof token === 'string
 
 /** Every way a row is written. Each answers an Outcome and never throws. */
 export const WRITERS = {
-    generic(row, value, { ifUnchanged = '', unset = [], only = null, undo = null, ask = openConfirmDialog } = {}) {
+    generic(row, value, { ifUnchanged = '', unset = [], only = null, undo = null, ask = openConfirmDialog, press } = {}) {
         const precondition = preconditionOf(row, ifUnchanged);
         const body = { ...bodyOf(row, value, only), ...(precondition ? { if_unchanged: precondition } : {}) };
         if (row.roleOptions) body.role_options = row.roleOptions;
@@ -480,14 +507,18 @@ export const WRITERS = {
         }
         const proofs = Object.entries(undo || {}).filter(([key]) => Object.hasOwn(body, key));
         if (proofs.length) body.undo = Object.fromEntries(proofs);
-        return attempt(row, value, () => answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask));
+        const recovery = recoveryOf(row, press, ask);  // a model connection asks both of its questions there
+        return attempt(row, value, () => (recovery ? withRecovery(saveAsApp, body, recovery)
+            : answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask)));
     },
+    // Raised, lowered or lifted, a sum goes over the one its field showed at the press, never over another window's newer one.
+    shownSum: (row, value, options) => WRITERS.generic(row, value, { ...options, ifUnchanged: options.ifUnchanged || options.shown }),
     // Checker keys and their companions use the owner transaction. A change that leaves no reviewer asks first,
     // then the same settings go again with the owner's confirmation.
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
         const send = (allowEmptyReviewPool) => attempt(row, value, () => answered((answer) => saveCheckerSettings(
             bodyOf(row, value, only), { allowEmptyReviewPool, ifUnchanged: preconditionOf(row, ifUnchanged),
-                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer, roleOptions: row.roleOptions }), ask));
+                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer, roleOptions: row.roleOptions, roleFast: row.roleFast }), ask));
         const outcome = await send(false);
         if (outcome.code !== 'empty_review_pool') return outcome;
         return (await CONFIRMS.emptyReviewPool(row, outcome, null, ask)) ? send(true) : declined(row);
@@ -508,7 +539,7 @@ export const WRITERS = {
     },
 };
 // Only these writers' endpoints take `if_unchanged`, so only their rows offer Undo.
-export const GUARDED_WRITERS = new Set(['generic', 'checker']);
+export const GUARDED_WRITERS = new Set(['generic', 'shownSum', 'checker']);
 
 /** Rows a page leaves out: each reads the last settings document. */
 export const HIDDEN_WHEN = {
@@ -759,10 +790,16 @@ async function writeOnce(state, job) {
         try {
             if (!await readSettings({ acceptedOnly: agreed })) throw new Error('A newer read or write came first');
         } catch (error) {
+            // It never left, so the write before it is the one in doubt: what was typed waits in its field.
+            if (isTyped(row) && !agreed) return refusal(row, failureSentence(error), 'settings_unread');
             return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
-        if (showsWrite(lastSettingsRead, state.sent)) { settlePair(state, state.sent.pair); state.sent = null; }
+        if (showsWrite(lastSettingsRead, state.sent)) {  // what stands is this window's own
+            settlePair(state, state.sent.pair);
+            state.sent = null;
+            options.shown = lastSettingsRead._meta?.tokens?.[row.keys[0]];
+        }
         if (!pair && showsWrite(lastSettingsRead, job)) return seenAlready(row, true);
     }
     if (agreed) {
@@ -825,6 +862,7 @@ async function drain(state, first) {
         let outcome;
         try { outcome = job.local || await writeOnce(state, job); }
         catch (error) { outcome = refusal(row, failureSentence(error)); }  // e.g. a codec refused before the request
+        if (outcome.state === 'unknown' && row.writer === 'shownSum' && Number.isFinite(job.value)) outcome.sent = job.value;
         const saved = landed(outcome);
         if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {
@@ -840,7 +878,10 @@ async function drain(state, first) {
         }
         if (outcome.state === 'saved' && isSecret(row) && job.value === '' && outcome.message) outcome.removed = true;
         if (saved || outcome.state === 'unchanged') settlePair(state, job.pair);
-        if (saved && typeof outcome.token === 'string') state.over = outcome.token;  // what is typed on goes over this
+        if (saved && typeof outcome.token === 'string') {  // what is typed on goes over this, and what waits
+            state.over = outcome.token;
+            if (state.waiting) state.waiting.options.shown = outcome.token;
+        }
         if (saved && state.typed === job.value) state.typed = null;  // a saved text is no draft, whatever waits behind it
         // The answer stands as the row's result unless a newer value is already on its way.
         if (!state.waiting) {
@@ -884,12 +925,14 @@ export const inTurn = async (id, send) => { while (ROW_STATES.get(id)?.busy) awa
  * stands in for the confirm dialog. `carriedBy` is the Outcome to come of another row's request that carries this value.
  * `over` is what a stored key's press goes over, as `keyStands` answered it then (falsy: nothing, it adds one), or a
  * function that answers it as the write goes out (writeOnce); `{ own }` from it is the page's reason to send nothing.
- * Left unset, the write goes over whatever stands.
+ * Left unset, the write goes over whatever stands. `shown`, taken here at the press, is the token of the value the row's field
+ * showed or was typed over: painting a value brings its token with it (`rowState().over`).
  * Explicit forms use `coalesce: false`: each press waits its turn and receives only its own result.
  */
 export async function commitSetting(row, value, { confirmed = false, ifUnchanged = '', unset = [], only = null, undo = null,
     ask = openConfirmDialog, coalesce = true, over, carriedBy } = {}) {
     if (!lastSettings) await ensureRead();  // effects, tokens and a contract field's bounds
+    const state = rowState(row), press = state.press = (state.press || 0) + 1;  // this press; a newer one outdates it
     const question = confirmed ? null : CONFIRMS[row.confirm];
     let answer = question?.(row, value, currentValue(row), ask);
     if (question) {
@@ -898,7 +941,7 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
         answer = await answer;
         if (!answer) { repaintRow(row.id); return unchanged(row); }
     }
-    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer } });
+    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer, press, shown: state.over } });
     return coalesce ? submit() : fifo(row.id, submit);
 }
 
@@ -1054,9 +1097,11 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
+    // A sum said in the text (`inText`, cost_month.js) is written there as an amount, and no field on screen shows what was sent.
+    const sum = (value) => (row.inText && Number.isFinite(value) ? formatLimitUsd(value, value, 'limit') : '');
     if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
-    if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
+    if (outcome.state === 'unknown') return say(sum(outcome.sent) ? fmt('{amount} is not confirmed yet', { amount: sum(outcome.sent) }) : 'Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');
@@ -1074,7 +1119,7 @@ export function outcomeLine(row, outcome) {
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
     const named = known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart';
     const raw = named ? rawValueWords(row, outcome.old) : null;
-    if (named && raw === null) parts.push(`was ${valueWords(row, outcome.old)}`);
+    if (named && raw === null) parts.push(`was ${sum(outcome.old) || valueWords(row, outcome.old)}`);
     // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
     return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: raw === null ? '' : [outcome.details, raw].filter(Boolean).join('\n') });
 }
@@ -1138,9 +1183,9 @@ function parseTyped(row, text, unit = null) {
     const trimmed = String(text ?? '').trim();
     const factor = unit?.factor || 1;
     // One decimal comma reads as the point in a larger unit and before a sum's cents (a phone's decimal key types it in
-    // many languages); `1,000` dollars stays unread, and any other field in its stored unit reads its text as before.
+    // many languages); `1,000` dollars stays unread, as does `+500`, which asks to add; any other field in its stored unit reads as before.
     const comma = factor !== 1 ? /^[^.,]*,[^.,]*$/ : control.unit === '$' ? /^\d*,\d{1,2}$/ : null;
-    const number = trimmed === '' ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
+    const number = trimmed === '' || (control.unit === '$' && trimmed[0] === '+') ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
         : Number(comma?.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
@@ -1152,7 +1197,7 @@ function parseTyped(row, text, unit = null) {
 
 /** The sign at the end of a row that leads somewhere, the shared door sign (ui.css .ui-door-sign): the chevron opens a
  *  page of Settings, ↗ leaves Settings. `to` is a Settings path or a door id. */
-export const doorSign = (to = '') => doorSignHtml(isDoorId(to));
+export const doorSign = (to = '') => doorSignHtml(leadsToRoom(to));
 
 function controlHtml(row, control, ctx) {
     const id = rowDomId(row);
@@ -1257,7 +1302,7 @@ function paintRow(node, row, ctx) {
     const control = controlOf(row);
     const stored = currentValue(row);
     const shown = state.busy && !state.job.local ? state.job.value : stored;
-    const forced = Boolean(state.outcome && !state.seen && state.outcome.state === 'changed_elsewhere');
+    const forced = state.outcome?.state === 'changed_elsewhere' && SAID.get(node) !== state.outcome;  // once in each place the row stands
     const doc = node.ownerDocument || globalThis.document;
     const controls = node.querySelectorAll('[data-setting-control]');
     // The value still in force while a restart waits: the write's answer, the row's codec, else the server's list.
@@ -1274,11 +1319,14 @@ function paintRow(node, row, ctx) {
         const held = (input) => !forced && input !== state.back && (doc?.activeElement === input || input.dataset.settingDirty === '1');
         if (forced || (state.typed === null && !state.pairDraft && ![...controls].some(held))) state.unit = unitOf(control, shown);
         const text = (value) => (control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : value === undefined ? undefined : inUnit(state.unit, value));
+        // The same row may stand in two places of a page: the one being typed in keeps the token of what it was typed over.
+        const typedElsewhere = (input) => [state.at, doc?.activeElement].some((at) => at && at !== input && (at === doc?.activeElement || at.dataset.settingDirty === '1')
+            && at.closest?.('[data-setting-row]')?.dataset.settingRow === row.id);
         const texts = control.kind === 'pair' ? (stored || []).map((value, i) => state.pairDraft?.[i]?.text ?? text(value))
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
-            if (input.value === text(stored)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
+            if (input.value === text(stored) && input.dataset.settingDirty !== '1' && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
         });
         // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
         // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
@@ -1350,6 +1398,7 @@ function paintRow(node, row, ctx) {
     const meta = unread || (waits ? `Running: ${valueWords(row, running)} · after restart: ${valueWords(row, stored)}` : note);
     setRowMeta(node.querySelector('[data-setting-meta]'), meta);
     paintResult(node.querySelector('[data-setting-result]'), state.readbackUnknown ? null : outcomeLine(row, state.outcome), row);
+    SAID.set(node, state.outcome);
     if (state.outcome) state.seen = true;
     const settled = !state.outcome || ['saved', 'saved_then_failed', 'unchanged', 'changed_elsewhere'].includes(state.outcome.state);
     if (control.kind !== 'custom' || (!state.busy && state.typed === null && settled)) ctx.onPaint?.(lastSettings, row, node);
@@ -1404,8 +1453,9 @@ function commitPair(row, inputs, target, { ask }) {
  * key's field goes over (`commitSetting`) and `ctx.onTyped(row, outcome)` hears what became of a typed value;
  * `ctx.openDoor(row, opener)` takes a door's press; `ctx.onPaint(settings, row, node)` paints the row's own control and
  * words from the document whenever it holds no pending custom choice or draft. Answers
- * `{ paint, leave, dispose }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()` when the
- * page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down.
+ * `{ paint, leave, dispose, save, takeBack }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()`
+ * when the page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down. With
+ * `ctx.saves` the page knows itself when a field is left: it says so (`save(input)`), or that what was typed goes (`takeBack(input)`).
  */
 export function bindSettingRows(container, ctx = {}) {
     const find = (id) => ctx.rows?.find((row) => row.id === id) || rowById(id);
@@ -1432,7 +1482,7 @@ export function bindSettingRows(container, ctx = {}) {
         event.target.dataset.settingDirty = '1';
         if (binding.row.control?.kind === 'custom') state.typed = event.target.value;
         // An edit of the row starts a new subject: its last result goes.
-        Object.assign(state, { outcome: null, back: null });
+        Object.assign(state, { outcome: null, back: null, at: event.target });
         binding.paint();
     };
     const onChange = (event) => {
@@ -1445,6 +1495,7 @@ export function bindSettingRows(container, ctx = {}) {
         if (rowState(row).back === event.target) return;  // what Escape put back is no change, whatever the engine takes it for
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
+        if (row.control.blankKeeps && !event.target.value.trim()) { giveBack(event.target); return; }  // erased is Escape: nothing is sent, what stands comes back
         const inputs = [...node.querySelectorAll('[data-setting-control]')];
         if (row.control.kind === 'pair') void commitPair(row, inputs, event.target, ctx);
         inputs.forEach((input) => { delete input.dataset.settingDirty; });
@@ -1497,6 +1548,7 @@ export function bindSettingRows(container, ctx = {}) {
         repaintRow(row.id);  // here, the same row elsewhere, and what a page says beside it
         if (refused || input.value !== text) event.preventDefault();
     };
+    const giveBack = (input) => takeBack({ target: input, preventDefault() {} });
     // A `choices` group as a radio group: the arrows, Home and End move between its options. A press chooses, never
     // the arrow itself: a choice is written at once and may ask first.
     const onKeydown = (event) => {
@@ -1511,7 +1563,7 @@ export function bindSettingRows(container, ctx = {}) {
         next?.focus?.();
     };
     container.addEventListener('input', onInput);
-    container.addEventListener('change', onChange);
+    if (!ctx.saves) container.addEventListener('change', onChange);
     container.addEventListener('focusout', onFocusout);
     container.addEventListener('click', onClick);
     container.addEventListener('keydown', onKeydown);
@@ -1524,6 +1576,8 @@ export function bindSettingRows(container, ctx = {}) {
     return {
         paint: () => bindings.forEach(({ paint }) => paint()),
         leave,
+        save: (input) => onChange({ target: input }),
+        takeBack: giveBack,
         dispose() {
             leave();
             bindings.forEach(({ row, paint }) => BOUND.get(row.id)?.delete(paint));

@@ -296,6 +296,27 @@ test('the tiers come with the state body or a settings document; whether a role\
     assert.deepEqual(store.tiers(), { main: '', default: '' });
 });
 
+test('a settings document that withholds Main\'s Fast or Ultrafast never puts it back over the server\'s blank; a confirmed one shows', () => {
+    const store = createModelCatalogStore();
+    const document = (tier, meta) => ({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: tier }, ...(meta && { _meta: meta }) });
+    for (const [tier, held, confirmed] of [
+        ['fast', { role_fast_withheld: ['light', 'main'] }, { role_fast_withheld: ['light'] }],
+        ['ultrafast', { role_fast_withheld: [], main_ultrafast_withheld: true }, { role_fast_withheld: [], main_ultrafast_withheld: false }],
+    ]) {
+        store.adoptTiers({ main: '', default: '' });  // `/api/state`: nothing accelerates Main now
+        store.adoptSettings(document(tier, held));
+        assert.deepEqual(store.tiers(), { main: '', default: '' }, `${tier} withheld`);
+        assert.equal(store.tierPriced('main'), false, `${tier} withheld: no price of another tier`);
+        store.adoptSettings(document(tier, confirmed));
+        assert.deepEqual(store.tiers(), { main: tier, default: '' }, `${tier} confirmed`);
+        store.adoptSettings(document(tier));
+        assert.deepEqual(store.tiers(), { main: tier, default: '' }, `${tier}: a server that says nothing of withholding`);
+    }
+    // Each fact is about its own tier only.
+    store.adoptSettings(document('economy', { role_fast_withheld: ['main'], main_ultrafast_withheld: true }));
+    assert.deepEqual(store.tiers(), { main: 'economy', default: '' });
+});
+
 test('the index keeps the catalog\'s own price whatever the tiers; whoever says a row decides whether its context pays it', async () => {
     const opus = { ...item('anthropic/claude-opus-5.5'), price: { input: 4, output: 20 } };
     const store = createModelCatalogStore({ readCatalog: async () => ({ items: [opus] }) });

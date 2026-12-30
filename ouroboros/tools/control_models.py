@@ -173,6 +173,7 @@ def own_choice_refusal(ctx) -> str:
     """Why this work may not take a model by my own decision (``switch_model(primary="set")``), "" where it may: in
     Cyber Pro alone, marked as mine on its card (the owner's decision of 21 December 2026), and never over the model my
     human chose for this very work."""
+    from ouroboros.lead_fact import attempt_source
     from ouroboros.owner_model import work_choice
     from ouroboros.route_choice import BINDING_REFUSAL, lead_snapshot
 
@@ -180,9 +181,10 @@ def own_choice_refusal(ctx) -> str:
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
                 "words, press or its row address in owner_words, or pass Main's or Light's model without primary.")
     picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their picks on this work's wait cards:
+    choice = getattr(ctx, "route_choice", None) or {}
     theirs = (work_choice(lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")))
               or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
-              or (getattr(ctx, "route_choice", None) or {}).get("source") == "wait_card")
+              or "wait_card" in (choice.get("source"), attempt_source(choice)))
     return BINDING_REFUSAL.format(where="this work") if theirs else ""
 
 
@@ -195,8 +197,9 @@ def beyond_main_and_light(asked: str = "") -> str:
     from ouroboros.route_choice import following_route
 
     near = ", ".join(dict.fromkeys(local_lane_label(*following_route(role)) for role in ("main", "light")))
-    roads = ("Any other model is your human's choice, cited in owner_words: scope='work' for this work, 'room' for its room, "
-             "'new' or 'main'; in Cyber Pro it can be your own, with primary='set'. Every call checks whether this work may.")
+    roads = ("Your choice of another model binds like your human's if you cite their words or press in owner_words "
+             "(scope='work' for this work, 'room' for its room, 'new' or 'main'). Cyber Pro also allows uncited "
+             "primary='set'. Each call checks permission.")
     if not asked:
         return (f"A call without anyone's word moves this work between the models of Main and Light: {near}. Pass model and/or "
                 "effort to switch, or primary='return'/'wait' to go back to this turn's primary route. These are not all it can "
@@ -216,8 +219,8 @@ def beyond_main_and_light(asked: str = "") -> str:
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:
     """``(event fields, reply words)`` for a room the start would register. It begins on the work's model, unless the
     start keeps that to the work (``scope`` ``work``) or this caller may not set a room's model as
-    ``switch_model(scope="room")`` may. It is my human's choice there only where the start says the words it cites are
-    about the new room (``new_room``): words for the work choose nothing for later work in it."""
+    ``switch_model(scope="room")`` may. The cited choice binds the new room only if the start names that scope
+    (``new_room``): words for the work choose nothing for later work in it."""
     from ouroboros.consciousness_authority import observe_argument_refusal
     from ouroboros.lead_fact import is_integrating_focus
 
@@ -229,8 +232,8 @@ def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, 
         return {}, f"Only this work takes this model: you may not set a room's model here, so {ordinary}"
     chosen = cited and scope == "new_room"
     return ({"room_choice": {"model_choice": choice, **({} if chosen else {"model_choice_copied": True})}},
-            "If this start creates the room, the room " + ("keeps this model as your human's choice" if chosen else
-                                                           "begins on this model, which your human has not chosen there")
+            "If this start creates the room, " + ("your cited choice binds the room too" if chosen else
+                                                  "the room starts on this model without a binding choice")
             + "; a room registered meanwhile keeps its own.")
 
 
@@ -275,8 +278,8 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
         return ({"lead": {"source": "main"}}, "That Project's model runs on a server engine not confirmed or not available for work "
                 "from a messenger: this work runs on Main's model.") if own else ({}, "")
     if not basis and not cyber_pro(ctx):
-        raise ValueError("Nothing was scheduled: outside Cyber Pro a model is your human's choice. Cite them in owner_words (their "
-                         "exact words, the label they pressed or its row address), or leave model out: the work then takes the room's.")
+        raise ValueError("Nothing was scheduled. Outside Cyber Pro your model choice requires owner_words (your human's "
+                         "exact words, the label they pressed or the row address of either). Omit model to use the room's.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
     if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
                                       project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):
@@ -370,8 +373,10 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
     from ouroboros.tools.control_events import _emit_control_event, _PROMOTE_CONFIRM_TIMEOUT_SEC, _PROMOTE_CONFIRM_POLL_SEC
     from ouroboros.tool_call_log import current_tool_call_id
     from ouroboros.task_results import load_task_result
+    from ouroboros.lead_fact import CITING
     from ouroboros.owner_model import apply_current, eligibility
     from ouroboros.owner_mailbox import drain_owner_entries, KIND_TASK_MESSAGE
+    from ouroboros.settings_tier_boot import CODE as PROCESSING_PENDING
 
     actor = str(ctx.task_id or "")
     stored = load_task_result(canonical_data_root(ctx), actor)
@@ -383,7 +388,7 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
     event = {"type": "mind_task_control", "action": "switch_model", "task_id": actor,
              "actor_task_id": actor, "action_nonce": nonce, "model": choice["model"],
              "use_local": choice["use_local"], "cited": choice.get("cited", ""), "cited_source": choice["source"],
-             "reason": "My human chose this work's primary." if choice.get("cited") else "I chose this work's primary."}
+             "reason": "I chose this work's primary" + (f", {CITING[choice['source']]}." if choice["source"] in CITING else ".")}
     mode = _emit_control_event(ctx, event)
     if mode == "serialization_failed":
         return SwitchOutcome(refuse(ctx, "Model request was not emitted. The primary has not changed."), "refused")
@@ -397,9 +402,11 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
             outcome = json.loads(entry["text"])["outcome"]
             text = json.dumps(outcome, ensure_ascii=False)
             if not outcome.get("ok"):
+                failure = ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text=text)
+                if outcome.get("error") == PROCESSING_PENDING and outcome.get("saved") is False:
+                    return SwitchOutcome(publish_no_effect(ctx, failure), "refused")
                 # A failed wake or queue publication may follow the durable primary write.
-                return SwitchOutcome(_publish_tool_result(ctx, ToolResult(
-                    status="error", code="TOOL_REPORTED_FAILURE", text=text)), "unconfirmed")
+                return SwitchOutcome(_publish_tool_result(ctx, failure), "unconfirmed")
             apply_current(ctx)
             return SwitchOutcome(text, "applied", **target)
         if time.monotonic() >= deadline:
@@ -439,6 +446,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route, write_main_chat_model
     from ouroboros.gateway.owner_settings import settings_document_mutation
     from ouroboros.composer_cognition import update_project_model_choice, update_projects_model_choice
+    from ouroboros.settings_tier_boot import ProcessingUpdatePending
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
@@ -483,13 +491,16 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
             elif match_model:
                 pid_clean = str(project_id or "").strip()
                 if not pid_clean:
-                    return refused("With match_model, pass project_id='*' (all active rooms) or a list of room ids.")
+                    return refused("With match_model, pass project_id='*' (all open rooms) or a list of open room ids.")
                 project_id = [pid_clean]
                 batch_rooms = True
             else:
-                project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                try:
+                    project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
+                    return refused(f"This work's room could not be read ({type(exc).__name__}: {exc}). Nothing was saved.")
                 if not project_id:
-                    return refused("This work has no room. Name project_id, pass project_id='*' for all active rooms, "
+                    return refused("This work has no room. Name project_id, pass project_id='*' for all open rooms, "
                                    "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
         return refused(str(exc))
@@ -528,7 +539,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
                 result = _write_main_route(None, choice, origin=origin)
             if choice["kind"] == "model" and (not batch_rooms or int((result or {}).get("updated_count") or 0) > 0):
                 record_model_recent(root, choice["model"], choice["use_local"])
-    except BindingRefused as exc:
+    except (BindingRefused, ProcessingUpdatePending) as exc:
         return refused(str(exc))
     except ValueError as exc:
         if result is None:

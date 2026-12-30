@@ -1158,7 +1158,7 @@ def wait_after_tools(ctx: Any, messages: list, trace: dict, usage: dict,
             outcome = callback(ctx, checkpoint)
         finally:
             slept = model_sleep.end(ctx)  # through capacity reacquisition: the task runs again now
-        messages.append(model_sleep.wake_notice(sleep, str(outcome or ""), slept))
+        messages.append(model_sleep.wake_notice(sleep, str(outcome or ""), slept, ctx=ctx))
         model_sleep.append_question_notice(ctx, str(outcome or ""), messages)
         ctx._model_sleep = None
     else:
@@ -1389,14 +1389,14 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
     from ouroboros.compatible_profiles import isolate_preview_exclusions, resolve_carried_wrapup_account; from ouroboros.loop_routes import pending_runtime_route
     from ouroboros.model_slots import prepared_model_binding
 
-    preview = SimpleNamespace(**vars(ctx))
+    preview = SimpleNamespace(**vars(ctx), _route_preview=True)
     if initial_effort is not None:
         preview.__dict__.update(deepcopy(state.get("route") or {}))
     preview.task_metadata, preview.primary_route = deepcopy(getattr(ctx, "task_metadata", {}) or {}), deepcopy(getattr(preview, "primary_route", None))
     waiter = getattr(ctx, "model_wait_context", None)
     preview.model_wait_context = SimpleNamespace(overrides=deepcopy(getattr(waiter, "overrides", {}) or {}))
     if initial_effort is not None:
-        preview.route_choice, preview._route_binding = route_choice.restored_choice(preview, state), None
+        preview.route_choice, preview._route_binding, preview._restored_context_model_role = route_choice.restored_choice(preview, state), None, str(state.get("context_model_role") or "")
     isolate_preview_exclusions(preview, ctx, state); owner_model.restore_current(preview)
     acting = preview.active_model, preview.active_use_local
     if current := route_choice.round_route(preview, None, acting):
@@ -1549,7 +1549,7 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     # The same absolute bound and wake semantics survive a cold return.
     if (cold_checkpoint or {}).get("reason") == "sleep":
         messages.append(model_sleep.wake_notice(cold_checkpoint.get("sleep") or {}, str(outcome or ""),
-                                                max(0.0, time.time() - started) if started is not None else None))
+                                                max(0.0, time.time() - started) if started is not None else None, ctx=ctx))
         model_sleep.append_question_notice(ctx, str(outcome or ""), messages)
     else:
         append_wake_notice(ctx, cold_checkpoint or {}, outcome, messages)

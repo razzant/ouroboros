@@ -50,7 +50,7 @@ test('leaving a retained form stops its test but keeps the controls bound for re
     let resolve, stopped = 0;
     const f = fixture(() => new Promise(done => { resolve = done; }));
     const track = () => Object.assign(new EventTarget(), { stop() { stopped++; } });
-    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place:'skills' } }));
+    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     try {
         f.click('mic');
         levelShown('skill/live_conversation');
@@ -71,6 +71,15 @@ test('leaving a retained form stops its test but keeps the controls bound for re
         resolve({getTracks:() => [track()]});
         await settle();
         assert.equal(stopped, 2);
+
+        f.root.rects = [{}];
+        f.click('mic');
+        f.root.closest = selector => (selector === '[data-leaving]' ? {} : null);  // the window folds away, its page still drawn
+        f.env.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
+        assert.equal(currentHolder(), null, 'the closing press ends the test, a prompt still open too');
+        resolve({getTracks:() => [track()]});
+        await settle();
+        assert.equal(stopped, 3, 'a permission that comes late starts nothing');
     } finally { f.restore(); }
 });
 

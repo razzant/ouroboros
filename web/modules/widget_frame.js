@@ -20,6 +20,7 @@ export function bridgeChunkBuffer(view) {
 //                   ouro-widget-events {op: subscribe | unsubscribe} · ouro-widget-disposed
 //                   ouro-widget-theme {op: subscribe | unsubscribe}
 //                   ouro-widget-error {kind: error | rejection | csp, message, source, line}
+//                   ouro-widget-back {reason: escape | shortcut}, a key the widget left unused
 //                   ouro-widget-resize {height, window?, held?, echoed?, fit?}
 //   parent → child  ouro-widget-ready {routeBase, input?} (`input`: the message card's object, a frame in a message only)
 //                   · ouro-widget-fetch-chunk {id, phase: headers | data | end | error, …}

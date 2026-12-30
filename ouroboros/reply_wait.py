@@ -1,4 +1,6 @@
-"""What the chat a reply was asked for in hears while that reply waits for its model.
+"""What a task's readers and the chat that asked it hear while it waits for its model.
+
+The wait lease carries model_request_facts to the queue. A helper's first loss also reaches its parent in the tree ledger.
 
 The app shows such a wait on the work's card. A messenger has no card: its typing cue goes dark and nothing says why.
 So each work keeps one fact, what that chat was told last (``ReplyWait``, on its ``TaskModelWait``), and both kinds of
@@ -281,6 +283,25 @@ class ReplyWait:
                 self.refused()
         except Exception:
             log.warning("The chat of %s may not have heard that its reply waits", self.owner.task_id, exc_info=True)
+
+
+def model_request_facts(usage: dict, round_idx: int | None, losses: dict, waiting_for: str, *,
+                        waited_sec: float, left_sec: float, ends: bool) -> dict:
+    """Facts for supervisor.task_model_wait and the parent alert. The round's oldest loss identifies the alert.
+    A lost answer leaves receipt, outcome and any unreported cost unknown. The latest attempt may have ended differently."""
+    from ouroboros.peer_roster import iso_from_epoch
+    from ouroboros.transport_custody import _unsent_call, lost_answer_id, mixed_call, received_terminal_failure, round_call_tail
+
+    now = time.time()
+    row = next(round_call_tail(usage, round_idx), {})
+    pending = usage.get("_pending_transport_outcome") or {}
+    ended = ("earlier_variant_sent" if mixed_call(row) else "not_sent" if _unsent_call(row) else
+             "answer_lost" if lost_answer_id(row) else "refused" if received_terminal_failure(row) else "unknown")
+    cause = pending.get("transport_cause_type") if pending.get("physical_attempt_id") == row.get("physical_attempt_id") else ""
+    return {"round_id": row.get("round_id") or "", "loss_id": next(reversed(losses), ""), "lost_answers": len(losses),
+            "last_ended_request": ended, "cause": cause or row.get("failure_code") or "", "waiting_for": waiting_for,
+            "since": iso_from_epoch(round(now - waited_sec)),
+            "wait_ends_at" if ends else "next_try_at": iso_from_epoch(round(now + left_sec))}
 
 
 def outage_facts(waited: float, pause: float, cause: str = "", *, confirm: bool = False) -> dict | None:

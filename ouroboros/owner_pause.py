@@ -60,8 +60,8 @@ _HANDED_MODEL = ContextVar("owner_pause_handed_model", default="")
 # armed only by that attempt's first launch the fence admitted.
 _REVIEW_EPISODE = ContextVar("owner_pause_review_episode", default=None)
 _REVIEW_ADMISSION = ContextVar("owner_pause_review_admission", default=None)
-# ``(source, reader)``: the live call whose ordinary batch started this work, and how to read its End or drained
-# Stop. Set only in that batch's own context (``call_end_reader``); it lives in the contexts copied from there.
+# (source, reader, key) for one live batch's End or drained Stop. A nested job can keep
+# just the key to match this reader in the invocation's admission context (carry_invocation).
 _CALL_END = ContextVar("owner_pause_call_end", default=None)
 # ``(source, function)``: what ``run_operation`` admitted, in its worker's context only (``admitted_again``).
 _ADMITTED = ContextVar("owner_pause_admitted_operation", default=None)
@@ -1253,7 +1253,7 @@ def tool_handoff(source: Any, name: str):
         raise
     finally:
         with outcome["phase_lock"]:
-            outcome["closed"] = True
+            outcome["closed"], outcome["admission_context"] = True, None
             if refusal is not None:
                 # Snapshot with closure, not before a competing admitted start.
                 refusal.invocation_not_started = outcome.get("not_started") is True
@@ -1435,7 +1435,7 @@ def call_end_reader(source: Any, reader: Any):
     the batch stopped waiting for still reads its own call at every later gate. ``source`` itself
     never holds it, so work started elsewhere, ordinary or another call's, cannot inherit it.
     """
-    token = _CALL_END.set((source, reader))
+    token = _CALL_END.set((source, reader, object()))
     try:
         yield
     finally:
@@ -1456,8 +1456,8 @@ def require_tool_dispatch(source: Any) -> None:
 
     owner = current_model_wait()
     bound = _CALL_END.get()
-    recorded = bound[1] if bound is not None and bound[0] is source else None
-    reason = (recorded() if recorded is not None else None) or (
+    reader = bound[1] if bound and (bound[0] is source or bound[2] is getattr(source, "_call_end_key", None)) else None
+    reason = (reader() if reader is not None else None) or (
         owner.control_reason(strict_current=True) if owner is not None else None)
     remaining = dispatch_deadline_remaining_sec()
     if reason or remaining is not None and remaining <= 0:

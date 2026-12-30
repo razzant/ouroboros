@@ -36,17 +36,22 @@ Code: `colab_bootstrap.py`, `server.py`.
 
 ### CI topology
 
-**No workflow runs on every pull request**, and none holds up a merge (DEVELOPMENT §14).
+PR tests run only on matching paths. No check holds up a merge (DEVELOPMENT §14).
 
 | Event | What runs |
 |---|---|
-| Pull request into `ouroboros` | `context-gate.yml`, `linux-command-memory.yml`, `claudexor-platform-gate.yml`, each only when its files changed |
-| Push to `ouroboros` | `post-merge.yml`; `claudexor-platform-gate.yml` and `dependency-graph.yml` when their files changed |
+| Pull request into `ouroboros` | `context-gate.yml` and `linux-command-memory.yml` (both on any base), `claudexor-platform-gate.yml` |
+| PR closed or merged | `cancel-closed-context-gate.yml` and `cancel-closed-platform-gate.yml` request cancellation by PR number on any base, even after a full revert or a change of base |
+| Push to `ouroboros` | `post-merge.yml` plus, on matching paths, `claudexor-platform-gate.yml`, `dependency-graph.yml` and, in the official repository, both jobs of `context-gate.yml` |
 | Push to `ouroboros-stable` | `claudexor-platform-gate.yml` when its files changed |
 | Push to `main` | `scorecard.yml`, `sync-legacy-mirrors.yml`; `dependency-graph.yml` when its files changed |
 | Tag `v*` | `ci.yml` with builds and release, `claudexor-platform-gate.yml`, `desktop-window.yml` |
-| By hand | `change-check.yml` for a change before its merge; `ci.yml` with `scope=tests` or `scope=release`; `ui-browser-push.yml`; `provider-canary-push.yml`; `linux-appimage-native.yml`; the others here except `scorecard.yml` |
+| By hand | `change-check.yml` for a change before its merge; `ci.yml` with `scope=tests` or `scope=release`; `ui-browser-push.yml`; `provider-canary-push.yml`; `linux-appimage-native.yml`; the others except `scorecard.yml` and both cancellations |
 | Schedule | `scorecard.yml` weekly, `downloads-badge.yml` daily |
+
+Each `closed` event GitHub delivers adds two skipped checks without a runner, even if neither gate started. Their distinct names keep earlier failures visible. Read the original check's conclusion to see whether GitHub cancelled it.
+
+For `context-gate.yml`, first attempts of matching pushes share one running and one pending slot. The next matching push replaces only the pending run. Push reruns and manual requests have a separate group per run.
 
 Facts about the project for others stand in `CODE_OF_CONDUCT.md`, `CITATION.cff`, `site/paper/index.html` and `docs/benchmarks/evidence.json`; the README decides what is claimed about benchmarks.
 
@@ -76,7 +81,7 @@ Facts about the project for others stand in `CODE_OF_CONDUCT.md`, `CITATION.cff`
 
 **macOS after publication.** Machines for macOS can be missing for hours, so my human decided that a release waits for only one job on a Mac, `build`. For a pushed tag the other macOS checks start after `release` has published; a run by hand with `scope=release` takes all systems at once. So a macOS fault can reach people first, and the next version repairs it. To repeat such a job, re-run that job alone: "Re-run failed jobs" can run them all again, the paid engine check too.
 
-**After a merge** `post-merge.yml` runs the tests the merged changes touch on Linux and Windows, and on Linux also the checks of size and cost. It searches for the merge that broke a test and keeps issues with the label `post-merge-red`; it takes nothing back. Growth of a task's first request, or as a rule of my other prompts, turns only this check red, unless a merge has the owner's `book-growth` label; one label lets all merges checked together pass (DEVELOPMENT "Documentation contract"). The lists of code over a hard size limit may only get shorter (`size_ratchet`, DEVELOPMENT §3).
+**After a merge** `post-merge.yml` runs affected tests on Linux and Windows, searches for the breaking merge and tracks `post-merge-red` issues without rollback. When Windows defers a full run, rechecks share a 225 s start budget, unfiled failures first, then listed failures by omitted module. Linux also checks cost and size. Growth of a task's first request or, as a rule, of my other prompts fails only here unless one merge has the owner's `book-growth` label for the batch (DEVELOPMENT §2). Lists of code over hard size limits may only shrink (`size_ratchet`, DEVELOPMENT §3).
 
 **The engine.** `claudexor-platform-gate.yml` tries the pinned engine on three systems without credentials. Its paid part `live` lets a real coding agent edit one file: always when the workflow runs for a push to `ouroboros-stable`, a `v*` tag or a release, and by hand unless `run_live_lane` is off. A release waits for none of it.
 

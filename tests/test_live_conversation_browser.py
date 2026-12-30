@@ -5,25 +5,23 @@ or runtime is used. Run with the unchanged safe_test launcher and UI opt-in.
 """
 from __future__ import annotations
 
-import asyncio
 import importlib
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
-from urllib.parse import urlparse
 
 import pytest
-from tests import test_voice_browser as voice
+from ouroboros.test_evidence import EVIDENCE_ENV, diagnostic_directory
+from tests import _voice_ui_helper as voice
 from tests import test_subscription_setup_browser as browser
-from tests._shared import answer_projects
+from tests._call_ui_helper import ASSETS, CALL_ID, open_call_ui
+from tests._shell_navigation import close_place, open_nav
 
 subscription_ui = browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = "/api/extensions/live_conversation/ui/synthetic/ui/"
-CALL_ID = "a" * 32
 
 
 @pytest.fixture
@@ -43,178 +41,10 @@ def visible_call_ui(monkeypatch):
                         lambda self, **options: self.new_context(**options).new_page())
     yield from browser.subscription_ui.__wrapped__()
 
-FAKES = r"""(() => {
-    window.__callFixture = { microphones: 0, enumerations: 0, stopped: 0, sent: [], sockets: [], tracks: [], contexts: [] };
-    const fixture = window.__callFixture;
-    class Track extends EventTarget {
-        constructor() { super(); this.kind = 'audio'; this.enabled = true; this.readyState = 'live'; }
-        stop() { this.readyState = 'ended'; fixture.stopped++; }
-        getSettings() { return { sampleRate: 24000, channelCount: 1 }; }
-    }
-    const media = {
-        async getUserMedia() {
-            fixture.microphones++;
-            const track = new Track();
-            fixture.tracks.push(track);
-            return { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
-        },
-        async enumerateDevices() { fixture.enumerations++; return [
-            {kind:'audioinput',deviceId:'test-mic',label:'Synthetic microphone'},
-            {kind:'audiooutput',deviceId:'test-speaker',label:'Synthetic speaker'},
-            {kind:'videoinput',deviceId:'test-camera',label:'Synthetic camera'},
-        ]; },
-        addEventListener() {}, removeEventListener() {},
-    };
-    Object.defineProperty(navigator, 'mediaDevices', { value: media, configurable: true });
-    class Context {
-        constructor() { this.sampleRate = 24000; this.destination = {}; this.state = 'running'; fixture.contexts.push(this); }
-        get audioWorklet() { return { addModule: async () => {} }; }
-        resume() { return Promise.resolve(); }
-        close() { this.state = 'closed'; return Promise.resolve(); }
-        createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
-        createAnalyser() { return {fftSize:512,getFloatTimeDomainData(samples) { samples.fill(.05); }}; }
-        createOscillator() { return {frequency:{value:0},connect() { return {connect() {}}; },start() {},stop() {}}; }
-        createGain() { return {gain:{value:0}}; }
-        get currentTime() { return 0; }
-        setSinkId(value) { this.sinkId = value; return Promise.resolve(); }
-    }
-    window.AudioContext = Context;
-    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {configurable:true,
-        get() {return this.__testStream || null;}, set(stream) {this.__testStream = stream;}});
-    HTMLMediaElement.prototype.play = async function() {};
-    window.AudioWorkletNode = class {
-        constructor() { this.port = { postMessage() {}, close() {}, onmessage: null }; fixture.port = this.port; }
-        connect() {} disconnect() {}
-    };
-    const NativeSocket = window.WebSocket;
-    window.WebSocket = class {
-        static OPEN = 1; static CONNECTING = 0; static CLOSED = 3; static CLOSING = 2;
-        constructor(url, protocols) {
-            if (!String(url).includes('/ws/call/')) return new NativeSocket(url, protocols);
-            this.readyState = 0; this.bufferedAmount = 0; fixture.sockets.push(this);
-            setTimeout(() => { this.readyState = 1; this.onopen?.({}); }, 0);
-        }
-        send(raw) {
-            if (typeof raw !== 'string') return;
-            const data = JSON.parse(raw); fixture.sent.push(data);
-            if (data.type === 'hello') this.emit({ type: 'state', state: 'live', reason: '' });
-        }
-        emit(data) { this.onmessage?.({ data: JSON.stringify(data) }); }
-        close() { this.readyState = 3; }
-    };
-})();"""
-
-
-def open_call_ui(ui, monkeypatch, *, width, scheme, engine="openai", enabled=True, offered=True, projects=(), refusal="",
-                 registered=None, config_state_dir=None):
-    state = {"whisper": True, "voice": {"stt": "whisper-voice:stt", "tts": "", "tts_voice": ""}}
-    projection = voice.projection
-    include_call = False
-
-    def contributions(value):
-        result = projection(value)
-        if include_call:
-            result["contributions"].append(voice._item("live_conversation:call", provides="conversation",
-                runtime="client", destination="host", render={"kind": "host", "url": ASSETS + "index.js"}))
-        return result
-    monkeypatch.setattr(voice, "projection", contributions)
-    monkeypatch.setattr(voice, "FAKES", FAKES)
-    page = voice.open_app(ui, width=width, scheme=scheme, state=state)
-    posts = []
-    from skills.live_conversation.plugin import DEFAULTS, model_json, register
-    registrations = [('gemini_live','gemini'),('grok_realtime','grok'),('openai_realtime','openai')]
-    catalogs = []
-    for skill, name in registrations:
-        catalog = importlib.import_module(f'skills.{skill}.plugin').CATALOG
-        catalogs.append({'id':f'{skill}:{name}', 'label':catalog.label, 'privacy':catalog.privacy,
-                         'models':[model_json(model) for model in catalog.models]})
-    selected = next(item for item in catalogs if item['id'].endswith(':' + engine))
-    config = {**DEFAULTS, "enabled": enabled, "offered": offered and enabled, "provider": selected['id'],
-              "catalogs":catalogs, "selected_model": next(model for model in selected['models'] if model['default'])}
-    ui["call_config"] = config
-    ui["call_reads"] = []
-    ui['call_saves'] = []
-    sections = []
-    routes = {}
-    class API:
-        def get_state_dir(self): return str(config_state_dir) if config_state_dir is not None else '/tmp/synthetic-call-state-unused'
-        def register_route(self, name, handler, **_kwargs): routes[name] = handler
-        def register_live_conversation(self, *_args, **_kwargs): pass
-        def register_settings_section(self, section_id, title, *, schema):
-            sections.append({'skill':'live_conversation','section_id':section_id,'title':title,'render':schema})
-    register(API())
-    page.route('**/api/extensions', lambda route: route.fulfill(content_type='application/json',
-        body=json.dumps({'live':{'settings_sections':sections}, 'skills':[]})))
-
-    def extension(route):
-        path = urlparse(route.request.url).path
-        if path.startswith(ASSETS):
-            relative = path.removeprefix(ASSETS)
-            source = ROOT / "skills/live_conversation/ui" / relative
-            assert source.is_relative_to(ROOT / "skills/live_conversation/ui") and source.is_file()
-            route.fulfill(content_type="text/css" if source.suffix == ".css" else "text/javascript",
-                          body=source.read_text(encoding="utf-8"))
-        elif path == "/api/extensions/live_conversation/config":
-            ui["call_reads"].append(route.request.method)
-            if route.request.method == 'POST':
-                payload = route.request.post_data_json
-                ui['call_saves'].append(payload)
-                if config_state_dir is not None:
-                    def validate():
-                        async def body():
-                            return payload
-                        return asyncio.run(routes['config'](SimpleNamespace(method='POST', json=body)))
-                    # Playwright runs its sync route callback on its own event loop.
-                    with ThreadPoolExecutor(max_workers=1) as server:
-                        response = server.submit(validate).result(timeout=5)
-                    route.fulfill(status=response.status_code, content_type='application/json', body=response.body)
-                    return
-                if error := ui.get('call_save_error'):
-                    if isinstance(error, dict):
-                        route.fulfill(status=error['status'], json=error['body'])
-                    else:
-                        route.fulfill(status=500, json={'error': error})
-                    return
-                config.update(payload)
-                selected = next(item for item in catalogs if item['id'] == config['provider'])
-                config['selected_model'] = next(model for model in selected['models']
-                    if (model['id'] == config['model'] if config['model'] else model['default']))
-                config['offered'] = config['enabled'] and offered
-            route.fulfill(status=503 if ui.get("call_read_error") else 200,
-                          content_type="application/json", body=json.dumps(config))
-        else:
-            route.fallback()
-    page.route("**/api/extensions/live_conversation/**", extension)
-
-    def admit(route):
-        posts.append(route.request.post_data_json)
-        if refusal:
-            route.fulfill(status=400, content_type="application/json", body=json.dumps({
-                "ok": False, "code": refusal, "error": "The selected engine needs a credential."}))
-            return
-        route.fulfill(content_type="application/json", body=json.dumps({
-            "call_id": CALL_ID, "ws_path": "/ws/call/" + CALL_ID, "vision": engine != "grok"}))
-    page.route("**/api/call/open", admit)
-    if projects:
-        page.route("**/api/projects*", lambda route: answer_projects(route, registered or projects))
-        page.route("**/api/state", lambda route: route.fulfill(content_type="application/json", body=json.dumps({
-            "supervisor_ready": True, "projects": list(projects), "active_chat_activities": [],
-            "active_chat_activities_complete": True})))
-    # The production host serves /static/modules only. The generic fixture
-    # server also exposes its web root; reject that accidental second module
-    # identity so a feature cannot acquire an independent media lease.
-    page.route("**/modules/**", lambda route: route.fulfill(status=404, body="Not served by the host")
-               if urlparse(route.request.url).path.startswith("/modules/") else route.fallback())
-    include_call = True
-    ui["errors"].watch(page)
-    page.reload()
-    page.wait_for_selector("#chat-input")
-    return page, posts
-
 
 @pytest.mark.parametrize("width,scheme", [(360, "dark"), (1280, "light")])
 @pytest.mark.parametrize("engine", ["gemini", "grok", "openai"])
-def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, width, scheme, engine):
+def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, tmp_path, width, scheme, engine):
     page, posts = open_call_ui(subscription_ui, monkeypatch, width=width, scheme=scheme, engine=engine)
     field = page.locator("#page-chat #chat-input")
     talk = page.locator("#page-chat [data-call-entry='talk']")
@@ -280,10 +110,8 @@ def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, w
         voice.no_page_scroll(page)
         browser.capture(page, f"live-ended-{engine}-{width}-{scheme}")
     finally:
-        evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
-        if evidence:
-            target = Path(evidence) / "live-ui"
-            target.mkdir(parents=True, exist_ok=True)
+        if os.environ.get(EVIDENCE_ENV):
+            target = diagnostic_directory(tmp_path, "live-ui")
             (target / f"{engine}-{width}-{scheme}.json").write_text(json.dumps({
                 "synthetic_only": True, "posts": posts,
                 "state": page.evaluate("({microphones: __callFixture.microphones, stopped: __callFixture.stopped, sent: __callFixture.sent})"),
@@ -592,13 +420,15 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
     start_call(page, room)
     retained = page.locator(room).element_handle()
     assert posts[-1]["chat_id"] == 71
-    page.locator('[data-nav-page="settings"]').click()
+    open_nav(page, "settings")
     mark = page.locator(".call-mark")
     expect(mark).to_be_visible()
     expect(mark.locator(".call-mark-room")).to_have_text("Voice project")
     assert_live(page)
-    mark.locator(".call-mark-open").click()
+    mark.locator(".call-mark-open").click()  # the window closes over the very room, whose header names the way back
+    page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')")
     expect(page.locator(room)).to_be_visible()
+    expect(page.locator("#project-panel [data-shell-back]")).to_have_attribute("aria-label", re.compile("^Back to Settings"))
     expect(mark).to_be_hidden()
     page.locator('.nav-project-row[data-project-id="other-room"]').click()
     expect(page.locator(room)).to_be_hidden()
@@ -609,14 +439,14 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
     expect(page.locator(room)).to_be_visible()
     assert_live(page)
     assert len(posts) == 1
-    page.locator('[data-nav-page="settings"]').click()
+    open_nav(page, "settings")
     mark.locator(".call-mark-end").click()
     assert_ended(page)
-    # DESIGN.md:3353–3356: a visited room "stays whole and quiet for its return" until teardown or deletion.
-    expect(page.locator(room)).to_have_count(1)
-    expect(page.locator(room)).to_be_hidden()
-    assert retained.evaluate("el => el.isConnected"), "ending the call keeps the same visited room"
     expect(mark).to_be_hidden()
+    assert page.locator("html").get_attribute("data-place-open") == "settings", "End ends the call alone"
+    close_place(page)
+    expect(page.locator(room)).to_be_visible()
+    assert retained.evaluate("el => el.isConnected"), "ending the call keeps the same room"
     assert not subscription_ui["errors"]
 
 
@@ -636,19 +466,14 @@ def test_composer_inserted_text_restores_send(subscription_ui, monkeypatch, widt
 
 
 def open_calls_settings(page):
-    """The Calls skill's own page, in Extensions over Skills: the form it registered (settings_extension_forms.js)."""
+    """The Calls skill's own page of Settings, over Skills: the form it registered (settings_extension_forms.js)."""
     page.wait_for_function("() => Boolean(window.__ouroSettings)")
     assert page.evaluate("() => window.__ouroSettings.open('skill/live_conversation')") is not False
 
 
 def navigate(page, name):
-    target = page.locator(f'[data-nav-page="{name}"]')
-    if page.locator('html').get_attribute('data-layout') == 'stack' and not page.locator('body').evaluate("node => node.classList.contains('nav-drawer-open')"):
-        toggle = page.locator('[data-mobile-nav-toggle]:visible').first
-        while not toggle.count():
-            page.locator('.page.active .app-page-header .shell-back:visible').first.click()
-        toggle.click()
-    target.click()
+    """A place by its icon; `chat` is the room under it again, by the window's own ×."""
+    close_place(page) if name == 'chat' else open_nav(page, name)
 
 
 def _call_locale(page):
@@ -1069,13 +894,32 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     page.wait_for_function('__settingsSignals.length === 1')
     assert subscription_ui['call_saves'][-1]['instructions'] == 'Speak briefly in this synthetic call.'
     assert not any('device' in key or key == 'echoCancellation' for key in subscription_ui['call_saves'][-1])
-    # Back returns to Main, retaining Extensions. Choosing another page explicitly removes the old form;
-    # another skill's mount signal and a fresh Calls form must still bind the device controls and autosave once.
+    # Closing the window ends a device test at once, one still waiting for its permission too, and keeps the form.
+    # Choosing another page explicitly removes the old form; another skill's mount signal and a fresh Calls form must
+    # still bind the device controls and autosave once.
     form.locator('[data-call-processing="echoCancellation"]').check()
-    page.locator('#page-skills .app-page-header [data-shell-back]').click()
-    expect(page.locator('#page-chat')).to_be_visible()
+    form.locator('[data-call-test="mic"]').click()
+    expect(form.locator('[data-call-meter]')).to_be_visible()
+    page.evaluate("""() => { const media = navigator.mediaDevices, ask = media.getUserMedia.bind(media);
+        window.__letDevice = null;
+        media.getUserMedia = async (wanted) => { if (window.__holdDevice) await new Promise((go) => { window.__letDevice = go; }); return ask(wanted); }; }""")
+    ended = "() => __callFixture.tracks.length > 0 && __callFixture.tracks.every((track) => track.readyState === 'ended')"
+    page.locator('.place-close').click()
+    assert page.evaluate(ended), 'the test ended at the closing press'
+    close_place(page)
+    open_calls_settings(page)
+    form.locator('[data-call-test="mic"]').wait_for(state='visible')
+    page.wait_for_function("() => document.querySelector('#content[data-still]')")
+    page.evaluate("window.__holdDevice = true")
+    form.locator('[data-call-test="mic"]').click()
+    page.wait_for_function("() => window.__letDevice")
+    page.locator('.place-close').click()
+    page.evaluate("() => { window.__holdDevice = false; window.__letDevice(); }")
+    close_place(page)
+    page.wait_for_timeout(300)
+    assert page.evaluate(ended), 'a permission that came late started nothing'
     page.evaluate("window.__ouroSettings.open('tools', {map: true})")
-    expect(page.locator('#page-skills [data-settings-page="skill/live_conversation"]')).to_have_count(0)
+    expect(page.locator('#page-settings [data-settings-page="skill/live_conversation"]')).to_have_count(0)
     page.evaluate("window.dispatchEvent(new CustomEvent('ouro:extension-settings-mounted'))")
     open_calls_settings(page)
     expect(form.locator('[data-call-device="mic"]')).to_have_count(1)
@@ -1204,7 +1048,7 @@ def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscripti
 
     # open_call_ui supplies synthetic tracks and a local config route; no hardware or call is opened.
     page, calls = open_call_ui(subscription_ui, monkeypatch, width=1360, scheme='light')
-    rail = page.locator('#page-skills [data-extensions-open="tools"]')
+    rail = page.locator('#page-settings [data-settings-open="appearance"]')  # another row of the list beside the form
     form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     words = form.locator('[name="instructions"]')
     subscription_ui['call_read_error'] = True
@@ -1277,7 +1121,7 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     assert page.evaluate('!window.__retainedCalls.isConnected')
     change('en')
     page.set_viewport_size({'width': end_width, 'height': 844})
-    page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if end_width == 1087 else 'hidden')
+    page.locator('#page-settings [data-settings-home]').wait_for(state='visible' if end_width == 1087 else 'hidden')
     header_back(page).click()
     settings_page(page, 'accounts').wait_for(state='visible')
     header_back(page).click()
@@ -1302,7 +1146,7 @@ def test_retained_calls_form_keeps_autosave_and_devices_after_another_skill_moun
     expect(settings_page(page, 'skill/without_settings')).to_contain_text('No extension settings registered.')
     assert page.evaluate('!window.__retainedCalls.isConnected')
     change('ru', {'System default': 'Устройство по умолчанию',
-                  'System default\x1f#page-skills [data-call-device="mic"]': 'Микрофон системы'})
+                  'System default\x1f#page-settings [data-call-device="mic"]': 'Микрофон системы'})
     header_back(page).click()
     settings_page(page, 'accounts').wait_for(state='visible')
     header_back(page).click()

@@ -42,6 +42,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place
+from tests._wizard_walk import sign_in_by_server
 from tests.settings_browser_helpers import commit_row, open_settings
 from tests.settings_section_helpers import show_card
 from tests.separate_ui_support import (
@@ -541,6 +543,7 @@ def test_the_interface_and_the_core_keep_their_own_lifetimes(stack, browser_name
 
 
 def _open_activity_controls(page, task_id: str):
+    close_place(page)
     page.click('[data-nav-page="dashboard"]')
     page.click('[data-dashboard-tab="activity"]')
     button = page.locator(f'[data-activity-section="queue"] [data-id="{task_id}"]')
@@ -716,6 +719,7 @@ def test_a_settings_row_reports_the_restart_the_core_requires(stack):
             restart = page.locator('#page-settings [data-settings-card] [data-needs="restart"]')
 
             def open_home():
+                close_place(page)
                 page.locator('[data-nav-page="settings"]').click()
                 open_settings(page, "", timeout=30_000)
                 show_card(page, timeout=30_000)  # beside a page, the card is the pane the list's Ouroboros row opens
@@ -791,6 +795,7 @@ def test_uploaded_bytes_come_back_identical_through_the_proxy(stack, browser_nam
             session.shot("1-attachment")
 
             # The Files page: a dropped file is written under the operator's root and downloads intact.
+            close_place(page)
             page.locator('[data-nav-page="files"]').click()
             page.locator("#page-files").wait_for(state="visible")
             page.evaluate("""(bytes) => {
@@ -844,6 +849,7 @@ def test_widgets_and_the_author_kit_run_through_the_proxy_under_the_password(sta
             toggles = {name: session.api("POST", f"/api/skills/{name}/toggle", {"enabled": True})
                        for name in ("author_ui_kit", PROBE)}
             assert all(r["status"] == 200 for r in toggles.values()), toggles
+            close_place(page)
             page.locator('[data-nav-page="widgets"]').click()
             page.locator("#page-widgets").wait_for(state="visible")
 
@@ -874,7 +880,7 @@ def test_widgets_and_the_author_kit_run_through_the_proxy_under_the_password(sta
             session.shot("1-widgets", full_page=True)
 
             # Leaving the page disposes the module; its hook still reaches the core through the bridge.
-            page.locator('[data-nav-page="chat"]').click()
+            close_place(page)
             hits = wait_until(lambda: (r := session.api("GET", f"/api/extensions/{PROBE}/hits", None))["json"]
                               and r["json"]["disposed"] >= 1 and r["json"], 30, "the disposer never reached the core")
             # The deliberate fault is the fault card's own frame error; nothing else may fail.
@@ -930,6 +936,7 @@ def test_update_status_restart_and_panic_are_the_cores_own_process_facts(stack):
         page = session.page
         try:
             session.open_signed_in()
+            close_place(page)
             page.click('[data-nav-page="dashboard"]')
             page.click('[data-dashboard-tab="updates"]')
             expect(page.locator("#updates-summary")).to_contain_text("Managed updates are unavailable", timeout=30_000)
@@ -938,7 +945,7 @@ def test_update_status_restart_and_panic_are_the_cores_own_process_facts(stack):
             session.shot("1-updates")
 
             # Restart from the chat header: one process, a new server generation.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             pid, boots, loads = core.pid, core.boots(), len(session.loads())
             page.locator('[data-chat-command="restart"]').click()
             page.locator("[data-confirm-ok]").click()
@@ -1003,18 +1010,9 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
             page.wait_for_url(stack.url + "/", timeout=30_000)
             before = session.api("GET", "/api/onboarding/bootstrap", None)
             wizard = page.frame_locator("#onboarding-overlay iframe.onboarding-frame")
-            wizard.locator('[data-collapse="api-access"] > summary').click(timeout=30_000)
-            # A keyless endpoint is the compatible card's own Default key (docs/DESIGN.md §7: a key is a row of its
-            # provider's card), and the card opens by its own head, apart from the "More options" disclosure.
-            wizard.locator('[data-provider-card="compatible"] [data-provider-toggle]').click()
-            wizard.locator("#s-openai-compatible-base-url").fill(core.model.base_url)
-            session.shot("1-setup-provider")
-            wizard.locator("#next-btn").click()
-            wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
-            # Models to Summary: every step the rail shows after Models (Consciousness only on a root with no state).
-            for _step in range(wizard.locator(".wizard-step").count() - 2):
-                wizard.locator("#next-btn").click()
-            wizard.locator(".summary-card").first.wait_for(timeout=30_000)
+            sign_in_by_server(wizard, core.model.base_url, shot=lambda: session.shot("1-setup-provider"))
+            wizard.locator("#skip-btn").click()
+            wizard.locator(".review-row").first.wait_for(timeout=30_000)
             session.shot("2-setup-summary")
             with page.expect_response(lambda r: r.url.endswith("/api/onboarding/complete")) as completed:
                 wizard.locator("#next-btn").click()
@@ -1052,10 +1050,15 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
     assert before["status"] == 200 and before["json"]["ready"] is False
     assert before["json"]["bootstrap"].get("freshInstall") is True
     assert done[0] == 200 and len(completions) == 1, completions
-    assert done[1]["OPENAI_COMPATIBLE_BASE_URL"] == core.model.base_url and not done[1].get("OPENAI_COMPATIBLE_API_KEY")
+    [server] = done[1]["OUROBOROS_CONNECTIONS"]  # a server of one's own is a named connection, here without a key
+    assert (server["kind"], server["base_url"]) == ("openai-compatible", core.model.base_url) and not server.get("api_key"), server
     assert probe == 204 and after["json"]["ready"] is True
-    assert written["OPENAI_COMPATIBLE_BASE_URL"] == core.model.base_url
-    assert not written.get("OPENAI_COMPATIBLE_API_KEY") and written.get("OUROBOROS_ONBOARDING_COMPLETED_AT")
+    rows = written["OUROBOROS_CONNECTIONS"]
+    [kept] = json.loads(rows) if isinstance(rows, str) else rows
+    assert (kept["name"], kept["base_url"]) == (server["name"], core.model.base_url) and not kept.get("api_key"), kept
+    assert written["OUROBOROS_MODEL"].startswith(f"openai-compatible@{kept['name']}::"), written["OUROBOROS_MODEL"]
+    assert not [key for key, value in written.items() if key.endswith("_API_KEY") and value]
+    assert written.get("OUROBOROS_ONBOARDING_COMPLETED_AT")
     assert "OUROBOROS_UI_DIR" not in written
     assert reply is True, f"setup accepted the keyless endpoint; the first chat failed: {reply}"
     assert any(c["main"] for c in core.model.calls), "the first chat reached the keyless provider"

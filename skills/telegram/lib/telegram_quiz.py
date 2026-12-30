@@ -11,7 +11,8 @@ short callback token and the sent message to that identity: Telegram caps
 remembers its settled lifecycle state and the host's recorded answer, so the
 host's ``chat.quiz_state`` facts edit it forward only. Nothing here parses the
 owner's words; a reply is delivered verbatim as their own answer, and a reply's
-file (or the fact of why it never arrived) rides that same answer, downloaded first.
+file (or the fact of why it never arrived), downloaded first, and the part of the
+card it quotes ride that same answer.
 
 The card is the answer's receipt. It shows what the host recorded, never what this
 bridge sent: the winning option and/or the owner's words, and under them how the
@@ -377,6 +378,7 @@ def _decision_ref(record: Mapping[str, Any], request_key: str, bot: str) -> Dict
 async def _deliver(
     api, post: HostPost, record: Dict[str, Any], *,
     option_index: Optional[int], comment: str, request_key: str, bot: str, attachments: Optional[list] = None,
+    excerpt: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     body: Dict[str, Any] = _decision_ref(record, request_key, bot)
     if bot and record.get("chat_id"):  # where the owner answered: a late answer's turn replies there (the host's check)
@@ -387,6 +389,7 @@ async def _deliver(
         body["comment"] = comment
     if attachments:  # the Reply's one file, parked here, or the fact of why it never arrived
         body["attachments"] = list(attachments)
+    body.update(excerpt or {})  # the part of the card he selected (``telegram_inbound.selected_excerpt``)
     return taken(await post(api, "/chat/decision", body))
 
 
@@ -467,7 +470,7 @@ def _resolve_read_back(
 
 
 async def _answer_with_file(api, post: HostPost, record: Dict[str, Any], answer_text: str, receive, *,
-                            request_key: str, bot: str) -> Tuple[int, Dict[str, Any], str]:
+                            request_key: str, bot: str, excerpt: Optional[Mapping[str, Any]]) -> Tuple[int, Dict[str, Any], str]:
     """``(status, payload, outcome)`` of a Reply that carries a file: received only once the host said this request
     has no answer (``request_not_recorded``) and the question is not already answered or closed (``expired_terminal``
     still takes the late-answer path), sent with the caption as ONE answer, then read back once by request after a
@@ -493,7 +496,7 @@ async def _answer_with_file(api, post: HostPost, record: Dict[str, Any], answer_
     with handed_over(parked):  # the host's copy, if it recorded one, is its own
         try:
             status, payload = await _deliver(api, post, record, option_index=None, comment=answer_text,
-                                             request_key=request_key, bot=bot, attachments=fields.get("attachments"))
+                                             request_key=request_key, bot=bot, attachments=fields.get("attachments"), excerpt=excerpt)
         except (TelegramBindingChanged, InjectNotAccepted):
             raise
         except Exception:
@@ -847,14 +850,16 @@ def _outcome(status: int, payload: Mapping[str, Any], attempted: Optional[Mappin
     delivery still owed) and a conflict otherwise: before refusing a later answer the host retries
     the owed delivery of the earlier winner, and that retry can fail with a 503 carrying the earlier
     winner. A 5xx naming no winner leaves the outcome unknown. ``attempted=None`` (a Reply's file):
-    no equal content makes a winner this answer; only the host's record of this request does (``_rejoin``)."""
+    no equal content makes a winner this answer; only the host's record of this request does (``_rejoin``).
+    The same words about another part of the card are another answer (``reply_excerpt``)."""
     state, winner = str(payload.get("state") or ""), _winner(payload)
     if status < 400:
         return "accepted"
     if status == 409 and state == "closed":
         return "closed"
     if (status == 409 and (state == "answered" or winner)) or (status >= 500 and state == "answered" and winner):
-        return "accepted" if attempted is not None and winner == dict(attempted) else "conflict"
+        about = {"reply_excerpt": payload["reply_excerpt"]} if payload.get("reply_excerpt") else {}
+        return "accepted" if attempted is not None and {**winner, **about} == dict(attempted) else "conflict"
     return "unconfirmed" if status >= 500 else "refused"
 
 
@@ -962,14 +967,15 @@ async def answer_from_callback(
 
 async def answer_from_reply(
     api, client, record: Dict[str, Any], answer_text: str, *,
-    chat_id: int, request_key: str, lang: str, post: HostPost, receive=None,
+    chat_id: int, request_key: str, lang: str, post: HostPost, receive=None, excerpt: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """A reply to the card → the owner's own verbatim answer (comment-only). The settled card is
     its receipt; one message comes only for a problem (``_tell_outcome``). A reply to a secret
     request is answered here and posted nowhere. ``receive``: the Reply carries a file, received
     and parked by this callable (``(fields, parked)``) only when the host holds no answer of this
     very request yet; it then goes with the caption as ONE answer, and a file alone answers
-    without words. Telegram delivering the same update again rejoins its recorded answer instead."""
+    without words. Telegram delivering the same update again rejoins its recorded answer instead.
+    ``excerpt``: the part of the card he selected for this Reply (``telegram_inbound.selected_excerpt``)."""
     if record.get("secret"):
         await client.send_message(chat_id, _texts(lang)["secret_reply"], parse_mode="")
         return
@@ -978,10 +984,10 @@ async def answer_from_reply(
         return
     if receive is None:
         status, payload = await _deliver(api, post, record, option_index=None, comment=answer_text,
-                                         request_key=request_key, bot=client.bot_id)
-        outcome = _outcome(status, payload, {"comment": answer_text} if answer_text else {})
+                                         request_key=request_key, bot=client.bot_id, excerpt=excerpt)
+        outcome = _outcome(status, payload, {**({"comment": answer_text} if answer_text else {}), **(excerpt or {})})
         await _tell_outcome(api, client, record, status, payload, outcome, chat_id, lang)
         return
     status, payload, outcome = await _answer_with_file(api, post, record, answer_text, receive,
-                                                       request_key=request_key, bot=client.bot_id)
+                                                       request_key=request_key, bot=client.bot_id, excerpt=excerpt)
     await _tell_outcome(api, client, record, status, payload, outcome, chat_id, lang)

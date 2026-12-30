@@ -102,7 +102,7 @@ const unusableRowHtml = (source) => `<div class="skills-source-row" data-source-
 
 /**
  * Mount the Sources view. `host` = { sources(options), sourceSnapshot(): { rows, error, problem, unusable }, sourceSuggestions(),
- *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone, options), showMadeHere(),
+ *   catalog({refresh}), installedSkills(): rows|null, reloadAll(): Promise, toast(msg, tone, options), showMadeHere(opener),
  *   openSettings(path, options) }.
  */
 export function createSkillSources({ pane, host, api = skillSourcesApi, readView }) {
@@ -146,7 +146,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi, readView
             <section class="ui-card skills-card skills-sources-card"></section>
             <div class="skills-sources-foot">
                 <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it${doorSignHtml()}</button></p>
-                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks${doorSignHtml(true)}</button></p>
+                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks${doorSignHtml()}</button></p>
                 <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources${doorSignHtml()}</button></p>
             </div>`;
         const card = pane.querySelector('.skills-sources-card');
@@ -289,7 +289,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi, readView
                 const added = await openAddSourceDialog({ api, suggestions: host.sourceSuggestions?.() || [] });
                 if (added) await afterChange(added.name ? fmt('{source} added. Its skills are in Browse.', { source: added.name }) : 'The source added. Its skills are in Browse.');
             } else if (action === 'first_start') await confirmFirstStart();
-            else if (action === 'made_here') await host.showMadeHere();
+            else if (action === 'made_here') host.showMadeHere(target);
             else if (action === 'auto_grant') host.openSettings('permissions', { row: 'OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS', opener: target });
             else if (action === 'skill_sources') host.openSettings('skill-sources', { opener: target });
             else if (source) await run(action, source);

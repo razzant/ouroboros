@@ -4,7 +4,9 @@ Read this before you test, package or release a change, or have a pull request r
 
 ### Safe local verification and dirty browser candidates
 
-Run every test through the safe launcher, `scripts/safe_test.py`. The ordinary command, `python scripts/run_tests.py` with the tests you name, does so by itself; put the launcher in front of any other command. The command then gets a temporary home, data folder and temporary folder and none of the settings and keys that the launcher knows by name, so that it does not reach your installation by accident. It is no sandbox: a command that names another folder still reaches it. Let the launcher import nothing of Ouroboros but its one checked helper, because such an import could complete a pending switch to a new version of the code.
+Run every test through `scripts/safe_test.py`. The usual command, `python scripts/run_tests.py`, invokes it for you. The launcher gives tests temporary home, data and temp folders and strips known settings and keys. Explicit paths can still reach your installation. Import only its one checked Ouroboros helper in the launcher, since imports can complete a pending version switch.
+
+Before launch, prevent speaker output unless the owner explicitly asks to hear it. Even headless WebKit can play sound. Use silent fixtures to test mute controls. For other scripts see `skills/ui_design/references/browser.md`. Check audio from files or on a separate machine. Review checks this.
 
 An installed Ouroboros could supply a module from another checkout, or one that your change has deleted. So use a virtual environment that holds the dependencies but not Ouroboros:
 
@@ -17,9 +19,9 @@ OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit SEPARA
   python -I -S scripts/safe_test.py -- .venv/bin/python -m pytest tests/ -m ui_browser --require-ui-browser
 ```
 
-The last command runs the whole lane of the web interface, and `--require-ui-browser` makes its green end mean that every test of the lane ran or skipped for a reviewed reason. For one change use `--whose --screens` ("Checking a change before its merge" below). Outside agents are sent to this section by its heading, so keep the heading and these commands.
+The last command runs the whole `ui_browser` lane. With `--require-ui-browser`, only reviewed skips pass. For one change use `--whose --screens` ("Checking a change before its merge"). Keep the heading and commands for outside agents.
 
-A browser test that needs the server takes the fixture `direct_server_with_data`. It serves a copy of your checkout with uncommitted and new files but without ignored ones. Do not edit the checkout while the lane runs: a difference fails the test with `CANDIDATE_CHANGED`.
+Browser tests that need a server use the fixture `direct_server_with_data`. It serves a copy including new and uncommitted files, excluding ignored ones. Editing during the run fails it with `CANDIDATE_CHANGED`.
 
 Code: `scripts/safe_test.py`, `tests/candidate_checkout.py`, `tests/browser_lane.py`; `tests/test_session_environment_facts.py`.
 
@@ -27,11 +29,11 @@ Code: `scripts/safe_test.py`, `tests/candidate_checkout.py`, `tests/browser_lane
 
 The folder printed as `SAFE_TEST_EVIDENCE` keeps the output, your changes against `HEAD`, the result and what a test declared with `diagnostic_directory`; never declare a whole data folder or checkout. `--evidence-dir` chooses its place.
 
-After the command, green or red, the launcher ends the processes it left behind and as a rule removes what was declared temporary, so save nothing in the temporary folder; `--keep` keeps it. The launcher exits with the command's own status even if it could not end every process, so look for `containment_error` before you call a run clean. `--timeout SECONDS` ends the command with every process it started and exits with 124, while killing only the test runner would leave its children running.
+After the command, green or red, the launcher ends the processes it left behind and as a rule removes what was declared temporary, so save nothing in the temporary folder; `--keep` keeps it. If the launcher itself is killed, a commit gate removes a folder in its default place a day after an earlier gate found it abandoned. The folder of a plain `pytest` ends the same way. The launcher exits with the command's own status even if it could not end every process, so look for `containment_error` before you call a run clean. `--timeout SECONDS` ends the command with every process it started and exits with 124, while killing only the test runner would leave its children running.
 
 `--temp-parent DIR` chooses the place of the temporary folder. A DIR inside a Git tree is refused, because a `git` started there would find that tree. Keep the path short, because a socket's path holds only about 100 bytes. `OUROBOROS_TEST_MIN_FREE_BYTES` makes the launcher refuse a run when the temporary folder or the evidence has less free space.
 
-Code: `scripts/safe_test.py`, `test_evidence.py`.
+Code: `scripts/safe_test.py`, `test_evidence.py`, `test_scratch_custody.py`.
 
 #### What a test inherits
 
@@ -49,23 +51,25 @@ The launcher and the commit gate drop the settings, keys and test switches that 
 
 `--evidence-dir DIR` puts the results of each pass into `DIR/<pass>`. Never pass the pytest option behind it, `--ci-evidence-dir`, through `PYTEST_ADDOPTS`, because a pytest that a test starts could inherit it and overwrite the outer results.
 
-**Checks for context changes.** A pull request that touches a listed file of context, memory, prompts, the books, tools or provider code starts `.github/workflows/context-gate.yml`. Run its checks yourself first: `python scripts/context_gate.py` for the tests chosen for such changes, and `python scripts/nano_reference_capacity.py --cache DIR --fetch`, which measures the request of the smallest context mode, Nano, with real tokenizers (install the packages its docstring names). The workflow has the commands of the other tests, for the first message of a voice call and the memory meter of Main.
+**Checks for context changes.** For paths listed in `.github/workflows/context-gate.yml`, first run `python scripts/context_gate.py` for the context suite and `python scripts/nano_reference_capacity.py --cache DIR --fetch` to measure Nano's first request with real tokenizers (install the packages its docstring names). The workflow also checks voice call openings and Main's memory meter.
+
+Closing a PR can cancel its context run, and `post-merge.yml` can miss tests that depend on the change indirectly. After a merge, look for `capacity` and `context` on the matching push to the official `ouroboros` branch. Check the commit SHA because another push can replace a pending run (ARCHITECTURE §8).
 
 Code: `scripts/run_tests.py`, `test_parallelism.py` (worker slots), `test_bytecode.py` (the compile step).
 
 ### Checking a change before its merge
 
-A branch or an ordinary pull request starts no general tests in the cloud. When a pushed change is worth it, start `.github/workflows/change-check.yml`, as a rule beside the first review. It runs the tests your change affects, or those you name, on Linux and Windows, and the browser tests of the interface it touches on Linux, in Chromium and WebKit. No merge waits for it, and in the official repository `post-merge.yml` tests what landed. Never add a workflow file for one change, since this one runs any default, web or `ui_browser` test you name.
+Run `.github/workflows/change-check.yml` manually on a pushed branch, usually at first review. Never add a one-off workflow. Linux and Windows run affected default and web tests. Linux `screens` runs `browser` and `ui_browser` in Chromium and WebKit. It picks changed test modules, direct users of changed browser tools and tests tied to changed web files or helpers. No merge waits. The official repo checks merges with `post-merge.yml`.
 
-**Start.** Call `github_write(method="api", route="repos/{owner}/{repo}/actions/workflows/change-check.yml/dispatches", input={"ref": BRANCH, "inputs": {"base": SHA, "tests": "tests/test_change_check.py tests/test_browser_select.py", "systems": "linux"}})`. Every input is optional, and `base` is `ouroboros` by default. Your branch must already contain the workflow file. A new request for the same branch cancels the one before it.
+**Start.** Call `github_write(method="api", route="repos/{owner}/{repo}/actions/workflows/change-check.yml/dispatches", input={"ref": BRANCH, "inputs": {"base": SHA, "tests": "tests/test_change_check.py tests/test_browser_select.py", "systems": "linux"}})`. Inputs are optional. `base` defaults to `ouroboros`. Space-separated `tests` replace automatic selection. For names with spaces, select the file. The branch needs the workflow. A new request cancels the last on that branch.
 
-**Read.** Find the run by your commit (`actions/runs?head_sha=SHA`) and read it with `github_read(method="get", kind="run", target=RUN, include=["log"])`. Each test job ends with its answer, under the headings of "Whose a red test is" below. It is red for a test that your change broke or whose origin was not established, and for a run that `DID NOT FINISH`. "0 broken" speaks only of the tests that ran: a test that reaches a changed file only through another module, or reads it as text, is as a rule not chosen. Name such tests in a run of their own, which then runs only those.
+**Read.** Find the run at `actions/runs?head_sha=SHA`, then call `github_read(method="get", kind="run", target=RUN, include=["log"])`. New or unexplained failures and `DID NOT FINISH` turn a job red ("Whose a red test is"). Name tests for indirect imports or source reads. Names without a job fail planning. Pytest can reject an exact parameter ID at collection. For an ambiguous mixed-job case, name the function. Node runs whole files. Its journal verifies `file.test.js::title`. Executed XFAILs count as run. Each screen pass keeps its own `ui/*.json`.
 
 **What it leaves out:**
 
 - The whole suite, even where the commit gate would run it. To have it first, start `ci.yml` on a branch with the input `scope=tests`. Its default scope also starts paid jobs, and on a `v*` tag even `scope=tests` starts the builds and Apple's signing.
 - The comparison with the starting commit, when the change moves packages in `uv.lock`: a test that stays red is then reported as not established.
-- Most screens of a widely used interface file, such as `web/style.css` or `web/app.js`. The full lane has them, `ui-browser-push.yml` with the input `diagnostic: full`. It takes hours, and no merge waits for it. So a break of a shared style may go unseen until a release, as the owner of the repository has chosen.
+- Most screens tied to widely used files such as `web/style.css` or `web/app.js`. Web changes also run two sentinels. A shared style can still break unnoticed until release. For the full `ui_browser` lane, start `ui-browser-push.yml` with `diagnostic: full`. It takes hours.
 
 **On your own computer** `python scripts/run_tests.py --whose --base REF [TESTS]` gives the same kind of answer and counts uncommitted work. Add `--defer-full` to choose nearly as the check does, or `--screens` to take the browser tests instead.
 
@@ -77,7 +81,7 @@ A lane is a group of tests that carry the same pytest mark. The mark alone decid
 
 - **`integration`** sends real requests to model providers. Keep the job for the providers a release needs apart from the job for the optional ones, or a forgiven optional failure hides a required one. A quota, a timeout or an outage only skips a test, so a green job does not prove that every provider answered. On a tag of the official repository a skipped required test blocks the release; read the report of `tests/provider_release_floor.py` before you tag. The scenarios in `tests/system_e2e/` carry the same mark but need no keys. So do tests in several modules directly in `tests/`, such as `tests/test_s1_lifecycle_process.py`, but no CI job runs those: run them yourself after a change to what they cover.
 - **`ui_browser`** tests the web interface in Chromium, in WebKit or in both. Without `OUROBOROS_RUN_UI_SMOKE=1` most of these tests skip, and the run can end green though it has tested nothing, unless `--require-ui-browser` refuses it. Record page errors with `PageErrors` (`tests/ui_console_errors.py`) and assert on its `unexpected()`.
-- **`browser`** holds other tests in a real browser. CI runs only three of its modules: `tests/test_browser_tools_smoke.py`, `tests/test_browser_download.py` and, on Windows, `tests/test_tracked_chromium_smoke.py`. Run the others yourself after a change to what they cover, and mark a new test of the interface `ui_browser`, or no CI job will run it.
+- **`browser`** covers browser tools and some UI journeys. Use `change-check.yml` to run them on demand. Release CI runs only `tests/test_browser_tools_smoke.py`, `tests/test_browser_download.py` and, on Windows, `tests/test_tracked_chromium_smoke.py` from this group. Mark new UI tests `ui_browser`.
 - **`ui_browser_docker`** tests the interface served by the image `ouroboros-web:test`, only with `OUROBOROS_RUN_DOCKER_UI_SMOKE=1`, which the launcher drops.
 - **`portable_detail`** holds one test of the length of the paths in the Docker image.
 - **`skill_smoke`** installs published skills, and a few get a real, paid review.
@@ -150,7 +154,7 @@ Code: `scripts/run_external_review.py`; `tests/test_external_review_script.py`, 
 
 **The exit status decides.** Judge a job by the exit status of its test step, never by the number of passed tests, because a session can stop half way. Never read an outcome that its summary calls unknown as a pass.
 
-**What leaves the CI machine.** Never upload the raw JUnit file of a test run, because it holds the full text of failures and such a text can contain a key. Write it to `ci-private`, which no step uploads; the export that `tests/ci_evidence.py` makes for upload masks keys. Two workflows break this rule, though in jobs that hold no provider key: `desktop-window.yml` and `claudexor-platform-gate.yml`. The browser jobs upload the whole `ui/` folder and what a test declared with `publish=True` as `ui-diagnostics-*`.
+**What leaves CI.** Keep raw JUnit in `ci-private`: failures can contain keys. Upload the masked `tests/ci_evidence.py` export. `desktop-window.yml` and `claudexor-platform-gate.yml` break this rule in jobs without provider keys. Full browser jobs upload `ui/` and `publish=True` outputs as `ui-diagnostics-*`; change-check keeps verdicts, results and `ui/*.json`. For local frames use ignored or external folders to avoid changing the checkout.
 
 **Shards are judged together.** The jobs `full-test` and `ui-smoke` compare the reports of all shards with a list of their tests that was made apart from them. The job is red if a report is missing or still red after the retry, if a shard ran other tests than it was given, or if a test ran twice or not at all.
 
@@ -218,7 +222,7 @@ A missing or outdated Node or a missing pytest plugin stops the run, because tes
 
 **Time.** The gate sets no limit for a whole run, because on a slow computer any fixed number would make every change red; only a single test has one. The owner can limit a selected run, but not that of an official update, with `OUROBOROS_PREFLIGHT_TIMEOUT_SEC`.
 
-**How a run ends.** A reached limit, a damaged record or a failing status without named tests stops the run. `gate_command_timeout` means that a command of the gate itself took too long, and nothing is known about the tests. If it cannot be shown that every process of a run has ended, the run is not green whatever the tests said. `OUROBOROS_PREFLIGHT_KEEP=1` keeps the copy, but then every test that is red twice stays `unsettled`. ARCHITECTURE §6.4 "Hermetic preflight proof" says what a green run proves.
+**How a run ends.** Limits, damaged records and unexplained failures block. Neither a command timeout (`gate_command_timeout`) nor a memory stop (`PREFLIGHT_MEMORY_STOP`, used and free memory) proves a test failed. Unconfirmed teardown blocks and keeps the copy even after a memory stop (chapter 09, "Test runs"). `OUROBOROS_PREFLIGHT_KEEP=1` keeps it and leaves twice-red tests `unsettled`. See ARCHITECTURE §6.4 "Hermetic preflight proof".
 
 **In a packaged app** the tests load a private copy of the installed libraries that the lock before your change names, because an Update may have installed newer ones than the app was built with. So a new version in your own lock is not tested here. A test that starts a pytest or a server of its own in isolation takes `suite_python()` from `tests/_shared.py`. `PREFLIGHT_MANAGED_PACKAGES` means that the libraries could not be read or changed meanwhile, so there is no verdict: run the gate again when the Update has finished.
 

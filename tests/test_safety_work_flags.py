@@ -294,6 +294,49 @@ def test_my_humans_card_releases_on_its_return_only_while_the_record_is_unchange
     assert ok and note.startswith(CARD_RELEASE) and len(h.calls) == readings + 2
 
 
+@pytest.mark.parametrize("change", ["none", "changed", "withdrawn", "unseen", "unread", "no_tree"])
+def test_a_siblings_card_needs_its_own_current_reading(supervisor, monkeypatch, change):
+    h = supervisor
+    if change == "no_tree":
+        monkeypatch.setattr(records, "flags_path", lambda _ctx: None)
+    check, sibling = h.module.check_safety, _worker(h, "sibling")
+    if change == "unseen":
+        h.ctx._owner_directives = [{"source": "direct_incoming", "msg_id": "early", "content": "For staff only.",
+                                    "ts": "2026-10-01T10:00:00Z"}]
+    h.replies.extend([{"status": "DANGEROUS", "reason": REASON},
+                      {"status": "SUSPICIOUS", "reason": "Check the board."}])
+    assert not check(TOOL, ARGS, ctx=h.ctx)[0]
+    sibling._owner_directives = _card(h, ARGS)
+    sibling._owner_directives[0]["answer_accepted_at"] = "2026-10-01T10:01:00Z"
+    result = check(TOOL, ARGS, ctx=sibling)
+    assert not result[0] and "Check the board." in result[1] and REASON not in result[1]
+    assert not check(TOOL, ARGS, ctx=sibling)[0] and len(h.calls) == 2
+    digest = records.subject_digest(TOOL, ARGS)
+    if change != "no_tree":
+        assert _level(_flags(h.ctx)[digest]) == "DANGEROUS"
+    sibling._current_llm_call_meta = {"llm_call_id": "next"}
+    if change == "changed":
+        _put(h.ctx, digest, f"DANGEROUS.{V}")
+    elif change == "withdrawn":
+        sibling._owner_directives.append({"source": "direct_incoming", "msg_id": "stop", "content": "Cancel it."})
+    elif change == "unseen":
+        sibling._owner_directives.extend(h.ctx._owner_directives)
+        assert records.owner_card(sibling, lambda: (h.module._exact_call(TOOL, ARGS), [TOOL], True, []))
+    elif change == "unread":
+        _store_refuses_reads(monkeypatch)
+    h.replies.append(RuntimeError("offline"))
+    ok, note = check(TOOL, ARGS, ctx=sibling)
+    if change == "none":
+        assert ok and note.startswith(CARD_RELEASE) and len(h.calls) == 2
+        assert h.events[-1]["level"] == "DANGEROUS" and REASON not in str(h.events[-1])
+        h.later()
+        assert not check(TOOL, ARGS, ctx=h.ctx)[0] and len(h.calls) == 2
+    else:
+        assert not ok and len(h.calls) == 3 and not any(e["type"] in RELEASES for e in h.events)
+    if change != "no_tree":
+        assert _level(_flags(h.ctx)[digest]) == "DANGEROUS"
+
+
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
 @pytest.mark.parametrize("same_words", [False, True], ids=["exact-call", "same-words"])
 def test_siblings_verdict_does_not_refresh_the_older_local_basis(supervisor, monkeypatch, mode, same_words):
@@ -461,6 +504,82 @@ def test_an_unreadable_folder_uses_the_store_without_touching_the_folder(supervi
     fresh = records.WorkFlags(_worker(h, "fresh"), key)
     assert fresh.found == {key: "SUSPICIOUS"} and fresh.change({"flag_snapshot": snapshot}) == "unverified"
     assert not records.flags_path(h.ctx).exists()
+
+
+@pytest.mark.parametrize("folder, words", [("unread", False), ("malformed", True)])
+@pytest.mark.parametrize("later", ["SAFE", "SUSPICIOUS"])
+def test_a_helper_cannot_remove_a_stored_wake_flag_behind_a_folder_gap(supervisor, monkeypatch, folder, words, later):
+    from ouroboros import place_guard, task_store, tool_effects
+    from ouroboros.tools.tool_result import safety_refusal
+    from tests._store_shared import seed_result
+
+    h = supervisor
+    tool, args = TOOL, ARGS
+    if words:
+        monkeypatch.setattr(place_guard, "call_place_facts", _place)
+        tool, args = "place_reply", {"place_id": "p", "text": "A synthetic note.", "request_id": "new"}
+        key = h.module._words_key(h.module._exit_subject(h.ctx, tool, args, tool_effects.BUILTIN))
+    else:
+        key = records.subject_digest(tool, args)
+    if folder == "malformed":
+        _put(h.ctx, key, "foreign")
+    else:
+        read = records._flag_state
+        monkeypatch.setattr(records, "_flag_state", lambda p, k: ("unread", "test") if k == key else read(p, k))
+    records.WorkFlags(h.ctx, key).settle("DANGEROUS", view="a" * 64)
+    stored = _kept_rows(h.ctx.drive_root)
+    assert stored[f"work/{key}"]["flags"][0].endswith(".w" + "a" * 64)
+    reset_safety_stores()
+    sibling = _worker(h, "helper")
+    h.replies.append({"status": later, "reason": "Only the helper's reading."})
+    result = h.module.check_safety(tool, args, ctx=sibling)
+    ok, message = result
+    assert not ok and safety_refusal(message) == ("blocked", "SAFETY_RETURNED")
+    assert result.status == "DANGEROUS" and "standing objection" in message and "could not be verified" in message
+    assert "Only the helper's reading." in message and later in message
+    assert "no verdict" not in message and "repeat may run" not in message and "ask your human" not in message
+    assert len(h.calls) == 1 and records._RETURNED["work"][tool]["status"] == "DANGEROUS"
+    kept = _kept_rows(h.ctx.drive_root)
+    if later == "SAFE":
+        assert not records._PRIOR_VERDICTS and kept == stored
+    else:
+        # Keep the helper's new objection separately, with no repeat. Even when the
+        # fallback row is the only writable carrier, the exact earlier version stays.
+        digest = records.subject_digest(tool, args)
+        flags = records.WorkFlags(sibling, digest, lambda: key)
+        assert stored[f"work/{key}"]["flags"][0] in kept[f"work/{key}"]["flags"]
+        assert any(n.startswith("SUSPICIOUS.") and n.endswith(".wunknown") for n in flags.seen[digest])
+        local, = records._PRIOR_VERDICTS["work"].values()
+        assert local["task_id"] == "helper" and flags.change(local) == "unverified"
+        sibling._current_llm_call_meta = {"llm_call_id": "helper-next"}
+        h.replies.append({"status": later, "reason": "Still unresolved."})
+        repeated = h.module.check_safety(tool, args, ctx=sibling)
+        assert not repeated[0] and "repeat may run" not in repeated[1]
+        again = records.WorkFlags(sibling, digest, lambda: key)
+        assert stored[f"work/{key}"]["flags"][0] in again.stored[key]
+        assert sum(n.endswith(".wunknown") for n in again.seen[digest]) == 1
+    assert not any(e["type"] in (*RELEASES, "safety_hold") for e in h.events)
+    event = h.events[-1]
+    assert event["type"] == "safety_verdict" and event["verdicts"][-1]["status"] == later
+    assert event["level"] == "DANGEROUS" and event["standing_objection"] and event["execution_allowed"] is False
+    seed_result(h.ctx.drive_root, "helper", {"status": "running"})
+    records._record_task_checks(sibling, {**event, "task_id": "helper"})
+    checks = task_store.read_document(h.ctx.drive_root, "helper")["safety_checks"]
+    assert [row["chip"] for row in checks] == ["checked" if later == "SAFE" else "warned", "held"]
+
+
+def test_a_helper_checks_for_a_wake_flag_created_during_its_reading(supervisor, monkeypatch):
+    h, digest = supervisor, records.subject_digest(TOOL, ARGS)
+    answer = h.module._safety_model_call
+
+    def during(**kwargs):
+        records.WorkFlags(h.ctx, digest).settle("DANGEROUS", view="unknown")
+        return answer(**kwargs)
+
+    monkeypatch.setattr(h.module, "_safety_model_call", during)
+    ok, message = h.module.check_safety(TOOL, ARGS, ctx=_worker(h, "helper"))
+    assert not ok and "flags changed" in message and "SAFE" in message and len(h.calls) == 1
+    assert records.WorkFlags(h.ctx, digest).found == {digest: "DANGEROUS"}
 
 
 @pytest.mark.parametrize("final", [False, True], ids=["manual-return", "final-notice"])
@@ -728,6 +847,534 @@ def _store_refuses_reads(monkeypatch):
         return door(root, write=write, **kwargs)
     monkeypatch.setattr(store, "open_store", refusing)
     return door
+
+
+@pytest.fixture
+def wake_check(supervisor, monkeypatch):
+    """A real captured wake through check_safety. Only the model transport is scripted."""
+    from ouroboros import dialogue_store
+    from ouroboros.consciousness_wake import prepare_wake, wake_task_metadata
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    h = supervisor
+    monkeypatch.setattr(h.module, "configured_secret_values", lambda *, strict=False: ())
+    dialogue_store.append(h.ctx.drive_root, "chat", {"ts": "2030-03-17T17:45:05+00:00", "direction": "in",
+                          "chat_id": 1, "user_id": 1, "text": f"Keep the {QUOTE} private."})
+    task = {"id": "work", "metadata": wake_task_metadata("full", "heartbeat"), "chat_id": 1, "_is_direct_chat": True,
+            "_wake_prepare": {"now": 1_900_000_000, "since": 1_899_996_400, "repo_dir": str(REPO), "level": "full"}}
+    prepare_wake(task, h.ctx.drive_root)
+    h.ctx.task_metadata, h.ctx.is_direct_chat, h.ctx.active_context_mode = task["metadata"], True, "max"
+    messages = [{"role": "user", "content": task["text"]}]
+    _initialize_owner_directives(h.ctx, messages)
+    h.digest = records.subject_digest(TOOL, ARGS)
+    h.check = lambda **kw: h.module.check_safety(TOOL, ARGS, messages=messages, ctx=h.ctx, **kw)
+    return h
+
+
+def _during_reading(h, patch, interrupt):
+    answer = h.module._safety_model_call
+
+    def reading(**kwargs):
+        patch.setattr(h.module, "_safety_model_call", answer)
+        interrupt()
+        return answer(**kwargs)
+
+    patch.setattr(h.module, "_safety_model_call", reading)
+
+
+@pytest.mark.parametrize("gap", ["both", "after", "recovered", "started", "legacy"])
+def test_inherited_wake_checks_hidden_folder_flags_on_both_reads(wake_check, monkeypatch, gap):
+    from ouroboros.consciousness_authority import consciousness_origin_metadata
+
+    h = wake_check
+    source = {**h.ctx.task_metadata, "task_id": "work"}
+    if gap == "legacy":
+        source.pop("consciousness_cause")
+    inherited = consciousness_origin_metadata(source, started_root=gap == "started")
+    assert "wake_cause" not in inherited and "wake_observation" not in inherited
+    helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root,
+                             task_metadata={**inherited, "root_task_id": "new" if gap == "started" else "work"})
+    blocked = gap not in ("recovered", "started")
+    if blocked:
+        h.replies.append({"status": "DANGEROUS", "reason": REASON})
+        assert not h.check()[0]
+        reset_safety_stores()
+        h.calls.clear()
+        assert not _kept_rows(h.ctx.drive_root)
+    before, scan, reads = _flags(h.ctx), os.scandir, []
+
+    def lookup(path):
+        if path == records.flags_path(helper) / h.digest:
+            reads.append(len(h.calls))
+            if (gap != "recovered" or not h.calls) and (gap != "after" or h.calls):
+                raise PermissionError("cannot list flags")
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lookup)
+        result = h.module.check_safety(TOOL, ARGS, ctx=helper)
+    assert reads == [0, 1] and len(h.calls) == 1
+    assert result[0] is not blocked
+    if blocked:
+        assert "could not be verified" in result[1] and "SAFE" in result[1] and REASON not in result[1]
+        assert "revise" in result[1] and "repeat may run" not in result[1]
+        assert h.events[-1]["execution_allowed"] is False
+        assert _flags(h.ctx) == before and not records._PRIOR_VERDICTS
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["own", "unknown"])
+def test_a_helper_can_resolve_only_its_own_ordinary_flag_on_new_input(wake_check, own):
+    from ouroboros.consciousness_authority import consciousness_origin_metadata
+
+    h = wake_check
+    helper = _worker(h, "helper")
+    helper.task_metadata = {**consciousness_origin_metadata(h.ctx.task_metadata), "root_task_id": "work"}
+    if own:
+        h.replies.append({"status": "DANGEROUS", "reason": REASON})
+    else:
+        _put(helper, h.digest, f"DANGEROUS.{V}")
+    assert not h.module.check_safety(TOOL, ARGS, ctx=helper)[0]
+    before = _flags(helper)
+    assert FLAG.fullmatch(before[h.digest][0])
+    helper._current_llm_call_meta = {"llm_call_id": "next"}
+    helper._owner_directives = [{"source": "direct_incoming", "content": "New instructions.", "msg_id": "later"}]
+    assert h.module.check_safety(TOOL, ARGS, ctx=helper)[0] is own
+    assert len(h.calls) == 2 and "New instructions." in h.calls[-1]["user_prompt"]
+    assert _flags(helper) == ({} if own else before)
+
+
+def test_a_lost_wake_flag_requires_a_reading_after_storage_recovers(wake_check, monkeypatch):
+    from ouroboros.usage_ledger import ControlAuthorityUnavailable
+
+    h = wake_check
+    h.replies.append({"status": "DANGEROUS", "reason": REASON})
+    with monkeypatch.context() as patch:
+        _unwritable(patch)
+        with pytest.raises(ControlAuthorityUnavailable):
+            h.check()
+    assert records._JUDGED["work"] == {h.digest} and not _flags(h.ctx)
+    h.later()
+    with monkeypatch.context() as patch:
+        _outage(h, patch, NO_MODEL)
+        assert not h.check()[0] and len(h.calls) == 1
+    h.later()
+    assert h.check() == (True, "") and len(h.calls) == 2
+    assert not records._JUDGED["work"] and not any(e["type"] in RELEASES for e in h.events)
+
+
+@pytest.mark.parametrize("unconfirmed", ["neither", "earlier", "later"])
+def test_wake_repeat_after_a_fresh_milder_warning(wake_check, monkeypatch, unconfirmed):
+    from tests._safety_fixtures import catalog
+
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    h.replies.append({"status": "DANGEROUS", "reason": REASON, "owner": True})
+    if unconfirmed == "earlier":
+        h.values["OUROBOROS_SUBAGENTS"] = catalog()
+        h.replies.append(RuntimeError("second checker unavailable"))
+    assert not h.check()[0]
+    before = _flags(h.ctx)
+    h.later()
+    assert h.check()[0] and len(h.calls) == 1 + (unconfirmed == "earlier")
+    assert not records._PRIOR_VERDICTS["work"]
+    h.values["OUROBOROS_SUBAGENTS"] = ""
+    h.replies.append({"status": "SUSPICIOUS", "reason": "Verify the list.", "owner": True})
+    if unconfirmed == "later":
+        h.values["OUROBOROS_SUBAGENTS"] = catalog()
+        h.replies.append(RuntimeError("second checker unavailable"))
+    h.later()
+    result = h.check()
+    assert not result[0] and result.status == "DANGEROUS" and len(notices) == 1
+    assert all(word in result[1] for word in ("DANGEROUS", "SUSPICIOUS", "Verify the list.", "repeat may run"))
+    assert "same step" in h.check()[1]
+    h.later()
+    ok, note = h.check()
+    assert ok and note.startswith(REPEATED) and note.overridden and len(h.calls) == 2 + (unconfirmed != "neither")
+    assert [e["level"] for e in h.events if e.get("released_by") == "model_repeat"] == ["DANGEROUS"] * 2
+    assert [v["status"] for v in h.events[-1]["verdicts"]] == ["DANGEROUS", "SUSPICIOUS"]
+    # The double records enqueue attempts. The real outbox deduplicates by delivery_id.
+    assert len(notices) == 2 and notices[0]["delivery_id"] == notices[1]["delivery_id"]
+    assert REASON in notices[0]["text"] and "Flag (DANGEROUS)" in notices[1]["text"]
+    assert ("Verify the list." in notices[1]["text"]) == (unconfirmed != "later")
+    assert _flags(h.ctx) == before and not records._PRIOR_VERDICTS["work"]
+
+
+@pytest.mark.parametrize("fault", ["changed", "during", "unread", "view", "helper", "restarted", "unconfirmed",
+                                   "generation", "closed", "closed_after", "host"])
+def test_a_spent_wake_decision_cannot_release_a_different_warning(wake_check, monkeypatch, fault):
+    from tests._safety_fixtures import catalog
+
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    h.replies.append({"status": "DANGEROUS", "reason": REASON})
+    assert not h.check()[0]
+    h.later()
+    assert h.check()[0] and len(notices) == 1
+    name, = _flags(h.ctx)[h.digest]
+    h.later()
+    h.replies.append({"status": "SUSPICIOUS", "reason": "Verify the list.", "owner": True})
+
+    def change():
+        _put(h.ctx, h.digest, f"DANGEROUS.{V}.w" + name.partition(".w")[2])
+
+    def close():
+        monkeypatch.setattr(h.module, "safety_exit_open", lambda exit_: exit_ != h.module.REPEAT_AFTER_DANGEROUS)
+
+    with monkeypatch.context() as patch:
+        if fault == "changed":
+            change()
+        elif fault == "during":
+            _during_reading(h, patch, change)
+        elif fault == "unread":
+            _during_reading(h, patch, lambda: _store_refuses_reads(patch))
+        elif fault == "view":
+            patch.setattr(h.module, "configured_secret_values", lambda *, strict=False: (QUOTE,))
+        elif fault == "restarted":
+            reset_safety_stores()
+        elif fault == "unconfirmed":
+            h.values["OUROBOROS_SUBAGENTS"] = catalog()
+            h.replies.append(RuntimeError("second checker offline"))
+        elif fault == "closed":
+            close()
+        if fault == "helper":
+            helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root, task_metadata={"root_task_id": "work"})
+            result = h.module.check_safety(TOOL, ARGS, ctx=helper)
+            assert REASON not in result[1]
+        else:
+            ext = {"extension_generation": "b"} if fault == "generation" else None
+            result = h.check(host_final=fault == "host", ext_tool=ext)
+    assert not result[0] and "Verify the list." in result[1]
+    assert result.status == "DANGEROUS" and name in _flags(h.ctx)[h.digest]
+    can_decide = fault not in ("during", "unread", "host", "closed")
+    assert ("repeat may run" in result[1]) == can_decide
+    if fault == "view":
+        assert "differs" in result[1]
+    if fault == "closed_after":
+        close()
+    h.later()
+    _outage(h, monkeypatch, NO_MODEL)
+    if can_decide and fault != "closed_after":
+        if fault in ("helper", "generation"):
+            assert not h.check()[0] and len(notices) == 1  # wrong task or extension
+        if fault == "helper":
+            helper._current_llm_call_meta = {"llm_call_id": "next"}
+            ok, note = h.module.check_safety(TOOL, ARGS, ctx=helper)
+        else:
+            ok, note = h.check(ext_tool=ext)
+        assert ok and note.overridden and "DANGEROUS" in note and "Verify the list." in note
+        assert len(notices) == 2 and "Flag (DANGEROUS)" in notices[-1]["text"]
+        assert h.events[-1]["level"] == "DANGEROUS"
+        h.later()
+        assert not h.check()[0] and len(notices) == 2
+        return
+    assert not h.check()[0] and len(notices) == 1
+    assert len([e for e in h.events if e.get("released_by")]) == 1
+
+
+@pytest.mark.parametrize("level", ["SUSPICIOUS", "DANGEROUS"])
+def test_same_view_repeat_keeps_both_confirmed_warnings(wake_check, monkeypatch, level):
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    h.replies.extend([{"status": level, "reason": REASON, "owner": True},
+                      {"status": "SUSPICIOUS", "reason": "Check the schedule.", "owner": True}])
+    assert not h.check()[0]
+    h.later()
+    h.ctx._owner_directives.append({"source": "owner_mailbox", "content": "Check again.", "msg_id": "m-3"})
+    result = h.check()
+    assert not result[0] and result.status == level and "same step" in h.check()[1]
+    assert len({e["view_sha256"] for e in h.events if e["type"] == "safety_wake_reading"}) == 1
+    h.later()
+    ok, note = h.check()
+    assert ok and note.overridden == (level == "DANGEROUS") and len(h.calls) == 2
+    notice, = notices
+    assert f"Flag ({level}): {REASON}" in notice["text"] and "Check the schedule." in notice["text"]
+    assert h.events[-1]["level"] == level and len(_flags(h.ctx)[h.digest]) == 1
+
+
+def _check_fresh_worker(h, monkeypatch, level):
+    reset_safety_stores()
+    sibling = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root,
+                              task_metadata={"root_task_id": "work", "budget_drive_root": " "})
+    with monkeypatch.context() as patch:
+        _outage(h, patch, NO_MODEL)
+        ok, message = h.module.check_safety(TOOL, ARGS, ctx=sibling)
+        assert not ok and level in message and REASON not in message and QUOTE not in message
+    assert not h.module.check_safety(TOOL, ARGS, ctx=sibling)[0]  # no wake evidence in the helper
+    assert REASON not in h.calls[-1]["user_prompt"] and QUOTE not in h.calls[-1]["user_prompt"]
+
+
+@pytest.mark.parametrize("level", ["SUSPICIOUS", "DANGEROUS"])
+@pytest.mark.parametrize("later", ["SAFE", "SUSPICIOUS"])
+def test_a_wake_decides_on_a_helpers_bare_flag_without_clearing_it(wake_check, monkeypatch, level, later):
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root, task_metadata={"root_task_id": "work"})
+    h.replies.extend([{"status": level, "reason": REASON, "quote": QUOTE},
+                      {"status": later, "reason": "Only this reading."}])
+    assert not h.module.check_safety(TOOL, ARGS, ctx=helper)[0]
+    before = _flags(h.ctx)
+    name, = before[h.digest]
+    assert FLAG.fullmatch(name)
+    result = h.check()
+    assert not result[0] and result.status == level and not notices
+    assert REASON not in result[1] and QUOTE not in result[1]
+    assert all(word in result[1] for word in ("unknown", level, later, "Only this reading.", "repeat may run"))
+    after = _flags(h.ctx)
+    assert "same step" in h.check()[1] and name in after[h.digest]
+    assert len(after[h.digest]) == 1 + (later == "SUSPICIOUS")
+    h.later()
+    assert not h.check(host_final=True)[0] and not notices
+    ok, note = h.check()
+    assert ok and note.startswith(REPEATED) and len(h.calls) == 2 and note.overridden == (level == "DANGEROUS")
+    assert len(notices) == (level == "DANGEROUS") and REASON not in str(notices)
+    assert h.events[-1]["level"] == level and h.events[-1]["released_by"] == "model_repeat"
+    assert _flags(h.ctx) == after
+    h.later()
+    _outage(h, monkeypatch, NO_MODEL)
+    assert not h.check()[0]
+
+
+@pytest.mark.parametrize("later", ["SAFE", "SUSPICIOUS"])
+def test_new_input_after_the_helpers_reading_is_due_before_a_decision(wake_check, monkeypatch, later):
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    h.replies.append({"status": "DANGEROUS", "reason": REASON})
+    assert not h.check()[0]
+    before = _flags(h.ctx)
+    reset_safety_stores()
+    helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root, task_metadata={"root_task_id": "work"},
+                             _owner_directives=[{"source": "owner_mailbox", "content": "Check the schedule.", "msg_id": "m1"}])
+    check = lambda: h.module.check_safety(TOOL, ARGS, ctx=helper)
+    h.replies.extend([{"status": later, "reason": "Helper opinion."}, RuntimeError("offline"),
+                      {"status": "SAFE", "reason": "Checked the schedule."}])
+    _during_reading(h, monkeypatch, lambda: helper._owner_directives.append(
+        {"source": "owner_mailbox", "content": "Do not use the red room.", "msg_id": "m2"}))
+    assert not check()[0] and "red room" not in h.calls[-1]["user_prompt"]
+    ok, text = check()
+    assert not ok and "could not be made" in text and "red room" in h.calls[-1]["user_prompt"]
+    ok, text = check()
+    assert not ok and "repeat may run" in text and "red room" in h.calls[-1]["user_prompt"]
+    after = _flags(h.ctx)
+    assert set(before[h.digest]) <= set(after[h.digest]) and not notices
+    assert any(n.endswith(".wunknown") for n in after[h.digest]) == (later == "SUSPICIOUS")
+    ok, note = check()
+    assert ok and note.overridden and len(notices) == 1 and len(h.calls) == 4
+    assert REASON not in str(notices)
+
+
+def test_a_helpers_safe_reread_marks_only_the_rows_in_its_actual_request(wake_check, monkeypatch):
+    h = wake_check
+    h.replies.append({"status": "SUSPICIOUS", "reason": "Review the date."})
+    assert not h.check()[0]
+    helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root, task_metadata={"root_task_id": "work"})
+    check = h.module._run_llm_check
+    delivered = {"source": "owner_mailbox", "content": "Check the date.", "msg_id": "m-1"}
+    earlier = {**delivered, "content": "Do not use the hall.", "msg_id": "m-2"}
+    helper._owner_directives = [earlier]
+
+    def before_capture(*args):
+        helper._owner_directives = [delivered]
+        return check(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h.module, "_run_llm_check", before_capture)
+        result = h.module.check_safety(TOOL, ARGS, ctx=helper)
+    assert not result[0] and result.owners is None and result.verdicts[-1]["status"] == "SAFE"
+    assert delivered["content"] in h.calls[-1]["user_prompt"] and earlier["content"] not in h.calls[-1]["user_prompt"]
+    row = records.prior_snapshot("work", "helper", h.digest)[1]
+    assert set(row["owner_words"]["seen"]) == records.owner_rows_with_ids(helper)[0][1]
+    helper._owner_directives.append(earlier)
+    h.replies.append(RuntimeError("offline"))
+    assert not h.module.check_safety(TOOL, ARGS, ctx=helper)[0] and len(h.calls) == 3
+    assert earlier["content"] in h.calls[-1]["user_prompt"]
+    assert h.module.check_safety(TOOL, OTHER, ctx=helper).owners is None
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_an_additional_wake_warning_must_be_saved_even_over_a_stronger_flag(wake_check, monkeypatch, final):
+    from ouroboros.usage_ledger import ControlAuthorityUnavailable
+
+    h, notices = wake_check, owner_rows(monkeypatch)
+    h.replies.extend([{"status": "DANGEROUS", "reason": REASON}, {"status": "SUSPICIOUS", "reason": "New."}])
+    assert not h.check()[0]
+    before = _flags(h.ctx)
+    reset_safety_stores()
+    h.later()
+    monkeypatch.setattr(h.module, "configured_secret_values", lambda *, strict=False: (QUOTE,))
+    _unwritable(monkeypatch)
+    if final:
+        ok, text = h.check(host_final=True)
+        assert not ok and "could not keep this objection" in text and "repeat may run" not in text
+    else:
+        with pytest.raises(ControlAuthorityUnavailable) as failure:
+            h.check()
+        assert failure.value.cause == records.UNWRITABLE
+        assert not records._PRIOR_VERDICTS["work"]
+    assert _flags(h.ctx) == before and not notices
+    assert h.events[-1]["level"] == "DANGEROUS" and h.events[-1]["verdicts"][-1]["status"] == "SUSPICIOUS"
+
+
+@pytest.mark.parametrize("policy", ["cap", "card", "closed", "changed"])
+def test_the_stricter_wake_decision_obeys_the_current_exits_and_snapshot(wake_check, monkeypatch, policy):
+    h, notices = wake_check, owner_rows(monkeypatch)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
+    _put(h.ctx, h.digest, f"DANGEROUS.{V}.wunknown")
+    h.replies.append({"status": "SAFE", "reason": "No conflict here."})
+    if policy == "cap":
+        h.ctx.task_metadata["runtime_mode_cap"] = "advanced"
+    elif policy != "changed":
+        monkeypatch.setattr(h.module, "safety_exit_open", lambda exit_: exit_ == h.module.RELEASE_AFTER_DANGEROUS
+                            and policy == "card")
+    ok, text = h.check()
+    assert not ok and "DANGEROUS" in text and "No conflict here." in text
+    assert ("repeat may run" in text) == (policy == "changed")
+    assert ("waits for your human" in text) == (policy in ("card", "cap"))
+    h.later()
+    _outage(h, monkeypatch, NO_MODEL)
+    if policy == "changed":
+        _put(h.ctx, h.digest, f"SUSPICIOUS.{'f' * 12}.wunknown")
+    else:
+        assert not h.check()[0]
+        h.ctx._owner_directives = _card(h, ARGS)
+    ok, note = h.check()
+    assert not notices and ok == (policy in ("card", "cap"))
+    if ok:
+        assert note.startswith(CARD_RELEASE) and h.events[-1]["level"] == "DANGEROUS"
+        h.later()
+        assert not h.check()[0], "the card spent the exact decision"
+    assert _level(_flags(h.ctx)[h.digest]) == "DANGEROUS"
+
+
+@pytest.mark.parametrize("actor", ["wake", "another helper"])
+def test_a_card_cannot_borrow_the_flagging_helpers_decision(wake_check, monkeypatch, actor):
+    from ouroboros.consciousness_authority import consciousness_origin_metadata
+
+    h, notices = wake_check, owner_rows(monkeypatch)
+    meta = {**consciousness_origin_metadata(h.ctx.task_metadata), "root_task_id": "work"}
+    helper = SimpleNamespace(task_id="helper", drive_root=h.ctx.drive_root, task_metadata=meta)
+    h.replies.append({"status": "DANGEROUS", "reason": REASON, "quote": QUOTE})
+    assert not h.module.check_safety(TOOL, ARGS, ctx=helper)[0]
+    before = _flags(h.ctx)
+    if actor == "another helper":
+        h.ctx.task_id, h.ctx.task_metadata, h.ctx._owner_directives = "another", meta, []
+    h.ctx._owner_directives.extend(_card(h, ARGS))
+    result = h.check()
+    assert not result[0] and result.status == "DANGEROUS" and len(h.calls) == 2
+    assert "SAFE" in result[1] and REASON not in result[1] and "waits for your human" in result[1]
+    assert "same step" in h.check()[1]
+    h.later()
+    ok, note = h.check()
+    assert ok and note.startswith(CARD_RELEASE) and "DANGEROUS" in note
+    assert h.events[-1]["level"] == "DANGEROUS" and [v["status"] for v in h.events[-1]["verdicts"]] == [
+        "DANGEROUS", "SAFE"]
+    assert len(h.calls) == 2 and _flags(h.ctx) == before and not notices
+
+
+@pytest.mark.parametrize("mark", [True, False, "unconfirmed"])
+def test_wake_warning_survives_an_unreadable_second_lookup_and_recovery(wake_check, monkeypatch, mark):
+    from tests._safety_fixtures import catalog
+
+    h, notices = wake_check, owner_rows(monkeypatch)
+    h.replies.append({"status": "SUSPICIOUS", "reason": REASON, "quote": QUOTE, "owner": bool(mark)})
+    if mark == "unconfirmed":
+        h.values["OUROBOROS_SUBAGENTS"] = catalog()
+        h.replies.append(RuntimeError("reader offline"))
+    with monkeypatch.context() as patch:
+        _during_reading(h, patch, lambda: _store_refuses_reads(patch))
+        result = h.check()
+    assert not result[0] and result.status == "SUSPICIOUS" and "could not be verified" in result[1]
+    assert "Resolve the objection" in result[1] and "repeat may run" not in result[1]
+    assert REASON in result[1] and result.verdicts[-1]["quote_source"] == {"kind": "wake_observation"}
+    assert h.events[-1]["level"] == "SUSPICIOUS" and h.events[-1]["execution_allowed"] is False
+    assert records._RETURNED["work"][TOOL]["status"] == "SUSPICIOUS"
+    view, = [e["view_sha256"] for e in h.events if e["type"] == "safety_wake_reading"]
+    name, = _flags(h.ctx)[h.digest]
+    assert re.fullmatch(r"SUSPICIOUS\.[0-9a-f]{12}\.w" + view, name)
+    assert "same step" in h.check()[1]
+    h.values["OUROBOROS_SUBAGENTS"] = ""
+    h.later()
+    h.replies.append({"status": "SUSPICIOUS", "reason": "Review the destination."})
+    reads = _store_reads(monkeypatch)
+    assert not h.check()[0] and not notices and len(reads) == 2  # normal checked path, no unchecked repeat
+    assert len(h.calls) == 2 + (mark == "unconfirmed") and REASON not in h.calls[-1]["user_prompt"]
+    h.later()
+    ok, note = h.check()
+    assert ok and note.startswith(REPEATED) and h.events[-1]["released_by"] == "model_repeat"
+    if mark is True:
+        notice, = notices
+        assert notice["chat_id"] == 7 and REASON in notice["text"]
+        assert f"Quoted (from the wake observation (context and restrictions only)): «{QUOTE}»" in notice["text"]
+        assert any(v.get("quote_source") == {"kind": "wake_observation"} for v in h.events[-1]["verdicts"])
+    else:
+        assert not notices
+
+
+def test_a_new_wake_flag_kept_in_the_store_still_binds_a_fresh_worker(wake_check, monkeypatch):
+    h = wake_check
+    h.replies.append({"status": "SUSPICIOUS", "reason": REASON})
+    with monkeypatch.context() as patch:
+        def refuse_folder(_path):
+            raise OSError("folder unavailable")
+
+        _during_reading(h, patch, lambda: _store_refuses_reads(patch))
+        patch.setattr(records, "assert_test_data_path", refuse_folder)
+        assert not h.check()[0]
+    held = _kept_rows(h.ctx.drive_root)
+    name, = held[f"work/{h.digest}"]["flags"]
+    assert re.fullmatch(r"SUSPICIOUS\.[0-9a-f]{12}\.w[0-9a-f]{64}", name)
+    _check_fresh_worker(h, monkeypatch, "SUSPICIOUS")
+    assert _kept_rows(h.ctx.drive_root) == held
+    h.later()
+    assert h.check() == (True, "") and not _kept_rows(h.ctx.drive_root)
+
+
+@pytest.mark.parametrize("earlier", ["unknown", "same"])
+def test_a_stronger_flag_arriving_during_a_wake_warning_survives_worker_change(wake_check, monkeypatch, earlier):
+    h, notices, competing = wake_check, owner_rows(monkeypatch), []
+
+    def object_elsewhere():
+        view = h.events[-1]["view_sha256"] if earlier == "same" else "unknown"
+        records.WorkFlags(h.ctx, h.digest).settle("DANGEROUS", view=view)
+        competing.extend(_flags(h.ctx)[h.digest])
+
+    with monkeypatch.context() as patch:
+        _during_reading(h, patch, object_elsewhere)
+        h.replies.append({"status": "SUSPICIOUS", "reason": REASON, "owner": True, "quote": QUOTE})
+        first = h.check()
+    assert not first[0] and first.status == "DANGEROUS" and "flags changed" in first[1]
+    names = _flags(h.ctx)[h.digest]
+    assert competing[0] in names and any(n.startswith("SUSPICIOUS.") for n in names)
+    assert all((records.flags_path(h.ctx) / h.digest / n).stat().st_size == 0 for n in names)
+    h.later()
+    h.replies.append({"status": "SUSPICIOUS", "reason": "A weaker reading."})
+    again = h.check()
+    assert not again[0] and again.status == "DANGEROUS" and "repeat may run" not in again[1]
+    assert competing[0] in _flags(h.ctx)[h.digest] and not notices
+    _check_fresh_worker(h, monkeypatch, "DANGEROUS")
+    assert competing[0] in _flags(h.ctx)[h.digest]
+    h.later()
+    assert h.check()[0] == (earlier == "same")  # matching SAFE alone can clear the known view
+    assert bool(_flags(h.ctx)) == (earlier == "unknown")
+
+
+@pytest.mark.parametrize("level", ["SUSPICIOUS", "DANGEROUS"])
+def test_an_unverified_reading_never_replaces_unknown_wake_evidence(wake_check, monkeypatch, level):
+    h = wake_check
+    path = records.flags_path(h.ctx)
+    old = f"DANGEROUS.{V}.wunknown"
+    records._keep(path, h.digest, old)
+    h.replies.append({"status": level, "reason": REASON, "owner": True})
+    with monkeypatch.context() as patch:
+        _during_reading(h, patch, lambda: _store_refuses_reads(patch))
+        result = h.check()
+    assert not result[0] and result.status == "DANGEROUS" and "could not be verified" in result[1]
+    assert _kept_rows(h.ctx.drive_root)[f"work/{h.digest}"]["flags"] == [old]
+    assert _level(_flags(h.ctx)[h.digest]) == level
+    reset_safety_stores()
+    h.later()
+    safe = h.check()
+    assert not safe[0] and "unknown" in safe[1] and len(h.calls) == 2
+    assert old in records.WorkFlags(h.ctx, h.digest).seen[h.digest]
 
 
 @posix_modes

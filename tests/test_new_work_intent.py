@@ -157,7 +157,7 @@ def test_the_explicit_retry_names_the_room_as_the_start_chose_it(tmp_path, monke
     else:
         assert not load_task_result(tmp_path, "new", strict=True).get("project_id")
     with monkeypatch.context() as unreadable:
-        for reader in ("task_row", "_current"):
+        for reader in ("task_row", "_read", "_current"):
             unreadable.setattr(store_bindings, reader, busy)
         assert reconcile_promotion_intents(tmp_path, protected=set()) == {"not_started": ["new"], "held": []}
     stored = load_task_result(tmp_path, "new", strict=True)

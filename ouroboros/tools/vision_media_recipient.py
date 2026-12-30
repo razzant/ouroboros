@@ -121,9 +121,32 @@ def chosen_vision_recipient(ctx: Any, requested: str = "", *, kind: str = "", mi
             overrides = wait.overrides if wait else {}
             if chosen["model"]:
                 account = route_binding(chosen["model"], False, "vision", overrides=overrides)[2]
-                chosen["key"] = media_route_key(chosen["model"], role="vision", account=account)
                 if "vision" in overrides:
                     chosen["account"] = account
+                elif not str(requested or "").strip():
+                    from ouroboros.compatible_profiles import (
+                        _rewrap_pin, _same_route_dest, carried_excluded_pin, exclusion_stands, settings_pin,
+                    )
+                    from ouroboros.provider_models import provider_for_model
+                    from ouroboros.route_choice import _slot_role_binding
+
+                    slot = _slot_role_binding("vision")
+                    if (slot and _same_route_dest(slot, (chosen["model"], False))
+                            and provider_for_model(chosen["model"], use_local=False) == "claudexor"):
+                        carried = (carried_excluded_pin(getattr(wait, "tool_context", None), "vision",
+                                                        (chosen["model"], False), acting=False)
+                                   if wait is not None else None)
+                        if carried is not None and exclusion_stands(carried, "vision"):
+                            account = str(carried)
+                            chosen["account"] = (
+                                _rewrap_pin(carried, carried.ignored_slot, follow=True)
+                                if not getattr(carried, "follow_settings", True) else carried
+                            )
+                        else:
+                            chosen["account"] = settings_pin(
+                                account, (chosen["model"], False, account),
+                                restore_none=True, follow_settings=True, acting_pin=False)
+                chosen["key"] = media_route_key(chosen["model"], role="vision", account=account)
     except Exception as exc:
         return chosen, f"the chosen Vision route could not be read ({type(exc).__name__})"
     if not why and not chosen["key"]:

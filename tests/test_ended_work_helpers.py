@@ -21,6 +21,7 @@ from supervisor.task_lifecycle import sweep_cancel_intents
 from tests._budget_pause_exact_helpers import _install_queue, _parked, _supervisor_ctx
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
+from tests.test_helper_lost_reply import ANSWER, HELPER, PARENT, Provider, _decides, work as work  # noqa: F401 -- a live helper
 
 ROOT, CHILD = "work-root", "work-child"
 
@@ -1050,13 +1051,22 @@ def test_a_durable_resume_grant_at_the_last_moment_keeps_the_helper(env, monkeyp
 
 
 def test_a_technical_stops_continue_lost_at_the_last_moment_keeps_the_helper(env, monkeypatch):
+    """An ordinary write keeps an admitted claim (``owner_model.preserve_carrier``), so the loss is put into the stored
+    record itself; the cancelled write must read that record again in its own transaction."""
+    from ouroboros.task_store import patch_document
+
     _technical(env)
     _paused_helper(env.root, env.monkeypatch)
     _continued(env, ROOT, "work-next")
     assert close_abandoned_helpers() == [CHILD]
-    fired = _fire_before_write(env, monkeypatch, "inside_write", lambda: _continued(env, ROOT, "work-next", state="bound"))
-    assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "not_found"}
-    assert fired
+
+    def lose():
+        patch_document(env.root, ROOT, lambda row: {**row, "continued_by": {**row["continued_by"], "state": "bound"}})
+
+    fired = _fire_before_write(env, monkeypatch, "inside_write", lose)
+    outcomes = sweep_cancel_intents(now=time.time() + 3600)
+    assert fired and load_task_result(env.root, ROOT)["continued_by"]["state"] == "bound"
+    assert outcomes == {CHILD: "not_found"}
     _withdrawn(env)
 
 
@@ -1938,3 +1948,292 @@ def test_a_second_closure_versions_its_capture_and_keeps_the_first_ones_bytes(en
     assert row["artifact_status"] == "ready_with_changes" and "edited while parked" in _current(row, "workspace_patch")
     _kept(first)
     assert set(first) <= {item["path"] for item in row["artifacts"] if item.get("kind") == "workspace_capture_history"}
+
+
+# --- who still reads a running helper's answer (``answer_has_no_taker``) ---
+
+
+def test_a_reminder_starts_no_reader(work):
+    from ouroboros.tools.followup import _handle_schedule_followup
+    from ouroboros.tools.tool_context import ToolContext
+
+    ctx = ToolContext(repo_dir=work.root, drive_root=work.root, task_id=PARENT, task_metadata={"root_task_id": PARENT})
+    receipt = _handle_schedule_followup(ctx, notify=True, objective=f"Remember {HELPER}", run_at="2099-01-01T00:00:00Z")
+    assert receipt.startswith("FOLLOWUP_SCHEDULED: note "), receipt
+    work.ends(PARENT)
+    assert work.no_taker() is True
+
+
+def test_only_the_last_admitted_author_can_end_retries(work):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import _running_predecessor
+
+    _running_predecessor(work.root, PARENT)
+    author = PARENT
+    for nonce in ("first-continue", "second-continue"):
+        work.ends(author, "failed", reason_code="provider_unavailable")
+        assert work.no_taker() is False
+        admitted = admit_continuation(author, action_nonce=nonce)
+        assert admitted["ok"], admitted
+        author = admitted["successor_task_id"]
+        assert work.no_taker() is False
+        work.queue.PENDING.clear()
+        work.holds_a_worker(author, root_task_id=author, chat_id=8)
+    work.ends(author)
+    assert work.no_taker() is True
+    write_task_result(work.root, "reader", "running", root_task_id=author, parent_task_id=author)
+    assert work.no_taker() is False
+    work.ends("reader")
+    claim = load_task_result(work.root, PARENT)["continued_by"]
+    work.patch(PARENT, continued_by={**claim, "state": "bound"})
+    assert work.no_taker() is False
+    work.patch(PARENT, continued_by=claim)
+    work.patch(author, continuation_admission=None)
+    assert work.no_taker() is False
+
+
+@pytest.mark.parametrize("mode", ["warm", "exact"])
+def test_a_wait_in_another_room_survives_handoff_until_consumed(work, mode):
+    from ouroboros import budget_pause, owner_wait
+    from supervisor.queue_transitions import resume_budget_paused_task
+    from supervisor.restart_retention import retain_sleep_checkpoint
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    work.ends(PARENT)
+    work.live(SLEEPER, chat_id=8)
+    ctx, loop = _loop_ctx(work.root, SLEEPER)
+    ctx._model_sleep = {"sleep_id": "wait-for-answer", "mode": "warm", "tasks": [HELPER]}
+    checkpoint = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, {}, 1, [], set())
+    wait = owner_wait.set_owner_wait(work.root, SLEEPER, {**checkpoint, "state": "waiting"})
+    if mode == "warm":
+        assert owner_wait.prepare_owner_wait_handoffs(work.root, work.queue.RUNNING, "restart", direct=()) == {SLEEPER}
+    task = work.queue.RUNNING.pop(SLEEPER)["task"]
+    work.queue.PENDING.append(task)
+    if mode == "exact":
+        pause = retain_sleep_checkpoint(work.root, SLEEPER, 1)
+        task["_budget_pause"] = budget_pause.exact_pause_marker(pause)
+        granted = resume_budget_paused_task(SLEEPER)
+        assert granted["ok"], granted
+    work.queue.publish_queue_snapshot(reason="handoff")
+    queued = work.no_taker()
+    work.queue.PENDING.clear()
+    work.holds_a_worker(SLEEPER, **{k: v for k, v in task.items() if k not in ("id", "type", "_attempt")})
+    running = work.no_taker()
+    if mode == "warm":
+        row = work.queue.RUNNING[SLEEPER]
+        row["task"].pop("_owner_wait_resume")
+        row["owner_wait"] = owner_wait.set_owner_wait(work.root, SLEEPER, {**wait, "state": "resumed"})
+    else:
+        saved = budget_pause_row(work.root, SLEEPER)
+        budget_pause.set_budget_pause(work.root, SLEEPER, {
+            **saved, "state": budget_pause.STATE_RESUMED, "grant": {**saved["grant"], "consumed_at": time.time()}})
+    work.tick()
+    assert (queued, running, work.no_taker()) == (False, False, True)
+
+
+def _later(work, *decisions, changed=False, unreadable=False):
+    """What the parent decided about the helper's result, in order; then that result changed, or a line cannot be read."""
+    import json
+
+    for decision in decisions:
+        _decides(work, decision)
+    if changed:
+        work.patch(HELPER, result="more was found since")
+    if unreadable:
+        with (work.root / "task_trees" / PARENT / "blackboard.jsonl").open("a", encoding="utf-8") as ledger:
+            ledger.write(json.dumps({"task_id": PARENT, "root_task_id": PARENT, "kind": "decision", "text": "chosen", "payload": {
+                "type": "child_result_disposition", "child_task_id": HELPER, "disposition": "irrelevant"}}) + "\n")
+
+
+@pytest.mark.parametrize("facts,taken", [
+    ((["deferred", "irrelevant"], {}), False),
+    ((["deferred"], {}), True),
+    ((["irrelevant", "deferred"], {}), True),
+    ((["deferred", "irrelevant"], {"changed": True}), True),
+    ((["deferred", "irrelevant"], {"unreadable": True}), True),
+], ids=["superseded", "stands", "deferred-again", "the-result-changed", "a-decision-cannot-be-read"])
+def test_only_a_standing_deferral_keeps_a_helper_asking(work, facts, taken):
+    """The latest decision on the present result counts, as everywhere else: a deferral its parent has since replaced
+    with "irrelevant" no longer keeps a lost answer being asked for again."""
+    _later(work, *facts[0], **facts[1])
+    provider = Provider("lost", "lost", during=lambda n: work.ends(PARENT) if n == 1 else None)
+    text = work.run(provider)
+    assert (text == ANSWER, provider.asked) == ((True, 3) if taken else (False, 1))
+
+
+def _books(work, text, *, schedule_id="look-back"):
+    """A due one-time follow-up of another work in another room, booked as the task tool does."""
+    from ouroboros.consciousness_authority import work_kind
+
+    meta = {"resource_intent": {"kind": "system_repo"}, "origin_task_id": "another-work", "origin_root_task_id": "another-work"}
+    work.queue.upsert_scheduled_task(
+        {"id": schedule_id, "name": "Look back", "enabled": True, "source": "task_followup",
+         "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"},
+         "task": {"type": "task", "text": text, "chat_id": 8, "metadata": meta}},
+        writer_kind=work_kind(meta), writer_metadata=meta, host_followup={
+            "followup_relation": {"kind": "independent"},
+            "followup_origin": {"task_id": "another-work", "root_task_id": "another-work"}})
+
+
+def test_a_one_time_follow_up_reads_the_helper_until_its_started_task_ends(work, monkeypatch):
+    """Its start switches the row off, and only the task it started, which has not called ``wait_task`` yet, still comes for
+    the answer. At no moment of that handoff, nor while it is queued, runs or is continued, is the helper alone."""
+    from supervisor import queue_schedules
+
+    work.ends(PARENT)
+    assert work.no_taker() is True
+    _books(work, f"read {HELPER} when it answers")
+    seen, table = {"booked": work.no_taker()}, queue_schedules._write_scheduled_tasks
+
+    def row():
+        return next(row for row in work.queue.list_scheduled_tasks(work.root)["tasks"] if row["id"] == "look-back")
+
+    def written(*args, **kwargs):
+        table(*args, **kwargs)
+        if not row()["enabled"]:
+            seen.setdefault("the row is off, the queue is not published", work.no_taker())
+
+    monkeypatch.setattr(queue_schedules, "_write_scheduled_tasks", written)
+    work.queue.check_scheduled_tasks()
+    monkeypatch.setattr(queue_schedules, "_write_scheduled_tasks", table)
+    [started] = [task["id"] for task in work.queue.PENDING]
+    assert row()["last_task_id"] == started and row()["enabled"] is False
+    work.tick()
+    seen["queued"] = work.no_taker()
+    work.queue.PENDING.clear()
+    work.holds_a_worker(started, root_task_id=started, chat_id=8)
+    write_task_result(work.root, started, "running")
+    seen["running"] = work.no_taker()
+    work.queue.RUNNING.pop(started)
+    work.tick()
+    seen["its worker is gone, its result is open"] = work.no_taker()
+    assert set(seen) == {"booked", "the row is off, the queue is not published", "queued", "running",
+                         "its worker is gone, its result is open"} and not any(seen.values()), seen
+    work.ends(started)
+    assert work.no_taker() is True
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_a_started_follow_up_reads_what_it_was_admitted_with(work, change):
+    """The run holds the text frozen at its admission, whatever became of its row since; the name lies far into it."""
+    from supervisor import queue_schedules
+
+    work.ends(PARENT)
+    _books(work, f"{'background ' * 900}and then read {HELPER}")
+    work.queue.check_scheduled_tasks()
+    [task] = work.queue.PENDING
+    started = task["id"]
+    if change == "edited":
+        work.queue.upsert_scheduled_task({"id": "look-back", "task": {"type": "task", "text": "look around", "chat_id": 8}})
+    else:
+        table = work.queue.list_scheduled_tasks(work.root)
+        queue_schedules._write_scheduled_tasks({**table, "tasks": []}, work.root)
+    assert HELPER not in queue_schedules._scheduled_tasks_path(work.root).read_text(encoding="utf-8")
+    seen = {"queued": work.no_taker()}
+    work.queue.PENDING.clear()
+    write_task_result(work.root, started, "running")
+    work.holds_a_worker(started, **{key: value for key, value in task.items() if key not in ("id", "type", "_attempt")})
+    seen["running"] = work.no_taker()
+    receipt = load_task_result(work.root, started)["schedule_admission"]
+    work.patch(started, schedule_admission={**receipt, "task": {**receipt["task"], "text": "look around"}})
+    seen["admitted to something else"] = work.no_taker()
+    work.patch(started, schedule_admission=None)
+    seen["its receipt is gone"] = work.no_taker()
+    work.ends(started)
+    seen["ended"] = work.no_taker()
+    assert seen == {"queued": False, "running": False, "admitted to something else": True, "its receipt is gone": False,
+                    "ended": True}
+
+
+def test_a_continued_follow_up_reads_the_helper_until_its_successor_ends(work):
+    from ouroboros.owner_continue import claim_on_predecessor, mark_claim_admitted, successor_id
+
+    work.ends(PARENT)
+    _books(work, f"read {HELPER} when it answers")
+    work.queue.check_scheduled_tasks()
+    [started] = [task["id"] for task in work.queue.PENDING]
+    work.queue.PENDING.clear()
+    work.holds_a_worker(started, root_task_id=started, chat_id=8)
+    work.ends(started, "failed", reason_code="provider_unavailable")
+    assert work.no_taker() is True
+    successor = successor_id(started, "press")
+    claim, _ = claim_on_predecessor(work.root, started, "press", {
+        "verb": "continue", "binding_version": 1, "predecessor_task_id": started, "action_nonce": "press",
+        "successor_task_id": successor, "cause": "provider_unavailable"})
+    assert work.no_taker() is False, "claimed, and its successor is not written yet"
+    mark_claim_admitted(work.root, started, "press")
+    write_task_result(work.root, successor, "scheduled", root_task_id=successor, chat_id=9)
+    assert work.no_taker() is False
+    work.ends(successor)
+    assert work.no_taker() is False, "the successor's admission receipt is missing"
+    work.patch(successor, continuation_admission={key: claim[key] for key in ("binding", "binding_sha256")})
+    assert work.no_taker() is True
+
+
+def test_an_active_continue_of_a_follow_up_reads_what_that_was_admitted_with(work):
+    """A Continue carries the frozen assignment by value, and its schedule's row names nobody any more."""
+    from supervisor.continuation_admission import admit_continuation
+
+    work.ends(PARENT)
+    _books(work, f"read {HELPER} when it answers")
+    work.queue.check_scheduled_tasks()
+    [started] = [task["id"] for task in work.queue.PENDING]
+    work.queue.PENDING.clear()
+    work.holds_a_worker(started, root_task_id=started, chat_id=8)
+    work.queue.upsert_scheduled_task({"id": "look-back", "task": {"type": "task", "text": "look around", "chat_id": 8}})
+    work.ends(started, "failed", reason_code="interrupted_retry_lost")
+    seen = {"stopped": work.no_taker()}
+    admitted = admit_continuation(started, action_nonce="continue-the-follow-up")
+    assert admitted["ok"], admitted
+    [successor] = work.queue.PENDING
+    work.tick()
+    seen["queued"] = work.no_taker()
+    work.queue.PENDING.clear()
+    sources = successor["metadata"]["continuation"]["owner_sources"]
+    basis = sources["schedule"]
+    for name, schedule in {
+            "running": basis, "names the closed work": {**basis, "objective": "look around", "context": f"after {PARENT}"},
+            "admitted to something else": {**basis, "objective": "look around"}, "no schedule started it": None,
+            "its basis is damaged": {**basis, "objective": None}}.items():
+        carried = {**successor["metadata"]["continuation"], "owner_sources": {**sources, "schedule": schedule}}
+        work.holds_a_worker(successor["id"], root_task_id=successor["id"], chat_id=8,
+                            metadata={**successor["metadata"], "continuation": carried})
+        seen[name] = work.no_taker()
+    work.ends(successor["id"])
+    seen["ended"] = work.no_taker()
+    assert seen == {"stopped": True, "queued": False, "running": False, "names the closed work": False,
+                    "admitted to something else": True, "no schedule started it": True, "its basis is damaged": False,
+                    "ended": True}
+
+
+def test_a_retry_reads_an_unchanged_schedule_table_once(work, monkeypatch):
+    """The whole table is decoded again only for another file, and a read in doubt is never remembered."""
+    from supervisor import queue_schedules, schedule_time
+
+    def looks(times):
+        """The answers of that many retries, and how often the table was read for them."""
+        reads.clear()
+        return [work.no_taker() for _ in range(times)], len(reads)
+
+    work.ends(PARENT)
+    _books(work, "look around")
+    reads, load = [], queue_schedules.load_schedule_store
+    monkeypatch.setattr(queue_schedules, "load_schedule_store", lambda root: reads.append(1) or load(root))
+    assert looks(3) == ([True] * 3, 1)
+    _books(work, f"read {HELPER}")
+    assert looks(2) == ([False] * 2, 1)
+    _books(work, "look around")
+    assert looks(2) == ([True] * 2, 1)
+
+    path = queue_schedules._scheduled_tasks_path(work.root)
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-9])
+    assert looks(2) == ([False] * 2, 2), "unreadable: asked again, never remembered"
+    path.unlink()
+    assert looks(2) == ([True] * 2, 2), "a confirmed absence holds nobody, and is confirmed each time"
+    path.write_bytes(whole)
+    for moving in (iter(range(100)).__next__, object):
+        with monkeypatch.context() as patched:
+            patched.setattr(schedule_time, "table_identity", lambda _path: moving())
+            assert looks(2) == ([False] * 2, 2), "replaced under the read, or not to be examined: the helper goes on"
+    assert looks(1) == ([True], 1), "nothing of a read in doubt was remembered"

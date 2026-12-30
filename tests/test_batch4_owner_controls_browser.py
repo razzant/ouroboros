@@ -67,6 +67,7 @@ import pytest
 
 from ouroboros import dialogue_store
 from ouroboros.test_evidence import keep_startup_log
+from tests._shell_navigation import close_place
 from tests import test_ui_smoke_playwright as smoke
 from tests._owner_controls_model import _TEXT, ALPHA, BRAVO, CHARLIE, DELTA, _ScriptedModel
 from tests.settings_browser_helpers import commit_row, open_settings
@@ -396,6 +397,7 @@ def _open_chat(page, url):
 
 
 def _open_activity(page):
+    close_place(page)
     page.locator('[data-nav-page="dashboard"]').click()
     page.locator('[data-dashboard-tab="activity"]').click()
     return page.locator("#dashboard-panel-activity")
@@ -523,6 +525,7 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 dialog.locator(".ui-modal-actions [data-confirm-cancel]").click()
                 expect(dialog).to_be_hidden()
                 record["header_body"] = body
+                close_place(page)
                 page.locator('[data-nav-page="settings"]').click()
                 skills = data_dir.parent / "skills-restart-fixture"  # a restart-required field (the cap is live)
                 skills.mkdir(exist_ok=True)
@@ -542,7 +545,7 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 dialog.locator(".ui-modal-actions [data-confirm-cancel]").click()
                 expect(dialog).to_be_hidden()
                 assert page.evaluate("window.__restartSends") == 0, "a cancelled confirmation sent /restart"
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 _restart_dialog(page, page.locator('[data-chat-command="restart"]'))
 
                 # 4) The real owner Restart; the page stays open across the new generation.
@@ -582,7 +585,7 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 shot("07-after-restart-activity")
 
                 # 5) The owner's Resume from ALPHA's chat card.
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 shot("08-paused-card-before-resume")
                 resume = _card(page, ALPHA).locator("[data-resume-run]")
                 expect(resume).to_be_visible()
@@ -596,7 +599,7 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 assert "list_available_tools" not in _tool_names(data_dir, ALPHA)
                 # The abandoned answer's tool call is never adopted: no message of ALPHA's calls carries its id.
                 assert "call_inventory" not in model.carried_calls("ALPHA"), model.carried_calls("ALPHA")
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 expect(_card(page, ALPHA).locator("[data-live-phase]")).to_have_text("Done", timeout=60_000)
                 shot("09-resumed-completed")
                 assert errors == []
@@ -732,7 +735,7 @@ def test_continue_after_a_crash_rejoins_a_lost_answer_and_survives_reload(direct
                 expect(held_row).to_contain_text("Paused · Saved when the app stopped", timeout=30_000)
                 expect(held_row).not_to_contain_text("budget")
                 shot("01b-held-after-crash-activity")
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 expect(resume).to_be_visible(timeout=30_000)
                 resume.click()
                 expect(page.locator(".toast").last).to_contain_text("Resuming", timeout=15_000)
@@ -863,7 +866,8 @@ def test_the_whole_tree_pause_is_offered_only_on_a_root(direct_server_with_data,
                 assert model.delta_sent.wait(90), "DELTA never reached its model call"
                 _open_chat(page, url)
                 _wait(lambda: _phase(page, url, DELTA) == "working", 30, "DELTA working")
-                record["card_actions"] = _menu_actions(page, _card(page, DELTA).locator("[data-cancel-run]"),
+                # The root's own Stop: its helper's card stands inside the root's and has one too.
+                record["card_actions"] = _menu_actions(page, _card(page, DELTA).locator(":scope > .chat-live-foot [data-cancel-run]"),
                                                        evidence / "01-root-card-menu.png")
                 assert record["card_actions"] == ["finalize", "hurry", "pause", "stop_now"]
                 panel = _open_activity(page)

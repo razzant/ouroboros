@@ -313,7 +313,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
                     door.type = 'button';
                     door.setAttribute('aria-label', doorName(row));
                     door.append(time, text, outcome);
-                    door.addEventListener('click', () => { close({ restoreFocus: false }); openTask(row.taskId); });
+                    door.addEventListener('click', () => { close({ restoreFocus: false }); openTask(row.taskId, undefined, door); });
                     item.append(door);
                     return item;
                 }

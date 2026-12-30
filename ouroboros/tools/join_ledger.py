@@ -587,6 +587,8 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
         f"child_result_sha256={_child_result_sha256(data)}",
     ]
     holds = holds_for_reader(data, str(getattr(ctx, "task_id", "") or ""), reader_dispatch=reader_dispatch(ctx))
+    if request := (data.get("execution_observation") or {}).get("model_request"):  # it waits for its own model
+        holds = {**holds, "model_request": request}
     parts += [f"{key}=" + json_dumps_utf8(fact, ensure_ascii=False, sort_keys=True) for key, fact in holds.items()]
     # Latest beacons this child posted to the shared ledger (partial_finding / blocker /
     # question / milestone), newest last.

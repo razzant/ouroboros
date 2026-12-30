@@ -68,8 +68,9 @@
 
 import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources, withinRequestLifetime } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { createObservationReads, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 import { fmt, tx } from './i18n.js';
+import { isLeaving } from './layout.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
@@ -289,11 +290,6 @@ export function enginePhase(status) {
     return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
 
-// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
-// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
-export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
-
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
     // A request that never arrived outranks whatever the last payload said: the
@@ -351,6 +347,18 @@ export function quotaConstraintFact(constraint, nowMs = Date.now()) {
         // A non-blocking incomplete reading never certifies available quota.
         unknown: full && !cooling && !exhausted,
     };
+}
+
+export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
+    // "resets in 2h", not "resets 2026-08-09T21:04:00Z". Absence is absence.
+    const at = Date.parse(String(resetsAt || ''));
+    if (!Number.isFinite(at)) return '';
+    const minutes = Math.round((at - nowMs) / 60000);
+    if (minutes <= 1) return 'in a moment';
+    if (minutes < 60) return `in ${minutes}m`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return `in ${hours}h`;
+    return `in ${Math.round(hours / 24)}d`;
 }
 
 export const INCLUDED_USAGE_DENIED = 'Included text usage denied';
@@ -582,7 +590,7 @@ export function statusPayloadValid(payload) {
         && Array.isArray(payload.quota);
 }
 
-export function accountRows(payload) {
+export function accountRows(payload, { subscriptionSeats = false } = {}) {
     // Consume the REAL ControlCredentialProfilesResponse shape (Claudexor
     // packages/schema/src/credential-profile.ts): `profiles` is an ARRAY of
     // wrapper objects `{profile, status, identity}` with snake_case fields —
@@ -599,6 +607,10 @@ export function accountRows(payload) {
     const profiles = payload?.profiles?.profiles || [];
     for (const wrapper of Array.isArray(profiles) ? profiles : []) {
         const profile = wrapper?.profile || {};
+        // Setup's _profile_seat_verdict requires explicit enablement even on an older roster.
+        const status = wrapper?.status || {};
+        if (subscriptionSeats && (!profile.enabled || !isSubscriptionKind(profile.credential_kind)
+            || status.verification !== 'passed' || (status.availability && status.availability !== 'available'))) continue;
         rows.push({
             harness: String(profile.harness_id || ''),
             profile_id: String(profile.profile_id || ''),
@@ -611,7 +623,7 @@ export function accountRows(payload) {
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
-            status: wrapper?.status || {},
+            status,
             location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }
@@ -1449,7 +1461,7 @@ export function bindStatusSurface(store, {
     const visible = () => {
         if (!elementId) return true;
         const el = getDoc()?.getElementById?.(elementId);
-        return Boolean(el) && el.offsetParent != null;
+        return Boolean(el) && el.offsetParent != null && !isLeaving(el);
     };
     const disposers = [store.subscribe(listener, { visible })];
     const target = getWin();

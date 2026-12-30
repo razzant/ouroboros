@@ -13,6 +13,20 @@ function editable(node) {
 /** Whether what is typed goes to `node`, the focused element: a field, or a frame, whose own fields this page cannot see. */
 export const takesTyping = (node) => editable(node) || node?.tagName === 'IFRAME';
 
+/** Asked at a press whose answer may come late; the function it gives says, when it has come, whether the answer may
+ *  still take the focus. A field the person has gone to since keeps it: what is typed must not land elsewhere. */
+export function focusWaits(doc = globalThis.document) {
+    const from = doc?.activeElement;
+    return () => doc?.activeElement === from || !takesTyping(doc?.activeElement);
+}
+
+/** A room that a closing window still covers can take no focus yet: `land` runs once it is uncovered (room_retire.js
+ * `cover`), else at once. */
+export function onceUncovered(target, land) {
+    const cover = target.closest?.('[data-covered]');
+    if (cover) cover.addEventListener('ouro:room-covered', land, { once: true }); else land();
+}
+
 function chromeTarget(doc, target) {
     const element = target?.nodeType === 1 ? target : target?.parentElement;
     if (!element) return false;

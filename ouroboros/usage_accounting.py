@@ -57,7 +57,7 @@ __all__ = (
     "release_attempt", "reserve_attempt", "settle_attempt",
     "apply_provider_price_receipt", "bind_provider_generation",
     "usage_breakdown", "usage_from_response", "usage_projection", "usage_scope",
-    "usage_writer_snapshot", "read_usage_records",
+    "usage_writer_snapshot", "read_usage_records", "wait_cancellation_cause", "wait_finalization_cause",
     "review_wave_admission",
 )
 _CURRENT_SCOPE: ContextVar[Optional["UsageScope"]] = ContextVar("ouroboros_usage_scope", default=None)
@@ -343,10 +343,12 @@ class PhysicalAttemptCapture:
     connection_revision: InitVar[str] = ""  # live refusal attribution even without a fit; never serialized
     connection_profile: InitVar[Optional[str]] = None  # same private capture; '' means ordinary, None unobserved
     density_scope: Optional[str] = None  # the answer's observed scope, never its prepared target
+    refused_key: InitVar[str] = ""  # per-attempt OpenRouter payment refusal, independent of connection revisions
 
-    def __post_init__(self, connection_revision: str, connection_profile: Optional[str]) -> None:
+    def __post_init__(self, connection_revision: str, connection_profile: Optional[str], refused_key: str) -> None:
         object.__setattr__(self, "connection_revision", connection_revision)
         object.__setattr__(self, "connection_profile", connection_profile)
+        object.__setattr__(self, "refused_key", refused_key)
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -994,8 +996,6 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                 return copy.deepcopy(current)
             else:
                 fields["reason"] = abandon_reason
-                if current.get("reason") and not current.get("unresolved_reason"):
-                    fields["unresolved_reason"] = current["reason"]
         if known_model_outcome(current) and not known_model_outcome(fields):
             fields.pop("model_response", None)  # A later unknown never displaces the reply already known.
         if state == "settled" and current["state"] == "settled" and not abandoned:
@@ -1005,6 +1005,9 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
             raise UsageAccountingError(f"conflicting usage settlement: {reservation.attempt_id}")
         if state == "settled" and (abandoned or current["state"] == "unresolved") and fields.get("settle_reason") != "abandoned":
             fields["settle_reason"] = "late_receipt"
+        if (state == "settled" and current["state"] == "unresolved" and current.get("reason")
+                and not current.get("unresolved_reason")):
+            fields["unresolved_reason"] = current["reason"]  # either close, a late bill or abandonment, keeps the cause
         allow_release = bool(fields.pop("_allow_dispatched_release", False))
         if state == "released" and current.get("state") == "dispatched" and not allow_release:
             raise UsageAccountingError("dispatched attempts require a typed pre-dispatch release")
@@ -1202,6 +1205,56 @@ def bind_provider_generation(generation_id: str, *, reservation: Optional[Attemp
     bind_generation(generation_id, reservation=reservation)
 
 
+def _task_waiter(scope: Optional[UsageScope]):
+    from ouroboros.model_wait import current_model_wait
+
+    waiter = current_model_wait()
+    if scope is not None and scope.task_id and scope.task_id == getattr(waiter, "task_id", None):
+        return waiter
+
+
+def wait_cancellation_cause(scope: Optional[UsageScope]) -> str:
+    """The Stop already observed by this task's waiter, also used before crossing Vision's IPC."""
+    origin = getattr(_task_waiter(scope), "control_origin", None)
+    if isinstance(origin, dict) and origin.get("source") == "owner_restart":
+        return "app_restart"
+    return "cancelled"
+
+
+_WAIT_TIMEOUTS = ("deadline", "execution_deadline", "absolute_ceiling")
+
+
+def wait_finalization_cause(scope: Optional[UsageScope]) -> str:
+    """Only the typed cause selected by this task's waiter can accompany a finalize control."""
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+
+    cause = getattr(_task_waiter(scope), "control_cause", "")
+    return cause if cause in _WAIT_TIMEOUTS or cause == REASON_OWNER_REQUESTED_FINALIZATION else ""
+
+
+def _interrupted_wait(reservation, exc):
+    """Only the interrupted send's control, never a later look at the task's Stop or clock."""
+    if getattr(exc, "code", "") != "model_operation_interrupted":
+        return None
+    reason = getattr(exc, "control_reason", None)
+    if reason == "finalize_requested":
+        from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+
+        cause = getattr(exc, "control_cause", getattr(reason, "control_cause", None))
+        if cause is None:
+            cause = wait_finalization_cause(reservation.scope)
+        if cause == REASON_OWNER_REQUESTED_FINALIZATION:
+            return "cancelled"
+        return "host_timeout" if cause in _WAIT_TIMEOUTS else None
+    if reason in _WAIT_TIMEOUTS:
+        return "host_timeout"
+    if reason == "owner_restart":  # reviews and Vision children can report the source directly
+        return "app_restart"
+    if reason == "cancelled":
+        return wait_cancellation_cause(reservation.scope)
+    return None
+
+
 def _retain_physical_failure(reservation, *, exc=None, response=None, request=None):
     """Failure source is durable before a caller can retry or replace its capture.
     With ``exc`` only once the answer path ended: ``ended_unbound_model_request`` reads that."""
@@ -1223,6 +1276,8 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
         facts = physical_failure_evidence(reservation.drive_root, aid, payload=payload, exc=exc, response=response)
         evidence = failure_fields(exc, aid)
         if facts is not None:
+            if cause := _interrupted_wait(reservation, exc):
+                evidence["interruption_cause"] = cause
             evidence["physical_failure"] = facts
             if openrouter_http_400(request, exc, payload):
                 evidence["transport_outcome"] = HTTP_REFUSED
@@ -1374,6 +1429,10 @@ def _record_attempt_capture(
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
     private = private_batch_diagnostic(exc)
+    refused_key = ""
+    if request.provider_receipt_binding and state in ("settled", "unresolved") and not private:
+        from ouroboros.route_health import refused_key_stamp
+        refused_key = refused_key_stamp(request, reservation.attempt_id, status, exc, response_payload)
     capture = PhysicalAttemptCapture(
         attempt_id=reservation.attempt_id,
         model=reservation.model,
@@ -1391,6 +1450,7 @@ def _record_attempt_capture(
         physical_context=request.physical_context,
         connection_revision=reservation.connection_revision,
         connection_profile=request.connection_profile if request.connection else None,
+        refused_key=refused_key,
         provider_status_code=status,
         provider_code="" if private else code,
         provider_error_type="" if private else error_type,
@@ -1426,6 +1486,7 @@ def _pre_dispatch_failure(
     candidate_manifest_ref: Optional[Dict[str, Any]] = None,
 ) -> BaseException:
     from ouroboros._usage_wait import bounded_cleanup
+    from ouroboros.model_wait import ModelWaitInterrupted
 
     manifest_ref = getattr(exc, "candidate_manifest_ref", None) or candidate_manifest_ref
     capture_state = "reserved"
@@ -1439,10 +1500,8 @@ def _pre_dispatch_failure(
     except Exception:
         log.exception("Failed to release pre-dispatch attempt: %s", reservation.attempt_id)
     failure = exc if isinstance(exc, (PhysicalAttemptPreparationFailed, PhysicalAttemptLimitExceeded, BudgetExceeded,
-                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable)) else PhysicalAttemptPreparationFailed(
-        f"physical candidate preparation failed: {type(exc).__name__}: {exc}",
-        attempt_id=reservation.attempt_id,
-    )
+                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable, ModelWaitInterrupted)) else PhysicalAttemptPreparationFailed(
+        f"physical candidate preparation failed: {type(exc).__name__}: {exc}", attempt_id=reservation.attempt_id)
     _record_attempt_capture(reservation, request, capture_state, candidate_manifest_ref=manifest_ref, exc=failure)
     return failure
 

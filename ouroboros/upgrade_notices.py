@@ -217,7 +217,7 @@ def processing_preference_retired_notice(
     """
     from ouroboros.model_slots import (
         MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _effective_slot_view, _follow_chain, _role_breaks_follow,
-        chat_takes_retired_processing, model_role_option, normalize_model_role_options,
+        chat_takes_retired_processing, launch_fast_roles, model_role_option, normalize_model_role_options,
         normalize_processing_preference, resolve_processing_preference,
     )
 
@@ -249,14 +249,16 @@ def processing_preference_retired_notice(
                 MODEL_PROCESSING_PREFERENCES_KEY, eff.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
         except ValueError:
             own = {}
+        # A matching launch choice can supply Fast independently of the retired setting.
+        launched = launch_fast_roles(document or {}) if saved == "fast" else set()
         kept: List[str] = []
         follow_main_ordinary: List[str] = []
         safety_label = ""
-        if not raw_prefs.get("main") and own.get("main") == saved:
+        if "main" not in launched and not raw_prefs.get("main") and own.get("main") == saved:
             kept.append("Main")
         for role in (*ROLE_FOLLOWS, "websearch"):
             if _role_breaks_follow(role, settings=eff):
-                if not raw_prefs.get(role) and own.get(role) == saved:
+                if role not in launched and not raw_prefs.get(role) and own.get(role) == saved:
                     kept.append(role_names[role])
             elif role in ROLE_FOLLOWS and not raw_prefs.get(role) and not own.get(role):
                 chain = _follow_chain(role, settings=eff)
@@ -269,7 +271,7 @@ def processing_preference_retired_notice(
                 else:
                     follow_main_ordinary.append(role_names[role])
         main_chat_kept = chat_takes_retired_processing(document or {})
-        if main_chat_kept:
+        if main_chat_kept and saved != "fast":
             kept.append("Main Chat")
         try:
             main_tier = str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main", settings=eff) or "")
@@ -279,7 +281,10 @@ def processing_preference_retired_notice(
         code = "processing_preference_retired_notice"
         clauses: list[tuple[str, dict]] = []
         if kept:
-            clauses.append(("{roles} kept {tier}", {"roles": ", ".join(kept), "tier": label}))
+            if saved == "fast":
+                clauses.append(("Fast is inactive for {roles}", {"roles": ", ".join(kept)}))
+            else:
+                clauses.append(("{roles} kept {tier}", {"roles": ", ".join(kept), "tier": label}))
         if follow_main_ordinary:
             if main_tier == "ultrafast":
                 non_safety = [r for r in follow_main_ordinary if r != "Safety"]
@@ -288,22 +293,34 @@ def processing_preference_retired_notice(
                                     {"roles": ", ".join(non_safety)}))
                 if "Safety" in follow_main_ordinary:
                     clauses.append(("Safety follows Main (Ultrafast)", {}))
+            elif main_tier == "fast":
+                clauses.append(("{roles} follow Main's processing choice", {"roles": ", ".join(follow_main_ordinary)}))
             else:
                 clauses.append(("{roles} now follow Main ({tier})", {"roles": ", ".join(follow_main_ordinary), "tier": main_label}))
-        if safety_label:
+        if safety_label == "Fast":
+            clauses.append(("Safety follows Light's processing choice", {}))
+        elif safety_label:
             clauses.append(("Safety follows Light ({tier})", {"tier": safety_label}))
-        if not clauses:
+        if not clauses and main_tier != "fast":
             clauses.append(("Main's tier ({tier}) now drives roles that follow Main", {"tier": main_label}))
         parts = [("Global Processing ({tier}) is retired.", {"tier": label})]
-        parts.extend((template + ("." if index == len(clauses) - 1 else ";"), values)
-                     for index, (template, values) in enumerate(clauses))
+        parts.extend((template + ".", values) for template, values in clauses)
         if main_chat_kept:
-            parts.append(("Choose Main's model reference and Default to follow Main's ordinary tier in Main Chat.", {}))
+            if saved == "fast":
+                parts.append(("The Fast choice in Main Chat has no recorded connection.", {}))
+            else:
+                parts.append(("Choose Main's model reference and Default to follow Main's ordinary tier in Main Chat.", {}))
         elif eff.get("OUROBOROS_MAIN_CHAT_MODEL") and not eff.get("OUROBOROS_MAIN_CHAT_PROCESSING"):
             parts.append(("Main Chat has its own model and Default uses that route's tier instead of the old global tier.", {}))
-        parts.append(("Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
-                      "models, and Subagents without their own tier keep their caller's or route default. "
-                      "Adjust per-role tiers in Settings → Models.", {}))
+        if saved == "fast":
+            parts.append(("The old global setting did not record a connection." if kept else
+                          "The old global Fast setting is inactive because it did not record a connection.", {}))
+            parts.append(("To use Fast, choose it again for the connection you want in Settings → Models. "
+                          "For an individual room, choose it in the chat.", {}))
+        else:
+            parts.append(("Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
+                          "models, and Subagents without their own tier keep their caller's or route default. "
+                          "Adjust per-role tiers in Settings → Models.", {}))
         return _composed(code, parts, said=said)
     env_raw = environ.get(_PROCESSING_PREFERENCE_KEY)
     env_val = ""

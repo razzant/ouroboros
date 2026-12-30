@@ -13,6 +13,7 @@ import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
 import { noticesBelow } from './toast.js';
 import { clearMediaSharingNotice } from './room_notice.js';
+import { rowsStand } from './motion.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
 import { escapeHtmlAttr, escapeHtmlText, isoMicros } from './utils.js';
@@ -391,11 +392,12 @@ export function resayLiveCard(record, repaint, toolEvidenceView) {
 
 /** A card timeline's scroll before a write (layout_batch.js `scrollPlace`): whether it rests at its end, where it is, its
  * newest line and the line it shows. A timeline shows only while its card is expanded or its episode open (style.css
- * `.chat-live-timeline`); hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not
- * restored), and reading its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
+ * `.chat-live-timeline`), and its card is the one its map shows (task_map_face.js keeps the place of one put away);
+ * hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not restored), and reading
+ * its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
 export function timelineScroll(record) {
     const el = record.timelineEl;
-    if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open) return null;
+    if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open || el.closest?.('[data-reading-helper] > :not(.chat-subagents)')) return null;
     return scrollPlace(el);
 }
 
@@ -733,6 +735,7 @@ const TRANSIENT_NOTE = '.msg-routing-annotation, .msg-routing-actions, .msg-pend
 
 /** An explicit exact-line landing scrolls every clipping owner before the feed. */
 export function revealTimelineNode(node, feed, clearance) {
+    rowsStand(feed);
     for (let box = node.parentElement; box && box !== feed; box = box.parentElement) {
         if (box.matches?.(BOUNDED_BOX)) {
             box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top;

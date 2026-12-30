@@ -36,11 +36,15 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, Mapping, Optional, Tuple
+import uuid
+from functools import lru_cache
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 COMPUTERS_KEY = "OUROBOROS_SUBAGENT_COMPUTERS"
+AGENT_FAST = "_agent_fast"  # server-owned evidence, keyed like the computer choices
+AGENT_REVISIONS = "_agent_processing_revisions"  # last change per saved assignment, including a reset
 NEW_SESSIONS_KEY = "OUROBOROS_NEW_SESSIONS_COMPUTER"
 LOCAL = "local"  # this Mac's engine, said explicitly
 PLACEMENT_KEYS = (COMPUTERS_KEY, NEW_SESSIONS_KEY)
@@ -135,6 +139,32 @@ def _placeable(route: Mapping[str, Any]) -> bool:
 
 def _engine(name: str) -> str:
     return "" if name in ("", LOCAL) else name
+
+
+def processing_recipient(name: str, settings: Optional[Mapping[str, Any]] = None) -> str:
+    """Compare the complete trusted remote identity without copying its SSH details into an actor."""
+    from ouroboros.delegate_start_claims import _recipient_digest
+    from ouroboros.remote_recipients import engines
+    from ouroboros.route_choice import route_settings_view
+
+    if settings is None:
+        view = route_settings_view()
+        if not view:
+            return ""
+        settings = view[0]
+    row = engines(settings).get(name)
+    if not row or not row["enabled"]:
+        return ""
+    return _recipient_digest({"kind": "remote", "connection": name, **row})
+
+
+def processing_recipients(settings: Mapping) -> dict:
+    """Settings tokens cover a change behind a name, including a newly trusted recipient."""
+    from ouroboros.delegate_start_claims import _recipient_digest
+    from ouroboros.remote_recipients import engines
+
+    return {name: _recipient_digest({"kind": "remote", "connection": name, **row}) if row["enabled"] else ""
+            for name, row in engines(settings).items()}
 
 
 def with_computers(config: Any, settings: Mapping[str, Any], *, for_comparison: bool = False) -> Any:
@@ -433,6 +463,312 @@ def onto_engine(route: Mapping[str, Any], engine: str) -> Optional[Dict[str, Any
     return placed
 
 
+def payment_route(route: Mapping[str, Any]) -> Tuple[str, bool, str]:
+    """The placed destination, including its account choice ("" for Auto). A session names its engine too."""
+    pin = str(route.get("credential_profile_id") or "")
+    if route.get("kind") == "api_model":
+        from ouroboros.subagent_runtime import configured_actor_route
+
+        return (*configured_actor_route({"route": route}, {}), pin)
+    from ouroboros.provider_models import claudexor_route
+    from ouroboros.subagents import parse_subagent_harness
+
+    harness = parse_subagent_harness(route.get("target_id")) if route.get("kind") == "agent_session" else None
+    model = claudexor_route(str(route.get("engine") or ""), harness.route_id, harness.model) if harness else ""
+    return model, False, pin
+
+
+def session_processing(preference: str, route_id: str, engine: dict, *, chosen_on: Any, recipient: Any = None,
+                       model: str = "", profile_id: str = "") -> str:
+    """Check the program and the opened gateway, including an Auto model and a continuation on its prior store."""
+    from ouroboros.delegate_start_claims import _recipient_digest
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+    from ouroboros.model_slots import ACCELERATED_TIERS, normalize_call_tier
+    from ouroboros.provider_models import claudexor_route
+    from ouroboros.supervisor_route import agent_tier_on_route
+
+    preference = normalize_call_tier(preference)
+    if preference not in ACCELERATED_TIERS:
+        return preference
+    if not (isinstance(engine, dict) and route_id):
+        return ""
+    ref = recorded_ref(engine)
+    if is_remote_ref(ref):
+        if not recipient or recipient != _recipient_digest(ref):
+            return ""
+        name = ref["connection"]
+    elif engine:  # managed work and peer engines are distinct from the built-in one
+        return ""
+    else:
+        name = ""
+    return agent_tier_on_route(preference, chosen_on, (claudexor_route(name, route_id, model), False, profile_id))
+
+
+def session_on_engine(actor: dict, engine: dict) -> dict:
+    source = actor.get("processing_source") or {}
+    route = actor["route"]
+    tier = session_processing(actor.get("processing_preference", ""), route.route_id, engine,
+                              model=getattr(route, "model", ""), profile_id=getattr(route, "profile_id", ""),
+                              chosen_on=source.get("processing_chosen_on"), recipient=source.get("processing_recipient"))
+    return {**actor, "processing_preference": tier}
+
+
+def agent_payment_route(row: Any, settings: Mapping[str, Any]) -> Tuple[str, bool]:
+    """Where the row's own tier was chosen. Neither a one-job request nor the default for new sessions edits it."""
+    try:
+        return payment_route(_route_of(seat_route(row.subagent_id, row.route, settings)))[:2]
+    except ValueError:  # a requested computer can still place the run, but the row proves no source
+        return "", False
+
+
+def _paired_ids(raw: Any) -> dict[str, None]:
+    """The empty tier *present* in the row pairs it with its server-owned choice. The old writer
+    drops empty tiers and writes a bare 'fast' on reselection. Neither can revive a stale companion."""
+    return dict.fromkeys(key for row in _roster_rows(raw)
+                         if row.get("processing_preference") == "" and isinstance(key := row.get("subagent_id"), str))
+
+
+# Handles, seats and starts can read every row of the same serialized roster. Cache only its
+# marker positions. The evidence itself and mutable drafts are always read from the caller.
+_paired_text_ids = lru_cache(maxsize=1)(_paired_ids)
+
+
+def _fast_index(settings: Mapping) -> dict[str, None]:
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+
+    raw = settings.get(SUBAGENTS_SETTING)
+    return _paired_text_ids(raw) if isinstance(raw, str) else _paired_ids(raw)
+
+
+def agent_fast_choices(settings: Mapping) -> dict:
+    saved = settings.get(AGENT_FAST)
+    if not isinstance(saved, dict) or not saved:
+        return {}
+    return {key: saved[key] for key in _fast_index(settings)
+            if isinstance(saved.get(key), dict) and saved[key].get("processing_chosen_on")}
+
+
+def _catalog_tiers(settings: Mapping, choices: dict, tier: str) -> dict:
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+
+    if not choices:
+        return {}
+    raw = settings[SUBAGENTS_SETTING]
+    catalog = json.loads(raw) if isinstance(raw, str) else json.loads(json.dumps(raw))
+    for row in _roster_rows(catalog):
+        if isinstance(row.get("subagent_id"), str) and row["subagent_id"] in choices:
+            row["processing_preference"] = tier
+    return {SUBAGENTS_SETTING: json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))}
+
+
+def agent_catalog_view(settings: Mapping) -> Mapping:
+    """The editor and agent identities see the selection, even when its connection is away."""
+    choices = agent_fast_choices(settings)
+    return {**settings, **_catalog_tiers(settings, choices, "fast")} if choices else settings
+
+
+def agent_fast_source(settings: Mapping, key: str) -> dict:
+    saved = settings.get(AGENT_FAST)
+    choice = saved.get(key) if isinstance(saved, dict) else None
+    return choice if isinstance(choice, dict) and choice.get("processing_chosen_on") and key in _fast_index(settings) else {}
+
+
+def agent_token_facts(settings: Mapping, document: Mapping, *, revisions: dict | None = None) -> tuple[tuple, dict | None]:
+    """An existing Fast (including an unbound one) makes all API revisions part of the restore
+    guard. Otherwise only a new API Fast pick depends on them: its dispatch token alone can
+    match again after replacing a key and putting the same bytes back."""
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.provider_connections import recorded_revisions, settings_snapshot
+    from ouroboros.remote_recipients import engines
+
+    if revisions is None:
+        revisions = recorded_revisions(settings_snapshot()) or {}
+    try:
+        protected = bool(agent_fast_choices(settings) or (settings.get(SUBAGENTS_SETTING) and _fast_rows(settings)))
+    except ValueError:
+        protected = True  # An unreadable roster cannot rule out a Fast assignment.
+    computers = settings.get(COMPUTERS_KEY)
+    facts = (document.get(AGENT_FAST), {} if computers is None else computers, engines(settings),
+             revisions if protected else {})
+    if document.get(AGENT_REVISIONS):
+        facts += (document[AGENT_REVISIONS],)
+    return facts, None if protected else revisions
+
+
+def _catalog_rows(raw: Any) -> tuple[dict, dict]:
+    from ouroboros.configured_subagents import parse_configured_subagents
+
+    rows, fast = {}, {}
+    for row in parse_configured_subagents(raw).items:
+        rows[row.subagent_id] = row
+        if row.processing_preference == "fast":
+            fast[row.subagent_id] = row
+    return rows, fast
+
+
+# Share the immutable rows between the read token and the editor's Fast status. Payment evidence
+# never enters the cache, and mutable drafts still go through the parser on each call.
+_text_rows = lru_cache(maxsize=1)(_catalog_rows)
+
+
+def _agent_rows(settings: Mapping, *, fast_only: bool = False) -> dict:
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+
+    raw = agent_catalog_view(settings).get(SUBAGENTS_SETTING)
+    rows, fast = _text_rows(raw) if isinstance(raw, str) else _catalog_rows(raw)
+    return fast if fast_only else rows
+
+
+def _fast_rows(settings: Mapping) -> dict:
+    return _agent_rows(settings, fast_only=True)
+
+
+def carry_agent_fast(prepared: dict, stored: Mapping, removed: set) -> None:
+    """An ordinary save can keep or retire the old choice. Only the locked owner writer can make one."""
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+
+    prepared.pop(AGENT_FAST, None)
+    previous = agent_fast_choices(stored)
+    if not previous or SUBAGENTS_SETTING in removed:
+        return
+    try:
+        old = _fast_rows(stored)
+        new = _fast_rows({**prepared, AGENT_FAST: previous})
+    except ValueError:  # the roster writer diagnoses unreadable rows
+        return
+    retained = {key: choice for key, choice in previous.items() if key in old and key in new}
+    if retained:
+        prepared[AGENT_FAST] = retained
+        prepared.update(_catalog_tiers(prepared, retained, ""))
+
+
+def agent_processing_revisions(document: Mapping) -> dict[str, str]:
+    """Only saved ids and writer-minted opaque values, never payment evidence or a proposed roster."""
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+
+    saved = document.get(AGENT_REVISIONS)
+    if not isinstance(saved, dict) or not saved:
+        return {}
+    return {key.strip(): value for row in _roster_rows(document.get(SUBAGENTS_SETTING))
+            if isinstance(key := row.get("subagent_id"), str) and isinstance(value := saved.get(key.strip()), str)
+            and len(value) == 32 and all(c in "0123456789abcdef" for c in value)}
+
+
+class _Assignment(NamedTuple):
+    row: Any
+    computer: str
+    recipient: str
+    fast: Optional[dict]
+
+
+def _assignments(document: Mapping) -> dict[str, _Assignment]:
+    """Compare the same logical row through spelling changes and the inline-computer migration."""
+    normalized = dict(document)
+    carry_legacy_computers(normalized, document)
+    try:
+        rows = _agent_rows(normalized)
+    except ValueError:
+        return {}  # absent or unreadable, never evidence for a replacement row
+    places = subagent_computers(normalized)
+    recipients = processing_recipients(normalized) if places else {}
+    choices = agent_fast_choices(normalized)
+    return {key: _Assignment(row, places.get(key, ""), recipients.get(places.get(key, ""), ""), choices.get(key))
+            for key, row in rows.items()}
+
+
+def revise_agent_processing(prepared: dict, stored: Mapping, selected: tuple, *, owner_write: bool) -> None:
+    """After removals and Fast binding, under the settings lock. Only a changed or explicitly chosen
+    assignment gets a revision. Dropping an id drops its revision, recreating it always mints another."""
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.model_slots import FAST_BIND_PREFIX
+
+    prepared.pop(AGENT_REVISIONS, None)
+    if not selected and not prepared.get(SUBAGENTS_SETTING):
+        return
+    revisions = agent_processing_revisions(stored)
+    before, after = _assignments(stored), _assignments(prepared)
+    for key in selected:
+        if key not in after or after[key].row.processing_preference == "fast":
+            raise ValueError("Choose Standard, Economy or the default for the named agent.")
+        _check_agent_owner(after[key].row, owner_write)
+    for key, assignment in after.items():
+        if key not in selected and before.get(key) == assignment:
+            continue
+        revisions[key] = uuid.uuid4().hex
+        choice = assignment.fast
+        if (choice and key in before and choice == before[key].fast
+                and str(choice.get("choice_id")).startswith(FAST_BIND_PREFIX)):
+            # A changed assignment ends the operator's undo. The original payer stays put.
+            prepared[AGENT_FAST][key] = {**choice, "choice_id": uuid.uuid4().hex}
+    if kept := {key: value for key, value in revisions.items() if key in after}:
+        prepared[AGENT_REVISIONS] = kept
+
+
+def _check_agent_owner(row: Any, owner_write: bool) -> None:
+    if row and row.rechecks_flags and not owner_write:
+        from ouroboros import config
+        from ouroboros.safety_config import SupervisorOwnerRefusal
+
+        if not config.runtime_mode_at_least(config.get_runtime_mode(), "cyber_pro"):
+            tier = "Fast" if row.processing_preference == "fast" else "processing"
+            raise SupervisorOwnerRefusal(f"Use /api/owner/safety-model to choose {tier} for the second checker.")
+
+
+def bind_agent_fast(document: dict, subagent_id: str, connection_plan: dict, *, confirmed_connection: str = "",
+                    owner_write: bool = False, bind_id: str = "", effective: Mapping | None = None) -> None:
+    """Bind one explicit Settings choice to its confirmed connection under lock."""
+    from ouroboros.model_slots import FAST_BIND_PREFIX
+    from ouroboros.provider_connections import api_connection_for_model, fast_payer
+    from ouroboros.provider_models import claudexor_engine, payment_source
+
+    row = _fast_rows(document).get(subagent_id)
+    _check_agent_owner(row, owner_write)
+    route = agent_payment_route(row, document) if row else ("", False)
+    name = api_connection_for_model(*route)
+    if not payment_source(*route) or name != confirmed_connection:
+        raise ValueError("Reload the agent and choose Fast on its current connection.")
+    evidence = {"processing_chosen_on": list(route)}
+    if name:
+        # A first save can mint a revision. A prior confirmed revision cannot be transferred to a new key.
+        revisions = connection_plan["after"]
+        payer = fast_payer(route, revisions=revisions, settings=effective, document=document)
+        if not payer or connection_plan["before"].get(name, revisions.get(name)) != revisions.get(name):
+            raise ValueError("Save the API connection first, then choose Fast again.")
+        if payer[2].startswith("api:"):
+            evidence["processing_connection"] = payer[2]
+        if payer[-1].startswith("proc:"):
+            evidence["processing_launch"] = payer[-1]
+    elif engine := claudexor_engine(route[0], use_local=route[1]):
+        proof = processing_recipient(engine, document)
+        if not proof:
+            raise ValueError("Choose a trusted computer before choosing Fast.")
+        evidence["processing_recipient"] = proof
+    # A repeat choice on the same payer must invalidate a pending conditional restore.
+    choice = FAST_BIND_PREFIX + bind_id if bind_id else uuid.uuid4().hex
+    document[AGENT_FAST] = {**agent_fast_choices(document), subagent_id: {**evidence, "choice_id": choice}}
+    document.update(_catalog_tiers(document, document[AGENT_FAST], ""))
+
+
+def agent_fast_status(settings: Mapping, *, revisions: dict | None = None, document: Mapping | None = None) -> dict:
+    """What Settings can display without disclosing an API revision or the computer's identity."""
+    from ouroboros.supervisor_route import actor_processing, row_processing
+
+    try:
+        rows = _fast_rows(settings)
+    except ValueError:
+        return {}
+    result = {}
+    for key, row in rows.items():
+        snapshot = row_processing(row, settings)
+        if not snapshot.get("processing_chosen_on"):
+            result[key] = "unbound"
+        else:
+            active = actor_processing(snapshot, agent_payment_route(row, settings), settings=settings,
+                                      revisions=revisions, document=document)
+            result[key] = "active" if active else "held"
+    return result
+
+
 def place_helper(snapshot: Any, *, engine: str, basis: str, account: str = "") -> Any:
     """The actor snapshot a delegated start freezes, placed on ``engine`` ("" = this computer) by ``onto_engine``:
     a session row gets (or loses) ``route.engine``, an API row on a subscription route of This Mac's engine gets that
@@ -461,7 +797,9 @@ def place_delegated(ctx: Any, snapshot: Any, continue_from: Any = None, *, compu
     places nothing: its start refuses on that same read."""
     token = str(continue_from or "").strip()
     if token:
-        return _place_continuation(ctx, snapshot, token)
+        from ouroboros.delegate_continuation import predecessor_for_start
+
+        return place_continuation(snapshot, predecessor_for_start(ctx, token))
     if not isinstance(snapshot, Mapping):
         return snapshot
     requested, error = normalize_computer(computer, key="computer")
@@ -482,17 +820,12 @@ def computer_request_parameters() -> dict:
     }
 
 
-def _place_continuation(ctx: Any, snapshot: Any, token: str) -> Any:
-    route = snapshot.get("route") if isinstance(snapshot, Mapping) else None
-    try:
-        from ouroboros.delegate_custody import custody_root
-        from ouroboros.delegate_custody_current import runs as current_runs
-        from ouroboros.execution_domain import is_remote_ref, recorded_ref
+def place_continuation(snapshot: Any, prior: Any) -> Any:
+    """Use the same predecessor as the inherited tier, plan and effort."""
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
 
-        prior = current_runs(custody_root(ctx), "run_id=?", (token,)).get(token)
-        ref = recorded_ref(prior) if prior is not None else {}
-    except Exception:
-        return snapshot
+    route = snapshot.get("route") if isinstance(snapshot, Mapping) else None
+    ref = recorded_ref(prior)
     engine = str(ref.get("connection") or "") if is_remote_ref(ref) else ""
     if prior is None or not isinstance(route, Mapping):
         return snapshot
@@ -635,9 +968,13 @@ def state_view(settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
 
 __all__ = [
     "COMPUTERS_KEY", "LOCAL", "NEW_SESSIONS_KEY", "ORDER_SENTENCE", "PLACEMENT_KEYS", "REMOTE_SESSION_LIMITS",
-    "assignment_facets", "carry_legacy_computers", "catalog_facts", "new_sessions_computer",
+    "AGENT_REVISIONS", "agent_processing_revisions", "revise_agent_processing",
+    "AGENT_FAST", "agent_catalog_view", "agent_fast_choices", "agent_fast_source", "agent_fast_status", "agent_payment_route", "agent_token_facts",
+    "assignment_facets", "bind_agent_fast",
+    "carry_agent_fast", "carry_legacy_computers", "catalog_facts", "new_sessions_computer", "payment_route",
+    "place_continuation", "session_on_engine", "session_processing",
     "normalize_computer", "normalize_subagent_computers", "on_engine", "onto_engine", "place_delegated", "place_helper",
     "place_start", "row_runs_on", "save_route_error", "seat_route", "second_check_refusal",
-    "placement_save_error", "remote_route_error", "resolve_computer",
+    "placement_save_error", "processing_recipient", "processing_recipients", "remote_route_error", "resolve_computer",
     "state_view", "stored_first", "stored_places", "subagent_computers", "with_computers", "writer_computers",
 ]

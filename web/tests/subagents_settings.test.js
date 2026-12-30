@@ -628,23 +628,6 @@ test('preview replaces only a clean generated baseline', () => {
     assert.equal(editor.setting.items[0].subagent_id, 'codex_builder');
 });
 
-test('explicit owner preview becomes an unsaved draft and survives later generated previews', () => {
-    const changes = [];
-    const editor = createAvailableSubagentsEditor({ doc: null, win: null, onChange: (value) => changes.push(value) });
-    const original = setting([apiRow()]);
-    editor.load(original, { source: 'onboarding_default' });
-    const recovered = setting([apiRow(), apiRow({ subagent_id: 'main-reviewer',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=main' } })]);
-    assert.equal(editor.applyOwnerPreview({ available_subagents: recovered }).applied, true);
-    assert.equal(editor.dirty, true);
-    assert.deepEqual(changes.at(-1), recovered);
-    assert.equal(editor.applyGeneratedPreview({ available_subagents: original }).applied, false);
-    assert.deepEqual(editor.setting, recovered);
-    assert.equal(editor.applyOwnerPreview({ available_subagents: 'broken' }).applied, false);
-    assert.deepEqual(editor.setting, recovered, 'invalid replacement does not erase the authored draft');
-    editor.destroy();
-});
-
 test('dated API failures stay informational and bind to the exact execution choices', () => {
     const row = apiRow({ processing_preference: 'standard' });
     const state = { snapshot: { subagent_last_delegation: { latest_by_subagent: {
@@ -1315,6 +1298,20 @@ test('every card carries the Reviewer box and its Review cost; a marked API row 
         /data-subagent-review-exception>Switched off, so not in the review pool\.</);
 });
 
+test('a possible return to the payer of a held Fast claims neither an active Fast nor a known catalog rate', () => {
+    const row = apiRow({ processing_preference: 'fast', route: { kind: ROUTE_KIND_API_MODEL, target_id: 'vendor/model' } });
+    const item = { id: 'vendor/model', provider_id: 'openrouter', value: 'vendor/model', price: { input: 4, output: 20 } };
+    const earlier = { ...row, route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai::gpt-test' } };
+    const markup = (original) => availableSubagentRowMarkup(row, { ...QUIET_STATE, apiModels: [item],
+        modelCatalog: { items: [item], read_state: 'ok' }, loadedItems: [original],
+        fastRead: { statuses: { [row.subagent_id]: 'held' } } }, 0);
+    assert.match(markup(row), /\$4 in \/ \$20 out/, 'on a known different payer the catalog rate is visible');
+    const returning = markup(earlier);
+    assert.match(returning, /value="withheld" selected disabled>Fast · saved/);
+    assert.match(returning, /original connection/);
+    assert.doesNotMatch(returning, /Fast \(override\)|\$4 in|\$20 out/);
+});
+
 test('a helper on Fast or Economy is offered its models without the catalog price; on Standard with it', () => {
     const opus = { provider_id: 'openrouter', id: 'anthropic/claude-opus-5.5', value: 'anthropic/claude-opus-5.5',
         name: 'Anthropic: Claude Opus 5.5', price: { input: 4, output: 20 } };
@@ -1581,7 +1578,7 @@ test('a list head reads a key\'s catalog only for a row that shows a rate: a tie
     t.after(() => { globalThis.fetch = real; });
     const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
     const keys = () => asked.filter((query) => String(query).startsWith('provider_id'));
-    const catalogFor = (rows) => createAgentModelCatalog({ state: { providers: [{ id: 'openrouter' }], modelSources: [] },
+    const catalogFor = (rows, fastRead) => createAgentModelCatalog({ state: { providers: [{ id: 'openrouter' }], modelSources: [], fastRead, loadedItems: rows },
         saved: true, rows: () => rows, apiCatalogAllowed: () => true, supportsScopes: () => true, changed() {}, adoptSources() {} });
     const tier = apiRow({ subagent_id: 'tier', processing_preference: 'fast' });
     const standard = apiRow({ subagent_id: 'plain', processing_preference: 'standard' });
@@ -1597,6 +1594,9 @@ test('a list head reads a key\'s catalog only for a row that shows a rate: a tie
     catalogFor([tier]).refresh({ list: true });
     await settle();
     assert.deepEqual(keys(), [], 'a tier-only key is not read for the list');
+    catalogFor([tier], { statuses: { tier: 'unbound' } }).refresh({ list: true });
+    await settle();
+    assert.deepEqual(keys(), ['provider_id=openrouter'], 'a saved Fast without a payer shows the ordinary rate');
     // The screen is the list head's alone: the edit form still reads that key.
     asked.length = 0;
     catalogFor([]).read(tier);

@@ -256,7 +256,8 @@ async function openRoom(t, rows, { chatId = 1, pages = {}, next = null, tasks = 
         /** The reader leaves the room and comes back; `meanwhile` is what arrives while he is away. */
         away: async (meanwhile = () => {}) => {
             instance.leave();
-            instance.ws.pause(instance.keeps.admits, instance.keeps.receipt);
+            const keeps = chatId === 1 ? instance.keeps : instance.keeps.pending;  // room_retire.js `leave`
+            instance.ws.pause(keeps.admits, keeps.receipt);
             await meanwhile();
             instance.stay();
             instance.ws.resume();

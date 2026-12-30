@@ -716,6 +716,7 @@ class _Refused(Exception):
 
 SIZE_WORDS = "The book club notes are too long: the input is too long for this model's context window."
 NATIVE_WORDS = "the prompt is longer than the context length currently available to the model"  # Ollama's own words
+KEPT = "the fitted request kept the call's arguments whole"
 REFUSED = "The Safety Supervisor could not read this call (its route's provider refused {} as too large ("
 
 
@@ -807,9 +808,9 @@ def test_a_routes_own_size_refusal_is_named_and_held_without_its_words(superviso
     if "body" in case:  # the parse lane as before: one retry, its class recorded
         assert [e["failure_class"] for e in h.events if e["type"].startswith("safety_parse")] == ["empty", "empty"]
     if named:  # each body error is named on the request that received it: both attempts, the first's facts kept
-        retry = (f"; its route's provider refused its one repair retry's request as too large ({named}); nothing was "
-                 "truncated" if "body" in case else "")
-        assert f"{REFUSED.format('the request')}{named}); nothing was truncated{retry}); that is no verdict either " \
+        retry = (f"; its route's provider refused its one repair retry's request as too large ({named}); {KEPT}"
+                 if "body" in case else "")
+        assert f"{REFUSED.format('the request')}{named}); {KEPT}{retry}); that is no verdict either " \
                f"way. {SAME_AGAIN}" in message
         assert hold["provider_size_refusal"] == facts
         if "body" in case:
@@ -839,7 +840,7 @@ def test_local_size_refusal_names_where_it_occurred(supervisor, source):
         error.__cause__ = _Refused(500, {"error": {"type": "exceed_context_size_error", "message": SIZE_WORDS,
                                                    "n_prompt_tokens": 60000, "n_ctx": 40000}})
         reason = ("the local provider refused the request as too large "
-                  "(a typed size code in its answer, HTTP 500); nothing was truncated")
+                  f"(a typed size code in its answer, HTTP 500); {KEPT}")
         key, facts = "provider_size_refusal", {"basis": "typed", "status": 500, "wrapped_by": "local_adapter"}
     else:
         reason = "the local adapter reported a size refusal for the request"
@@ -873,7 +874,7 @@ def test_the_local_fallback_warns_and_no_log_line_keeps_a_size_refusals_words(su
     monkeypatch.setattr(h.module, "log", Log())
     ok, message = h.module._unanswered(h.ctx, "write_remote", _Refused(413), fail_open=True)
     assert ok and message.startswith("⚠️ SAFETY_NOTE: let through without a Safety reading (its route's provider "
-                                     "refused the request as too large (HTTP 413 alone); nothing was truncated)")
+                                     f"refused the request as too large (HTTP 413 alone); {KEPT})")
     assert h.module._unanswered(h.ctx, "write_remote", _Refused(500), fail_open=True)[1].startswith(
         "⚠️ SAFETY_NOTE: let through without a Safety reading (the local Safety runtime is unreachable: ")
     printed = _Printed(400, {"error": {"message": SIZE_WORDS}})
@@ -895,12 +896,12 @@ RETRY_REFUSED = ("Only its repair retry's request, the first reading with its re
 
 @pytest.mark.parametrize("first,repair,cause,facts,again", [
     ("text", _Refused(413), "its answer was unparseable (class=unparseable) and its route's provider refused its one "
-     "repair retry's request as too large (HTTP 413 alone); nothing was truncated",
+     f"repair retry's request as too large (HTTP 413 alone); {KEPT}",
      {"basis": "status_413", "status": 413, "attempt": "repair_retry"}, RETRY_REFUSED),
     ("text", RuntimeError(CLOSED), "its answer was unparseable (class=unparseable) and its one repair retry answered "
      "nothing (RuntimeError)", None, "Issue the identical call again in a later step"),
     ("body_error", RuntimeError(CLOSED), "its route's provider refused the request as too large (its answer states a "
-     "size refusal, not quoted here, provider body code 400); nothing was truncated; its one repair retry answered "
+     f"size refusal, not quoted here, provider body code 400); {KEPT}; its one repair retry answered "
      "nothing (RuntimeError)", {"basis": "frozen", "provider_body_code": 400}, SAME_AGAIN)])
 def test_a_repair_retry_that_answers_nothing_names_the_attempt_that_failed(supervisor, monkeypatch, first, repair,
                                                                             cause, facts, again):
@@ -954,7 +955,7 @@ def test_a_first_size_refusal_survives_an_unreadable_repair_answer(supervisor, m
     [hold] = [event for event in h.events if event["type"] == "safety_hold"]
     failure_class = {"prose": "unparseable", "empty": "empty"}[retry]
     first = ("its route's provider refused the request as too large (its answer states a size refusal, not quoted here, "
-             "provider body code 400); nothing was truncated")
+             f"provider body code 400); {KEPT}")
     assert not ok and hold["hold"] == "UNAVAILABLE"
     assert hold["reason"] == f"{first}; its one repair retry's answer was unparseable (class={failure_class})"
     assert f"({hold['reason']}); that is no verdict either way. {SAME_AGAIN}" in message
@@ -998,7 +999,7 @@ def test_a_first_size_refusal_survives_a_throttled_repair_retry(supervisor, monk
     assert event == {"type": "safety_check_rate_limited", "tool": "write_remote", "action": action,
                      "error": "429", **facts}
     before = ("its route's provider refused the request as too large (its answer states a size refusal, not quoted here, "
-              "provider body code 400); nothing was truncated; on its one repair retry, " if facts else "")
+              f"provider body code 400); {KEPT}; on its one repair retry, " if facts else "")
     throttled = ("the local fallback Safety Supervisor was rate-limited: 429" if shape == "local"
                  else "its provider is rate-limited")
     assert f"({before}{throttled})" in message
@@ -1038,7 +1039,7 @@ def test_a_routes_size_refusal_is_recorded_on_the_fallback_walk_as_its_fact_only
     assert route["answered"] == {"model": "fallback/model", "role": "fallback:0"}
     assert route["unavailable"] == [{"model": "test/checker", "role": "safety", "provider_size_refusal": {
         "basis": "frozen", origin: 400}, "error": "its route's provider refused the request as too large (its answer "
-        f"states a size refusal, not quoted here, {where}); nothing was truncated"}]
+        f"states a size refusal, not quoted here, {where}); {KEPT}"}]
     assert SIZE_WORDS not in json.dumps(h.events) and "context window" not in json.dumps(h.events)
 
 

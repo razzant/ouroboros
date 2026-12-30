@@ -16,26 +16,75 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections import Counter
 
 
-def root_present_fields(root, task_id, task, stored, *, settled=False):
+def work_bindings(root, ids):
+    """Read the works' placements together. Keep a damaged binding distinct from an unbound task."""
+    from ouroboros.projects_registry import binding_address
+    from ouroboros.store_bindings import slim_rows
+
+    keys = {tid: tid.strip() for tid in ids}
+    try:
+        rows = slim_rows(root, keys.values())
+    except Exception as exc:
+        return {}, dict.fromkeys(keys, type(exc).__name__)
+    bound, gaps = {}, {}
+    for tid, key in keys.items():
+        if key not in rows:
+            continue
+        pid, chat = binding_address(rows[key])
+        if pid:
+            bound[tid] = {"chat_id": chat or None, "project_id": pid}
+        if not chat:
+            gaps[tid] = "ValueError"
+    return bound, gaps
+
+
+def name_work_rooms(root, rows, bound, gaps):
+    """The move wins over the queue. Only then read the names, once, without dialogue activity."""
+    from ouroboros.project_facts import sanitize_project_id
+    from ouroboros.projects_registry import PROJECT_ACTIVE, list_reserved_projects
+
+    by_project = {}
+    for row in rows:
+        tid = row["task_id"]
+        row.update(bound.get(tid, {}))
+        if tid in gaps:
+            row.setdefault("unavailable", {})["project"] = gaps[tid]
+            if tid not in bound:
+                continue
+        pid = sanitize_project_id(row["project_id"])
+        if pid:
+            by_project.setdefault(pid, []).append(row)
+        else:
+            row["project_name"] = ""
+    if not by_project:
+        return
+    try:
+        projects = list_reserved_projects(root, require_readable=True)
+    except Exception as exc:
+        for group in by_project.values():
+            for row in group:
+                row.setdefault("unavailable", {}).setdefault("project", type(exc).__name__)
+        return
+    # get_project selects the first reservation by id, including when that row is no longer active.
+    for project in projects:
+        for row in by_project.pop(project["id"], ()):
+            row["project_name"] = str(project.get("name") or "") if project["lifecycle"] == PROJECT_ACTIVE else ""
+    for group in by_project.values():
+        for row in group:
+            row["project_name"] = ""
+            if row["task_id"] in bound:
+                # A move proves that a reservation should exist. A workspace id alone does not.
+                row.setdefault("unavailable", {}).setdefault("project", "LookupError")
+
+
+def root_present_fields(task, stored, *, settled=False):
     """Enrich the roster using the task document it has already read."""
     from ouroboros.project_admission import project_hold_fact
-    from ouroboros.projects_registry import get_project
-    from ouroboros.store import StoreError
-    from ouroboros.store_bindings import projection
 
     fields = {}
-    if root is not None:
-        try:
-            binding = projection(root).get(task_id)  # the slim map: one read per roster (store_bindings.one_read)
-            binding = binding if isinstance(binding, dict) else {}
-            if binding:
-                fields.update(project_id=binding["project_id"], chat_id=binding.get("project_chat_id"))
-            project = get_project(root, fields.get("project_id") or task.get("project_id") or "") or {}
-            fields["project_name"] = str(project.get("name") or "")
-        except StoreError as exc:
-            fields["unavailable"] = {"project": type(exc).__name__}
     if settled:
         fields["recorded_status"] = stored["status"]
         return fields
@@ -124,19 +173,60 @@ WORKS_LINES_LEGEND = (": `- <task_id>` and its facts as key=JSON. chat, project_
 _SOURCE_LEGEND = (" focus_source is the reader an older focus names and focus_sha256 with focus_size what it answered then, "
                   "read with get_task_result(task_id=<task_id>, include_focus_source=True, "
                   "focus_source_sha256=<focus_sha256>).")
+# Said only while a listed work is paused.
+_PAUSE_LEGEND = (" pause, which waiting does not repeat, is what stops a work until a resume: by is who asked and why, "
+                 "other_presses who else did (by null: named nobody; first: placed it), pause_since when by asked, paused_at "
+                 "when it stopped; a number names the line `Pause <n>`, said once for the works that share it. live_roots reads "
+                 "the rest: ids, host times, card labels, repeats, presses of an earlier Pause.")
+# What a line leaves of a Pause: the host's own handles, which no tool takes, its stamp of the press beside the author's
+# time, and the labels of my human's card, whose code is ``reason``. ``live_roots`` reads them with the rest of the row.
+_PAUSE_LEAVES = ("fence_id", "generation", "request_id", "requested_at", "text", "ui_code")
+_PAUSE_LINE = "Pause "
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def work_line(work):
+def _pause_once(facts):
+    """A paused work's facts with its Pause said once. A row states one Pause in ``stop``, in its ``waiting`` row and in
+    ``release``: ``pause`` holds what they say together, the same for every work stopped by one word, and ``pause_since``
+    and ``paused_at`` the work's own times. ``other_presses`` keeps every other press of this Pause by its author, also one
+    that named nobody, and marks the one that placed it: a mind must not take for its own a Pause that somebody else placed.
+    An exact repeat, a press of an earlier Pause and ``_PAUSE_LEAVES`` leave. A refused resume and records that differ keep
+    the row whole."""
+    stop, waits = facts.get("stop") or {}, facts.get("waiting") or []
+    held = next((wait for wait in waits if wait.get("kind") == "owner_pause"), None)
+    if (not held or stop.get("cause") != "pause" or facts.get("refusal")
+            or any(stop.get(key, value) != value for key, value in held.items() if key != "by")):
+        return facts
+    by, since, paused_at, fence = stop.get("by"), held.get("since"), stop.get("paused_at"), stop.get("fence_id")
+    said = {key: value for key, value in sorted({**held, **stop}.items())
+            if key not in (*_PAUSE_LEAVES, "kind", "cause", "since", "paused_at", "other_presses")}
+    if by:
+        said["by"] = {key: value for key, value in sorted(by.items()) if key != "at" or value != since}
+    if others := [{"by": press.get("by"), **({"first": True} if press.get("request_id") == stop.get("request_id") else {})}
+                  for press in stop.get("other_presses") or ()
+                  if press.get("fence_id", fence) == fence and press.get("by") != by]:
+        said["other_presses"] = others
+    if paused_at and said.get("settlement") == "settled":  # ``paused_at`` says it; what still finishes stands in ``tails``
+        del said["settlement"]
+    kept = {key: value for key, value in facts.items() if key not in ("stop", "waiting", "release", "refusal")}
+    waits = [wait for wait in waits if wait is not held]
+    return {**kept, **({"waiting": waits} if waits else {}), "pause": said, **({"pause_since": since} if since else {}),
+            **({"paused_at": paused_at} if paused_at else {})}
+
+
+def work_line(work, pauses=None):
     """Every fact of one ``works`` entry on one line, the Runtime section's shorter form of it (owner 26.11.2026,
     D2: the last form the host chooses). Only what the legend restores leaves: the field names' JSON, the room's
     empty project, empty lists, the focus author (always this work: ``peer_roster._compact_root``) and its retained
     source's fixed kind and root and its path, which ``focus_source_sha256`` selects through the reader the legend
-    names (the whole row stays in the retained full section). Unknown fields stay whole."""
-    facts = dict(work)
+    names (the whole row stays in the retained full section), and what a row repeats of its Pause (``_pause_once``),
+    which stands as its number where ``pauses`` ({its JSON: number}) has it. Unknown fields stay whole."""
+    facts = dict(_pause_once(work))
+    if pauses and "pause" in facts:
+        facts["pause"] = pauses.get(_json(facts["pause"]), facts["pause"])
     task_id, room, focus = facts.pop("task_id"), facts.pop("room", None), facts.pop("focus", None)
     pairs = [(key, facts.pop(key)) for key in ("state", "title") if key in facts]
     if isinstance(room, dict) and set(room) == {"chat_id", "project_id", "project_name"}:
@@ -163,29 +253,39 @@ def work_line(work):
 
 
 def works_lines(works):
-    """The text after the shorter Runtime object: the legend once, then one line per work; nothing for none, or
-    when an entry is not a work's row (the list then stays whole in the object)."""
+    """The text after the shorter Runtime object: the legend once, each Pause that several works share once, then one line
+    per work; nothing for none, or when an entry is not a work's row (the list then stays whole in the object)."""
     if not works or not all(isinstance(work, dict) and isinstance(work.get("task_id"), str) for work in works):
         return ""
     sourced = any(isinstance(work.get("focus"), dict) and "source_ref" in work["focus"] for work in works)
-    return (f"\n\n{WORKS_LINES_HEADING}{WORKS_LINES_LEGEND}{_SOURCE_LEGEND if sourced else ''}\n"
-            + "\n".join(map(work_line, works)))
+    said = Counter(_json(facts["pause"]) for facts in map(_pause_once, works) if "pause" in facts)
+    pauses = {text: n for n, text in enumerate((text for text, count in said.items() if count > 1), 1)}
+    lines = [f"{_PAUSE_LINE}{n}: {text}" for text, n in pauses.items()] + [work_line(work, pauses) for work in works]
+    legend = WORKS_LINES_LEGEND + (_SOURCE_LEGEND if sourced else "") + (_PAUSE_LEGEND if said else "")
+    return f"\n\n{WORKS_LINES_HEADING}{legend}\n" + "\n".join(lines)
 
 
 def listed_works(text):
     """``works_lines`` read back from the text it opens: ``({task_id: {key: value}}, what follows)``; raises for another
-    shape."""
+    shape. A Pause reads the same whether its line holds it, names its number, or is an earlier version's, which said it
+    twice: a work that returns after an update can still show such lines."""
     _before, block = text.split(f"\n\n{WORKS_LINES_HEADING}", 1)
     block, end, rest = block.partition("\n\n")
-    works, decode = {}, json.JSONDecoder().raw_decode
+    works, pauses, decode = {}, {}, json.JSONDecoder().raw_decode
     for line in block.split("\n")[1:]:
+        if line.startswith(_PAUSE_LINE):
+            number, said = line[len(_PAUSE_LINE):].split(": ", 1)
+            pauses[int(number)] = json.loads(said)
+            continue
         _dash, task_id, pairs = line.split(" ", 2)
         facts, at = works.setdefault(task_id, {}), 0
         while at < len(pairs):
             key = pairs[at:pairs.index("=", at)]
             facts[key], stop = decode(pairs, at + len(key) + 1)
             at = stop + 1  # one space between two pairs
-    return works, end + rest
+        if isinstance(facts.get("pause"), int):
+            facts["pause"] = pauses.get(facts["pause"], facts["pause"])
+    return {task_id: _pause_once(facts) for task_id, facts in works.items()}, end + rest
 
 
 def head_works(messages):
@@ -213,7 +313,7 @@ def head_works(messages):
             if isinstance(works, str):
                 try:
                     return at, listed_works(text[end:])[0], incomplete
-                except ValueError:
+                except (AttributeError, TypeError, ValueError):
                     continue
     return None
 
@@ -260,8 +360,6 @@ def compact_other_live_work(rows):
     These are not the addressable independent roots. Their exact titles, rooms and
     run IDs remain in the retained runtime capture, before this form can be shown.
     """
-    from collections import Counter
-
     if not isinstance(rows, list):
         return rows
     statuses, tails, exceptions = Counter(), Counter(), []

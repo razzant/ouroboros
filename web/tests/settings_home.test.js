@@ -8,7 +8,7 @@ import test from 'node:test';
 test('a door names its destination, without adding words to an internal row', () => {
     assert.equal(settingsDoorName('Costs', 'dashboard:costs'), 'Costs, Dashboard');
     assert.equal(settingsDoorName('Context', 'main:context'), 'Context, Main');
-    assert.equal(settingsDoorName('Skills', 'page:skills'), 'Skills');
+    assert.equal(settingsDoorName('Circles', 'page:circles'), 'Circles');
     assert.equal(settingsDoorName('Models', 'models'), 'Models');
 });
 
@@ -28,10 +28,11 @@ import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_page
 import { writeModelKeys } from '../modules/model_role_values.js';
 import { initSettings } from '../modules/settings.js';
 import { readAutostart } from '../modules/settings_autostart.js';
-import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
-import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
+import { bindSettingRows, doorSign, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
+import { askOuroboros, beingState, homeAnswers, homeGroupsHtml, mountSettingsHome, needRows, resultsHtml, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
 import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { getSpeech } from '../modules/speech_providers.js';
@@ -43,9 +44,6 @@ import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js'
 import { ENGLISH, speak } from './helpers/overlay_page.js';
 import { orderedText } from './dashboard_dom_fixture.js';
 import { clock } from './state_read_fixture.js';
-// The MCP servers page registers its family when it is imported (in the app, extensions.js imports it):
-// the home's Extensions door and its status writer are tested here without the section itself.
-import '../modules/mcp_settings.js';
 
 const account = (harness, id, verification, enabled = true) => ({
     harness, profile_id: id, display_name: `${id}@example.com`, enabled, identity: {}, status: { verification, verification_source: 'vendor' },
@@ -100,7 +98,7 @@ test('a tool server that waits for the owner is a row with its cause and its one
     ];
     const rows = needRows({ tools: { enabled: true, servers } });
     assert.deepEqual(kinds(rows), ['mcp-server:journalbox', 'mcp-server:docs', 'mcp-server:local']);
-    // A sign-in and a correction are done on the server's page. Its old address: Settings opens it in Extensions › MCP
+    // A sign-in and a correction are done on the server's page, Extensions › MCP
     // servers, with Back to Settings (settings.js).
     assert.deepEqual(rows.map((row) => [row.text, row.note, row.action, row.open, row.owner]), [
         ['Journalbox stopped', 'The sign-in expired', 'Sign in again', 'tools/journalbox', true],
@@ -109,13 +107,13 @@ test('a tool server that waits for the owner is a row with its cause and its one
     assert.deepEqual(needRows({ tools: { enabled: true, servers: servers.slice(2, 4) } }), []);
     // A status that could not be read is no line of the card: the Extensions row says it was not checked.
     assert.deepEqual(needRows({ tools: null }), []);
-    assert.deepEqual(homeAnswers({ tools: null })['page:skills'], { text: 'MCP status unavailable', owner: false });
+    assert.deepEqual(homeAnswers({ tools: null }).extensions, { text: 'MCP status unavailable', owner: false });
     const skills = { skills: [{}, {}] };
-    assert.deepEqual(homeAnswers({ skills })['page:skills'], { text: '2 skills', owner: false });
-    assert.deepEqual(homeAnswers({ skills, tools: null })['page:skills'], { text: '2 skills · MCP status unavailable', owner: false });
+    assert.deepEqual(homeAnswers({ skills }).extensions, { text: '2 skills', owner: false });
+    assert.deepEqual(homeAnswers({ skills, tools: null }).extensions, { text: '2 skills · MCP status unavailable', owner: false });
     assert.equal(homeAnswers({ tools: null }).tools, undefined, 'Settings has no Tools row now');
-    // A server waiting for its sign-in is the owner's move on Extensions' one door.
-    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } })['page:skills'],
+    // A server waiting for its sign-in is the owner's move on the Extensions row.
+    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } }).extensions,
         { text: '2 servers stopped · 3 of 5 MCP servers on · 1 needs sign-in', owner: true });
     assert.deepEqual(needRows({ tools: undefined }), []);
     assert.deepEqual(needRows({ tools: { enabled: true, sdk_available: false, servers } }), []);
@@ -126,13 +124,13 @@ test('a tool server that waits for the owner is a row with its cause and its one
     assert.deepEqual(needRows({ tools: { enabled: true, servers: trouble } }).map((row) => [row.text, row.note, row.action, row.open, Boolean(row.mend)]), [
         ['Notes stopped', 'Its tools could not be listed', 'Reconnect', undefined, true],
         ['Keyed stopped', 'The server could not be reached or refused the call', 'Reconnect', undefined, true]]);
-    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers: trouble } })['page:skills'],
+    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers: trouble } }).extensions,
         { text: '2 servers stopped · 3 of 3 MCP servers on', owner: true });
     // Hand-written entries the loader rejected and could not name are one row, and it leads to the list, which shows them.
     const nameless = { id: '', enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' };
     assert.deepEqual(needRows({ tools: { enabled: true, servers: [nameless, servers[4], nameless] } }).map((row) => [row.text, row.action, row.open]),
         [['An MCP server stopped', 'Open', 'tools'], ['local stopped', 'Open', 'tools/local']]);
-    assert.deepEqual(homeAnswers({ skills, tools: { enabled: true, servers: [trouble[0], trouble[2]] } })['page:skills'],
+    assert.deepEqual(homeAnswers({ skills, tools: { enabled: true, servers: [trouble[0], trouble[2]] } }).extensions,
         { text: 'Notes stopped · 2 skills · 2 of 2 MCP servers on', owner: true }, 'the one that stopped is named, before what is counted');
 });
 
@@ -179,8 +177,8 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.equal(text('rules'), 'Written');
     assert.equal(text('permissions'), 'Pro now, Cyber Pro after restart');
     assert.equal(text('accounts'), '1 account, 2 API keys');
-    // Extensions' one door says both kinds it holds, each by its own name.
-    assert.equal(text('page:skills'), '2 skills · 1 of 3 MCP servers on');
+    // The Extensions row says both kinds it holds, each by its own name.
+    assert.equal(text('extensions'), '2 skills · 1 of 3 MCP servers on');
     assert.equal(text('tools'), undefined);
     assert.equal(text('page:circles'), '1 place');
     assert.equal(text('storage'), 'Not measured');
@@ -193,6 +191,14 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.deepEqual(['costs', 'consciousness', 'updates', 'models', 'rules'].map((to) => answers[to].owner),
         [true, true, true, false, false]);
     assert.equal(text('consciousness'), 'Stopped by its spending limit');
+    // While a monthly limit rules Costs says how long it lasts, in the colour the same state gives it; no month, or a
+    // spend the ledger could not say, keeps the header's words.
+    const month = { zone: 'UTC', limit_usd: 40000, spent_usd: 27800, left_usd: 12200, starts_at: '2026-12-01T00:00:00Z',
+        resets_at: '2027-01-01T00:00:00Z', lasts_until: '2026-12-20T10:00:00Z' };
+    const costsWith = (patch) => homeAnswers({ state: { ...state, spent_usd: 27800, budget_limit: 40000, accounting: { available: true, ...patch } } }).costs;
+    assert.deepEqual(costsWith({ month }), { text: 'Lasts until about Dec\u00a020', owner: true });
+    assert.equal(costsWith({ month: { ...month, limit_usd: null } }).text, '$27,800 of $40,000');
+    assert.equal(costsWith({ month, available: false }).text, 'Unavailable');
     // The same rows without the trouble carry no mark; an empty rules text says Empty.
     const calm = homeAnswers({ settings: { ...settings, OUROBOROS_SAFETY_OWNER_RULES: '' },
         state: { ...state, main_attention: [], bg_consciousness_state: { status: 'idle', detail: 'Awake' } }, update: { managed: true, check_ok: true, current_version: '7.10.2' } });
@@ -211,13 +217,13 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     const failed = homeAnswers({ settings: null, state: null, tools: null, storage: null, update: null, skills: null, places: null });
     for (const to of ['models', 'agents', 'rules', 'permissions', 'engines']) assert.equal(failed[to].text, 'Could not be read', to);
     for (const to of ['storage', 'costs', 'consciousness', 'evolution', 'page:circles', 'updates']) assert.equal(failed[to].text, 'Not checked', to);
-    assert.deepEqual(failed['page:skills'], { text: 'Not checked · MCP status unavailable', owner: false });
+    assert.deepEqual(failed.extensions, { text: 'Not checked · MCP status unavailable', owner: false });
     assert.equal(homeAnswers({ settings, accounts: accounts([account('codex', 'a', 'passed')], 'not_read') }).accounts.text, '2 API keys');
     // A sign-in is the owner's move on the row too, only over what was read.
     const signIn = (read) => homeAnswers({ settings, accounts: accounts([account('codex', 'a', 'failed')], read) }).accounts.owner;
     assert.deepEqual([signIn('ok'), signIn('not_read'), answers.accounts.owner], [true, false, false]);
     const needy = { enabled: true, servers: [{ enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required' } }] };
-    assert.deepEqual([homeAnswers({ tools: needy })['page:skills'].owner, answers['page:skills'].owner], [true, false]);
+    assert.deepEqual([homeAnswers({ tools: needy }).extensions.owner, answers.extensions.owner], [true, false]);
     assert.equal(homeAnswers({ settings: { _meta: {} } }).permissions.text, 'Not reported');
 });
 
@@ -443,7 +449,7 @@ const moduleFacts = ({ held = [], faults = [], stopped = false } = {}) => ({ sto
 test('each page-module case is an entry with its action, and the Extensions row counts cases beside MCP sign-in', () => {
     const signIn = { enabled: true, servers: [{ id: 'journalbox', name: 'Journalbox', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }] };
     const skills = { skills: [{ name: 'voice' }] };
-    const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules })['page:skills'];
+    const door = (pageModules, tools = undefined) => homeAnswers({ skills, tools, pageModules }).extensions;
     assert.deepEqual(door(moduleFacts()), { text: '1 skill', owner: false }, 'no case: the answer as it was');
     assert.deepEqual(door(undefined), { text: '1 skill', owner: false });
     assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'] })), { text: '1 skill · 1 needs you', owner: true });
@@ -451,7 +457,7 @@ test('each page-module case is an entry with its action, and the Extensions row 
         'two modules of one skill are two cases');
     assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs sign-in', owner: true }, 'a sign-in keeps its own mark');
     assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs sign-in · 1 needs you', owner: true });
-    assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) })['page:skills'], { text: '1 needs you', owner: true },
+    assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) }).extensions, { text: '1 needs you', owner: true },
         'a case is known in this page before any read');
 
     const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
@@ -482,7 +488,7 @@ test('the card and the Extensions row follow the page\'s module facts in place; 
     await settle();
     const card = content.querySelector('[data-settings-card]');
     const entries = () => card.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
-    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    const door = () => content.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]').textContent;
     assert.deepEqual(entries(), []);
     assert.equal(door(), '1 skill · No MCP servers');
     // Facts that arrive while the home is on screen are painted there, without a reopen or a read.
@@ -520,7 +526,7 @@ test('the Extensions row keeps no count of a case that is gone, also before its 
     // Mounted and not yet on screen: nothing is read, so the case alone answers the row.
     const home = mountSettingsHome(content, { open() {}, store, modules, ctx: { ws: { isConnected: () => true } } });
     t.after(() => home.dispose());
-    const row = content.querySelector('[data-settings-open="page:skills"]');
+    const row = content.querySelector('[data-settings-open="extensions"]');
     const said = () => [row.querySelector('[data-settings-answer]').textContent, row.querySelector('.settings-door-mark').dataset.hue || ''];
     assert.deepEqual(said(), ['1 needs you', 'owner']);
     facts = moduleFacts();
@@ -675,7 +681,7 @@ test('after this page\'s Panic a skill that leaves takes its case off the card a
     await home.refresh();
     await settle();
     const entries = () => content.querySelectorAll('[data-needs="page-module"]').map((row) => row.dataset.needId);
-    const door = () => content.querySelector('[data-settings-open="page:skills"]').querySelector('[data-settings-answer]').textContent;
+    const door = () => content.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]').textContent;
     assert.deepEqual(entries(), ['voice:tts@r1']);
     assert.equal(door(), '1 skill · No MCP servers · 1 needs you');
     modules.stop();  // this page's Panic
@@ -711,7 +717,7 @@ test('showing the home reads only what is passive: no catalogue, no review pool,
     assert.doesNotMatch(card.textContent, /nothing/i);
     const answer = (to) => content.querySelector(`[data-settings-open="${to}"]`).querySelector('[data-settings-answer]').textContent;
     // The Accounts row says nothing it did not read: no count of accounts, and no keys from a document that lists none.
-    assert.deepEqual(['models', 'rules', 'page:skills', 'storage', 'accounts'].map(answer),
+    assert.deepEqual(['models', 'rules', 'extensions', 'storage', 'accounts'].map(answer),
         ['glm-5.3', 'Empty', '1 skill · No MCP servers', 'Not measured', '']);
     await settle();
     assert.deepEqual(statusReads, [], 'still no read of the status and no wake');
@@ -938,16 +944,15 @@ test('a page reads when it is shown, not when Settings is', async (t) => {
     const atHome = reads.length;
     assert.ok(atHome >= 1 && !env.calls.some((call) => STARTS.some((url) => String(call).startsWith(url) && !Object.hasOwn(ANSWERS, String(call)))));
     assert.equal(content.querySelectorAll('.settings-page').length, 0);
-    // The rules page (settings_safety.js): its own read fires for its own path only. (The skill sources
-    // page moved to Extensions; a page reading there is extensions_section.test.js's subject.)
+    // The rules page (settings_safety.js): its own read fires for its own path only.
     assert.ok(settingsPageFor('rules'));
     await controls.open('rules');
     await settle();
     assert.ok(reads.length > atHome, 'opening the page read its settings');
     const before = reads.length;
-    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { place: 'skills', path: 'tools' } }));
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'rules/over-it' } }));
     await settle();
-    assert.equal(reads.length, before, 'showing MCP servers in Extensions does not reread rules or the Settings list');
+    assert.equal(reads.length, before, 'a level shown over it rereads neither rules nor the Settings list');
     const level = content.querySelector('.settings-page');
     assert.equal(level.dataset.settingsPage, 'rules');
     assert.ok(level.querySelector('[data-setting-row="OUROBOROS_SAFETY_OWNER_RULES"]'));
@@ -986,50 +991,43 @@ test('a page of Settings that names one of the pages both lists show by its Dash
     assert.deepEqual(dashboard.at(-1), ['costs', { row: 'TOTAL_BUDGET' }], 'from outside Settings the door opens the Dashboard');
 });
 
-test('the two Settings doors use ordinary navigation, and the five pages both lists show open here; a page\'s door retains its level for the shell return', async (t) => {
+test('Settings\' one door uses ordinary navigation; Extensions and the five pages both lists show open here; a page\'s door retains its level for the shell return', async (t) => {
     const { env, content, state, shown, showPage, layers } = world(t);
     const dashboard = [];
     const controls = initSettings({ state, ws: env.ws, showPage, layers,
-        openDashboardTab: (...args) => dashboard.push(args), setBeforePageLeave() {},
-        // app.js' openExtensions: the section opens through the shell's ordinary showPage, keyed to the
-        // section (extensions.js openFromOutside), never a private callback.
-        openExtensions: (path = '', options = {}) => showPage('skills', { ...options, key: `skills:${path}` }) });
+        openDashboardTab: (...args) => dashboard.push(args), setBeforePageLeave() {} });
     await controls.open('');
     await settle();
     const home = content.querySelector('[data-settings-home]');
     home.clientHeight = 500;
     home.getBoundingClientRect = () => ({ top: 0, bottom: 500 });
     home.querySelectorAll('[data-settings-open]').forEach((row) => { row.getBoundingClientRect = () => ({ top: 0, bottom: 40 }); });
-    // What lives elsewhere is a door: it leaves, drawn with ↗ and marked as leaving.
-    for (const destination of ['page:skills', 'page:circles']) {
-        const row = home.querySelector(`[data-settings-open="${destination}"]`);
-        assert.ok(row?.hasAttribute('data-section-out'), destination);
-        await home.fire('click', { target: row });
-        await settle();
-        if (destination === 'page:skills') {
-            const [page, options] = shown.at(-1);
-            const { opener, resume, ...rest } = options;
-            assert.deepEqual([page, rest], ['skills', { row: '', key: 'skills:' }]);
-            assert.ok(opener === row);
-            assert.equal(resume, true);
-        } else assert.deepEqual(shown.at(-1), ['circles', {}]);
-    }
-    // Consciousness, Evolution, Costs, Updates and Storage are rows like any other: no ↗, no destination in the name,
-    // and a press opens the page as a level of Settings, the Dashboard never asked.
+    // What lives elsewhere is a door, marked as leaving, so its end shows beside a page too; its sign is the chevron of
+    // any row that opens a page: another place opens in the same window. ↗ is a conversation's, as on the line that asks.
+    const drawn = (to) => homeGroupsHtml().split(`data-settings-open="${to}"`)[1].split('</button>')[0];
+    const [IN, OUT] = ['chevron-right', 'arrow-up-right'].map((name) => fluentIcon(name, 14, 'regular'));
+    const circles = home.querySelector('[data-settings-open="page:circles"]');
+    assert.ok(circles.hasAttribute('data-section-out'));
+    assert.deepEqual([drawn('page:circles').includes(IN), drawn('page:circles').includes(OUT)], [true, false]);
+    await home.fire('click', { target: circles });
+    await settle();
+    assert.deepEqual(shown.at(-1), ['circles', {}]);
+    // Extensions, Consciousness, Evolution, Costs, Updates and Storage are rows like any other: no ↗, no destination in the
+    // name, and a press opens the page as a level of Settings, no other place ever asked.
     await controls.open('');
     const left = shown.length;
-    for (const name of ['consciousness', 'evolution', 'costs', 'updates', 'storage']) {
+    for (const name of ['extensions', 'consciousness', 'evolution', 'costs', 'updates', 'storage']) {
         assert.equal(home.querySelector(`[data-settings-open="dashboard:${name}"]`), null, `${name}: no door to the Dashboard`);
         const row = home.querySelector(`[data-settings-open="${name}"]`);
         assert.deepEqual([row.hasAttribute('data-section-out'), row.getAttribute('aria-label')], [false, null], name);
         await home.fire('click', { target: row });
         await settle();
         assert.deepEqual([state.activePage, state.settingsPath, row.getAttribute('aria-current')], ['settings', name, 'page'], name);
-        assert.deepEqual(content.querySelectorAll('.settings-live-page').filter((level) => !level.hidden).map((level) => level.dataset.settingsPage), [name],
-            `${name} is the one level on screen`);
+        assert.deepEqual(['.settings-page', '.settings-live-page'].flatMap((kind) => content.querySelectorAll(kind))
+            .filter((level) => !level.hidden && !('settingsOverview' in level.dataset)).map((level) => level.dataset.settingsPage), [name], `${name} is the one level on screen`);
     }
     assert.deepEqual([dashboard, shown.length], [[], left], 'no door was taken');
-    // The page that moved to Extensions (MCP servers) opens there now. A Settings page with a door to
+    // A Settings page with a door to
     // Main, drawn and bound by the real row machinery (settings_controls.js), keeps the level contract:
     // an ordinary jump, and the shell's return restores the same node.
     const doorRow = structuredClone(rowById('voice:dictation'));
@@ -1049,6 +1047,9 @@ test('the two Settings doors use ordinary navigation, and the five pages both li
     origin.restore();
     assert.equal(content.querySelector('.settings-page'), level, 'the retained level is restored');
     assert.equal(origin.title, 'Settings › Door page');
+    const signs = ['main:context', 'page:circles', 'tools', 'dashboard:logs'].map((to) => [to, doorSign(to).includes('data-out')]);
+    assert.deepEqual(signs, [['main:context', true], ['page:circles', false], ['tools', false], ['dashboard:logs', false]]);
+    assert.ok(resultsHtml('no such words', []).includes(OUT), 'Ask Ouroboros leads into Main');
 });
 
 test('Ask Ouroboros puts the words into Main as an unsent draft and replaces no draft that is there', async () => {
@@ -1062,6 +1063,21 @@ test('Ask Ouroboros puts the words into Main as an unsent draft and replaces no 
     await askOuroboros('quiet', { showPage: async () => true, doc });
     assert.deepEqual([input.value, events], ['half a thought', ['input']], 'a draft already there stays, and nothing is written');
     assert.equal(await askOuroboros('x', { showPage: async () => false, doc }), false, 'a vetoed leave shows nothing');
+});
+
+test('Ask Ouroboros gives Main the caret once the closing window has uncovered it, and never under a place opened again', async () => {
+    for (const free of [true, false]) {
+        const log = [];
+        const input = { value: 'half a thought', dispatchEvent() {}, focus: () => log.push('caret') };
+        const doc = { querySelector: () => input };
+        let answer;
+        const done = askOuroboros('quiet', { doc, showPage: async () => true, uncovered: () => new Promise((resolve) => { answer = resolve; }) });
+        await settle();
+        assert.deepEqual([log, input.value], [[], 'half a thought'], 'while the window is on its way out Main is inert');
+        answer(free);
+        assert.equal(await done, true);
+        assert.deepEqual(log, free ? ['caret'] : []);
+    }
 });
 
 test('a choice of this device made beside the list is its row\'s answer at once, read after its own module stored it', async (t) => {
@@ -1113,7 +1129,11 @@ test('the list marks the page that is open: the top level\'s own row, else the n
     home.mark(['agents/reviewer', 'agents', 'permissions']);
     assert.deepEqual(chosen(), ['agents'], 'an agent\'s page is Agents\'');
     home.mark(['skill/voice-form', 'voice']);
-    assert.deepEqual(chosen(), ['voice'], 'a skill\'s form has no row: the page under it keeps its own');
+    assert.deepEqual(chosen(), ['extensions'], 'a skill\'s form, opened from Voice, is a page of Extensions');
+    home.mark(['tools/slack', 'tools', 'extensions']);
+    assert.deepEqual(chosen(), ['extensions'], 'and so is a server\'s page');
+    home.mark(['test-rowless/one', 'voice']);
+    assert.deepEqual(chosen(), ['voice'], 'a page with no row: the page under it keeps its own');
     home.mark('models');
     assert.deepEqual(chosen(), ['models']);
     home.mark([]);
@@ -1187,7 +1207,8 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
     const { createPageNavigation } = await import('../modules/page_navigation.js');
     const { registerSettingsPage } = await import('../modules/settings_pages.js');
     // The list's own doors, and from a page a door to a page of the Dashboard that only the Dashboard shows.
-    for (const origin of ['list', 'one-column', 'two-pane']) for (const door of ['page:skills', origin === 'list' ? 'page:circles' : 'dashboard:logs']) for (const allowed of [true, false]) {
+    for (const origin of ['list', 'one-column', 'two-pane']) for (const allowed of [true, false]) {
+        const door = origin === 'list' ? 'page:circles' : 'dashboard:logs';
         await t.test(`${origin}/${door}/${allowed}`, async (sub) => {
             const { env, content, state } = world(sub);
             const calls = [];
@@ -1201,7 +1222,7 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
                 state.activePage = name;
                 env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: name } }));
             };
-            const nav = createPageNavigation({ layers, doc: env.document,
+            const nav = createPageNavigation({ layers, doc: env.document, page: () => state.activePage,
                 canLeave: async key => key.startsWith('settings:') || allowed,
                 capture: () => {
                     const saved = controls.capture();
@@ -1212,8 +1233,7 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
             const showPage = (name, options = {}) => nav.go(options.key || name,
                 () => { shown(name); options.enter?.(); }, options);
             controls = initSettings({ state, ws: env.ws, layers, showPage,
-                openDashboardTab: name => showPage('dashboard', { key: `dashboard:${name}` }),
-                openExtensions: (path = '', options = {}) => showPage('skills', { ...options, key: `skills:${path}` }) });
+                openDashboardTab: name => showPage('dashboard', { key: `dashboard:${name}` }) });
             const home = content.querySelector('[data-settings-home]');
             home.getClientRects = () => origin === 'one-column' ? [] : [{}];
             await controls.open(origin === 'list' ? '' : 'test-door-history', { map: true });
@@ -1227,7 +1247,7 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
             assert.deepEqual(calls, hadLayer || allowed ? ['push'] : [], 'the handover never consumes and replaces an existing history entry');
             assert.equal(layers.size(), hadLayer || allowed ? 1 : 0);
             assert.equal(layers.top(), allowed ? 'page-return-1' : hadLayer ? 'settings-level-1' : null);
-            assert.equal(state.activePage, allowed ? { 'page:skills': 'skills', 'page:circles': 'circles', 'dashboard:logs': 'dashboard' }[door] : 'settings');
+            assert.equal(state.activePage, allowed ? { 'page:circles': 'circles', 'dashboard:logs': 'dashboard' }[door] : 'settings');
             if (allowed) {
                 assert.equal(layers.returnPage().back.label, 'Settings');
                 layers.back('escape'); await settle();
@@ -1307,7 +1327,7 @@ test('the list reads when it comes on screen: never at a press beside it, again 
     wide.on = false;
     await resized();
     assert.equal(reads(), 3 * LIST.length, 'a width that takes the list away reads nothing');
-    controls.pressedAgain();
+    await controls.open('');
     await settle();
     assert.equal(reads(), 4 * LIST.length, 'one column back on the list: read');
     // A width that brings the list beside an open page reads it as it comes.
@@ -1539,7 +1559,7 @@ test('answers that land together paint the list once, at the next frame; refresh
     assert.deepEqual([paints - before, frames.length, answer('page:circles')], [0, 1, ''], 'two answers and the tool status wait for one frame');
     frames.shift()();
     assert.deepEqual([paints - before, answer('page:circles')], [1, '2 places'], 'the frame paints them, once');
-    assert.match(answer('page:skills'), /1 of 1 MCP server on/, 'the frame says the newest tool status');
+    assert.match(answer('extensions'), /1 of 1 MCP server on/, 'the frame says the newest tool status');
     gates['/api/desktop/autostart'].resolve(reply({ state: 'off' }));
     await shown;
     assert.equal(paints - before, 2, 'the last answer is painted as refresh settles, not a frame later');
@@ -1591,7 +1611,7 @@ test('the passive roster read ends at the status reads\' lifetime: one that neve
     assert.equal(answer('accounts'), '2 accounts');
 });
 
-test('the MCP servers status writer updates Extensions\' door beside another page without reading; off screen it paints and reads nothing', async (t) => {
+test('the MCP servers status writer updates the Extensions row beside another page without reading; off screen it paints and reads nothing', async (t) => {
     const { env, content } = world(t);
     const status = (enabled) => ({ sdk_available: true, enabled: true, servers: [{ id: 'docs', enabled, tool_count: 3,
         ...(enabled ? { sign_in: { state: 'sign_in_required' } } : {}) }] });
@@ -1599,8 +1619,8 @@ test('the MCP servers status writer updates Extensions\' door beside another pag
     const { home, answer } = listHome(t, content);
     await home.refresh();
     home.mark('rules');
-    // Extensions' one door says both kinds it holds: the listing's one skill, then the servers.
-    assert.equal(answer('page:skills'), '1 skill · 0 of 1 MCP server on');
+    // The Extensions row says both kinds it holds: the listing's one skill, then the servers.
+    assert.equal(answer('extensions'), '1 skill · 0 of 1 MCP server on');
     const pending = deferred();
     env.routes.set('/api/mcp/status', () => pending.promise);
     const tools = await settingsPageFor('tools').mount(new Stub(), { path: 'tools', ctx: { readSettings } });
@@ -1609,7 +1629,7 @@ test('the MCP servers status writer updates Extensions\' door beside another pag
     const before = [...env.calls];
     pending.resolve(reply(status(true)));  // the page's completed status is stored by refreshStatus
     await settle();
-    assert.equal(answer('page:skills'), '1 skill · 1 of 1 MCP server on · 1 needs sign-in');
+    assert.equal(answer('extensions'), '1 skill · 1 of 1 MCP server on · 1 needs sign-in');
     assert.ok(content.querySelector('[data-needs="mcp-server"]'));
     assert.deepEqual(env.calls, before, 'adopting the completed status starts no request');
     const late = deferred();
@@ -1626,11 +1646,11 @@ test('the MCP servers status writer updates Extensions\' door beside another pag
     const recovery = deferred();
     env.routes.set('/api/mcp/status', () => recovery.promise);
     const reopened = home.refresh(['tools']);
-    assert.equal(answer('page:skills'), '1 skill · MCP status unavailable', 'use the shared completed failure before the new read settles');
+    assert.equal(answer('extensions'), '1 skill · MCP status unavailable', 'use the shared completed failure before the new read settles');
     assert.equal(content.querySelector('[data-needs="mcp-server"]'), null, 'no flash of the old sign-in need');
     recovery.resolve(reply(status(false)));
     await reopened;
-    assert.equal(answer('page:skills'), '1 skill · 0 of 1 MCP server on', 'the status updates when the new read answers');
+    assert.equal(answer('extensions'), '1 skill · 0 of 1 MCP server on', 'the status updates when the new read answers');
 });
 
 test('an answer is painted though another source was read meanwhile: a slow source, and the state snapshot by its sequencer', async (t) => {
@@ -1673,10 +1693,8 @@ test('the row of a page that is left reads its sources again, a setting\'s row a
     const beforeAgents = count('/api/settings');
     await go('ouro:settings-page-shown', { path: 'rules' });
     assert.equal(count('/api/settings'), beforeAgents + 1, 'Agents left: its settings source is read once');
-    // A door leaves Settings before its destination is shown, so the home does not own that page's read.
-    // A server switched on Extensions' MCP servers page is one entry of MCP_SERVERS written; its event names the row,
-    // not the page. That page is no page of this home (Extensions' door stands for it), so the document alone is read
-    // again; the servers' status is the door's answer when the home reads it on coming on screen.
+    // A server switched on the MCP servers page is one entry of MCP_SERVERS written; its event names the row, not the page.
+    // The document alone is read again: the page asks for the servers' status itself, and the list hears its answer.
     env.routes.set('/api/settings', async (_url, init = {}) => (init.method === 'POST'
         ? reply({ status: 'saved', changes: { MCP_SERVERS: { withheld: 'structure', token: 'servers@2' } } })
         : reply({ ...ANSWERS['/api/settings'], MCP_SERVERS: [{ id: 'docs', enabled: false }], _meta: { tokens: { MCP_SERVERS: 'servers@1' } } })));
@@ -1684,9 +1702,9 @@ test('the row of a page that is left reads its sources again, a setting\'s row a
     const statusReads = count('/api/mcp/status');
     assert.equal((await writeEntry('MCP_SERVERS', 'docs', (before) => ({ ...before, enabled: true }))).state, 'saved');
     await settle();
-    assert.equal(count('/api/mcp/status'), statusReads, 'a row of Extensions is not this home\'s read');
+    assert.equal(count('/api/mcp/status'), statusReads, 'the status is not the list\'s to read');
     await home.refresh(['tools']);
-    assert.equal(answer('page:skills'), '1 skill · 1 of 1 MCP server on');
+    assert.equal(answer('extensions'), '1 skill · 1 of 1 MCP server on');
     // A width change covers the list and brings it back beside the same page, without announcing a new path.
     home.hide();
     await home.refresh();
@@ -1751,7 +1769,7 @@ test('the row of a page Settings shows says what that page says, as its Dashboar
     const level = (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     };
     const own = answer('costs');
     assert.equal(own, 'Unavailable', 'the home\'s own answer: no spend is known to this state');
@@ -1874,9 +1892,24 @@ async function stoppedCard(t, options = {}) {
         reply: async (body, status = 200) => { gates.at(-1).resolve({ ok: status < 400, status, json: async () => body }); await settle(); } };
 }
 
+test('the list and the card name a stopped server as its row on the sheet of Extensions does: by its service where it is the only one there', async (t) => {
+    const raw = 'Slack · demo workspace · Anton (user account)', c = await stoppedCard(t);
+    c.shown.servers = [{ ...slackStopped, name: raw }];
+    c.env.routes.set('/api/settings', async () => reply({ MCP_SERVERS: [{ id: 'slack', name: raw, enabled: true, destination: 'vendor:Slack' }], _meta: { tokens: { MCP_SERVERS: 'list@1' } } }));
+    await c.home.refresh();
+    await settle();
+    assert.deepEqual([c.says()[0], c.answer('extensions').split(' · ')[0]], ['Slack stopped', 'Slack stopped']);
+    // Two of one service are told apart by their own names, there and here.
+    c.env.routes.set('/api/settings', async () => reply({ MCP_SERVERS: [{ id: 'slack', name: raw, enabled: true, destination: 'vendor:Slack' }, { id: 'two', name: 'Two', enabled: true, destination: 'vendor:Slack' }],
+        _meta: { tokens: { MCP_SERVERS: 'list@1' } } }));
+    await c.home.refresh();
+    await settle();
+    assert.equal(c.says()[0], `${raw} stopped`);
+});
+
 test('a server that stopped is asked again from the card: its row says so, says why it did not help and keeps the button, and says "answers again" only once the server gave its list', async (t) => {
     const c = await stoppedCard(t);
-    assert.deepEqual([c.says(), c.answer('page:skills')], [['Slack stopped', 'No answer in time', 'Reconnect'], 'Slack stopped · 1 skill · 1 of 1 MCP server on']);
+    assert.deepEqual([c.says(), c.answer('extensions')], [['Slack stopped', 'No answer in time', 'Reconnect'], 'Slack stopped · 1 skill · 1 of 1 MCP server on']);
     assert.deepEqual([c.sent, c.count().textContent], [[], 'One thing needs you'], 'showing the home asks nothing');
     const kept = c.button();
     kept.focus();
@@ -1896,7 +1929,7 @@ test('a server that stopped is asked again from the card: its row says so, says 
     await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
     assert.deepEqual(c.says(), ['Slack answers again', '12 tools', undefined], 'the count that listing returned');
     assert.equal(c.need().querySelector('.status-mark').dataset.hue, 'ok');
-    assert.deepEqual([c.count().hidden, c.answer('page:skills')], [true, '1 skill · 1 of 1 MCP server on'], 'nothing waits for the owner any more');
+    assert.deepEqual([c.count().hidden, c.answer('extensions')], [true, '1 skill · 1 of 1 MCP server on'], 'nothing waits for the owner any more');
     await c.home.refresh(['places']);
     assert.ok(c.need(), 'a neighbour read again takes nothing of it');
     c.home.hide();
@@ -2073,7 +2106,7 @@ test('the Updates row keeps the restart its page owes or asked for while Setting
     const level = (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     };
     const pageSays = (phase) => dashboard.setTabAnswer('updates', updateReadingForDashboard(found, updateVerdict(found, phase), phase));
     const OFFER = '7.13.3 → 7.14.0', OWED = 'The update needs a restart that could not be requested automatically';
@@ -2170,7 +2203,7 @@ test('Consciousness turned off and on by its page beside either list: the row sa
     const level = async (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
         await settle();
     };
     await level('consciousness');

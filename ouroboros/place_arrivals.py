@@ -555,9 +555,8 @@ def _receipt_mark(receipt, speech, event, *, linked_name=False):
         if at and edited:  # A chat can drop formatting; only the same time AND words identify the revision.
             return at == edited and (replacement == event.get('text') or
                                      'a delivery receipt has this edit time but different words')
-        if replacement == event.get('text'):
-            return 'a delivery receipt may be for this revision; it does not identify the revision it changed'
-        return False
+        return (replacement == event.get('text') and
+                'a delivery receipt may be for this revision; it does not identify the revision it changed')
     if linked_name:
         return False  # only a replacement receipt can identify this specific revision by an alias
     if isinstance(gesture := receipt.get('reaction'), dict):
@@ -571,10 +570,18 @@ def _receipt_names(event, linked):
     """A post has its own id; a replacement may name the earlier id even if the edit has a new one."""
     message = event['transport'].get('message') or {}
     name = _id(message.get('message_id'))
-    ids = {name} if name else set()
-    if _id(message.get('previous_source_event_id')):
-        ids.update(alias for kind, alias in linked if kind == 'message')
-    return name, ids
+    aliases = {alias for kind, alias in linked if kind == 'message'} if _id(message.get('previous_source_event_id')) else set()
+    return name, aliases | ({name} if name else set())
+
+
+def receipt_authorship(provider, account, room, event, names, receipts):
+    """What the supplied receipts in this chat prove about one event, without opening any store."""
+    name, ids = names
+    shared = _shared_numbers(provider, room, event)
+    marks = [_receipt_mark(receipt, speech, event, linked_name=ident != name)
+             for ident in sorted(ids) for sender, receipt, speech in receipts.get(ident, ())
+             if shared or sender == account]
+    return True if True in marks else next((mark for mark in marks if mark), False)
 
 
 def another_hand(root, events, posts=None):
@@ -606,16 +613,9 @@ def another_hand(root, events, posts=None):
     if older:
         with store.open_store(root, write=False) as txn:
             bots.update(identity for identity, in txn.conn.execute(_BOT_TURNS, (json.dumps(older),)))
-    result = []
-    for (event, _), (name, ids) in zip(events, names):
-        shared = _shared_numbers(provider, room, event)
-        marks = [_receipt_mark(receipt, speech, event, linked_name=ident != name)
-                 for ident in sorted(ids) for sender, receipt, speech in receipts.get(ident, ())
-                 if shared or sender == account]
-        known = (True in marks or bool((identity := event.get('presence_event_identity')) and identity in bots
-                                       and not posted_via_app(event)))
-        result.append(True if known else next((mark for mark in marks if mark), gap or False))
-    return result
+    return [True if (identity := event.get('presence_event_identity')) and identity in bots and not posted_via_app(event)
+            else receipt_authorship(provider, account, room, event, keys, receipts) or gap or False
+            for (event, _), keys in zip(events, names)]
 
 
 def heard_attention(root, seqs):
@@ -694,17 +694,17 @@ def pin_recipient(root, captured_task_id, conversation_key, pin, *, expect, admi
         return pin or {}
 
 
-def retain_focus_source(root, task_id):
+def retain_focus_source(root, task_id, *, named=None):
     """The context source of an admitted focus, or of an arrival whose author's mail leaves facts out
     (``place_intake.offer_to_author``); heard-only arrivals name none. It is the arrival's own row, by its exact
     address (``chat_chain.context_address``); an arrival that retained a blob before keeps it. Returns the reference.
 
     The mark lives in the existing dedup record, so source row bytes and byte coordinates stay
     unchanged; dialogue_store projects it as the row's address for every row reader.
-    Caller holds intake_lock through this operation (and a focus's running-task write).
-    """
+    Caller holds intake_lock through this operation (and a focus's running-task write). ``named``: the event's chat and
+    id, by which its row is found when its place was connected while it waited: the row has the first place's task id."""
     with dialogue_store.transaction(root, write=False) as conn:
-        row = _record(conn, task_id)
+        row = _record(conn, task_id) or named and dialogue_store._existing_named(conn, *named)
     if row is None:
         raise ValueError('Focus requires its captured event')
     body = dialogue_store.decode(row['body'])

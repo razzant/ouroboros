@@ -10,16 +10,12 @@ room) or ``absent``; while the archive still imports, an unfound task is not yet
 
 from __future__ import annotations
 
-import asyncio
-import json
-from types import SimpleNamespace
-
 from ouroboros import dialogue_store as ds
 from ouroboros.gateway import history_paging
-from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.store import StoreError
 from tests import _dialogue as dialogue_test
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
+from tests._history_navigation import _read
 from tests.test_dialogue_addressed_readers import metered
 
 TS = "2026-10-13T{:02d}:{:02d}:{:02d}Z"
@@ -32,12 +28,6 @@ def _ts(index):
 def _append(root, name, rows):
     for row in rows:
         ds.append(root, name, row)
-
-
-def _read(root, **params):
-    query = {"chat_id": "1", **{key: str(value) for key, value in params.items()}}
-    response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params=query)))
-    return response.status_code, json.loads(response.body)
 
 
 def _say(root, first, count, chat_id=1, prefix="m"):

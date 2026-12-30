@@ -23,7 +23,7 @@ test('a press on a door opens its task in Main; any other press is not the door\
         assert.equal(openTaskReference({ target: { closest: (selector) => (selector === '[data-open-task]' ? door : null) } }), true);
         assert.equal(openTaskReference({ target: { closest: () => null } }), false);
         assert.equal(openTaskReference({ target: {} }), false);
-        assert.deepEqual(raised, [{ task_id: 'c0ffee42', chat_id: 1 }]);
+        assert.deepEqual(raised, [{ task_id: 'c0ffee42', chat_id: 1, opener: door }], 'the door goes along: the way back gives it the focus');
     } finally {
         delete globalThis.window;
     }

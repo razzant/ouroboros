@@ -297,7 +297,7 @@ def test_a_provider_save_beside_an_old_global_tier_lets_the_proposed_light_keep_
     response = client.post("/api/settings", json={**{slot: shown[slot] for slot in SLOTS},
                                                   "OPENROUTER_API_KEY": "sk-or-present-key"})
     assert response.status_code == 200, response.text
-    saved = _saved(install)
+    saved = cfg.role_tier_document(_saved(install))
     assert saved[legacy] == "fast" and "OUROBOROS_MODEL_PROCESSING_PREFERENCES" not in saved
     assert _slots(_task_start()) == (main, *SHIPPED[1:]) and tier() == "fast"
 
@@ -1022,7 +1022,7 @@ def test_the_zero_key_preset_replaces_only_todays_shipped_main_never_a_saved_for
 
 
 def test_the_wizard_proposes_no_router_ids_for_several_direct_providers():
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     defaults = build_setup_bootstrap({}, fresh_install=True)["modelDefaults"]
     assert defaults["direct-multi"]["main"] == "" and not any(defaults["direct-multi"].values())
@@ -1269,7 +1269,8 @@ LOCAL_ALL = {"LOCAL_MODEL_SOURCE": "/models/m.gguf", "USE_LOCAL_MAIN": True, "US
 
 def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_and_colab(install, monkeypatch):
     from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
-    from ouroboros.settings_setup_contract import build_setup_bootstrap, derive_provider_profile
+    from ouroboros.settings_setup_contract import derive_provider_profile
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     _write(install, LOCAL_ALL)
     boot = _slots(_task_start())
@@ -1356,8 +1357,8 @@ def test_a_factory_catalog_follows_an_access_change_and_an_operator_catalog_stil
 
 
 def test_the_wizards_scout_keeps_its_own_lights_binding(install, monkeypatch):
-    """The Auto helpers each run in their own role's whole binding: a distinct managed Light keeps
-    its own account pin and processing, never Main's; a local Light keeps its local label."""
+    """A distinct managed Light keeps its own account pin without turning role Fast
+    into an agent override. A local Light keeps its local label."""
     _write(install, {"OUROBOROS_MODEL": "claudexor::codex=gpt-5.6-sol",
                      "OUROBOROS_MODEL_LIGHT": "claudexor::claude=claude-opus-5-5",
                      "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
@@ -1367,7 +1368,7 @@ def test_the_wizards_scout_keeps_its_own_lights_binding(install, monkeypatch):
                                                   "credential_profile_id": "account-a"}
     assert actors["fast-scout"]["route"] == {"kind": "api_model", "target_id": "claudexor::claude=claude-opus-5-5",
                                              "credential_profile_id": "account-b"}
-    assert actors["fast-scout"].get("processing_preference") == "fast"
+    assert not actors["fast-scout"].get("processing_preference")
     assert not actors["primary-builder"].get("processing_preference")
     m._MIGRATIONS_SEEN.clear()
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-present-key")
@@ -1400,11 +1401,13 @@ def _on(pin="", processing=""):
 @pytest.mark.parametrize("difference, expected", [
     ({"OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"}},
      {"primary-builder": _on("account-a"), "fast-scout": _on("account-b"), **ON_ROUTER}),
+    ({"OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "economy"}},
+     {"primary-builder": _on(), "fast-scout": _on(processing="economy"), **ON_ROUTER}),
     ({"OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "fast"}},
-     {"primary-builder": _on(), "fast-scout": _on(processing="fast"), **ON_ROUTER}),
+     {"primary-builder": _on(), **ON_ROUTER}),
     ({"OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-a"}},
      {"primary-builder": _on("account-a"), **ON_ROUTER}),
-], ids=["other-account", "other-processing", "same-binding"])
+], ids=["other-account", "other-processing", "role-fast-alone", "same-binding"])
 def test_a_light_on_mains_model_is_a_second_helper_only_when_its_binding_differs(install, difference, expected):
     from ouroboros.gateway import onboarding as gw_onboarding
 
@@ -1430,4 +1433,4 @@ def test_the_settings_draft_keeps_the_compiled_helpers_without_an_unpinned_twin(
                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "fast"}}
     resolution, _diagnostics = resolve_settings_subagent_candidate(settings)
     assert _helpers(configured_subagents_dict(resolution.config)["items"]) == {
-        "primary-builder": _on("account-a"), "fast-scout": _on("account-b", "fast"), **ON_ROUTER}
+        "primary-builder": _on("account-a"), "fast-scout": _on("account-b"), **ON_ROUTER}

@@ -38,7 +38,7 @@ def test_every_list_editor_reveals_its_added_entry_through_the_shared_helper() -
 
 def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> None:
     """docs/DESIGN.md "List editors": the section-level line and the row-local
-    tint appear only after the owner tried to save; Save and Finish say so
+    tint appear only after the owner tried to save; Save says so
     through `noteSaveAttempt`, which judges the rows that existed then (a row
     added afterwards is fresh again), and `validate()` stays pure."""
     editor = _read(MODULES / "subagents_settings.js")
@@ -48,7 +48,6 @@ def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> 
     assert "row._uiAttempted = true" in editor
     assert "Boolean(row._uiAttempted) && " in editor
     assert "row._uiAttempted && errors.length" in primitives
-    assert "agentsStep?.noteSaveAttempt?.();" in _read(MODULES / "onboarding_wizard.js")
 
 
 def test_the_review_pool_is_a_catalog_mark_and_the_route_primitives_stay_reviewer_free() -> None:
@@ -75,13 +74,11 @@ def test_heavy_card_is_gone_but_provider_test_contract_and_controls_remain() -> 
     # hand-maintained card table in Settings: a role's page draws the shared editor.
     assert "modelRolesHost(hostId)" in _read(MODULES / "settings_models.js")
     assert "slot.note" in _read(MODULES / "model_roles.js")
-    # Every API key row carries its Test; the probe runs against that row's draft only.
+    # Every API key page carries its Test; the probe runs against that key's draft only.
     connections = _read(MODULES / "settings_connections.js")
-    # Button presence belongs to the rendered page, regardless of which module
-    # owns its markup: web/tests/provider_test.test.js exercises every key row.
     assert "apiClient.providerTest(body)" in connections
-    assert "{ provider_id: card.kind, connection: names(card.kind).get(row), overrides }" in connections
-    assert "providerTestResultIsCurrent" in connections
+    assert "{ provider_id: kind, connection: key.name || newName(" in connections
+    assert "const current = sent === generation" in connections
 
 
 def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
@@ -91,9 +88,8 @@ def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
     assert "'/api/onboarding/subagents/preview'" in client
     assert "response?.available_subagents" in _read(MODULES / "subagents_settings.js")
     assert "refreshSubagentsPreview" in step
-    assert "OUROBOROS_SUBAGENTS: catalogDraft()," in wizard
-    assert "function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }" in wizard
-    assert "Heavy', trim(state.heavyModel)" not in wizard
+    # What Start sends of the list, and when, is held by web/tests/onboarding_core.test.js.
+    assert "OUROBOROS_SUBAGENTS: roster()" in wizard
     assert "OUROBOROS_MODEL_HEAVY" not in wizard
 
 
@@ -113,7 +109,7 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     # compiles its families from it and lets familyLabel resolve each product name.
     assert "export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];" in harnesses
     assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
-    assert "familyLabel(family.harness" in step
+    assert "familyLabel(harness, snapshot, { catalogKnown })" in step
     assert "{ harness: 'agy', label:" not in step
     status = schemas["ClaudexorStatusResponse"]
     assert status["properties"]["subagent_last_delegation"]["type"] == "object"
@@ -125,8 +121,8 @@ def test_generated_preview_is_background_and_whole_draft_clean_gated() -> None:
     editor = _read(MODULES / "subagents_settings.js")
     wizard = _read(MODULES / "onboarding_wizard.js")
     assert "void maybeRefreshGeneratedPreview({ force: true });" in editor
-    assert "void agentsStep.refreshSubagentsPreview({ force: true });" in wizard
-    assert "agentsStep?.invalidateGeneratedPreview();" in wizard
+    assert "void agents()?.refreshSubagentsPreview({ force: true });" in wizard
+    assert "agents()?.invalidateGeneratedPreview();" in wizard
 
 
 def test_status_refresh_and_active_task_copy_keep_the_frozen_semantics() -> None:
@@ -182,7 +178,7 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     # Keep the separate one-writer boundary here.
     assert "saveSettings" not in editor and "fetch(" not in editor and "/api/settings" not in editor
     assert "await writeEntry(KEY, id, change," in editor
-    assert "return saveAgentSettings(input, edit ? dependencies : []);" in editor
+    assert "return saveAgentSettings({ ...input, fast, ordinary }, edit ? dependencies : []);" in editor
     adapter = _read(MODULES / "agent_computer_field.js")
     assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"

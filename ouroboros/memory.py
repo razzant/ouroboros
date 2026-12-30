@@ -774,12 +774,13 @@ class Memory:
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
         stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
-        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "",
+        include_consolidation: bool = True, upper: Optional[int] = None, conversation: str = "", room_resolver: Any = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
         Explicit recall requests the whole biography. Room consumers supply their
-        room address so filtering never reads another room's history first.
+        room address so filtering never reads another room's history first. A capture can lend
+        its checked ``room_resolver`` across streams.
         ``newest`` (a whole-stream read without A2A and without a predicate): only that many rows, the newest in
         reading order (``chat_chain.reading_tail``) less the newest ``skip``, with the whole order's count in
         ``matched_rows`` and ``coverage["reading_tail"]["total"]``; a timed room without its reading index reads
@@ -810,7 +811,7 @@ class Memory:
             elif room_id is None:
                 source = ds.iter_rows(self.drive_root, "chat", upper=upper)
             else:
-                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown)
+                source = chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown, resolver=room_resolver)
             entries = []
             for entry in source:
                 if (not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
@@ -977,7 +978,7 @@ class Memory:
             ("progress.jsonl", "## Recent progress", lambda rows: self.summarize_progress(rows, limit=50), 50,
              lambda n: f"newest 50 rendered of {n} loaded" if n > 50 else ""),
             ("tools.jsonl", "## Recent tools", self.summarize_tools, 20,
-             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only: a commit call that did not end well, a refused review, a commit kept with failed tests" if n > 10 else ""),
+             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only: a commit call that did not end well, a refused review, a commit kept with a test warning" if n > 10 else ""),
             ("events.jsonl", "## Recent events", self.summarize_events, 200, lambda n: ""),
         )
 
@@ -1011,7 +1012,7 @@ class Memory:
         """One line per LOGICAL call (#1316): a start with no later row is an
         unknown outcome, a caller whose wait ended is not a failed handler. The newest
         ten render; of the ten before them only a commit call that did not end well,
-        a refused review and a commit kept with failed tests, each with its words, equal words
+        a refused review and a commit kept with a test warning, each with its words, equal words
         once on the newest call that has them. An outcome is what the settlement recorded, never
         a word found in the result: a file that quotes a refusal was read well."""
         from ouroboros.tool_call_log import logical_calls
@@ -1044,14 +1045,17 @@ class Memory:
                     status = "·"
             elif "result_preview" in settled:  # Only untyped legacy settlements infer from text.
                 status = "·" if str(settled["result_preview"]).lstrip().startswith("⚠️") else "✓"
-            red = (e.get("tool_result_meta") or {}).get("post_commit_tests") == "failed"
+            checks = (e.get("tool_result_meta") or {}).get("post_commit_tests")
             held = settled is not None and (e.get("status") == "review_blocked"
-                                            or tool in REVIEWED_MUTATIVE_TOOLS and status != "✓")
-            if index < len(calls) - 10 and not (held or red):
+                                            or tool in REVIEWED_MUTATIVE_TOOLS and status != "✓"
+                                            or checks in ("failed", "memory_stop"))
+            if index < len(calls) - 10 and not held:
                 continue
-            if red:
+            if checks == "failed":
                 note = " (commit kept, its tests failed)"
-            words = short(one_line(e.get("result_preview")), 300) if held or red else ""
+            elif checks == "memory_stop":
+                note = " (commit kept, tests interrupted by low memory)"
+            words = short(one_line(e.get("result_preview")), 300) if held else ""
             lines.append((f"{status} {tool} {hint_str}".strip() + note, words))
         newest = {words: index for index, (_line, words) in enumerate(lines)}
         return "\n".join(line + (f": {words}" if words and newest[words] == index else "")

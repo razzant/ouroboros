@@ -4,8 +4,8 @@ A binding names the Project room a task's work lives in; ``projects_registry`` k
 lock that orders a bind with a deletion, and the room rule. One row per task: ``facts`` is the row exactly as
 written without ``source_text`` (a non-dict legacy value too), beside the two projections a reader selects by:
 ``project_chat_id`` (the room index; only a positive signed-64-bit integer, else NULL with the value kept in
-``facts``) and the ``text_digest`` of a retained copy. ``seq`` moves with every insert and with the one one-way enrichment
-(a ref-less row gains its origin); ``first_seq``, the insertion ordinal, never moves: it orders every whole
+``facts``) and the ``text_digest`` of a retained copy. Inserts, origin enrichment and import conflicts advance
+``seq``. The insertion ordinal ``first_seq`` never moves. It orders every whole
 map and the schema-1 export, so a warm and a cold process answer the same map bytes. A retained copy of the
 owner's opening words (a cross-room origin) is stored once per exact byte sequence in ``binding_texts``,
 keyed by the SHA-256 of its exact UTF-8 bytes (``surrogatepass``), never by ``source_ref.text_sha256``,
@@ -14,11 +14,16 @@ the exact bytes as a BLOB. ``meta``: ``bindings_epoch`` (minted with the table),
 ``bindings_import`` (the boot import's receipt: ``none``/``done``/``failed``/``owed``) and
 ``bindings_export`` (the export for an older body, which fences binds until it is abandoned or consumed).
 
-Readers raise the store's typed errors; an import recorded ``failed`` or ``owed`` is ``StoreMigrating``,
-never "no binding" (that is the recorded state, never a test of the legacy file's presence). The whole map
-is one process-held slim projection per store file and ``(epoch, seq)``, refreshed by ``WHERE seq > ?``; it
-serves only after a successful read of the current revision. A display (``display``) reads without waiting and,
-when the store cannot answer now, shows the map this process last read (``last_known``, memory only).
+Strict reads raise typed errors for unavailable bindings, including an import still owed or failed.
+``select_bindings`` and ``select_in`` take matching slim rows in insertion order. ``project_activity`` proves
+exact Project ids and reports gaps. The optional reverse keys and their backfill live in ``store_binding_index``.
+Inside ``one_read`` or ``read_before``, ``select_bindings`` and ``project_activity`` use the operation's pinned
+map. The process checks the file and runs one meta query per warm hit, refreshing by ``WHERE seq > ?`` on
+change. This assumes inserts and in-place updates with a fresh sequence. Raw SQL DELETE or REPLACE needs
+a cold map even if the sequence advances. A warm hit cannot detect schema damage at the same revision.
+A display alone may fall back to ``last_known``.
+Only standalone address lookups can reuse recent positive placements from this file.
+History, membership and effects never borrow them. ``store_binding_rows`` owns the schema and codec.
 The legacy file ``state/project_task_bindings.json`` is imported at boot (``import_legacy``, also at the
 first write that creates the table) and archived byte-identical under ``archive/``; ``export_for_older_body``
 writes it back, with every copy inline, for a body without this reader, and ``python -m
@@ -40,155 +45,95 @@ import sqlite3
 import sys
 import threading
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
+from ouroboros import store, store_binding_index as _index
+from ouroboros.store_binding_index import BindingRequest, BindingSelection, BindingStamp, UnreadableBinding
+from ouroboros.store_binding_rows import (
+    EPOCH, EXPORT, IMPORT, SEQ, TABLE, VERSION, _Rows, _joined, _present, _put, room_address as room_address,
+    SCHEMA as SCHEMA, TEXTS as TEXTS, text_digest as text_digest, upgrade as upgrade, binding_address,
+)
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 log = logging.getLogger(__name__)
 
-TABLE, TEXTS = "task_bindings", "binding_texts"
-VERSION = 15  # the store schema version that holds the tables
 LEGACY_REL = pathlib.Path("state") / "project_task_bindings.json"
 LEGACY_SCHEMA_VERSION = 1
 ARCHIVE_PREFIX = "project_task_bindings_"
-EPOCH, SEQ, IMPORT, EXPORT = "bindings_epoch", "bindings_seq", "bindings_import", "bindings_export"
-_STATEMENTS = (
-    f"CREATE TABLE IF NOT EXISTS {TABLE} (task_id TEXT PRIMARY KEY, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL,"
-    " project_chat_id INTEGER, text_digest TEXT, facts TEXT NOT NULL)",
-    f"CREATE INDEX IF NOT EXISTS task_bindings_seq ON {TABLE}(seq)",
-    f"CREATE INDEX IF NOT EXISTS task_bindings_room ON {TABLE}(project_chat_id, seq)",
-    f"CREATE TABLE IF NOT EXISTS {TEXTS} (digest TEXT PRIMARY KEY, text NOT NULL)",
-)
-SCHEMA = "".join(statement + ";\n" for statement in _STATEMENTS)
-_COLUMNS = ("project_chat_id", "text_digest")
-_SLIM = ("task_id", "first_seq", "seq", "facts")
 COPY_UNREADABLE = "source_text_unreadable"  # on a content reader's row: its retained copy is missing or damaged
 _SURROGATE = re.compile("[\ud800-\udfff]")
-_HELD: Dict[str, Tuple[Any, str, int, Dict[str, Any]]] = {}  # root -> (store file, epoch, seq, the slim map then)
+
+
+class _Held(NamedTuple):
+    file: Any
+    epoch: str
+    seq: int  # revision of the whole map, -1 before its first read
+    rows: dict
+    recent: dict  # task id -> (read revision, positive placement), display fallback only
+
+
+_HELD: Dict[str, _Held] = {}
+_RECENT_LIMIT = 256
 _HELD_LOCK = threading.Lock()
 _ONE_READ: contextvars.ContextVar = contextvars.ContextVar("bindings_one_read", default=None)
-
-
-# ---------------------------------------------------------------------------------------------- the codec
-
-def text_digest(text: str) -> str:
-    """The key of a retained copy: SHA-256 of its exact UTF-8 bytes (a lone surrogate as its ``surrogatepass`` bytes)."""
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-
-
-def _stored(text: str) -> Any:
-    try:
-        text.encode("utf-8")
-        return text
-    except UnicodeEncodeError:
-        return sqlite3.Binary(text.encode("utf-8", "surrogatepass"))
-
-
-def _decoded(kind: str, value: Any) -> str:
-    return bytes.fromhex(value).decode("utf-8", "surrogatepass") if kind == "blob" else str(value)
-
-
-def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
-    """``(facts, text, digest)``: only a string ``source_text`` leaves the facts."""
-    if isinstance(value, dict) and isinstance(value.get("source_text"), str):
-        text = value["source_text"]
-        return machine_json({key: item for key, item in value.items() if key != "source_text"}), text, text_digest(text)
-    return machine_json(value), None, None
-
-
-def room_address(value: Any) -> int:
-    """A room address as a binding names it: an exact positive integer SQLite holds losslessly, else 0 (never
-    coerced: a JSON ``true`` is no chat 1, a value beyond signed 64 bits no room)."""
-    return value if type(value) is int and 0 < value < 2 ** 63 else 0
-
-
-def _columns(value: Any, digest: Optional[str]) -> Tuple[Any, ...]:
-    """The projections: the room only when it is a room address (any other legacy value stays in ``facts`` alone,
-    never failing the write), and the copy's digest."""
-    return (room_address(value.get("project_chat_id") if isinstance(value, dict) else None) or None, digest)
-
-
-def _put(txn: Any, tid: str, value: Any, seq: int, found: bool) -> int:
-    """Write one row at ``seq``: its copy once by digest, then in place (the insertion ordinal stays) or new.
-    Returns the number of copies inserted (0 or 1)."""
-    facts, text, digest = _split(value)
-    added = 0
-    if text is not None:
-        added = txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)",
-                                 (digest, _stored(text))).rowcount
-    if found:
-        txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
-                         "WHERE task_id=?", (seq, *_columns(value, digest), facts, tid))
-    else:
-        txn.conn.execute(f"INSERT INTO {TABLE} (task_id, first_seq, seq, {', '.join(_COLUMNS)}, facts) "
-                         f"VALUES ({', '.join('?' * (4 + len(_COLUMNS)))})", (tid, seq, seq, *_columns(value, digest), facts))
-    return added
-
-
-def _joined(facts: Any, text: str) -> Dict[str, Any]:
-    """The row as written: the copy back right after its ``source_ref``, where the writer put it."""
-    row: Dict[str, Any] = {}
-    for key, value in facts.items():
-        row[key] = value
-        if key == "source_ref":
-            row["source_text"] = text
-    row.setdefault("source_text", text)
-    return row
-
-
-# ---------------------------------------------------------------------------------------------- the schema
-
-def upgrade(txn: Any, held: int, target: int) -> None:
-    """The schema-15 step inside the store's version publication gate (``Txn.set_meta``): DDL and the epoch."""
-    if held < VERSION <= target:
-        for statement in _STATEMENTS:
-            txn.conn.execute(statement)
-        if txn.meta(EPOCH) is None:
-            txn.set_meta(EPOCH, uuid.uuid4().hex)
-
-
-def _present(txn: Any) -> bool:
-    """Whether the store holds the table (memoized on the transaction): a store below schema 15 holds no binding."""
-    held = getattr(txn, "_bindings", None)
-    if held is None:
-        held = txn._bindings = txn.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone() is not None
-    return held
 
 
 def _drop_meta(txn: Any, key: str) -> None:
     txn.conn.execute("DELETE FROM meta WHERE key=?", (key,))
 
 
+def _decode_meta(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError, TypeError) as exc:
+        raise store.StoreMigrating("Unreadable task binding metadata") from exc
+
+
 def _state(txn: Any) -> Dict[str, Any]:
     """The bindings' meta keys and the store's phase in ONE query."""
-    found = {record[0]: json.loads(record[1]) for record in txn.conn.execute(
-        "SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, 'phase')", (EPOCH, SEQ, IMPORT, EXPORT))}
-    return {"epoch": str(found.get(EPOCH) or ""), "seq": int(found.get(SEQ) or 0),
-            "import": found.get(IMPORT) or {}, "export": found.get(EXPORT), "phase": found.get("phase")}
+    records = txn.conn.execute("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, 'phase')", (EPOCH, SEQ, IMPORT, EXPORT))
+    found = {key: _decode_meta(raw) for key, raw in records}
+    epoch, seq = found.get(EPOCH, ""), found.get(SEQ, 0)
+    if not isinstance(epoch, str) or type(seq) is not int or seq < 0:
+        raise store.StoreMigrating("Unreadable task binding revision")
+    return {"epoch": epoch, "seq": seq,
+            "import": found.get(IMPORT, {}), "export": found.get(EXPORT), "phase": found.get("phase")}
 
 
-def _point(epoch: str, seq: int) -> list:
-    """A revision as its witnesses hold it: ``[epoch, seq]``; no binding yet is one point whatever the store (a
-    store created meanwhile mints its epoch without changing what the bindings say)."""
-    return [epoch, seq] if seq else ["", 0]
+def _refusal(receipt: Any) -> str:
+    """Why an import receipt withholds the bindings: ``failed``, ``owed`` or ``malformed``; ``""`` when they read.
+    ``{}`` is no receipt: a store older than the tables, or one no import has reached."""
+    state = receipt.get("state") if isinstance(receipt, dict) else None
+    if receipt == {} or state in ("none", "done"):
+        return ""
+    return state if state in ("failed", "owed") else "malformed"
+
+
+def import_refusal(txn: Any) -> str:
+    """``_refusal`` of the receipt in the caller's snapshot, in one read. A missing key is no receipt; a stored null
+    and broken JSON are malformed."""
+    record = txn.conn.execute("SELECT value FROM meta WHERE key=?", (IMPORT,)).fetchone()
+    try:
+        return _refusal({} if record is None else _decode_meta(record[0]))
+    except store.StoreMigrating:
+        return "malformed"
 
 
 def _require_readable(state: Dict[str, Any]) -> None:
     """Bindings read only from a published store (or by the store's own service steps) whose import is ready: an
     export's or a retired store's rows, and an import recorded failed or owed, are typed-unavailable, never a map."""
-    from ouroboros import store
-
     if (state.get("phase") or store.PUBLISHED) != store.PUBLISHED and not getattr(store._SERVICE, "active", False):
         raise store.StoreRetired(f"task bindings unavailable: the current store's phase is {state['phase']}")
-    receipt = state["import"] if isinstance(state["import"], dict) else {}
-    if receipt.get("state") in ("failed", "owed"):
-        raise store.StoreMigrating(f"task bindings unavailable: their import is {receipt['state']}"
+    receipt = state["import"]
+    refusal = _refusal(receipt)
+    if refusal == "malformed":
+        raise store.StoreMigrating("task bindings unavailable: malformed import receipt")
+    if refusal:
+        raise store.StoreMigrating(f"task bindings unavailable: their import is {refusal}"
                                    f" ({receipt.get('reason') or receipt.get('error') or 'unknown'})")
 
 
 def _require_writable(txn: Any, state: Dict[str, Any]) -> None:
-    from ouroboros import store
 
     if not _present(txn):
         raise store.StoreMigrating("task bindings unavailable: the store predates their table")
@@ -200,47 +145,98 @@ def _require_writable(txn: Any, state: Dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------------------------------- reads
 
-class _Rows:
-    """The rows one read captured in ONE aggregate step (``store_capture``), each with its copy joined when asked;
-    decoded only after the transaction ended. No table: no rows."""
-
-    __slots__ = ("captured", "texts")
-
-    def __init__(self, txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool = False) -> None:
-        from ouroboros.store_capture import capture
-
-        self.texts, self.captured = texts, None
-        if _present(txn):
-            joined = (", typeof(t.text) AS kind, CASE WHEN typeof(t.text)='blob' THEN hex(t.text) ELSE t.text END AS value"
-                      f" FROM {TABLE} b LEFT JOIN {TEXTS} t ON t.digest = b.text_digest") if texts else f" FROM {TABLE} b"
-            sql = ("SELECT b.task_id AS task_id, b.first_seq AS first_seq, b.seq AS seq, b.facts AS facts, "
-                   "b.text_digest AS text_digest" + joined + (f" {where}" if where else ""))
-            self.captured = capture(txn.conn, sql, params, (*_SLIM, "text_digest", *(("kind", "value") if texts else ())))
-
-    def tuples(self) -> List[tuple]:
-        return [] if self.captured is None else sorted(self.captured.tuples(), key=lambda record: record[1])
-
-    def full(self) -> List[Tuple[str, Any, bool]]:
-        """``(task id, row, intact)`` in insertion order; a row whose copy is missing or damaged is not intact."""
-        out = []
-        for record in self.tuples():
-            task_id, value, digest = str(record[0]), json.loads(record[3]), record[4]
-            try:
-                text = _decoded(record[5], record[6]) if digest and record[5] in ("text", "blob") else None
-            except ValueError:  # bytes no surrogatepass decoding gives back: this row's copy, not the read, is damaged
-                text = None
-            intact = not digest or (text is not None and text_digest(text) == digest)
-            out.append((task_id, _joined(value, text) if digest and intact else value, intact))
-        return out
+def _readable_state(txn: Any) -> Dict[str, Any]:
+    state = _state(txn)
+    _require_readable(state)
+    return state
 
 
-def _read(root: Any, where: str, params: Tuple[Any, ...] = ()) -> "_Rows":
-    """One read of the rows ``where`` selects, their copies joined: typed errors when the bindings cannot be read now."""
-    from ouroboros import store
+def _read(root: Any, where: str, params: Tuple[Any, ...] = (), *, texts: bool = True) -> "_Rows":
+    """Capture one selection from a readable store. Only content readers join the retained copies."""
 
     with store.open_store(root, write=False) as txn:
-        _require_readable(_state(txn))
-        return _Rows(txn, where, params, texts=True)
+        state = _readable_state(txn)
+        _check_table(txn, state)
+        rows = _Rows(txn, where, params, texts=texts)
+        rows.revision = state["epoch"], state["seq"]
+        return rows
+
+
+def result_project(txn: Any, task_id: str) -> dict:
+    """One root's binding in the caller's transaction, independent of any display or event snapshot."""
+    _require_readable(_state(txn))
+    row = txn.conn.execute(f"SELECT facts FROM {TABLE} WHERE task_id=?", (task_id,)).fetchone()
+    if row is None:
+        return {}
+    facts = json.loads(row[0])
+    pid, chat = binding_address(facts)
+    if not pid or not chat or facts.get("task_id", task_id) != task_id:
+        raise ValueError("Project binding is unavailable")
+    return facts
+
+
+def observe_result_project(root: Any, task_id: str) -> tuple[str, str]:
+    """An unpaid lane check. Only two empty strings prove absence at this instant."""
+    try:
+        with store.open_store(root, write=False, wait_sec=0) as txn:
+            return result_project(txn, task_id).get("project_id", ""), ""
+    except (store.StoreError, OSError, ValueError, sqlite3.Error) as exc:
+        return "", type(exc).__name__
+
+
+def slim_rows(root: Any, task_ids: Iterable[str], *, strict: bool = True) -> Dict[str, Any]:
+    """Only the named tasks' held rows, without openings. A legacy null has a key, an unbound task has none.
+
+    A surrounding one_read (including read_before) owns the snapshot or failure for the whole operation.
+    Outside it, only a display may fall back to a recent address (project id and chat alone)
+    or a row of the last whole map. No selection becomes a whole map.
+    """
+
+    ids = list(dict.fromkeys(task_ids))
+    if not ids:
+        return {}
+    if _ONE_READ.get() is not None:
+        rows = projection(root) if strict else display(root)
+        return {tid: rows[tid] for tid in ids if tid in rows}
+
+    key, identity = str(pathlib.Path(root)), _identity(root)
+    try:
+        with contextlib.nullcontext() if strict else store.acquisition_budget(0):
+            selected = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?))",
+                             (json.dumps(ids),), texts=False)
+    except (store.StoreError, sqlite3.Error):
+        if strict:
+            raise
+        log.debug("Task addresses unavailable, showing the last known bindings", exc_info=True)
+        with _HELD_LOCK:
+            held = _HELD.get(key)
+            if held is None or held.file != identity:
+                return {}
+            return {tid: dict(held.recent[tid][1]) if tid in held.recent else held.rows[tid]
+                    for tid in ids if tid in held.recent or tid in held.rows}
+    rows = {tid: json.loads(facts) for tid, _, _, facts, _ in selected.tuples()}
+    if identity is not None:
+        _remember(key, identity, *selected.revision, ids, rows)
+    return rows
+
+
+def _remember(key, identity, epoch, seq, ids, rows):
+    """A newer whole map covers a selection. A selection can neither advance it nor fill its holes."""
+    with _HELD_LOCK:
+        held = _HELD.get(key)
+        if held is None or held[:2] != (identity, epoch):
+            held = _HELD[key] = _Held(identity, epoch, -1, {}, {})
+        if held.seq >= seq:
+            return
+        for tid in ids:
+            if tid in held.recent and held.recent[tid][0] > seq:
+                continue
+            held.recent.pop(tid, None)
+            project, chat = binding_address(rows.get(tid))
+            if chat:
+                held.recent[tid] = seq, {"project_id": project, "project_chat_id": chat}
+                if len(held.recent) > _RECENT_LIMIT:
+                    held.recent.pop(next(iter(held.recent)))
 
 
 def _marked(row: Any, intact: bool) -> Any:
@@ -260,11 +256,36 @@ def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
     return False, None
 
 
-def room_rows(root: Any, chat_id: int) -> List[Dict[str, Any]]:
+def room_rows(root: Any, chat_id: int, *, snapshot: Optional[dict] = None,
+              selected: Optional[dict] = None) -> List[Dict[str, Any]]:
     """Every row of one Project room with its copy joined, in insertion order (the room index; texts of this
-    room only). A row whose copy is missing or damaged comes without it, marked (``_marked``)."""
-    return [_marked(row, intact) for _tid, row, intact in _read(root, "WHERE b.project_chat_id=?", (int(chat_id),)).full()
-            if isinstance(row, dict)]
+    room only). A snapshot excludes later insertions and one-way origin enrichments. Match the table key
+    even when a legacy row omits its task id. A damaged copy has a mark (``_marked``).
+    An indexed reader supplies the tasks it placed in this room by reservation. Their stored
+    chat numbers can differ, so join the copies by the selected primary keys alone."""
+    if selected is not None:
+        if not selected:
+            return []
+        snapshot = selected
+        source = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?))", (json.dumps(list(selected)),))
+    else:
+        source = _read(root, "WHERE b.project_chat_id=?", (int(chat_id),))
+    rows = []
+    for tid, row, intact in source.full():
+        if not isinstance(row, dict):
+            continue
+        if snapshot is not None:
+            held = snapshot.get(tid)
+            if not isinstance(held, dict):
+                continue
+            if binding_address(row) != binding_address(held):
+                raise store.StoreError("Project placement changed while reading openings")
+            if held.get("source_ref") != row.get("source_ref"):
+                row, intact = dict(held), True
+        rows.append(_marked(row, intact))
+    if selected is not None and len(selected) != len(rows):
+        raise store.StoreError("Project opening selection changed")
+    return rows
 
 
 def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
@@ -286,32 +307,29 @@ def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
 
 def revision(root: Any) -> Tuple[str, int]:
     """``(epoch, seq)`` of ROOT's bindings: one meta read; typed errors when they cannot be read now."""
-    from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         state = _state(txn)
     _require_readable(state)
-    return tuple(_point(state["epoch"], state["seq"]))
+    return tuple(_index.point(state["epoch"], state["seq"]))
 
 
 def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
     """The Project rooms of the bindings written after ``seq`` (every bound room for ``None``) and the current
     revision ``[epoch, seq]``, in one read (the sequence index); typed errors when they cannot be read now."""
-    from ouroboros import store
     from ouroboros.store_capture import capture
 
     with store.open_store(root, write=False) as txn:
-        state = _state(txn)
-        _require_readable(state)
+        state = _readable_state(txn)
         captured = capture(txn.conn, f"SELECT DISTINCT project_chat_id AS chat FROM {TABLE} WHERE seq > ? AND "
                            "project_chat_id IS NOT NULL", (-1 if seq is None else int(seq),),
-                           ("chat",)) if _present(txn) else None
-    return {int(record[0]) for record in (captured.tuples() if captured else [])}, _point(state["epoch"], state["seq"])
+                           ("chat",)) if _check_table(txn, state) else None
+    return {int(record[0]) for record in (captured.tuples() if captured else [])}, _index.point(state["epoch"], state["seq"])
 
 
 @contextlib.contextmanager
 def one_read():
-    """One operation over many roots or rows (a roster, the roots one message may address, one events pass) reads
+    """One operation over many roots or rows (the roots one message may address, one events pass) reads
     each data root's bindings once: the first current read inside is remembered with its outcome (the map, or the
     typed unavailability a later strict read raises again without a second wait; a busy store is read again, its
     contention transient); a display's fallback is never remembered, and this context's own bind forgets the root.
@@ -326,6 +344,19 @@ def one_read():
         _ONE_READ.reset(token)
 
 
+def history_index(root, capture):
+    """Share an indexed history read's reservations with its other streams and retained openings.
+    A live frame or a read under the queue lock never asks for this, nor does an effect rely on it.
+    """
+    scope = _ONE_READ.get()
+    if scope is None or None in scope:
+        return capture()
+    key = ("history", str(pathlib.Path(root)))
+    if key not in scope:
+        scope[key] = capture()
+    return scope[key]
+
+
 @contextlib.contextmanager
 def read_before(root: Any, wait_sec: Optional[float] = None):
     """An operation that reads ROOT's bindings under a lock it must never hold through a store wait (the queue lock):
@@ -333,7 +364,6 @@ def read_before(root: Any, wait_sec: Optional[float] = None):
     is served from it (``one_read``): the lock spans memory only. A failure is remembered and raised where the
     bindings are read, typed, with no wait there. A placement committed between this read and the lock is not in it
     (disclosed: the placement marks its queued row under Q itself)."""
-    from ouroboros import store
 
     outer = _ONE_READ.get()  # inside a plain operation (an events pass) a before-Q read is its own
     token = _ONE_READ.set({}) if outer is not None and None not in outer else None
@@ -355,7 +385,6 @@ def projection(root: Any) -> Dict[str, Any]:
     """The whole slim map ``{task_id: row without its copy}`` in insertion order, one object per store file and
     ``(epoch, seq)`` shared by this process (no reader mutates it), served only after a successful read of the
     current revision (inside ``one_read``, that operation's own read); a failed read raises its typed error."""
-    from ouroboros import store
 
     key = str(pathlib.Path(root))
     scope = _ONE_READ.get()
@@ -374,72 +403,111 @@ def projection(root: Any) -> Dict[str, Any]:
     return rows
 
 
-def display(root: Any) -> Dict[str, Any]:
-    """The map a display shows: read now without waiting, else (the store busy or unable to answer) the map this
-    process last read (``last_known``; none when it read none). Only a current read is remembered by ``one_read``.
-    A display never fails on SQLite's errors, typed or untyped: a reader standing in for the store's own (a read-only
-    report's immutable one raises them untyped) is unable to answer too, and a memory capture goes on without it."""
-    from ouroboros import store
+def display_read(root: Any) -> tuple[Dict[str, Any], bool]:
+    """A complete map and whether it is current. Only a successful read is remembered by ``one_read``.
+    Store outages, including raw SQLite errors from a stand-in reader, permit a stale map.
+    Damaged binding facts propagate even when a strict read already recorded the failure."""
 
     key = str(pathlib.Path(root))
     scope = _ONE_READ.get()
-    if scope is not None and key in scope:
-        return last_known(root) if isinstance(scope[key], store.StoreError) else scope[key]
     try:
+        if scope is not None and key in scope:
+            return projection(root), True
         with store.acquisition_budget(0):
             rows = _current(root, key)
+    except UnreadableBinding:
+        raise
     except store.StoreError:
-        return last_known(root)
+        return last_known(root), False
     except sqlite3.Error:
         log.warning("task bindings unreadable by a stand-in store reader; the display shows the last-known map",
                     exc_info=True)
-        return last_known(root)
+        return last_known(root), False
     if scope is not None:
         scope[key] = rows
-    return rows
+    return rows, True
+
+
+def display(root: Any) -> Dict[str, Any]:
+    """Read without waiting, else show the last whole map."""
+    return display_read(root)[0]
 
 
 def last_known(root: Any) -> Dict[str, Any]:
     """The map this process last read for ROOT (memory only: no store acquisition), ``{}`` when none."""
     held = _HELD.get(str(pathlib.Path(root)))
-    return held[3] if held is not None else {}
+    return held.rows if held is not None else {}
 
 
 def _identity(root: Any) -> Any:
     """The store file's identity: a replaced file (a restored copy) is never answered from the map of another."""
-    from ouroboros import store
 
     try:
-        info = os.stat(store.store_path(root))
+        return store.file_identity(store.store_path(root))
     except OSError:
         return None
-    return (info.st_dev, info.st_ino)
+
+
+class _Projection(dict):
+    """The operation can outlive the process cache's copy of its revision."""
+    stamp: BindingStamp
+
+
+def _check_table(txn, state: Dict[str, Any]) -> bool:
+    """Only a pre-15 store lacks both witnesses. An absent root has an empty in-memory schema."""
+    if _present(txn):
+        if state["epoch"]:
+            return True
+        # Check the open database itself only on a missing epoch. A failed stat cannot prove absence.
+        if not state["seq"] and txn.conn.execute("PRAGMA database_list").fetchone()["file"] == "":
+            return True
+    elif not state["epoch"] and not state["seq"]:
+        # Only a missing key means schema 1. A stored JSON null is damage too.
+        record = txn.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        version = 1 if record is None else _decode_meta(record[0])
+        if type(version) is int and 0 < version < VERSION:
+            return False
+    raise store.StoreMigrating("Task bindings table or epoch unavailable")
 
 
 def _current(root: Any, key: str) -> Dict[str, Any]:
-    from ouroboros import store
-
-    identity, held = _identity(root), _HELD.get(key)
-    held = held if held is not None and held[0] == identity else None
+    held = _HELD.get(key)
+    if held is not None and held.file != _identity(root):  # invalidate a fallback even if the open below fails
+        with _HELD_LOCK:
+            if _HELD.get(key) is held:
+                del _HELD[key]
+        held = None
+    before_open = held
     with store.open_store(root, write=False) as txn:
-        state = _state(txn)
-        _require_readable(state)
+        state = _readable_state(txn)
+        stamp = BindingStamp.observed(txn, key, state, _identity)
+        identity = stamp.file
+        if held is not None and held.file != identity:
+            held = None
         if held is not None and held[1:3] == (state["epoch"], state["seq"]):
-            return held[3]
-        delta = held is not None and held[1] == state["epoch"] and held[2] < state["seq"]
-        records = _Rows(txn, "WHERE b.seq > ?", (held[2],)) if delta else _Rows(txn)
-    rows: Dict[str, Any] = dict(held[3]) if delta else {}
+            return held.rows
+        _check_table(txn, state)
+        delta = held is not None and held.epoch == state["epoch"] and 0 <= held.seq < state["seq"]
+        records = _Rows(txn, "WHERE b.seq > ?", (held.seq,)) if delta else _Rows(txn)
+    rows = _Projection(held.rows if delta else ())
+    rows.stamp = stamp
     for task_id, _first, _seq, facts, _digest in records.tuples():
-        rows[str(task_id)] = json.loads(facts)
+        rows[str(task_id)] = _index.decode_facts(facts)
     with _HELD_LOCK:
         current = _HELD.get(key)
-        if current is None or current[:2] != (identity, state["epoch"]) or current[2] <= state["seq"]:
-            _HELD[key] = (identity, state["epoch"], state["seq"], rows)
+        if current is None or current[:2] != (identity, state["epoch"]):
+            # Keep a file-backed map published while this reader held an older snapshot.
+            if current is not None and current.file is not None and (identity is None or current is not before_open):
+                return rows
+            current = _Held(identity, state["epoch"], -1, {}, {})
+        if current.seq <= state["seq"]:
+            recent = {tid: pair for tid, pair in current.recent.items() if pair[0] > state["seq"]}
+            _HELD[key] = _Held(identity, state["epoch"], state["seq"], rows, recent)
     return rows
 
 
 def forget(root: Any = None) -> None:
-    """Drop the held map (of ROOT, or of every root): a replaced store, a test's fresh root."""
+    """Drop the held map and keyed addresses for ROOT, or for every root."""
     with _HELD_LOCK:
         if root is None:
             _HELD.clear()
@@ -447,12 +515,107 @@ def forget(root: Any = None) -> None:
             _HELD.pop(str(pathlib.Path(root)), None)
 
 
+def _capture(txn, request):
+    state = _readable_state(txn)
+    stamp = BindingStamp.observed(txn, txn.root, state, _identity)
+    if not _check_table(txn, state):
+        return _index.BindingCapture(request, stamp)
+    return _index.select(txn, request, stamp, state["epoch"])
+
+
+def select_in(txn, *, task_ids=(), source_keys=(), project_chats=(), project_ids=(),
+              placement_chats=()) -> _index.BindingCapture:
+    """Copy from the caller's store snapshot. Call finish() after its transaction has closed."""
+    scope = _ONE_READ.get()
+    if scope is not None:
+        error = scope.get(str(txn.root))
+        if isinstance(error, store.StoreError):
+            raise error
+        raise store.StoreError("Use select_bindings for an operation with pinned bindings")
+    return _capture(txn, BindingRequest.of(task_ids, source_keys, project_chats, project_ids, placement_chats))
+
+
+def _selection(root, request):
+    scope = _ONE_READ.get()
+    try:
+        if scope is not None:
+            if None in scope and str(pathlib.Path(root)) not in scope:
+                raise store.StoreError("Task bindings were not read for this root before the lock")
+            rows = projection(root)
+            return _index.BindingCapture(request, rows.stamp, pinned=rows)
+        with store.open_store(root, write=False) as txn:
+            return _capture(txn, request)
+    except sqlite3.Error as exc:  # a stand-in store reader may leave SQLite errors untyped
+        raise store.StoreError("Task bindings unavailable") from exc
+
+
+def select_bindings(root, *, task_ids=(), source_keys=(), project_chats=(), project_ids=(),
+                    placement_chats=()) -> BindingSelection:
+    """A strict union of slim rows and independent placement proofs, all at one revision."""
+    request = BindingRequest.of(task_ids, source_keys, project_chats, project_ids, placement_chats)
+    return _selection(root, request).finish()
+
+
+def project_activity(root, project_ids: Iterable[str]) -> tuple[frozenset[str], bool]:
+    """Requested ids proved by exact Project ids, and whether every binding names one."""
+    return _selection(root, BindingRequest.of(project_ids=project_ids, activity=True)).activity()
+
+
+def display_activity(root, project_ids: set[str]) -> tuple[frozenset[str], bool]:
+    """A display never waits. A stale map cannot establish absence."""
+    try:
+        with store.acquisition_budget(0), store.published_transactions():
+            return project_activity(root, project_ids)
+    except store.StoreError:
+        return frozenset(), False
+
+
+def index_due(root, row, facts, child):
+    """Only published, writable bindings can advance the job. Let an interrupted pass settle even if
+    a foreground writer has since repaired the last dirty id."""
+    failed = row.get("state") == "failed"
+    if not child and failed and row.get("last_error"):
+        return False
+    try:
+        with store.open_store(root, write=False, published_only=True) as txn:
+            state = _readable_state(txn)
+            if state["export"] or not state["epoch"]:
+                return False
+            return _present(txn) and (row.get("state") == "pending" or _index.due(txn, state["epoch"], failed))
+    except (store.StoreMigrating, store.StoreRetired):
+        return False
+
+
+def fill_index(root, should_stop):
+    """A bounded page at a time. An interruption or a racing change leaves the cursor where it was."""
+    items = 0
+    while not should_stop():
+        with store.open_store(root, write=False) as txn:
+            state = _state(txn)
+            _require_writable(txn, state)
+            if not state["epoch"]:
+                raise store.StoreMigrating("Task bindings epoch unavailable")
+            page = _index.page(txn, state["epoch"])
+            if page.complete:
+                return {"state": "failed" if _index.damaged(txn) else "done", "items": items}
+        derived = page.derive()
+        live, gone, _ = derived
+        if should_stop():
+            break
+        with store.open_store(root, write=True) as txn:
+            state = _state(txn)
+            _require_writable(txn, state)
+            if not _index.publish(txn, state["epoch"], page, derived):
+                break
+        items += len(live) + len(gone)
+    return {"state": "pending", "items": items}
+
+
 # ---------------------------------------------------------------------------------------------- the writer
 
 def prepare(root: Any) -> None:
     """Before any lock a bind takes: a store below schema 15 gets its tables (the import owner's upgrade, under the
     caller's acquisition budget) and, when this first write creates them, a legacy file ROOT holds is imported."""
-    from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         ready = int(txn.meta("schema_version") or 1) >= VERSION and _present(txn)
@@ -470,7 +633,6 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
     same Project the ``origin`` fields it lacks (one-way); an existing ref is never changed, another Project is a
     ``ValueError`` (a binding is immutable). Returns ``(stored row, "inserted"|"enriched"|"unchanged", start,
     end)``, ``start``/``end`` the ``[epoch, seq]`` before and after (equal when nothing was written)."""
-    from ouroboros import store
 
     tid = str(row["task_id"])
     with store.open_store(root, write=True) as txn:
@@ -478,7 +640,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
         _require_writable(txn, state)
         found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()  # a write: decided inside it
         existing = found[0][1] if found else None
-        start = _point(state["epoch"], state["seq"])
+        start = _index.point(state["epoch"], state["seq"])
         outcome = "inserted"
         if isinstance(existing, dict):
             bound = str(existing.get("project_id") or "")
@@ -498,6 +660,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
     scope = _ONE_READ.get()
     if scope is not None:
         scope.pop(str(pathlib.Path(root)), None)  # this operation's later reads see its own bind
+        scope.pop(("history", str(pathlib.Path(root))), None)
     return dict(row), outcome, start, [epoch, seq]
 
 
@@ -547,6 +710,7 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
         existing = table.get(tid)
         if found and existing == value:
             continue
+        noted = False
         if found:
             if not (isinstance(existing, dict) and isinstance(value, dict)):
                 continue  # a malformed value on either side: the table's stays
@@ -554,6 +718,7 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
                 conflicts.append({"task_id": tid, "kept": {key: existing.get(key) for key in ("project_id", "project_chat_id", "bound_at")},
                                   "file": {key: value.get(key) for key in ("project_id", "project_chat_id", "bound_at")}})
                 value = {**existing, "import_conflict": {**conflicts[-1]["file"], "archived": _archive_path(root, sha).name}}
+                noted = True  # only the facts gain the note: the row's copy stays its own, readable or not
             elif isinstance(existing.get("source_ref"), dict) or not isinstance(value.get("source_ref"), dict):
                 continue  # enrichment is one way
             else:
@@ -563,7 +728,7 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
         else:
             counts["inserted"] += 1
         seq += 1
-        counts["texts"] += _put(txn, tid, value, seq, found)
+        counts["texts"] += _put(txn, tid, value, seq, found, facts_only=noted)
         table[tid] = value
     if seq != state["seq"]:
         if not state["epoch"]:
@@ -586,7 +751,6 @@ def _archive(root: pathlib.Path, source: pathlib.Path, sha: str) -> str:
     """Move the imported file byte-identical to ``archive/`` (idempotent by its content name). Across volumes the
     copy is staged beside the destination, synced and verified before it is published atomically; the source goes
     only once the destination holds its exact bytes (a torn earlier copy is replaced, never trusted)."""
-    from ouroboros.store import fsync_directory
 
     target = _archive_path(root, sha)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -606,9 +770,9 @@ def _archive(root: pathlib.Path, source: pathlib.Path, sha: str) -> str:
                 os.replace(staged, target)
             finally:
                 staged.unlink(missing_ok=True)
-        fsync_directory(target.parent)
+        store.fsync_directory(target.parent)
     source.unlink(missing_ok=True)
-    fsync_directory(source.parent)
+    store.fsync_directory(source.parent)
     return target.name
 
 
@@ -635,7 +799,6 @@ def import_legacy(root: Any, *, state: Optional[Dict[str, Any]] = None) -> Dict[
     records its outcome; any failure records ``failed`` with the error (readers unavailable, the file stays); a
     completed export this root expects back whose file is gone records ``owed`` and tells the owner once.
     Idempotent: a death after the commit finds the receipt and only finishes the move."""
-    from ouroboros import store
 
     root = pathlib.Path(root)
     if state is None:
@@ -663,7 +826,6 @@ def import_legacy(root: Any, *, state: Optional[Dict[str, Any]] = None) -> Dict[
 def record_failure(root: Any, exc: BaseException) -> None:
     """Best effort for an import that escaped (the boot step's last line): ``failed`` with the error, so readers
     answer unavailable, never an empty map."""
-    from ouroboros import store
 
     try:
         with store.open_store(root, write=True) as txn:
@@ -677,7 +839,6 @@ def record_failure(root: Any, exc: BaseException) -> None:
 
 def _import(root: pathlib.Path, source: pathlib.Path, state: Dict[str, Any], prior: Dict[str, Any],
             kept: Dict[str, Any]) -> Dict[str, Any]:
-    from ouroboros import store
 
     expected = _expected_export(root, state)
     try:
@@ -743,7 +904,6 @@ def _import(root: pathlib.Path, source: pathlib.Path, state: Dict[str, Any], pri
 
 
 def _record(root: pathlib.Path, receipt: Dict[str, Any], *, clear_export: bool) -> None:
-    from ouroboros import store
 
     with store.open_store(root, write=True) as txn:
         txn.set_meta(IMPORT, receipt)
@@ -770,7 +930,6 @@ def owed_notice(root: Any) -> str:
 def owed_notice_parts(root: Any) -> tuple[str, dict]:
     """What the owner has not heard yet about task bindings that cannot be read (``store_switch.startup_notice``
     sends it once): a missing expected return, a failed import, or an import still pending after its boot; else ""."""
-    from ouroboros import store
     from ouroboros.host_notice import phrase
 
     with store.open_store(root, write=False) as txn:
@@ -791,7 +950,6 @@ def owed_notice_parts(root: Any) -> tuple[str, dict]:
 
 
 def notice_told(root: Any) -> None:
-    from ouroboros import store
 
     with store.open_store(root, write=True) as txn:
         receipt = txn.meta(IMPORT)
@@ -816,7 +974,6 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
     (``legacy_file_kept``: no bind committed since); any other file is never overwritten unless it is this store's
     own recorded export (it is merged at the next boot). A copy that is missing or damaged leaves its row without
     inline text, named in the receipt; anything else that fails raises."""
-    from ouroboros import store
     from ouroboros.project_registry_recovery import registry_path, writer_lock
 
     root = pathlib.Path(root)
@@ -873,7 +1030,6 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
 def completed_export(root: Any) -> Optional[Dict[str, Any]]:
     """This store's completed export whose file still holds its exact bytes (a restart's preflight wrote it), else
     None: the restart exit then reuses it rather than writing it again."""
-    from ouroboros import store
 
     if store.probe(root)[0] == "absent":
         return None
@@ -885,7 +1041,6 @@ def completed_export(root: Any) -> Optional[Dict[str, Any]]:
 
 def _unwind(root: pathlib.Path, source: pathlib.Path, written: Optional[bytes]) -> None:
     """A failed export: its fence goes (binds open again) and only the bytes this attempt wrote are removed."""
-    from ouroboros import store
 
     try:
         with store.open_store(root, write=True, service=True) as txn:
@@ -903,7 +1058,6 @@ def _unwind(root: pathlib.Path, source: pathlib.Path, written: Optional[bytes]) 
 
 def abandon_export(root: Any) -> bool:
     """The switch did not happen: remove this body's own export (its digest) and lift the bind fence."""
-    from ouroboros import store
 
     root = pathlib.Path(root)
     with store.open_store(root, write=True, service=True) as txn:
@@ -926,7 +1080,6 @@ def evidence(root: Any) -> bool:
     """Whether ROOT's current store proves Project history: a binding row, or a genuine legacy file imported
     (an empty one included). Non-creating; a store that cannot answer raises its typed error. Another install's
     root is read only by that install (``install_identity``): here it proves nothing."""
-    from ouroboros import store
     from ouroboros.install_identity import StoreForeign
 
     if store.probe(root)[0] == "absent":

@@ -30,6 +30,17 @@ log = logging.getLogger(__name__)
 TOOL_NAME = "review_change"
 
 
+def change_task(author):
+    """Start outside any commit reservation. The producer's review_call will take
+    the weak reference to the original callback, never to a temporary forwarder."""
+    from ouroboros.review_wave import review_task_context
+
+    task = review_task_context(author)
+    if hasattr(author, "emit_progress_fn"):
+        task.emit_progress_fn = author.emit_progress_fn
+    return task
+
+
 def _tool_name(wave: Any) -> str:
     """The wave's own attempt-row tool name (``review_change.wave_tool_name``)."""
     from ouroboros.tools.review_change import wave_tool_name
@@ -534,6 +545,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     is a new physical attempt, while open or unknown custody is still collected and a
     usable verdict was already reused by the ledger (``reuse_or_none``)."""
     from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.tools.tool_context import review_task
     from ouroboros.review_state import (
         checkpoint_pending_review_invocation, make_repo_key, mark_review_attempt_paid, settle_completed_round,
         update_state,
@@ -546,9 +558,11 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     identity = {"repo_key": make_repo_key(wave.root), "tool_name": _tool_name(wave), "task_id": task_id}
     if getattr(wave, "rejoin", None) is None:
         settle_completed_round(ctx, drive, review_retry_key=wave.retry_key, **identity)
+    payer = review_task(ctx)
+    retry_key = wave.retry_key
 
-    def _record(*, paid: bool) -> None:
-        reserved = getattr(ctx, "_review_reserved_roster", None)
+    def _record(stamp_ctx, *, paid: bool) -> None:
+        reserved = getattr(stamp_ctx, "_review_reserved_roster", None)
         reserved = reserved if isinstance(reserved, dict) else {}
         triad = copy.deepcopy(list(reserved.get("multi_model_review") or []))
 
@@ -556,7 +570,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             number = holder["attempt"] or state.next_attempt_number(
                 identity["repo_key"], identity["tool_name"], task_id)
             state.record_attempt(attempt_record(
-                wave, ctx, status="reviewing", phase="review", paid=paid, attempt=number,
+                wave, stamp_ctx, status="reviewing", phase="review", paid=paid, attempt=number,
                 late_result_pending=not paid, triad_raw_results=triad))
             holder["attempt"] = number
 
@@ -565,13 +579,13 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     def _write() -> None:
         if holder["attempt"]:
             mark_review_attempt_paid(drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, **identity)
-        else:  # no reservation (a caller dispatching without one): the row and its paid fact at once
-            _record(paid=True)
+        else:  # unreserved direct send: record the private snapshot, never a later roster on the caller
+            _record(payer, paid=True)
         holder["paid"] = True
 
     def _checkpoint(*, surface: str, slot_id: str, operation_id: str, invocation_id: str) -> None:
         checkpoint_pending_review_invocation(
-            drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, surface=surface, slot_id=slot_id,
+            drive, attempt=holder["attempt"], review_retry_key=retry_key, surface=surface, slot_id=slot_id,
             operation_id=operation_id, invocation_id=invocation_id, **identity)
 
     def _withdraw(cause: str) -> List[Dict[str, Any]]:
@@ -596,8 +610,9 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             return []
         return unsent
 
-    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=opened_reservation(
-        ctx, wave, lambda: _record(paid=False), _withdraw))
+    ctx._review_paid_stamp = ReviewPaidStamp(
+        _write, fail_closed=True,
+        reserve=opened_reservation(ctx, wave, lambda: _record(ctx, paid=False), _withdraw))
     ctx._review_pending_invocation_checkpoint = _checkpoint
     return holder
 
@@ -739,14 +754,16 @@ def recorded_change_panel(ctx, attempt):
 
 
 def _own_pending_continuation(ctx, attempt, identity, slot_id, token, invocation) -> str:
-    """The handoff state of this author's exact projected successor, or no proof. Only UNSENT can
+    """The handoff state of this holder's exact projected successor, or no proof. Only UNSENT can
     carry a first POST; ENTERED gives the rejoin a wait, never an additional send right."""
     from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
     from ouroboros.review_continuation import _decision_holder, _last_decision
     from ouroboros.review_ledger import ledger_root, load_record, seat_open
     from ouroboros.store import StoreError
+    from ouroboros.tools.review_multi_model import review_request_task_id
 
     task, surface, op = identity["task_id"], identity["surface"], str(identity["row"].get("operation_id") or "")
+    holder = review_request_task_id(ctx)
     handoff = invocation.get("handoff")
     if (handoff not in (HANDOFF_UNSENT, HANDOFF_ENTERED) or not op or
             (invocation.get("state"), invocation.get("task_id"), invocation.get("surface"),
@@ -758,12 +775,16 @@ def _own_pending_continuation(ctx, attempt, identity, slot_id, token, invocation
         return ""
     if record.get("task_id") != task or record.get("surface") not in {"commit_gate", *OPENED_SURFACES}:
         return ""
+    if holder != task:
+        from ouroboros.tools.review_collection import continued_review_author
+        if record["surface"] != "commit_gate" or not continued_review_author(ctx, task):
+            return ""
     seat = next((row for row in record["rows"] if row.get("seat_id") == slot_id), None)
     if not seat or seat.get("operation_id") != op or not seat_open(seat):
         return ""
     decision = _last_decision(seat)
     return handoff if (decision.get("invocation_id") == token and decision.get("surface") == surface
-                       and _decision_holder(record, decision) == task) else ""
+                       and _decision_holder(record, decision) == holder) else ""
 
 
 def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: str) -> dict:
@@ -771,7 +792,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     from dataclasses import asdict
     from ouroboros.delegate_custody import invocation_record
     from ouroboros.delegate_engine_claims import first_handoff, opted_in
-    from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+    from ouroboros.delegate_invocation import CLAIM_RETURNED, HANDOFF_ENTERED, HANDOFF_UNSENT, MODE, never_entered
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_dispatch import recorded_invocation_tokens
     from ouroboros.review_live_join import recorded_live_review_attempt
@@ -782,7 +803,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     )
     from ouroboros.review_substrate import run_review_request
     from ouroboros.review_custody import _row_is_pending, custody_root, worker_custodian
-    from ouroboros.review_wave import current_review_wave
+    from ouroboros.review_wave import current_review_wave, returned_execution
 
     row = ((getattr(ctx, "_review_frozen_rows", {}) or {}).get(surface, {}) or {}).get(slot_id, {})
     read_only = bool(getattr(ctx, "_review_read_only", False))
@@ -795,7 +816,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     except (OSError, ValueError, KeyError, TypeError):
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     try:
-        recovered = recover_review_producer(root, request, slot, row, raise_unread=True)
+        recovered = recover_review_producer(root, request, slot, row, raise_unread=True, read_price=False)
     except OSError:  # saved bytes that did not read now stay a gap (``_collect_pending_row``), never a lost seat
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     if (recovered is not None and recovered.operation_state != "in_flight" and not review_lookup_only(recovered)
@@ -807,14 +828,16 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     token = tokens.pop() if len(tokens) == 1 else ""
     invocation = invocation_record(root, token) if token else None
     live = recorded_live_review_attempt(request, slot, row)
-    chosen = row.get("operation_id") in getattr(ctx, "_review_continuation_seats", ())
+    selected = getattr(ctx, "_review_continuation_seats", ())
+    chosen = row.get("operation_id") in selected
     author = str(getattr(ctx, "task_id", "") or "")
     custodian = worker_custodian(live) if chosen else getattr(live, "detached_custodian", None)
     if getattr(custodian, "task_id", None) != author:
         custodian = None
     foreign = str(getattr(owner, "task_id", "") or author) != author  # logical owner, not the taskless receipt address
     may_rejoin = live is None and not read_only and (not foreign or chosen)
-    claimed_rejoin = live is None and opted_in(invocation) and not first_handoff(invocation)
+    reserved = live is None and invocation is not None and first_handoff(invocation)
+    claimed_rejoin = live is None and opted_in(invocation) and not reserved
     lookup_only = review_lookup_only(recovered)
     if (may_rejoin and invocation and invocation.get("state") == "pending"
             and (claimed_rejoin or not lookup_only) and not str(row.get("operation_id") or "").startswith(PREFIX)):
@@ -822,23 +845,25 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
             return asdict(observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx, subject_error=gap))
     if claimed_rejoin:
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner, decide_claim=may_rejoin)
-    if live is None and lookup_only:
+    handoff = (_own_pending_continuation(ctx, owner, identity, slot_id, token, invocation)
+               if may_rejoin and invocation and (not chosen or reserved) else "")
+    # A failed local write can leave an unknown producer receipt before the first handoff.
+    # Only the current holder of this open, still empty reservation can finish it.
+    if reserved and not (handoff == HANDOFF_UNSENT and (chosen or not selected) and never_entered(invocation)
+                         and invocation.get(MODE) is True and not invocation.get(CLAIM_RETURNED)
+                         and not invocation.get("resume_decisions") and invocation.get("idempotency_key") == token):
+        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
+    if live is None and lookup_only and not (reserved and recovered.operation_state == "in_flight"
+                                             and recovered.usage.get("engine_claim") != "accepted"):
         # Legacy no-repost receipts can still resolve by exact non-creating lookup.
         if invocation and invocation.get("state") == "pending" and not read_only:
             bound, _miss = lookup_recorded_continuation_start(root, request, slot, row, token, attach_only=True)
             if not bound:
                 return asdict(recovered)
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
-    continuation = live is None and chosen
-    if live is None and ((foreign and not continuation) or read_only
-                         or not invocation or invocation.get("state") != "pending"):
+    if live is None and (not may_rejoin or not invocation or invocation.get("state") != "pending"):
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
-    first_send_only = foreign
-    handoff = (_own_pending_continuation(ctx, owner, identity, slot_id, token, invocation)
-               if live is None and not continuation else "")
-    if handoff == HANDOFF_UNSENT:
-        # Own a first handoff, not a replay: the launch boundary rechecks UNSENT under the existing lock.
-        continuation = first_send_only = True
+    continuation = live is None and (chosen or handoff == HANDOFF_UNSENT)
     if continuation and foreign and invocation.get("handoff") != HANDOFF_UNSENT:
         bound, actor = lookup_recorded_continuation_start(root, request, slot, row, token)
         if not bound:
@@ -851,7 +876,10 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     collector._last_review_slot_executions = {}
     if continuation:
         collector._review_receptive_continuation = True  # This exact pending invocation, not a cold read.
-        collector._review_continuation_first_send_only = first_send_only
+        # Skills has no task wait to name the author. The sender rechecks the reservation under lock.
+        collector._review_continuation_first_send_only = foreign or handoff == HANDOFF_UNSENT
+        if lookup_only:
+            collector._review_reserved_lookup = (recovered.operation_id, token, recovered.response_ref)
         collector.task_metadata = {**dict(getattr(ctx, "task_metadata", {}) or {}),  # original payer's own caps
                                    "root_task_id": invocation.get("root_task_id") or identity["root_task_id"] or identity["task_id"],
                                    "parent_task_id": invocation.get("parent_task_id") or ""}
@@ -863,19 +891,20 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
                                    "deadline_at": request.deadline_at,
                                    "root_task_id": request.reconciliation_identity["root_task_id"]}
     wave = current_review_wave()
-    with (wave.recorded_continuation_wait(request, custodian)
-          if wave is not None and (custodian is not None or handoff == HANDOFF_ENTERED) else nullcontext()):
-        result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
-    if getattr(collector, "_review_custody_lost", False):
-        ctx._review_custody_lost = True
+    try:
+        with (wave.recorded_continuation_wait(request, custodian)
+              if wave is not None and (custodian is not None or handoff == HANDOFF_ENTERED) else nullcontext()):
+            result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
+    finally:
+        if getattr(collector, "_review_custody_lost", False):
+            ctx._review_custody_lost = True
     actor = (result.actors or [{}])[0]
-    if not actor.get("late_result_pending"):  # this call's answer brings its own execution
+    if (actor.get("slot_id") == slot_id and actor.get("operation_id") == row.get("operation_id")
+            and actor.get("operation_id") and (kept := returned_execution(collector, actor))):
         from ouroboros.reviewer_slot_config import _LAST_EXECUTION_LOCK
-        with _LAST_EXECUTION_LOCK:  # never a late worker's write into this ctx, nor Settings' shared last row
-            kept = (getattr(collector, "_last_review_slot_executions", None) or {}).get(slot.slot_id)
-            if kept:
-                ctx._last_review_slot_executions = {**(getattr(ctx, "_last_review_slot_executions", None) or {}),
-                                                    slot.slot_id: kept}
+
+        with _LAST_EXECUTION_LOCK:  # merge sibling seats without touching Settings
+            ctx._last_review_slot_executions = {**(getattr(ctx, "_last_review_slot_executions", None) or {}), slot_id: kept}
     return actor
 
 
@@ -1205,10 +1234,11 @@ def reconcile_collected_attempt(root, ledger, attempt, record):
 
 def _invocation_closed(root, attempt, row, surface):
     """Exact start closure or terminal run proof, never an inference from missing or unreadable custody."""
-    from ouroboros import delegate_custody_current as current
+    from ouroboros import delegate_custody_current as current, store
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.delegate_engine_claims import closed_result, opted_in
-    from ouroboros.delegate_invocation import CLAIM, RECEIPT
+    from ouroboros.delegate_invocation import CLAIM, NOTHING_RAN, RECEIPT, read
+    from ouroboros.review_session_usage import plain_start_refusal
 
     token, operation = str(row.get("pending_invocation_id") or "").strip(), str(row.get("operation_id") or "")
     if not token or not operation or str(row.get("operation_state") or "") != "in_flight":
@@ -1216,19 +1246,25 @@ def _invocation_closed(root, attempt, row, surface):
     named = {"task_id": str(attempt.task_id or ""), "slot_id": str(row.get("slot_id") or row.get("slot") or ""),
              "operation_id": operation}
     try:
-        fate = current.invocation(root, token, lambda _root, request: {key: str(request.get(key) or "")
-                                                                    for key in (*named, "surface")})
-        if not fate or any(fate.get(key) != value for key, value in named.items()):
-            return None
-        if opted_in(fate) and fate.get("surface") != surface:
-            return None
-        if fate.get("state") == "failed_definite":
-            facts = {"invocation_id": token, "state": "failed_definite"}
-            if closed := closed_result(fate):
-                return "claim_closed", {**facts, **closed["facts"], "error": closed["detail"], "failure_code": closed["reason"]}
-            if not opted_in(fate) or (CLAIM in fate and fate[CLAIM] is None and not fate.get(RECEIPT)):
-                return "not_dispatched", facts
-            return None
+        with store.open_store(root, write=False) as txn:
+            fate = read(root, token, lambda _root, request: {key: str(request.get(key) or "")
+                                                           for key in (*named, "surface")}, txn=txn)
+            if not fate or any(fate.get(key) != value for key, value in named.items()):
+                return None
+            if opted_in(fate) and fate.get("surface") != surface:
+                return None
+            if fate.get("state") == "failed_definite":
+                facts = {"invocation_id": token, "state": "failed_definite"}
+                if closed := closed_result(fate):
+                    return "claim_closed", {**facts, **closed["facts"], "error": closed["detail"], "failure_code": closed["reason"]}
+                if opted_in(fate):
+                    if CLAIM in fate and fate[CLAIM] is None and not fate.get(RECEIPT):
+                        return "claim_unsent", facts
+                    return None
+                state, code = plain_start_refusal(txn, token, named["task_id"], fate)
+                if state == "sent_refusal":
+                    facts.update(start_sent=True, error=NOTHING_RAN, failure_code=code)
+                return state, facts
         entry = current.run(root, fate["run_id"]) if fate.get("state") == "started" and fate.get("run_id") else None
     except Exception:
         log.debug("review start %s: its custody record is unreadable; the row stays held", token, exc_info=True)
@@ -1246,6 +1282,7 @@ def custody_closed_seats(root, attempt, record, covered=(), reads=None):
     ``covered``: ``(surface, slot)`` pairs already proven."""
     from ouroboros.delegate_invocation import NOTHING_RAN
     from ouroboros.review_ledger import seat_open
+    from ouroboros.review_session_usage import claim_failure_details, claim_usage
 
     outcomes = {str(seat.get("seat_id") or ""): seat for seat in (record or {}).get("rows") or [] if isinstance(seat, dict)}
     wrapper = attempt.scope_raw_result if isinstance(attempt.scope_raw_result, dict) else {}
@@ -1261,19 +1298,29 @@ def custody_closed_seats(root, attempt, record, covered=(), reads=None):
         seat = {**row, "surface": surface, "late_result_pending": False, "custody_closure": facts, "usage": {
             key: value for key, value in (row.get("usage") or {}).items() if key != "pending_invocation_id"}}
         outcome = outcomes.get(slot) or {}
-        if state == "claim_closed":
+        if state in ("claim_closed", "sent_refusal"):
             from ouroboros.delegate_engine_claims import review_cost_gap
-            from ouroboros.review_session_usage import claim_failure_details
 
-            seat["usage"].update(engine_claim="refused", **review_cost_gap(facts["claim_resolution"]))
+            if state == "claim_closed":
+                seat["usage"].update(engine_claim="refused", **review_cost_gap(facts["claim_resolution"]))
+                seat["failure_details"] = claim_failure_details(seat["usage"])
+            else:
+                seat["usage"].update(start_sent=True, cost=None, cost_final=False)
             seat["usage"].pop("custody_state", None)
             closed.append({**seat, "status": "error", "operation_state": "settled", "outcome": {},
-                           "cost_usd": None, "cost_estimate": None, "transport_status": "",
-                           "failure_details": claim_failure_details(seat["usage"]),
+                           "cost_usd": None, "cost_kind": "unknown", "cost_estimate": None, "transport_status": "",
                            "failure_code": facts["failure_code"], "error": facts["error"],
                            **({"reset_at": facts["reset_at"]} if "reset_at" in facts else {})})
-        elif state == "not_dispatched":
+        elif state in ("claim_unsent", "legacy_unsent", "legacy_refusal"):
             # _merge_seat overlays the old row: empty values retire its provisional outcome and warning.
+            if state == "claim_unsent":
+                seat["usage"].update(claim_usage("unsent", None))
+                seat["failure_details"] = {**(seat.get("failure_details") or {}), **claim_failure_details(seat["usage"])}
+            elif state == "legacy_unsent":
+                seat["usage"].update(cost=0.0, cost_final=True)
+            if state != "legacy_refusal":
+                seat["usage"].pop("custody_state", None)
+                seat.update(cost_usd=seat["usage"]["cost"], cost_kind="measured", cost_estimate=None)
             if (seat.get("outcome") or {}).get("status") == "pending":
                 seat["outcome"] = {}
             if "service_gap" in seat:

@@ -73,6 +73,7 @@ def test_a_settled_task_is_answered_with_its_held_rows_as_the_newest_page_shows_
 
     # The question closes and the task settles with no new row: its rows say so again, nothing arrived.
     _task(tmp_path, "asker", "completed", 0, owner_quiz={"q1": {**QUESTION, "state": "closed"}})
+    history_attribution.drain()  # Start this process's counting window at the one recorded read.
     status, repaired = _read(tmp_path, page["after_cursor"], recorded=True)
     counted = history_attribution.drain()["groups"]
     assert status == 200 and repaired["messages"] == [], repaired
@@ -81,7 +82,7 @@ def test_a_settled_task_is_answered_with_its_held_rows_as_the_newest_page_shows_
     assert [row for row in newest["messages"] if row.get("history_id") in shown] == repaired["repairs"]
     question = next(row for row in repaired["repairs"] if row.get("msg_type") == "quiz")
     assert question["quiz"]["state"] == "closed"
-    assert [group.get("repairs") for group in counted] == ["settled"]
+    assert [(group.get("repairs"), group["n"]) for group in counted] == [("settled", 1)]
 
     # The window is up to date at the new cursor: the next read is quiet.
     status, quiet = _read(tmp_path, repaired["after_cursor"])

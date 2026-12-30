@@ -42,7 +42,6 @@ export function roomBarHtml({ asPanel, title }) {
             roomEdge: true,
             toolbarClass: 'ui-chrome-group',
             actionsHtml: mainHeaderActionsHtml(),
-            showMobileNav: false,  // a room's ☰ is its composer row's first control
         });
 }
 

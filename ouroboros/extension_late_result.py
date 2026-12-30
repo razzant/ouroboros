@@ -11,6 +11,7 @@ import re
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from typing import Any
 
 VERSION = 1
@@ -251,22 +252,21 @@ def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True,
                 or (row.get("outcome_axes") or {}).get("execution", {}).get("status") != EXECUTION_OK
                 or recorded_stop_rationale(row) is not None):
             raise LateResultUnavailable("source did not finish normally")
-    if rows[root_id].get("status") == "running":
-        return root_id, rows
-    if any(row.get("status") != "completed" for row in rows.values()):
+    live = rows[root_id].get("status") == "running"
+    if not live and any(row.get("status") != "completed" for row in rows.values()):
         raise LateResultWaiting("source lineage is still open")
-    return "", rows
+    return (root_id if live else ""), rows
 
 
-def _deadline(row: dict) -> str:
+def _deadline(*rows: dict) -> datetime | None:
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 
-    metadata = row.get("metadata") or {}
-    sources = row, metadata, row.get("task_contract") or {}, metadata.get("task_contract") or {}
+    parts = [part for row in rows for part in (row, row.get("metadata") or {})]
+    sources = parts + [part.get("task_contract") or {} for part in parts]
     deadlines = [parse_deadline_ts(str(raw)) for source in sources if (raw := source.get("deadline_at"))]
     if any(d is None or d <= utc_now() for d in deadlines):
         raise LateResultUnavailable("source deadline unavailable or expired")
-    return min(deadlines).isoformat() if deadlines else ""
+    return min(deadlines, default=None)
 
 
 def current_target(root: pathlib.Path, binding: dict) -> str:
@@ -274,18 +274,20 @@ def current_target(root: pathlib.Path, binding: dict) -> str:
 
 
 def letter_source_state(root: pathlib.Path, ref: str = "", task_id: str = "", *,
-                        distinguish_busy=False, room_matches=None) -> str:
-    """Return '' to grant, 'held' on a hold or read error ('busy' if requested), 'gone' to withdraw."""
+                        distinguish_busy=False, room_matches=None, with_deadline=False) -> str | tuple[str, datetime | None]:
+    """'' grants, 'held' waits ('busy' on request), 'gone' withdraws. Optionally return the earliest UTC deadline too."""
     from ouroboros.store import StoreBusy
+    state, deadline = "", None
     try:
         if ref or task_id:
             binding = binding_for_report(root, _report_id(ref)) if ref else {"task_id": task_id}
-            current_source(root, binding, addressed=bool(ref), verify=True, room_matches=room_matches)
+            _, rows = current_source(root, binding, addressed=bool(ref), verify=True, room_matches=room_matches)
+            deadline = _deadline(binding, *rows.values()) if with_deadline else None
     except StoreBusy:
-        return "busy" if distinguish_busy else "held"
+        state = "busy" if distinguish_busy else "held"
     except Exception as exc:  # noqa: BLE001 - unreadable controls keep the letter
-        return "gone" if isinstance(exc, LateResultUnavailable) else "held"
-    return ""
+        state = "gone" if isinstance(exc, LateResultUnavailable) else "held"
+    return (state, deadline) if with_deadline else state
 
 
 def letter_room(root: pathlib.Path, task_id: str, *, root_work=None) -> dict:
@@ -300,12 +302,13 @@ def letter_room(root: pathlib.Path, task_id: str, *, root_work=None) -> dict:
 
 
 def _route_processing(source: Any) -> str | None:
-    """The settled call's canonical host processing preference, or None when unknown."""
+    """The settled call's canonical host processing preference, or None when unknown. Ultrafast is agreed for one exact
+    account choice: a letter's route names the profile that served, and keeps it only when the call itself pinned that."""
     from ouroboros.model_slots import CALL_TIERS
 
-    if not isinstance(source, dict) or "processing_preference" not in source:
-        return None
-    pref = source["processing_preference"]
+    pref = source.get("processing_preference") if isinstance(source, dict) else None
+    if pref == "ultrafast" and source.get("credential_profile_id") and source.get("account_pinned") is not True:
+        return ""  # chosen for Auto, or an older letter that cannot tell: the same recipient at the Default
     return pref if isinstance(pref, str) and pref in ("", *CALL_TIERS) else None
 
 
@@ -325,11 +328,9 @@ def return_turn_metadata(root: pathlib.Path, binding: dict, rows: dict[str, dict
     policies = _source_policies(rows)
     if not all(policy["supported"] for policy in policies.values()) or policies != binding.get("source_policies"):
         raise LateResultUnavailable("source restrictions cannot be carried to a local consideration turn")
-    deadlines = [deadline] if (deadline := _deadline(binding)) else []
+    deadline = _deadline(binding, *rows.values())
     windows = {}
     for tid, row in rows.items():
-        if deadline := _deadline(row):
-            deadlines.append(deadline)
         effective = resolve_task_execution_timeout_sec({**row, "_execution_owner": row.get("execution_owner")})
         limits = [x for x in (effective, (binding.get("execution_limits") or {}).get(tid)) if x is not None]
         if limits:
@@ -340,7 +341,7 @@ def return_turn_metadata(root: pathlib.Path, binding: dict, rows: dict[str, dict
                 raise LateResultUnavailable("source execution time unavailable or exhausted")
             windows[tid] = left
     return {"billing_group": relation["billing_group"],
-            **({"deadline_at": min(deadlines)} if deadlines else {}),
+            **({"deadline_at": deadline.isoformat()} if deadline else {}),
             **({"_late_result_time_scopes": windows} if windows else {}),
             "_late_result_route": route, "_late_result_can_finish": all(policy["finish"] for policy in policies.values()),
             "_late_result_constraints": "\n".join(f"Source work {tid}: {policy['constraints']}"
@@ -525,24 +526,22 @@ def _captured_route(ctx: Any) -> dict:
     if not (all(isinstance(value, str) and value for value in (model, provider, physical_model, account))
             and type(local) is bool and pref is not None):
         return {}
-    pin = ""
-    observed_route = {}
+    pin, pinned, observed_route = "", False, {}
     if provider == "claudexor":
         from ouroboros.provider_models import parse_claudexor_model
 
         observed = call.get("observed_route") or {}
         source, native = parse_claudexor_model(physical_model)
         pin = observed.get("credentialProfileId")
-        if not isinstance(pin, str) or not pin or (account.startswith("pin:") and account != f"pin:{pin}"):
-            return {}
-        if (observed.get("source"), observed.get("model")) != (source, native):
+        if (not isinstance(pin, str) or not pin or (account.startswith("pin:") and account != f"pin:{pin}")
+                or (observed.get("source"), observed.get("model")) != (source, native)):
             return {}
         observed_route = {"source": source, "model": native, "credentialProfileId": pin}
-        account = f"pin:{pin}"  # the observed serving account, not an Auto preference on the next turn
+        pinned, account = account.startswith("pin:"), f"pin:{pin}"  # the account that served, never Auto on the next turn
     return {"model": model, "provider": provider, "physical_model": physical_model,
-            "dispatch_account": account, "use_local": local, "credential_profile_id": pin,
-            "processing_preference": pref,
-            **({"observed_route": observed_route} if observed_route else {})}
+            "dispatch_account": account, "use_local": local, "credential_profile_id": pin, "processing_preference": pref,
+            **({"processing_account": payer} if (payer := call.get("processing_account")) else {}),
+            **({"observed_route": observed_route, "account_pinned": pinned} if observed_route else {})}
 
 
 def local_finish_call(ctx: Any, call: dict) -> bool:
@@ -594,7 +593,7 @@ def mint(ctx: Any, descriptor: dict, *, await_tool_result: bool = False) -> str:
 
         binding["route"] = route
         binding["source_policies"] = _source_policies(rows)
-        binding["deadline_at"] = min((deadline for row in rows.values() if (deadline := _deadline(row))), default="")
+        binding["deadline_at"] = deadline.isoformat() if (deadline := _deadline(*rows.values())) else ""
         binding["execution_limits"] = {
             key: resolve_task_execution_timeout_sec({**row, "_execution_owner": row.get("execution_owner")})
             for key, row in rows.items()}
@@ -676,10 +675,8 @@ def inline_delivery(root: pathlib.Path, binding: dict, fingerprint: str) -> str:
         if inline.get("digest") != fingerprint:
             raise LateResultUnavailable("reported result differs from the retained tool result")
         return state
-    if state == "pending":
-        if _read_work(root, binding["task_id"]).get("status") == "running":
-            raise LateResultWaiting("original tool result has not been accounted for")
-        raise LateResultUnavailable("original tool result could not be confirmed")
+    if state == "pending" and _read_work(root, binding["task_id"]).get("status") == "running":
+        raise LateResultWaiting("original tool result has not been accounted for")
     if inline and state != "none":
         raise LateResultUnavailable("original tool result could not be confirmed")
     return ""
@@ -691,6 +688,7 @@ def return_candidate(ctx: Any, prior: Any) -> Any:
     route = getattr(tool_ctx, "_late_result_route", None)
     if not getattr(tool_ctx, "_late_report_ref", ""):
         return prior
+    from ouroboros.provider_connections import returned_tier
     from ouroboros.tool_access_paths import canonical_data_root
 
     root = canonical_data_root(tool_ctx)
@@ -698,7 +696,7 @@ def return_candidate(ctx: Any, prior: Any) -> Any:
     metadata = tool_ctx.task_metadata
 
     def allowed(request: Any) -> bool:
-        processing = _route_processing(route)
+        processing = returned_tier(route or {}, _route_processing(route), request.physical_context)
         if (not route or processing is None
                 or request.provider != route.get("provider") or request.model != route.get("physical_model")
                 or getattr(request.physical_context, "dispatch_account", "") != route.get("dispatch_account")
@@ -734,6 +732,15 @@ def return_processing_preference(ctx: Any, default: Any = None) -> Any:
     if (processing := _route_processing(getattr(tool_ctx, "_late_result_route", None))) is None:
         raise LateResultUnavailable("source processing preference not established")
     return processing
+
+
+def return_processing_options(ctx: Any) -> dict:
+    """The saved tier for this letter's own send. An acceleration names the payer it was bought from, checked on the
+    send's resolved target; without a proven one the letter goes at the Default."""
+    from ouroboros.provider_connections import return_payer
+
+    payer = return_payer(ctx.tools._ctx._late_result_route) if (tier := return_processing_preference(ctx)) else None
+    return {"processing_preference": "" if payer == "" else tier, **({"processing_connection": (payer, "")} if payer else {})}
 
 
 def stage_live_letter(ctx: Any, entry: dict) -> bool:
@@ -798,7 +805,7 @@ def take_letter_send(ctx: Any, *, role: str, account: str | None):
     """Offer at most one addressed letter to an ordinary round's optional physical copy. It stays staged until that
     copy's own dispatch is accounted for (``LetterSend.settle``/``observe``); one that can no longer reach this reader
     leaves without holding its ordinary work."""
-    from ouroboros.model_slots import send_processing_preference
+    from ouroboros.model_slots import kept_route_binding, send_processing_preference
     from ouroboros.model_wait import current_model_wait
     from ouroboros.store import acquisition_budget
     from ouroboros.tool_access_paths import canonical_data_root
@@ -819,8 +826,6 @@ def take_letter_send(ctx: Any, *, role: str, account: str | None):
                 continue
             pin = route.get("credential_profile_id")
             if pin:
-                from ouroboros.model_slots import kept_route_binding
-
                 current = account if account is not None else (kept_route_binding(ctx.active_model, ctx.active_use_local, role) or (None, None, None))[2]
                 if current is None or (current and current != pin):
                     continue
@@ -864,10 +869,9 @@ class LetterSend:
         from ouroboros.deadline_utils import parse_deadline_ts
 
         try:
-            deadline = parse_deadline_ts(binding_for_report(self.root, self.ref).get("deadline_at") or "")
+            self.deadline = parse_deadline_ts(binding_for_report(self.root, self.ref).get("deadline_at") or "")
         except (OSError, ValueError):
             return 0.0  # a missing binding cannot grant a send
-        self.deadline = deadline
         return self.deadline.timestamp() if self.deadline is not None else None
 
     def admit(self, request, candidate, reservation) -> bool:
@@ -882,8 +886,8 @@ class LetterSend:
 
         if (self.claim or request.provider != self.route.get("provider") or request.model != self.route.get("physical_model")
                 or getattr(request.physical_context, "dispatch_account", "") != self.route.get("dispatch_account")
-                or getattr(request, "processing_preference", None) != self.route.get("processing_preference")
-                or self.ctx.active_use_local != self.route.get("use_local")):
+                or (self.live_entry is not None and getattr(request, "processing_preference", None) != self.route.get("processing_preference"))
+                or self.ctx.active_use_local != self.route.get("use_local")):  # a return's tier: ``return_candidate`` below
             return refused()
         tool = self.ctx.tools._ctx
         try:
@@ -989,12 +993,8 @@ def _wire_has_letter(candidate: dict, letter: str) -> bool:
     Chat or native rows, or its Responses input items (``input_text``), never a union of the two."""
     from ouroboros.context_compaction import WIRE_TEXT_TYPES, physical_message_rows
 
-    for message in physical_message_rows(candidate) or ():
-        if isinstance(message, dict) and message.get("role") == "user":
-            content = message.get("content")
-            if isinstance(content, str) and letter in content:
-                return True
-            if isinstance(content, list) and any(isinstance(part, dict) and part.get("type") in WIRE_TEXT_TYPES
-                    and letter in str(part.get("text") or "") for part in content):
-                return True
-    return False
+    contents = [message.get("content") for message in physical_message_rows(candidate) or ()
+                if isinstance(message, dict) and message.get("role") == "user"]
+    return any(letter in content if isinstance(content, str) else isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") in WIRE_TEXT_TYPES and letter in str(part.get("text") or "")
+        for part in content) for content in contents)

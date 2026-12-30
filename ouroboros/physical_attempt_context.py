@@ -80,6 +80,9 @@ class PhysicalAttemptContext:
     # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
     recipient: InitVar[str] = ""
     repeat_reply_cap: InitVar[int] = 0  # the timed-out send's physical cap, applied after composing on the logical ask
+    fit_scope: InitVar[str] = ""  # private text-retry route, including submitted routing but independent of reply cap
+    filtered_pool: InitVar[bool] = False  # the account window does not identify a restricted upstream pool
+    processing_account: InitVar[str] = ""  # who pays for an acceleration here: private, like ``dispatch_account``
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
@@ -87,7 +90,7 @@ class PhysicalAttemptContext:
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
                       assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str,
-                      repeat_reply_cap: int) -> None:
+                      repeat_reply_cap: int, fit_scope: str, filtered_pool: bool, processing_account: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -97,12 +100,18 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "first_contact_dispatch", first_contact_dispatch)
         if first_contact_plan:
             object.__setattr__(self, "first_contact_plan", tuple(first_contact_plan))
+        if fit_scope:
+            object.__setattr__(self, "fit_scope", fit_scope)
+        if filtered_pool:
+            object.__setattr__(self, "filtered_pool", True)
         if window_boundary_tokens is not None:
             object.__setattr__(self, "window_boundary_tokens", window_boundary_tokens)
         if window_record is not None:
             object.__setattr__(self, "window_record", window_record)
         if dispatch_account:
             object.__setattr__(self, "dispatch_account", dispatch_account)
+        if processing_account:
+            object.__setattr__(self, "processing_account", processing_account)
         if bible_source is not None:
             object.__setattr__(self, "bible_source", tuple(bible_source))
         if assembly_witnesses:
@@ -118,9 +127,11 @@ class PhysicalAttemptContext:
 
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,
-                          recipient: str = "") -> Optional[PhysicalAttemptContext]:
-    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved."""
-    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {})}
+                          recipient: str = "", processing: str = "") -> Optional[PhysicalAttemptContext]:
+    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved
+    and who pays for an acceleration there (``provider_connections.processing_account``)."""
+    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {}),
+             **({"processing_account": processing} if processing else {})}
     return replace(context, **named) if context is not None and named else context
 
 
@@ -359,6 +370,16 @@ def attempt_fact(capture: Any, round_id: str = "") -> Optional[ContextAttemptFac
 
 _PROGRESS = {"dispatched": 0, "unresolved": 1, "settled": 2}
 _CALL = ("task_attempt", "llm_call_id", "execution_id", "round_id", "call_attempt")
+
+
+def call_ledger_state(call: dict, sent: Any) -> str:
+    """The latest physical attempt of this active call only. An earlier call or absent frame proves nothing."""
+    if (isinstance(sent, dict) and sent.get("attempt_id")
+            and all(call.get(key) and call[key] == sent.get(key) for key in _CALL)):
+        state = sent.get("ledger_state")
+        if isinstance(state, str) and (state == "released" or state in OBSERVED):
+            return state
+    return "unobserved"
 
 
 def _advances(held: str, new: str) -> bool:

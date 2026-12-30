@@ -1,4 +1,4 @@
-"""Settings, onboarding, and Claude-runtime gateway endpoints."""
+"""Settings reads and writes, owner controls, model previews and review pool."""
 
 from __future__ import annotations
 
@@ -52,7 +52,10 @@ from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids,
     routing_rule_error, seed_new_api_surfaces,
 )
-from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
+from ouroboros.remote_placement import (
+    AGENT_FAST, AGENT_REVISIONS, COMPUTERS_KEY, PLACEMENT_KEYS, agent_catalog_view, agent_fast_status,
+    agent_processing_revisions, carry_legacy_computers, placement_save_error,
+)
 from ouroboros.provider_models import CONNECTIONS_KEY, clean_key, normalize_builtin_choices
 from ouroboros.gateway.secret_rows import (
     ConnectionSecretIdentityAmbiguous, MCPSecretIdentityAmbiguous, InvalidSettingsList, LaunchRowsChanged,
@@ -332,27 +335,20 @@ def _has_started_agent_tasks() -> bool:
 async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse:
     """Run one settings WRITER endpoint body off the event loop, bounded.
 
-    Every writer serializes on the bounded in-process document lock
-    (``settings_document_mutation``); its typed refusal answers the same
-    503 ``settings_busy`` on every endpoint — the generic save, the four
-    single-decision endpoints and onboarding alike — never an untyped 500
-    from one of them while another answers honestly.
-
-    The INITIATING writer (onboarding completion included) is bounded by the same
-    contract the lock enforces on later writers (``OUROBOROS_SETTINGS_DOCUMENT_LOCK_TIMEOUT_SEC``):
-    one lock wait plus one held episode, each within that bound. A body wedged
-    in its post-commit effects (extension reload, remote configuration) is
-    abandoned to its uncancellable worker thread and the Save answers a typed
-    503 ``settings_save_timeout`` with ``saved: null`` — whether the bytes
-    landed is genuinely unknown then, so neither ``true`` nor ``false`` would
-    be honest. Later writers keep getting ``settings_busy`` meanwhile.
+    All writers, including onboarding, share the bounded ``settings_document_mutation`` lock.
+    Allow one wait and one held episode. A timeout leaves the uncancellable worker to finish
+    (even post-commit effects) and returns 503 ``settings_save_timeout`` with ``saved: null``.
+    Other writers still waiting for the lock report 503 ``settings_busy`` on their own timeout.
     """
     from ouroboros import remote_recipients
     from ouroboros.config import get_settings_document_lock_timeout_sec
     from ouroboros.gateway.onboarding_host import _reset_interrupted_response
+    from ouroboros.gateway.owner_authorship import fast_bind_error
 
     if (refusal := _reset_interrupted_response(context, settings_write=True)) is not None:
         return refusal
+    if error := fast_bind_error(body):
+        return unsaved_error(error, 400)
 
     bound_sec = get_settings_document_lock_timeout_sec()
     field = remote_recipients.CONFIRMATION_FIELD  # the owner's answer about a server engine, beside any writer door
@@ -575,7 +571,7 @@ def review_pool_save_judgement(raw: Any, stored: Dict[str, Any], *, allow_empty:
     from ouroboros.configured_subagents import canonical_subagents
 
     posted = canonical_subagents(raw)
-    if allow_empty or (posted == canonical_subagents(settings_read_catalog(stored))
+    if allow_empty or (posted == canonical_subagents(settings_read_catalog(agent_catalog_view(stored)))
                        and not str(stored.get(REVIEW_LANES_KEY) or "").strip()):
         return ""
     from ouroboros.reviewer_slot_config import review_pool_save_error
@@ -665,7 +661,7 @@ def review_pool_payload(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, 
     # runs from: those merge the environment, which decides only whether its own catalog runs in place of the
     # minted rows (VD3-06). The retained lanes never return to the runtime configuration here.
     settings_document = env if snapshot is not None else document_as_read(_config.SETTINGS_PATH, env)
-    raw = str(env.get(SUBAGENTS_SETTING) or "")
+    raw = str(agent_catalog_view(env).get(SUBAGENTS_SETTING) or "")
     document = _catalog_document(raw)
     items = document["items"]
     payload: Dict[str, Any] = {
@@ -853,6 +849,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 def _main_memory_budget_response(drive_root) -> JSONResponse:
     from ouroboros.memory_budget import measure_main_memory_budget
+    from ouroboros.provider_connections import recorded_role_fast
     from ouroboros.safety_config import SUPERVISOR_AXES
 
     before = {}
@@ -862,7 +859,7 @@ def _main_memory_budget_response(drive_root) -> JSONResponse:
     settings, _, _ = apply_runtime_provider_defaults(settings)
     # The page matches these with ``_meta.tokens`` of the settings it shows: a figure never names another revision.
     tokens = setting_tokens(document, tuple(key for key in settings if key not in SUPERVISOR_AXES),
-                            raw=before.get("raw"), effective=settings)
+                            raw=before.get("raw"), effective=settings, fast=recorded_role_fast(before.get("stamp")))
     result = measure_main_memory_budget(settings, drive_root)
     after = {}
     settings_read_view(snapshot_out=after)
@@ -881,6 +878,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
 
 def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.safety_config import SUPERVISOR_AXES, supervisor_process_inputs
+    from ouroboros.provider_connections import recorded_revisions, recorded_role_fast
 
     preview = any(request.query_params.get(name) == "1" for name in ("websearch_preview", "response_limit_preview"))
     snapshot = {}
@@ -888,7 +886,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
     if preview:
         settings, document = settings_read_view()
     else:
-        # Bracket the read; it can wait behind a file writer that itself needs the environment lock.
+        # Only a change to Safety's process inputs needs a retry. The descriptor names the document we read.
         coverage_inputs = supervisor_process_inputs()
         for _ in range(2):
             settings, document = settings_read_view(snapshot_out=snapshot)
@@ -919,7 +917,8 @@ def _settings_get_response(request: Request) -> JSONResponse:
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
-    safe = {k: v for k, v in settings.items() if k not in ("OUROBOROS_MODEL_ROUTING", search_sources.APPROVAL_KEY)}  # private approvals
+    safe = {k: v for k, v in agent_catalog_view(settings).items()
+            if k not in ("OUROBOROS_MODEL_ROUTING", search_sources.APPROVAL_KEY, AGENT_FAST)}
     safe["websearch_sources"] = search_sources.catalogue(settings.get("OUROBOROS_WEBSEARCH_BACKEND"))
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
@@ -963,16 +962,29 @@ def _settings_get_response(request: Request) -> JSONResponse:
     if left := removal_warnings():
         meta["removal_warnings"] = left
     meta["custom_secret_keys"] = sorted(key for key in own if settings[key])
-    meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
-    token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
+    meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY) if key != AGENT_FAST}
+    token_keys = tuple(key for key in settings if key != AGENT_FAST and not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact
     from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
-                                       normalize_model_role_options)
-    from ouroboros.gateway.owner_authorship import saved_role_entries
+                                       ProfileUltrafast, fast_roles, launch_fast_roles, model_role_option,
+                                       normalize_model_role_options, withheld_role_fast)
+    from ouroboros.gateway.owner_authorship import agent_fast_bind_ids, role_fast_bind_ids, saved_role_entries
     from ouroboros.settings_launch_inputs import has_role_map_layer, launch_seeded_flags
 
     raw, retained = snapshot.get("raw"), retained_tier_fact(document)
-    meta["tokens"] = setting_tokens(document, token_keys, raw=raw, effective=settings, retained=retained)
+    stamp = snapshot.get("stamp")
+    fast = recorded_role_fast(stamp) if stamp and not coverage_unknown else {}
+    revisions = recorded_revisions(stamp)
+    meta["tokens"] = setting_tokens(document, token_keys, raw=raw, effective=settings, retained=retained, fast=fast, revisions=revisions or {})
+    meta["role_fast_withheld"] = sorted(fast_roles(settings)) if unreadable else withheld_role_fast(settings, raw or {}, stamp, fast)
+    if model_role_option(tiers, "main", settings=settings) == "ultrafast":
+        proof = [] if unreadable else ProfileUltrafast.proof(settings, revisions=revisions or {}, document=raw or {})
+        meta["main_ultrafast_withheld"] = not proof or (not launch_fast_roles(raw or {}, tier="ultrafast") and proof != fast.get("main"))
+    agents = agent_fast_status(settings, revisions=revisions, document=raw or {})
+    meta["fast_bind_ids"] = {
+        "roles": role_fast_bind_ids(raw or {}, settings, fast, meta["role_fast_withheld"]),
+        "agents": agent_fast_bind_ids(raw or {}, settings, agents) if coverage_stable and not unreadable else {},
+    }
     if retained:
         meta["retained_tier"] = retained  # editor fills it on the draft's route
     if (raw is not None and raw.get(tiers) not in (None, "") and PROCESSING_PREFERENCE_KEY not in raw
@@ -989,18 +1001,18 @@ def _settings_get_response(request: Request) -> JSONResponse:
     # with connected sessions through the read-only preview endpoint.
     subagents, candidate_diagnostics = resolve_settings_subagent_candidate(settings)
     meta["available_subagents"] = {
+        "fast": agents,
+        **({"processing_revisions": agent_processing_revisions(raw or {})} if not unreadable else {}),
         "source": subagents.source,
         "diagnostic": subagents.diagnostic,
         "diagnostics": candidate_diagnostics,
-        "candidate": (
-            configured_subagents_dict(subagents.config) if subagents.config is not None else None
-        ),
+        "candidate": configured_subagents_dict(subagents.config) if subagents.config is not None else None,
         "automatic": automatic_catalog(document),
     }
     from ouroboros.route_health import attach_connection_refusals
 
     meta["connections"] = attach_connection_refusals(
-        connection_revisions(connections_meta(settings, document, launch_connection_ids()), document, shown=settings),
+        connection_revisions(connections_meta(settings, document, launch_connection_ids()), document, shown=settings, revisions=revisions or {}),
         os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
     )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
@@ -1277,14 +1289,33 @@ def _local_fallback_choice(current: Dict[str, Any], document: dict, body: Dict[s
     return {only: True} if lane else {}
 
 
+def agent_choice_request(body: dict, fields: dict) -> dict:
+    """Both Settings doors accept one explicit pick beside a guarded roster, never its evidence."""
+    if {AGENT_FAST, AGENT_REVISIONS} & (fields.keys() | body.keys()):
+        raise ValueError("The server records the agent's payment source.")
+    selector = "agent_fast" if "agent_fast" in body else "agent_processing"
+    if selector not in body:
+        return {}
+    key, row, condition = "OUROBOROS_SUBAGENTS", body[selector], body.get("if_unchanged")
+    if (not isinstance(row, str) or not row or not fields.get(key) or ("agent_fast" in body and "agent_processing" in body)
+            or fields.keys() - {key, COMPUTERS_KEY, selector, "fast_bind_id", "if_unchanged", ALLOW_EMPTY_REVIEW_POOL}
+            or not isinstance(condition, dict) or not condition.get(key)
+            or COMPUTERS_KEY in fields and not condition.get(COMPUTERS_KEY)):
+        tier = "Fast" if selector == "agent_fast" else "processing"
+        raise ValueError(f"Choose {tier} with the agent id, the roster and its read token.")
+    return {"agent_fast": row} if selector == "agent_fast" else {"agent_processing": (row,)}
+
+
 def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True) -> JSONResponse:
     """Merge a patch; the boundary separates its durable commit from subsequent projection."""
     from ouroboros.gateway.github_origin import (
         LocalCodeChoiceFailure, code_copy_credential_effect_keys, commit_local_code_choice,
         local_code_choice_refusal, local_code_fields, unconfirmed_code_copy_refusal,
     )
-    from ouroboros.gateway.owner_authorship import check_fallback_options, role_map_request, role_maps_in_force
+    from ouroboros.gateway.owner_authorship import (
+        check_fallback_options, fallback_order, role_fast_request, role_map_request, role_maps_in_force)
     from ouroboros.repo_remotes import settings_keep_code_local
+    from ouroboros.settings_tier_boot import RECOVERY_FIELD, RecoveryRequest
 
     boundary = CommitBoundary()
     original_body = body
@@ -1293,13 +1324,16 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error("JSON body must be an object.", 400)
         digest = settings_document_digest()  # binds every validation/read below to the write
         unset = settings_unset_keys(body)
-        body = dict(body)  # normalized in place below; the empty-pool confirmation is a request flag, never a setting
+        agent_choice = agent_choice_request(body, body)
+        body = {k: v for k, v in body.items() if k not in (*agent_choice, RECOVERY_FIELD)}  # normalize a copy
         allow_empty_pool = body.pop(ALLOW_EMPTY_REVIEW_POOL, None) is True
         search_answer = body.pop("websearch_confirmation_token", search_sources.NO_CONFIRMATION)
         undo = body.pop(UNDO_FIELD, None)
         if UNDO_FIELD in original_body and (undo_error := undo_shape_error(undo, body)):
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
+        order, fast_bind_id = fallback_order(body), body.pop("fast_bind_id", "")
         role_options = ""
+        choices = role_fast_request(body.pop("role_fast"), body.get("role_options"), body) if "role_fast" in body else ()
         if "role_options" in body:
             role_options = role_map_request(body.pop("role_options"),
                 {key: value for key, value in body.items() if key != "if_unchanged"}, body.get("if_unchanged"), fallback=True)
@@ -1309,22 +1343,16 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
             raw_channel = str(body.get(channel_key) or "").strip().lower()
             if raw_channel not in UPDATE_CHANNEL_BRANCHES:
-                return unsaved_error(
-                    f"{channel_key} must be one of: stable, qa, development.", 400
-                )
+                return unsaved_error(f"{channel_key} must be one of: stable, qa, development.", 400)
             body[channel_key] = raw_channel
-        # Reject a malformed post-task evolution cadence at the API boundary: the
-        # read-time getter only normalizes, and the Settings UI validates its own Save,
-        # but a direct API client must not be able to persist e.g. every_n:0 or garbage.
+        # Direct clients need the same cadence validation as the UI. The read-time getter only normalizes.
         cadence_key = "OUROBOROS_POST_TASK_EVOLUTION_CADENCE"
         if cadence_key in body:
             from ouroboros import config as _config
             raw_cadence = str(body.get(cadence_key) or "").strip()
             if raw_cadence and not _config.is_valid_post_task_evolution_cadence(raw_cadence):
                 return unsaved_error(f"{cadence_key} must be one of: off, llm, every_n:<positive int>.", 400)
-        # Shared review-cycle cap: same boundary rule as the cadence — the read-time
-        # getter fails closed to the default, the UI offers only valid segments, but a
-        # direct API client must not persist garbage. Aliases canonicalize to "unlimited".
+        # Validate the review-cycle cap here too. The getter falls back to the default on invalid input.
         from ouroboros.review_cycles import (
             REVIEW_MAX_CYCLES_KEY, is_valid_review_max_cycles, normalize_review_max_cycles,
         )
@@ -1336,9 +1364,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 )
             if raw_cycles:
                 body[REVIEW_MAX_CYCLES_KEY] = normalize_review_max_cycles(raw_cycles)
-        # Optional task bounds (round limit, absolute lifetime): the same vocabulary, but a
-        # blank, zero or malformed value is refused rather than read as "no limit" or as a
-        # silent default; a valid value persists as an int or the canonical "unlimited".
+        # Optional task bounds require a positive integer or "unlimited", including on direct requests.
         from ouroboros.settings_scales import OPTIONAL_BOUND_LEGACY, UNLIMITED, parse_positive_or_unlimited
         for bound_key in (key for key in OPTIONAL_BOUND_LEGACY if key in body):
             try:
@@ -1357,13 +1383,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if catalog_saved:
             from ouroboros.configured_subagents import normalize_configured_subagents
             carry_legacy_computers(body, old_settings, keep_clear=True)  # this save's strict read: a PR-era row's route.engine moves beside the roster
-            try:
-                _subagents, canonical_subagents = normalize_configured_subagents(
-                    body.get(subagents_key)
-                )
-            except ValueError as exc:
-                return unsaved_error(str(exc), 400)
-            body[subagents_key] = canonical_subagents
+            body[subagents_key] = canonical_subagents = normalize_configured_subagents(body[subagents_key])[1]
         if budget_error := normalize_budget_patch(body, undo):
             return unsaved_error(budget_error, 400)
         from ouroboros.config import get_runtime_mode, normalize_runtime_mode as _norm_runtime_mode
@@ -1389,7 +1409,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if (remote_error := placement_save_error(body, old_settings, restored=judged))[0]:
             return unsaved_error(remote_error[0], 400, code=remote_error[1])
         # A placement change can judge the saved roster; only a valid roster asks to save with an empty review pool.
-        judged_roster = (canonical_subagents if catalog_saved else old_settings.get(subagents_key)
+        judged_roster = (canonical_subagents if catalog_saved else agent_catalog_view(old_settings).get(subagents_key)
                          if any(key in body for key in PLACEMENT_KEYS) else "")
         if judged_roster and (twin_error := settings_roster_error(judged_roster, old_settings, body)):
             return unsaved_error(twin_error, 400)
@@ -1422,7 +1442,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # The old tier a document keeps fills on the routes this save puts in force: a consequence, never written.
         tiers_read = read_retained_tiers(current, document, unauthored=unauthored,
                                          chosen="OUROBOROS_MODEL_PROCESSING_PREFERENCES" in (*body, *unset))
-        unauthored |= repropose_unedited_catalog(current, document, body, shown)
+        if "agent_processing" not in agent_choice:
+            unauthored |= repropose_unedited_catalog(current, document, body, shown)
         from ouroboros.safety_config import SUPERVISOR_AXES, safety_configuration_requires_owner
         if not runtime_mode_at_least(current_runtime_mode, "cyber_pro") and safety_configuration_requires_owner(document, {k: v for k, v in current.items() if k not in unauthored}, before=old_effective_settings, after=current):
             raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model.")
@@ -1439,8 +1460,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if runtime_authored:
             written[mode_key] = pending_runtime_mode
         written.update(list_fields)
-        # Typed as every reader types them: a float field resent as "20" is no change from 20.0. A saved choice's zero
-        # is a value of its own, never the blank that says "not chosen". Only what this save chose or unset moves.
+        # Compare typed values. A saved choice's zero differs from a blank.
         typed = coerce_settings_raw(current)
         def said(values, key):
             value = values.get(key)
@@ -1454,8 +1474,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if runtime_changed:
             all_changed.append(mode_key)
 
-        # Sample before the save so new readers are not told they kept the old settings. A task that reads just
-        # before the save and starts just after may miss the notice; a generation handshake would cost more than this warning.
+        # Sample before the save so new readers are not told they kept the old settings.
         started_before_save = _has_started_agent_tasks()
         landing = {key: value for key, value in without_unset({**document, **written}, unset).items() if key not in dropped}
         if (network_error := _network_settings_error(request, current, old_settings, document=document, proposed=landing)) is not None:
@@ -1471,18 +1490,25 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         echoes = dict.fromkeys(sorted(masked - authored), "POST /api/settings")
         changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
+                                        **agent_choice, recovery=RecoveryRequest("settings", original_body),
                                         **({"role_options": role_options} if role_options else {}),
+                                        **({"role_fast": choices} if choices else {}),
+                                        **({"fast_bind_id": fast_bind_id} if fast_bind_id else {}),
+                                        **({"fallback_from": order} if order is not None else {}),
                                         **({"receipt_choices": receipt_choices} if receipt_choices else {}),
                                         **({"commit_if_current": commit_local_code_choice} if code_local else {}),
                                         **({"undo": undo} if undo else {}))
         record_settings_change(request, changes)
+        if catalog_saved and (agent_choice or AGENT_FAST in document):
+            all_changed = [k for k in all_changed if k != subagents_key]
+            all_changed.extend(k for k in (changes or {}) if k == subagents_key)
         if code_local:
             _owner_audit(request, "github_origin", {"choice": "local_only"})
         from ouroboros.gateway.safety_settings import audit_safety_change
         audit_safety_change(request, old_effective_settings, current)
         carry_legacy_computers(current, old_settings)
         boundary.at("environment projection")
-        if role_options:  # the old view can contain an untouched launch entry whose input moved before this commit
+        if role_options or agent_choice or (catalog_saved and AGENT_FAST in document):
             current = settings_read_view()[0]
         _apply_settings_to_env(current)
         boundary.at("supervisor start")
@@ -1499,17 +1525,10 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             warnings.append(
                 "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
             )
-        try:
-            from supervisor.message_bus import get_bridge
-            get_bridge().configure_from_settings(current)
-        except Exception:
-            pass
         warnings.extend(filter(None, [_network_exposure_warning(current)]))
         warnings.extend(_retire_unsaved_engine_tunnels(old_effective_settings, current))  # a removed or re-pointed engine
         immediate_changed, next_task_changed = _effect_buckets(all_changed)
-        # Owner decision (2026-08-05): the task-start snapshot boundary STAYS for reviewers, subagents, context and
-        # effort, said loudly so "Saved" never reads as "applied to the task you are watching". Models, accounts and
-        # keys read live (route_choice), so they are immediate and draw no warning.
+        # Reviewers, subagents, context and effort stay captured at task start (owner 2026-08-05).
         agent_task_running = bool(next_task_changed) and started_before_save
         if agent_task_running:
             warnings.append(
@@ -1531,7 +1550,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp.setdefault("ignored_keys", {}).update(echoes)
         if agent_task_running:
             resp["agent_task_running"] = True
-        if not (all_changed or code_local or approved or (role_options and changes)):
+        if not (all_changed or code_local or approved or ((role_options or order is not None) and changes)):
             resp["no_changes"] = True
         restart_state = _build_restart_state({**current, mode_key: pending_runtime_mode})
         resp["restart_state"] = restart_state
@@ -1554,7 +1573,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         from ouroboros.subagent_runtime import review_pool_save_warning
         warnings.extend(filter(None, [review_pool_save_warning(current)]))
         if warnings:
-            resp["warnings"] = warnings
+            resp.setdefault("warnings", []).extend(warnings)
         if references := connection_references(current):  # they keep their value and refuse until changed
             resp["connection_references"] = references
         return JSONResponse(resp)

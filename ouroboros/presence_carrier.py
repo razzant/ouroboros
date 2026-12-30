@@ -127,7 +127,17 @@ def _result_payload(result: Any) -> dict[str, Any]:
     return payload
 
 
+def held_store(exc: BaseException | None) -> BaseException | None:
+    """The hold of a store by another writer that this error is, or was typed from; else None."""
+    from ouroboros.store import StoreBusy
+
+    return next((item for item in (exc, getattr(exc, "__cause__", None))
+                 if isinstance(item, StoreBusy) and item.reason == "contention"), None)
+
+
 def _error_payload(exc: BaseException) -> dict[str, Any]:
+    if held_store(exc):  # a cause does not travel: the Host answers what its own door does (``_store_held``)
+        exc = capacity_full("capacity")
     if isinstance(exc, PresenceTurnError):
         return {"kind": "presence", "code": exc.code, "field": exc.field, "turn_ref": exc.turn_ref,
                 "work_ref": exc.work_ref, "disposition": exc.disposition,
@@ -152,11 +162,14 @@ def _error_from_payload(payload: Mapping[str, Any]) -> BaseException:
     return RuntimeError(f"{payload.get('type') or 'Exception'}: {payload.get('message') or ''}")
 
 
-def _capacity_full(busy: str) -> PresenceTurnError:
+CAPACITY_RETRY_SEC = 5  # when a transport asks again after "no room for another turn", at the gate and at the Host's door
+
+
+def capacity_full(busy: str) -> PresenceTurnError:
     """Version 2's typed refusal of a busy gate: the busy resource named; a conversation retries after 1 s,
-    the active-turn cap after 5 s."""
+    the active-turn cap after ``CAPACITY_RETRY_SEC``."""
     error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
-    error.retry_after = 1 if busy == "conversation" else 5
+    error.retry_after = 1 if busy == "conversation" else CAPACITY_RETRY_SEC
     return error
 
 
@@ -192,6 +205,7 @@ def presence_seed_task(*, admission: PresenceAdmission, event: PresenceTurnEvent
             "fact_labels": dict(admission.fact_labels or {}),
             "delivery_reporting_version": int(event.delivery_reporting_version or 0),
             "continuation_version": int(event.continuation_version or 0),
+            **({"followers": list(admission.followers)} if admission.followers else {}),
             "allowance": dict(admission.allowance) if isinstance(admission.allowance, Mapping) else None,
             "gate_wait": bool(gate_wait), "request_waits": True,  # a Host request waits on this turn's result
             **({"connected_revision": admission.connected_revision}
@@ -217,19 +231,17 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
     from supervisor import queue, workers
     from supervisor.conversation_lane import (
         ConversationAdmissionUnconfirmed, _stop_projection_identity,
-        admit_turn, armed, dispatch_admitted_turn, withdraw_refused_presence_intake,
+        admit_turn, armed, binding_allowed, dispatch_admitted_turn, withdraw_refused_presence_intake,
     )
     from supervisor.conversation_lane import request_replenish, spawn_refusal
     from supervisor.inline_carrier import InlineExecutorUnavailable
-    from supervisor.restart_returns import update_list_taken
-    from supervisor.worker_chat_lane import owner_conversation_gate_open
 
     if not gate_wait:
         # Version 2 never waits in the gate, and a busy gate costs no lane admission (no row, no barrier, no
         # spare claimed, no carrier spawned): one non-blocking pass of the carrier's own acquisition, released.
         probe, busy = _configured_gate(Path(drive_root)).try_admit(event.conversation_key)
         if probe is None:
-            raise _capacity_full(busy)
+            raise capacity_full(busy)
         probe.release()
     task = presence_seed_task(admission=admission, event=event, skill_name=skill_name, event_payload=event_payload,
                               staged_files=staged_files, gate_wait=gate_wait)
@@ -252,15 +264,16 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         if projection[1] is not None:
             intents, unseen = read_active_intents(drive_root, disclose_corruption=True)
             stop_pending = task["id"] in intents or task["id"] in (unseen or ())
+    gate = workers.repo_writer_admission_fact(quiz=True)
     with queue._queue_lock, workers._repo_writer_gate_lock:
         standalone = not (managed_queue or queue.INITIALIZED or armed())
         if not standalone and (not queue.owns_live_queue(drive_root) or (not armed() and not spawn_refusal())):
             # A managed Host may receive input before queue.init(); a spawn failure only
             # allows degradation once that server's snapshot has landed.
             raise PresenceTurnNotStarted("the worker pool of this server has not started yet; retry the event")
-        if queue.RETURNS_NAMED or update_list_taken() and not owner_conversation_gate_open():
-            # The stop already took its list: a turn started now would be cut and in none. A resolver-held update admits it.
-            raise PresenceTurnNotStarted("this server is stopping its work for a restart; retry the event")
+        if not binding_allowed(gate, host=True):
+            # A destructive drain can no longer hand this turn to a carrier, even before it takes its return list.
+            raise PresenceTurnNotStarted("this server is preparing an update or restart; retry the event")
         held = workers.RUNNING.get(task["id"])
         if any(str(row.get("id") or "") == task["id"] for row in queue.PENDING):
             raise _retained_lane_intake(task["id"])
@@ -343,6 +356,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
             admission = replace(admission, allowance=dict(facts["allowance"]))
         if facts.get("fact_labels"):  # the words the Host read for its facts; this process has no registry to ask
             admission = replace(admission, fact_labels=dict(facts["fact_labels"]))
+        admission = replace(admission, followers=tuple(facts.get("followers") or ()))
         event = presence_turn_event(facts.get("event"), admission,
                                     reporting_version=int(facts.get("delivery_reporting_version") or 0),
                                     continuing=int(facts.get("continuation_version") or 0),
@@ -366,7 +380,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
         else:  # version 2 never waits: a slot taken since the Host's probe is the same typed refusal
             lease, busy = gate.try_admit(event.conversation_key)
             if lease is None:
-                raise _capacity_full(busy)
+                raise capacity_full(busy)
         lease.execution = FrameExecution(turn_id, out_q, frame_owner)
         try:
             def factory(**kwargs):

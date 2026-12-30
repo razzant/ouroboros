@@ -58,38 +58,41 @@ Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_po
 
 ### When a change takes effect
 
-Settings shows for each key when a change counts, from now to after a restart.
+Settings shows when each change takes effect.
 
-**A task keeps most of what it started with,** its context mode, effort, review settings and catalog of helpers; restored after a stop, it keeps the first two and reads the others anew. Its lifetime and the silence before it draws attention follow Settings at once, so a shorter lifetime can end running work. Before each model call the task reads again the routes that follow Settings, the keys, the prices and what may go to engines on other computers. So no later request uses a provider key that my human removed; the work goes on over a fallback, waits or ends. Skills, and commands that name a setting, read values from the file at that moment. My GitHub tools read the token at each call; without one they use the sign-in of `gh`.
+**A task keeps** its starting context mode, effort, review settings, helper catalog and second Safety checker with its Fast payer. Restoring stopped work refreshes the last three. Lifetime and silence limits apply at once. A shorter lifetime can end work. Each call refreshes routes following Settings, keys, prices and remote permissions. Removing a key can cause fallback, a wait or failure. Skills and commands read settings from disk. My GitHub tools read the token per call, else use `gh`'s sign-in.
 
-If the file becomes unreadable while the server runs, a new task uses the last values read, without provider keys and whatever else only the file holds. The named reviewers are then as a rule refused, never replaced by Main.
+If the running server loses access to the file, new tasks use the last values read except provider keys and other file-only values. Named reviewers are usually refused and never replaced by Main.
 
-**Each room keeps its own** context mode, effort and switch for helpers. A new Project copies them from Main once, though as a rule not a Low that only the launch gave; a later change of Main moves no Project. If the switch for all rooms in Settings → Agents is off, no room can start a helper.
+**Each Project copies** Main's context mode, effort and helper switch once, usually excluding Low set only at launch. Settings → Agents can still turn helpers off everywhere.
 
-Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSettingsSnapshot`), `route_choice.py`, `composer_cognition.py`.
+**Room edits.** Bulk changes target open Projects. `switch_model` rejects closed rooms and groups ids by prior choice. Filters skip Rules and Follow Main. Default survives migration. Even after closure, bind or restore on matching profile, choices and generation (Reset may reuse ids, CLIENT_CONTRACT §9).
+
+Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSettingsSnapshot`), `route_choice.py`, `composer_cognition.py`, `room_choices.py`.
 
 ### How a change is saved
 
-Every endpoint that saves settings uses one entry point, which locks the file, checks the edit and writes. I change ordinary settings through it too, under my own name and without extra rights (CLIENT_CONTRACT §9). A new writer is added to `tests/_shared.py::SETTINGS_WRITERS`.
+Settings edits share a locked writer under the caller's name and rights (CLIENT_CONTRACT §9). All writers use `config.serialize_settings` and belong in `tests/_shared.py::SETTINGS_WRITERS`.
 
-**What lands** is what the edit decides and what follows from it. A proposal or launch value that was only shown is as a rule not saved, because a saved value no longer follows a new access or launch. `unset` lets the launch or the default count again; secrets, Access, granting, the context mode, the levels of Safety and some others cannot be unset.
+Displayed proposals and launch values usually stay unsaved so later access and launch changes reach them. `unset` restores launch or default except for secrets, Access, grants, context mode, Safety levels and some other keys.
 
-Before the write, the whole file is judged:
+**Before saving** check the whole file against deployment rules.
 
-- Outside Cyber Pro only my human's own endpoints may lower a saved level of Safety or choose a smaller context mode.
-- The rules of the deployment must hold.
-- If calls of Main, of a role that follows it or of the Main chat would now go to an engine on another computer, my human has to confirm it first (CLIENT_CONTRACT §13).
-- A role that moves to another provider or engine loses, as a rule, the account and the window chosen for it.
+- Outside Cyber Pro only my human's endpoints may lower saved Safety levels or context mode.
+- Moving Main, a follower or Main chat to another computer's engine requires my human's confirmation (§13 of CLIENT_CONTRACT).
+- Provider or engine changes usually clear account and window. Payer changes (§6.2, including API edits except labels) end Fast for roles, followers, fallbacks and Second check. Proposals and Local count. Explicit choices win. Identified rows keep choices on reorder.
 
-**Two edits at once.** The server binds an edit to the file it read; a client protects its earlier reading with `if_unchanged`. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409 and save nothing. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
+**Fast.** Saves hide acceleration from older role readers. Safety and context boot upgrades leave its spelling alone. While an Update can roll back, `settings_tier_boot` keeps legacy spelling for unchanged payers and defers acceleration, binding and replacement destinations (`processing_update_pending`). Before a first incompatible assisted Update commits, `RecoveryRequest` lets my human confirm a provider change. If setup lacks a provider and must move Main off its former destination, **Use the default speed** can also clear Main's Ultrafast in that same save; no other tier changes. The old spelling stays unproven; a rollback may apply it. An old reader's save can clear a hidden choice. `plan_role_fast` binds payers under lock; `provider_connections` records proof. Fast on a launch-backed or unrecorded API payer expires on restart; a Settings save can also require reselection for a room or work. Direct OpenAI includes SDK organization and project. Unproven Fast stays inactive; Keep preserves proven Fast. Confirmation failure reports `saved: true`. Agents keep proof by id, rooms and work with the choice. Reselection ends undo. Agent edits and tier picks revise that row (CLIENT_CONTRACT §§5, 9).
 
-Many saves write an event to `events.jsonl`, never with the value of a secret. The file is written first, so a missing event does not prove that nobody chose a value. If a save did not come from the app's own page, Main as a rule gets a notice; Access, granting, effort and routing rules changed through their own endpoints give none.
+**Concurrent edits.** The server checks its read. Supported `if_unchanged` guards the client's snapshot (usually 409 on conflict). Settings retries once. At `POST /api/owner/safety-mode` the last edit wins.
+
+Many saves then log to `events.jsonl` without secrets. Missing events prove nothing. Off-page saves usually notify Main except dedicated Access, grant, effort and routing rule edits.
 
 Code: `gateway/owner_settings.py` (`_owner_update_settings`), `gateway/owner_authorship.py` (what lands), `remote_recipients.py`, `colab_bootstrap.py` (Colab saves its whole document).
 
 ### Values given at launch
 
-The installation exports most settings to the processes it starts. The host keeps these copies apart from what the launch gave, so that Undo, `unset` and a restart can return to the launch's value. For secrets, Access, the trust in engines and a few others it cannot: once a saved value has replaced the launch's, clearing it surely brings the launch's back only when somebody launches anew with the variable; a Restart from the app only may.
+Child processes inherit most settings. The host distinguishes its copies from launch inputs so Undo, `unset` and restart can restore the original. For secrets, Access, engine trust and a few others, clearing a saved override reliably restores the variable only on a fresh launch with it. Restart from the app may suffice.
 
 Code: `settings_launch_inputs.py`, `config.py`.
 

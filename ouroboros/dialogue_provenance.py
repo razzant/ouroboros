@@ -767,7 +767,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
         return _host_facts_text(entry)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
-    from ouroboros.presence_message_facts import place_revision_note
+    from ouroboros.presence_message_facts import place_row_notes
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
@@ -784,7 +784,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := "\n\n".join(filter(None, (place_revision_note(entry), place_message_facts(entry, parent_reader=parent_reader)))):
+    elif facts := "\n\n".join(filter(None, (place_row_notes(entry), place_message_facts(entry, parent_reader=parent_reader)))):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
@@ -799,11 +799,11 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") -> str:
-    """Show connector facts beside an inbound place row's words, otherwise ``""``.
+    """Show the connector's facts beside an inbound row's words, a place's or Main's, otherwise ``""``.
     Call utterances keep their opening's facts (``presence_call.call_utterance``).
     A cut names the whole recorded context (``chat_chain.context_address``).
     A wake's ``parent_reader`` links to a proved reply parent shown above."""
-    if not (entry.get("direction") == "in" and row_provenance(entry) == "place"):
+    if entry.get("direction") != "in":
         return ""
     from ouroboros.presence_call import call_utterance
     from ouroboros.presence_message_facts import connector_facts, cut
@@ -914,8 +914,9 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
     """Show Reply targets and relayed inputs at their original addresses; keep form fields and card frames separate
     from entered words. Beside a quiz answer's kept frame, written to the task that asked, say whom it calls "you"."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
     from ouroboros.owner_quiz import answer_row_reader, relayed_answer_reader
+    from ouroboros.presence_message_facts import writer_named
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
@@ -948,7 +949,8 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
             if frame and (source == OWNER_PRESS or not source):
                 frame = "[Retained card frame; which fields were typed is not recorded]\n" + frame
             source = OWNER_CARD_INPUT
-        label = "card input" if source == OWNER_CARD_INPUT else "words quoted"
+        forward = f"forward, written by {writer_named(quote.get('forwarded_from'))}," if source == OWNER_FORWARD else ""
+        label = "card input" if source == OWNER_CARD_INPUT else forward or "words quoted"
         # Files sent alone hold no words, and older quiz envelopes kept the frame without a separate act/words type.
         if source == OWNER_PRESS or (frame and not source):
             location += relayed_answer_reader(quote, place.get("client_message_id"))
@@ -1085,7 +1087,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
         return {"kind": "human", "label": "Owner", "via": "quiz"}
     direction = _direction(row)
     if direction == "in":
-        from ouroboros.places import forwarded_message  # D15->D20 is lazy-only
+        from ouroboros.presence_message_facts import forwarded_by  # D15->D20 is lazy-only
 
         transport = _mapping(row.get("transport"))
         actor = _mapping(transport.get("actor"))
@@ -1095,17 +1097,16 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
             return {"kind": "place_fact", "label": dialogue_author(row),
                     "actor_kind": AGENT_AUTHOR if machine else _text(actor.get("kind")), **bot}
         place = row_provenance(row) == "place"
-        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's.
-        forward = {"forwarded": True} if place and forwarded_message(transport.get("message")) else {}
-        lead = "Forwarded by " if forward else ""
+        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's, in Main named first.
+        writer = forwarded_by(row)
+        forward, lead = ({"forwarded": True}, "Forwarded by " if place else writer) if writer else ({}, "")
         if machine:
             return {"kind": AGENT_AUTHOR, "label": lead + dialogue_author(row), "via": "place_machine", **forward, **bot}
         fact = _place_speaker(row, owner_accounts) if place else ""
         if fact == "the account I send as" and owner_accounts is not None:  # my own account's event, no recorded
             return {"kind": "ouroboros", "label": f"{lead}{fact}: {dialogue_author(row)}", "via": "own_account",
                     **forward, **bot}  # sender work
-        label = dialogue_author(row)
-        return {"kind": "human", "label": lead + (f"{fact}: {label}" if fact else label),
+        return {"kind": "human", "label": lead + (f"{fact}: " if fact else "") + dialogue_author(row),
                 **({"owner_confirmed": True} if fact == "my human" else {}),  # no speaker recorded: no person either
                 **({"unattributed": True} if place and not recorded_speaker(row) else {}), **forward, **bot}
     if direction == "system":
@@ -1137,13 +1138,14 @@ def recorded_person(author: Mapping[str, Any]) -> bool:
     return author.get("kind") == "human" and not author.get("unattributed")
 
 
-def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
+def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any], *, forwards: bool = False) -> bool:
     """My human's own words, from ``row_author``'s answer for ``row``: a person's row outside places (Main, a
-    Project; a quiz answer), or a place row from an account its place confirms now (``owner_confirmed``) that
-    does not forward another author's words, never an agent's (``non_owner_author``). The one definition of my
-    human's words every view of my conversations reads."""
-    return (not non_owner_author(row) and recorded_person(author) and not author.get("forwarded")
-            and (row_provenance(row) != "place" or author.get("owner_confirmed") is True))
+    Project; a quiz answer), or a place row from an account its place confirms now (``owner_confirmed``), neither
+    forwarding another author's words, never an agent's (``non_owner_author``). The one definition of my human's
+    words every view of my conversations reads. ``forwards``: what they told me, a message they forwarded to Main too."""
+    place = row_provenance(row) == "place"
+    return (not non_owner_author(row) and recorded_person(author) and (not author.get("forwarded") or forwards and not place)
+            and (not place or author.get("owner_confirmed") is True))
 
 
 def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
@@ -1256,7 +1258,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     A program's note or Project notice: its literal body. My human's card input: only words they typed (a form's fields,
     an answer's comment, why they closed a card); a press without words, a retired submission and a secret request give
     ``()``: a pressed label is never the presser's words. A published quiz card: its question and each label apart, ``()``
-    when host-written or unattributed. A Reply, a relay, an inbound Place row or a reaction: its own ``text``, not what it
+    when host-written or unattributed. A Reply, a relay, an inbound row with message facts or a reaction: its own ``text``, not what it
     references or relays. Otherwise ``render_row_text``, whose facts and details around words are host labels."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
     from ouroboros.quiz_input_facts import closing_words, is_late_answer_row
@@ -1283,7 +1285,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
     if (reply or _mapping(row.get("relay"))
-            or row.get("direction") == "in" and row_provenance(row) == "place"
+            or row.get("direction") == "in" and (row_provenance(row) == "place" or _mapping(row.get("transport")).get("message"))
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)
     return (render_row_text(row),) if (closed := closing_words(row)) is None else (closed,) * bool(closed.strip())
@@ -1503,8 +1505,8 @@ class RoomLabelResolver:
         wanted = set()
         for value in chat_ids:
             chat_id, _unresolved = self._chat_id({"chat_id": value})
-            if chat_id is not None and chat_id not in self._named and chat_id not in self._inbound and chat_id not in (
-                    HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self.project_chat_ids:
+            if (chat_id not in (None, HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self._named
+                    and chat_id not in self._inbound and chat_id not in self._by_chat and chat_id not in self._ambiguous):
                 wanted.add(chat_id)
         if not wanted or self._root is None:
             return

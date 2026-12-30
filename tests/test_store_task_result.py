@@ -65,23 +65,30 @@ def test_store_task_result_persists_only_compact_review_projection(tmp_path):
 
 
 def test_store_task_result_preserves_failed_status(tmp_path):
+    from ouroboros.agent import _task_exception_terminal
     from ouroboros.task_results import STATUS_FAILED, write_task_result
 
     env = SimpleNamespace(drive_root=tmp_path)
-    write_task_result(tmp_path, "task-failed", STATUS_FAILED, result="initial failure")
+    task = {"id": "task-failed", "type": "task", "text": "hi", "_attempt": 0}
+    answer = _task_exception_terminal(env, task, RuntimeError("final failure reply"), tmp_path / "logs")
+    early = read_result(tmp_path, task["id"])
+    assert early["status"] == STATUS_FAILED and "review_evidence" not in early
+    assert "completion_observations" not in early
 
-    pipeline._store_task_result(
-        env=env,
-        task={"id": "task-failed", "type": "task", "text": "hi"},
-        text="final failure reply",
-        usage={"rounds": 1, "cost": 0.0},
-        llm_trace={"tool_calls": [], "reasoning_notes": []},
-        review_evidence={},
-    )
-
+    evidence = {"has_evidence": True, "open_obligations": [{"item": "tests_affected"}]}
+    pipeline._store_task_result(env, task, *answer, review_evidence=evidence)
     payload = read_result(tmp_path, "task-failed")
     assert payload["status"] == STATUS_FAILED
-    assert payload["result"] == "final failure reply"
+    assert payload["result"] == answer[0] == "This task stopped on an unexpected error: RuntimeError: final failure reply"
+    assert payload["review_evidence"] == evidence and "completion_observations" in payload
+    assert payload["terminal_time"] == early["terminal_time"]
+
+    # An unaddressed failure already on disk gives a different writer no right to finish it.
+    write_task_result(tmp_path, "older", STATUS_FAILED, result="initial failure")
+    older = read_result(tmp_path, "older")
+    pipeline._store_task_result(env, {"id": "older", "type": "task", "text": "hi"}, "final failure reply",
+                                {"rounds": 1, "cost": 0.0}, {"tool_calls": [], "reasoning_notes": []})
+    assert read_result(tmp_path, "older") == older
 
 
 def test_store_task_result_keeps_delivered_answer_and_unresolved_tool_errors(tmp_path):

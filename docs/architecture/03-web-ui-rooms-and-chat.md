@@ -81,11 +81,11 @@ Above the input stand four choices, saved per room: **Model**, **Subagents**, **
 
 Under Model, **By my rules** lets my human's rules choose the model of each new work in the room, once, before its first request. The choice holds until they make another, changes no running work and switches off Ultrafast. The word `Swarm` on a message records a wish and does not prove that helpers ran.
 
-**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
+**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. When Linux WebKitGTK lists no file for a pasted screenshot, I take the local PNG from a hidden field filled by that gesture, without asking for clipboard access. `Pasting` holds Send and Talk, but not `/panic`. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
 
 **Voice.** Dictation, calls and the microphone test in one page never listen at the same time. The browser's built-in speech recognition is used only if my human chose it.
 
-Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `chat_uploads.py`, `chat_media.js`.
+Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `composer_paste.js`, `chat_uploads.py`, `chat_media.js`.
 
 ### Direct turns and the activity block
 
@@ -123,11 +123,13 @@ Code: `card_model.js`, `model_routing.js`, `standard_retry.js`, `log_events.js`,
 
 ### Child cards and executor presentation
 
-Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them and shows the selected one; **Team** opens a searchable list (DESIGN §5). A helper's line is the newest of its own words and its outside agent's, until its report or the cause of its end takes the place; once it is done, only its report can. After a reload every helper of the works on the newest page still has its card, up to 300 that have no other row there, because the server adds a short row for each and names the whole teams. Cards start collapsed unless the preference `nested_subagents_expanded` opens them.
+Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them, and the selected one's card takes the place of the root's own words beside it; **Team** opens a searchable list (DESIGN §5). A helper's line is the newest of its own words and its outside agent's, until its report or the cause of its end takes the place; once it is done, only its report can. After a reload every helper of the works on the newest page still has its card, up to 300 that have no other row there, because the server adds a short row for each and names the whole teams. Cards start collapsed unless the preference `nested_subagents_expanded` opens them.
 
 A card keeps apart what was requested and what really ran. Before there is evidence it says `requested …`; at the end `execution_evidence` with `actual_substrate` proves whether an outside agent worked, while `executor_observation` only reports progress. If a helper could not start with its agent, the card says `blocked`.
 
-Code: `task_map.js`, `task_map_layout.js`, `task_map_rows.js`, `task_map_roster.js`, `child_lineage.js`, `helper_words.js`, `gateway/history_lineage.py`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
+While a helper is unfinished, `GET /api/state` says what its own card may offer, Wrap up and Stop, and what it has spent itself. An outside agent's session is counted only after its end, so until then the price is a tracked part and no tokens are named.
+
+Code: `task_map.js`, `task_map_face.js`, `task_map_layout.js`, `task_map_rows.js`, `task_map_roster.js`, `child_lineage.js`, `helper_words.js`, `helper_facts.js`, `tool_steps.js`, `gateway/history_lineage.py`, `gateway/member_usage.py`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
 
 ### Reviews projection
 
@@ -159,7 +161,7 @@ Code: `project_reference.js`.
 
 The status in a room's bar opens a list of its works, unconfirmed messages and open questions. New Project offers four choices: no folder, a new folder that I manage, an existing folder or a Git address. The consent to make a folder a Git repository, which commits its files, holds only for that folder. Deleting a Project keeps its working folder, chat history and memory.
 
-A room is unread if its last revision is newer than the mark that all pages share. All of it counts as read once the message that arrived last has come with the history and is painted in a focused window with nothing over it. A helper's words in its card and its questions to its parent do not make it unread; what it sends to the chat does.
+Unread counts arrivals past the shared mark, less those read elsewhere. Painting the last arrival from history in a focused, unobscured window clears unread through it. Helper cards and questions to parents don't count; chat messages do. The server checks addressed revisions off its event loop.
 
 Drafts stay in the browser, per address, data profile and room.
 

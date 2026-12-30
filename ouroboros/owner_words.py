@@ -16,7 +16,7 @@ from itertools import chain
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.answer_facts import (
-    AFTER_ANSWER, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, QUOTE_LINES, accepted_answer_stamp, answer_input_view,
+    AFTER_ANSWER, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, QUOTE_LINES, accepted_answer_stamp, answer_input_view,
     answer_limits_text, answered_card, answered_card_reply, answered_card_source,
     card_input, card_reference, card_reference_view, carried_form_reading, flat_answer_view,
     fuller_reading, has_living_card, is_answered_card, is_card_input_row as _card_input_row, preferred_form_reading, press_record,
@@ -30,6 +30,7 @@ from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, C
                                                   SPOKEN, WORK_CARD_REPLY, answered_in_brief, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
                                                   same_passage, unconfirmed_words, _carried_selection, _reply_bodies, _reply_body_key)
 from ouroboros.store import StoreError
+from ouroboros.store_bindings import one_read
 from ouroboros.owner_source import (
     SPEECH, WORD_CLOCK_FIELDS, conflicting_living_card_alias, exact_twin_mail_kind, held_twin, list_safety_reading,
     original_owner_ts, place_source_rows, read_held_answer, recognized_speech, safety_addressed_reading, safety_reading_id,
@@ -45,8 +46,8 @@ log = logging.getLogger(__name__)
 # ``place_owner``: their words from a place that a run cited for the work it started (``basis: cited``, verified by
 # ``cited_owner_basis``); older records carry the same label from the retired host verdict.
 OWNER_SOURCES = frozenset({"initial_user", "owner_mailbox", "owner_quiz_answer", "origin_message",
-                           "owner_corpus", "direct_incoming", "place_owner", OWNER_PRESS, OWNER_CARD_INPUT})
-OWNER_WORD_SOURCES = OWNER_SOURCES - {OWNER_PRESS, OWNER_CARD_INPUT}
+                           "owner_corpus", "direct_incoming", "place_owner", OWNER_PRESS, OWNER_CARD_INPUT, OWNER_FORWARD})
+OWNER_WORD_SOURCES = OWNER_SOURCES - {OWNER_PRESS, OWNER_CARD_INPUT, OWNER_FORWARD}
 # A place event from an account its place confirms as my human's: their words, said where others can hear. Provenance
 # only (outside ``OWNER_SOURCES``): whom they are for, and whether they ask me for work, is my reading; an order exists
 # only where I cite them and the host verifies the bytes.
@@ -147,9 +148,7 @@ def _carrier_ref(item: Mapping[str, Any], *, canonical: Any = "") -> str:
     name a client message retain the historical chat/client form so they still merge with their origin copy."""
     if item.get("client_message_id"):
         return _chat_ref(item)
-    if str(canonical or ""):
-        return str(canonical)
-    return row_ref(item)
+    return str(canonical or "") or row_ref(item)
 
 
 def _held_origin(ref: Mapping[str, Any], held: Any) -> Mapping[str, Any] | None:
@@ -582,7 +581,7 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
         rows = _selected_rows(ctx, door, rest, source)
     elif (source_text or snapshot.get("placeholder_text")) and (
             opening := _opening_identity(ctx)).get("row_sha256") not in unconfirmed:
-        current = next((row for index, row in enumerate(rest) if (row.get("source") == "origin_message" or _card_input_row(row)) and (
+        current = next((row for index, row in enumerate(rest) if (row.get("source") in ("origin_message", OWNER_FORWARD) or _card_input_row(row)) and (
             _opening(row, origin, first=door is None and index == 0) or (
                 opening and _same_corpus_source(row, opening)))), None)
         first = {**(current or door or {}), **opening}
@@ -616,7 +615,7 @@ def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str
     """The selected physical opening first, then the other words under their own identities (unnamed doors: context)."""
     from ouroboros.chat_chain import _row_chat_id
     from ouroboros.owner_held_state import place_clock
-    from ouroboros.owner_relay import origin_files, owner_row_address, owner_row_identity, owner_text
+    from ouroboros.owner_relay import input_text, origin_files, owner_row_address, owner_row_identity
     from ouroboros.safety_evidence import trusted_mail_kind, verified_chat_mail_kind
 
     metadata = _ctx_metadata(ctx)
@@ -642,7 +641,7 @@ def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str
         return bool(twin and owner_row_identity(twin)["row_sha256"] == ids["row_sha256"])
     item = selected_card_reading(actual, (
         row for row in rest if row.get("row_sha256") == ids["row_sha256"] and _card_input_row(row)))
-    item = item or {"source": "origin_message", "content": owner_text(source)}
+    item = item or {"source": row_source(source, "origin_message"), "content": input_text(source)}
     # An older corpus reading can restore the text without attesting its kind.
     kind = verified_chat_mail_kind(source, actual.get("source"), actual, opening=True)
     if kind and all(item.get(key) == actual.get(key) for key in ("source", "content")):
@@ -739,7 +738,7 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False, un
         if _kept(row):
             row.update((key, dict(fact)) for key in ("answer_input", "reply_citation")
                        if isinstance(fact := item.get(key), Mapping))
-            if (row["source"] in OWNER_WORD_SOURCES and not row.keys() & {"answer_input", "reply_citation", REPLY_ADDRESS}
+            if (row["source"] in OWNER_WORD_SOURCES | {OWNER_FORWARD} and not row.keys() & {"answer_input", "reply_citation", REPLY_ADDRESS}
                     and (card := accepted_work_card(item.get(WORK_CARD_REPLY)))):
                 row[WORK_CARD_REPLY] = card
             if row["source"] == REPLY_TARGET and item.get("reply_view") in ("authored", "unread"):
@@ -763,7 +762,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
     Speech in a call is marked as such (``SPOKEN``) beside the label of whoever carries the row."""
     from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.owner_held_state import place_clock
-    from ouroboros.owner_relay import owner_row_identity, owner_text
+    from ouroboros.owner_relay import input_text, owner_row_identity
     from ouroboros.safety_evidence import verified_chat_mail_kind
 
     reference, (block, asker) = _mapping(row.get("reply_to")), answered_card_source(row, root)
@@ -773,7 +772,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
         reader, reference if reader is not None or reference.get("excerpt") or peer_reply.is_key(reference.get("address"))
         else {**reference, "unresolved": True}, with_source=True)
     carried = _mapping(row.get("corpus_answer"))
-    item = living or {"source": row_source(row, source, root), SPOKEN: recognized_speech(row), "content": owner_text(row),
+    item = living or {"source": row_source(row, source, root), SPOKEN: recognized_speech(row), "content": input_text(row),
                       "reply_to": carried.get("reply_to") or replied,
                       "source_task_id": asker or carried.get("source_task_id"),
                       "quiz_id": _mapping(block).get("quiz_id") or carried.get("quiz_id")}
@@ -826,14 +825,15 @@ def _later_recognitions(drive_root: Any, row: Any):
         yield kept[0].row
 
 
-def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *, addressed: bool = False,
-                targets: bool = True, brief: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
+@one_read()
+def _live_words(drive_root: Any, room: Optional[int], accounts: Any, marks: Any = None, *, addressed: bool = False,
+                targets: bool = True, brief: bool = False, reported_gap=None, resolver=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
     Project origins, then active marks (this room or Main outside Projects, plus global). Supplied ``marks`` reuse the
     birth capture; otherwise read the store. Failed reads, missing targets and ``room_appearances.read_gaps`` are named once.
     ``project_words`` asks for chat addresses (``addressed``) and skips reply targets except selected passages
     (``targets=False``, see ``_chat_words``). ``brief``, for a helper and a session: ``answered_in_brief`` at global marks."""
-    from ouroboros.chat_chain import address_text, format_address, resolve_row, room_rows, row_address
+    from ouroboros.chat_chain import ROOM_RULE_GAPS, address_text, format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory_view_work import card_act
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
@@ -863,19 +863,19 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     elif room:
         reader = f"; the host's memory_read(room_id='{room}', rows=true) reads that room"  # whose it is: a session or a reviewer has no such tool
         try:
-            for entry in room_rows(drive_root, room, gaps=lacking):
+            for entry in room_rows(drive_root, room, gaps=lacking, resolver=resolver):
                 rows += words(entry.row, "room", "room_message")
         except Exception as exc:
             unread(exc, f"my human's rows of room {room}", reader)
-        if lacking:
-            gaps.append(f"[Host fact: my human's rows of room {room} read here may lack some "
-                        f"({'; '.join(GAP_DETAILS.get(kind, kind) for kind in sorted(lacking))}){reader}.]")
+        if lacking and (missing := sorted(lacking - {reported_gap})):
+            reasons = "; ".join(ROOM_RULE_GAPS.get(k, GAP_DETAILS.get(k, k)) for k in missing)
+            gaps.append(f"[Host fact: my human's rows of room {room} read here may lack some ({reasons}){reader}.]")
         try:  # the registry's retained copies of the Project's first words: read whether or not the room read failed
-            for origin in project_origin_rows(drive_root, room, gaps=origin_gaps):
+            selection = resolver.index.openings(drive_root, room) if resolver else None
+            for origin in project_origin_rows(drive_root, room, gaps=origin_gaps, snapshot=selection, indexed=selection is None):
                 ref = _mapping(origin.get("ref"))
-                found = _words_rows(opening_words(origin), carrier="origin", task_id="",
-                                    ref=_chat_ref(ref) if ref.get("client_message_id") else (
-                                        format_address(ref) if ref.get("row_sha256") else ""))
+                address = _chat_ref(ref) if ref.get("client_message_id") else format_address(ref) if ref.get("row_sha256") else ""
+                found = _words_rows(opening_words(origin), carrier="origin", task_id="", ref=address)
                 if addressed:
                     found[0]["origin_ref"] = ref
                 rows.extend(found)
@@ -913,11 +913,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
 
 def _data_root(ctx: Any) -> Any:
     """The canonical data root this run's chat rows live under, or None for a context that names no drive."""
-    if not getattr(ctx, "drive_root", None):
-        return None
     from ouroboros.tool_access import canonical_data_root
 
-    return canonical_data_root(ctx)
+    return canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
 
 
 def _tree_words(ctx: Any, *, read: bool = False, also: Any = ()) -> Tuple[List[Dict[str, Any]], Any, Any]:
@@ -1000,11 +998,11 @@ def _room_of(drive_root: Any, task_id: Any, parent_id: Any, root_id: Any) -> Opt
 
     try:
         return int(project_chat_for_task_tree(drive_root, task_id, parent_id, root_id, strict=True) or 0)
-    except StoreError:
+    except (StoreError, ValueError):
         return None
 
 
-def work_words(ctx: Any, *, brief: bool = False) -> Tuple[List[Dict[str, Any]], str, List[str]]:
+def work_words(ctx: Any, *, brief: bool = False, room=None) -> Tuple[List[Dict[str, Any]], str, List[str]]:
     """``(rows, absence marker, gap lines)``: my human's rows for this run's work as a handoff renders them. In
     order: the tree's rows (``_tree_words``), the rows held as context, the bound Project room's rows read once
     here, the Project's origin rows, the marked rows; the first row of one identity keeps its carrier and date."""
@@ -1012,8 +1010,9 @@ def work_words(ctx: Any, *, brief: bool = False) -> Tuple[List[Dict[str, Any]], 
     gaps: List[str] = []
     if root is not None:
         metadata, task_id = _ctx_metadata(ctx), str(getattr(ctx, "task_id", "") or "")
-        live, gaps = _live_words(root, _room_of(root, task_id, metadata.get("parent_task_id"),
-                                                metadata.get("root_task_id")), accounts, brief=brief)
+        project = room.project if room is not None else _room_of(
+            root, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id"))
+        live, gaps = _live_words(root, project, accounts, brief=brief, resolver=room.history if room else None)
         rows = _deduped(rows + _held_words(getattr(ctx, "_held_owner_messages", None), root, task_id, context=True,
                                            accounts=accounts, read=True) + live)
     gaps = [*gaps, *_run_gaps(ctx, rows, root, accounts, context=True).values()]
@@ -1281,7 +1280,7 @@ def _message_rows(drive_root: Any, task_id: str, text: Any, ref: Any, carrier: s
                   accounts: Any = None, held: Any = None, *, snapshot: Any = None) -> List[Dict[str, str]]:
     ref = _mapping(ref)
     snapshot = _mapping(snapshot)
-    from ouroboros.project_dialogue import opening_input, opening_words, resolve_owner_message_source
+    from ouroboros.project_dialogue import opening_forward, opening_input, opening_words, resolve_owner_message_source
 
     try:
         row = _held_origin(ref, held) or (resolve_owner_message_source(drive_root, dict(ref)) if ref else None)
@@ -1298,7 +1297,8 @@ def _message_rows(drive_root: Any, task_id: str, text: Any, ref: Any, carrier: s
     source_root = _mapping(row).get("_owner_source_root") or drive_root
     files = snapshot.get("attachments") or (origin_files(row, drive_root) if row else [])
     live = retained_card_input(row, source_root) if row else {}
-    if typed := opening_input(None, drive_root, retained=snapshot.get("input")):
+    forward = opening_forward(row, snapshot.get("input"))  # another author's words; what it replies to is read below
+    if not forward and (typed := opening_input(None, drive_root, retained=snapshot.get("input"))):
         saved = opening_words({"ref": dict(ref), "text": text, "source_input": typed})
         live = preferred_form_reading(live, saved) if live and has_living_card(saved) else saved if not live or retained_reads_more(live, typed) else live
     if live:
@@ -1314,7 +1314,7 @@ def _message_rows(drive_root: Any, task_id: str, text: Any, ref: Any, carrier: s
     card = answered_card(block, text)
     target = (answered_card_reply(card, asker) if card else {}) or _mapping(row).get("_owner_reply_target") or reply_target(
         source_root, _mapping(row).get("reply_to"), with_source=True)
-    return _words_rows({"source": "origin_message", SPOKEN: recognized_speech(row), "content": text, "reply_to": target,
+    return _words_rows({"source": "origin_message", SPOKEN: recognized_speech(row), "content": text, **forward, "reply_to": target,
                         "row_sha256": ref.get("row_sha256")}, carrier=carrier,
                        task_id=task_id, ts=ref.get("ts") or _mapping(row).get("ts"), ref=reference, attachments=files)
 
@@ -1395,11 +1395,12 @@ def _annotation_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any]
 
 def mailbox_owner_input(drive_root: Any, entry: Mapping[str, Any]) -> dict:
     """The owner input in an owner-text or card mailbox entry, with its card or chat reply target."""
+    from ouroboros.presence_message_facts import forwarded_text
     if submitted := card_input(entry, drive_root):
         return submitted
     block, asker = answered_card_source(entry)
     target = answered_card_reply(block, asker) or reply_target(drive_root, entry.get("reply_reference"))
-    return {"source": row_source(entry, "owner_mailbox"), "content": entry.get("text"),
+    return {"source": row_source(entry, "owner_mailbox"), "content": forwarded_text(entry) or entry.get("text"),
             **({"source_task_id": asker, "quiz_id": block["quiz_id"]} if block and block.get("quiz_id") else {}),
             **({"reply_to": target} if target else {})}
 
@@ -1523,11 +1524,12 @@ def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool 
     return stamp + "\n" + "\n".join(indent + line if line else line for line in text.split("\n"))
 
 
-def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "") -> List[Dict[str, Any]]:
+def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "", reported_gap=None) -> List[Dict[str, Any]]:
     """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``, carrier
     ``room``; only passages load a source) whose reference or chat address no shown row (``open_rows``) holds, oldest first,
     whole (``line``, an act on a card with its question) and as the dated address it folds into (``short``); a store gap is a last line."""
-    rows, gaps = _live_words(drive_root, room, partial(owner_place_accounts, snapshots={}), [], addressed=True, targets=False)
+    rows, gaps = _live_words(drive_root, room, partial(owner_place_accounts, snapshots={}), [], addressed=True,
+                             targets=False, reported_gap=reported_gap)
     held = {key for item in open_rows for key in (item.get("ref"), item.get("address")) if key}
     return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block({**row, **row["act"]}, indent),
              "short": f"{words_stamp(row)} ({row['act'].get('size') or 'words, %d chars' % len(row['text'])} — read by address {row['address']})"}
@@ -1576,17 +1578,17 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
     return "[" + " · ".join(part for part in stamp if part) + "]"
 
 
-def work_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
+def work_words_text(ctx: Any, *, audience: str = "reviewer", room=None) -> str:
     """``render_owner_words`` over this run's set at this handoff (``work_words``): my human's words alone. Reviewers
     and the plan council read it with the schedule text appended; ``memory_read(owner_words=true)`` returns it whole."""
-    rows, absent, gaps = work_words(ctx)
+    rows, absent, gaps = work_words(ctx, room=room)
     root = str(_ctx_metadata(ctx).get("root_task_id") or getattr(ctx, "task_id", "") or "")
     return render_owner_words(rows, absent, audience=audience, root_task_id=root, gaps=gaps)
 
 
-def owner_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
-    """``work_words_text``, then the schedule text the run holds (``render_schedule_text``)."""
-    parts = (work_words_text(ctx, audience=audience), render_schedule_text(schedule_items(ctx), audience=audience))
+def owner_words_text(ctx: Any, *, audience: str = "reviewer", room=None) -> str:
+    """``work_words_text`` (a plan passes its strict ``WorkRoom``), then the schedule text the run holds."""
+    parts = (work_words_text(ctx, audience=audience, room=room), render_schedule_text(schedule_items(ctx), audience=audience))
     return "\n\n".join(part for part in parts if part)
 
 

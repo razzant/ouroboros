@@ -32,16 +32,17 @@ export function sayTaskReferenceAgain(button) {
     writeTextInPlace(button, catalogLabel(button, code, english, ' ↗'));
 }
 
-/** Open an identified task's card in its room (Main by default): what a door does, for a row that is the door itself. */
-export function openTask(taskId, chatId = MAIN_CHAT_ID) {
+/** Open an identified task's card in its room (Main by default): what a door does, for a row that is the door itself.
+ *  `opener` is the door pressed: the way back from the room gives it the focus, however long the card's read takes. */
+export function openTask(taskId, chatId = MAIN_CHAT_ID, opener = null) {
     const room = Number(chatId);
-    if (taskId && Number.isSafeInteger(room) && room >= MAIN_CHAT_ID) window.dispatchEvent(new CustomEvent('ouro:open-task', { detail: { task_id: String(taskId), chat_id: room } }));
+    if (taskId && Number.isSafeInteger(room) && room >= MAIN_CHAT_ID) window.dispatchEvent(new CustomEvent('ouro:open-task', { detail: { task_id: String(taskId), chat_id: room, opener } }));
 }
 
 /** A click handler for a region holding doors: a press on one opens its task. True when it was a door's. */
 export function openTaskReference(event) {
     const door = event?.target?.closest?.('[data-open-task]');
     if (!door) return false;
-    openTask(door.dataset.openTask, door.dataset.taskChat ?? MAIN_CHAT_ID);
+    openTask(door.dataset.openTask, door.dataset.taskChat ?? MAIN_CHAT_ID, door);
     return true;
 }

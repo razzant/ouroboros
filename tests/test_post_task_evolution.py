@@ -762,7 +762,6 @@ def _chooser_call(tmp_path, monkeypatch, reply=None, task=None, sealed=None):
 
     import ouroboros.llm_observability as obs
     monkeypatch.setattr(obs, "chat_observed", fake_chat_observed)
-    monkeypatch.setattr(pte, "_active_campaign_objective", lambda: "")
     env = types.SimpleNamespace(drive_root=str(tmp_path))
     return pte._decide_promotion(env, task or {"id": "t1"}, sealed, object()), calls
 

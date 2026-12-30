@@ -276,14 +276,19 @@ def presence_turn_ownership(row: Any, task_id: str, *, drive_root: Path) -> bool
     return presence_execution_witness(task_id, drive_root=drive_root) if live_presence_row(row) else False
 
 
-def _configured_gate(drive_root: Path | None = None) -> PresenceTurnGate:
+def presence_max_active() -> int:
+    """The owner's number of turns in outside chats at once, read now (``OUROBOROS_PRESENCE_MAX_ACTIVE``)."""
     from ouroboros.config import SETTINGS_DEFAULTS, _bounded_positive_int_setting
 
-    limit = _bounded_positive_int_setting(
+    return _bounded_positive_int_setting(
         "OUROBOROS_PRESENCE_MAX_ACTIVE",
         default=int(SETTINGS_DEFAULTS["OUROBOROS_PRESENCE_MAX_ACTIVE"]),
         hard_max=20,
     )
+
+
+def _configured_gate(drive_root: Path | None = None) -> PresenceTurnGate:
+    limit = presence_max_active()
     state_root = Path(drive_root).resolve(strict=False) / "state" if drive_root is not None else None
     key = (str(state_root or ""), limit)
     with _GATES_LOCK:
@@ -301,9 +306,9 @@ async def admit_configured_gate(drive_root: Path, conversation_key: str, *, wait
         return await gate.admit(conversation_key)
     lease, busy = gate.try_admit(conversation_key)
     if lease is None:
-        error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
-        error.retry_after = 1 if busy == "conversation" else 5
-        raise error
+        from ouroboros.presence_carrier import capacity_full
+
+        raise capacity_full(busy)
     return lease
 
 
@@ -888,6 +893,7 @@ def _log_dialogue(
     historical_import: Mapping[str, Any] | None = None,
     delivery: Mapping[str, Any] | None = None,
     version_of: Mapping[str, Any] | None = None,
+    before_turn: bool = False,
 ) -> Any:
     """Write one room row; an inbound one returns its store receipt. ``delivery``: an outgoing row's own receipt
     when it has one (a call's playback), else ``authored``; ``version_of``: the row it is a later version of (a call's
@@ -938,6 +944,7 @@ def _log_dialogue(
         **({"historical_import": dict(historical_import)} if historical_import is not None else {}),
         **({"source_order": block} if block is not None else {}),
         **({"version_of": dict(version_of)} if version_of else {}),
+        **({"recorded_before_turn": True} if before_turn else {}),  # said by place_row_notes
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity
@@ -1154,7 +1161,8 @@ def capture_presence_event(admission: PresenceAdmission, event: PresenceTurnEven
         if prior is None:
             _log_dialogue(drive_root, direction="in", chat_id=task["chat_id"],
                           user_id=_stable_numeric_id("presence-actor-log", str(task["actor_id"])),
-                          text=event.text, event=event, task=task, task_id=task_id)
+                          text=event.text, event=event, task=task, task_id=task_id,
+                          before_turn=bool(admission.stop_after))
         return task
 
 
@@ -1413,6 +1421,11 @@ def run_presence_turn(
 
         bind_review_wait(agent, lease=lease, event=event, task_id=task_id, identity=identity,
                          drive_root=Path(drive_root))
+        if admission.followers:
+            from ouroboros.place_intake import first_mail
+
+            agent.intake_opened_callback = first_mail(
+                Path(drive_root), admission, event, then=getattr(agent, "intake_opened_callback", None))
         if carrier_owner:
             task["_execution_owner"] = dict(carrier_owner)  # the lane's carrier facts ride the presence record
         # Read back RUNNING before execution: absence could authorize a duplicate after a crash.
@@ -1420,26 +1433,35 @@ def run_presence_turn(
         from ouroboros.task_status import execution_owner_record
 
         from ouroboros.place_arrivals import heard_replay, intake_lock, retain_focus_source
-        from ouroboros.presence_carrier import _STORED_FIELDS
+        from ouroboros.presence_carrier import _STORED_FIELDS, held_store
         start_bound = False
+        keep_source = (lambda: None) if admission.place is None else functools.partial(
+            retain_focus_source, drive_root, _task_id(admission, event),
+            named=(presence_chat_id(event.conversation_key), event.source_event_id))
         try:
             with intake_lock(drive_root, event.conversation_key):
                 heard = heard_replay(drive_root, task_id, identity, event.continuation_version)
                 if heard is not None:
                     return heard
-                write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
-                                  execution_owner=execution_owner_record(drive_root, task, "presence"),
-                                  create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
-                                  # whole from its first row: a stop before the agent's own start still returns this turn
-                                  **{key: task[key] for key in _STORED_FIELDS if task.get(key) not in (None, "")},
-                                  _is_direct_chat=True, source=task["source"], result="Task is running.")
-                start = _stored_turn(Path(drive_root), task_id, identity)
+                if live_turn is None:
+                    keep_source()  # before the record, which no other attempt gets past: refused here, the event comes again
+                start = write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
+                                          execution_owner=execution_owner_record(drive_root, task, "presence"),
+                                          create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
+                                          # whole from its first row: a stop before the agent's own start still returns this turn
+                                          **{key: task[key] for key in _STORED_FIELDS if task.get(key) not in (None, "")},
+                                          _is_direct_chat=True, source=task["source"], result="Task is running.")
+                try:
+                    start = _stored_turn(Path(drive_root), task_id, identity)
+                except PresenceTurnError as exc:
+                    if held_store(exc) is None:  # else its write is committed: another writer keeps readers out, not the record
+                        raise
                 if str(start.get("status") or "") != STATUS_RUNNING or (
                         start.get("metadata") or {}).get("presence_event_identity") != identity:
                     raise ValueError("Presence start record was not bound to this event")
                 start_bound = True
-                if admission.place is not None:
-                    retain_focus_source(drive_root, _task_id(admission, event))
+                if live_turn is not None:
+                    keep_source()  # on its record: there a call's failed start is settled
         except (OSError, ValueError, StoreError) as exc:
             if start_bound and settle_failed_start is not None:
                 from ouroboros.presence_call import raise_call_preparation_failure

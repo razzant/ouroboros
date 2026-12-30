@@ -606,12 +606,13 @@ export function captureLiveCardPhaseState(record = {}) {
         phase: String(record?.phaseEl?.dataset?.phase || 'working'),
         finalizingHold: Boolean(record?.finalizingHold),
         observedOutcome: String(record?.observedOutcome || ''),
+        cancelPendingPolicy: String(record?.cancelPendingPolicy || ''),  // an accepted Wrap up outlives a refused Stop now, unless a read says it is gone
     };
 }
 
 export function restoreLiveCardPhaseState(record, snapshot) {
     if (!record || !snapshot || record.finished) return null;
-    record.cancelPendingPolicy = '';
+    record.cancelPendingPolicy = snapshot.cancelPendingPolicy || '';
     record.finalizingHold = Boolean(snapshot.finalizingHold);
     record.observedOutcome = String(snapshot.observedOutcome || '');
     return desiredLiveCardPhase(record, snapshot.phase || 'working');

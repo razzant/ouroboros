@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from tests._skills_page_harness import (
-    URL, capture, fixture, no_overflow, open_skills, open_view, skills_browser as skills_browser,
+    URL, capture, fixture, no_overflow, open_rows, open_skills, open_view, skills_browser as skills_browser,
 )
 from tests.test_skill_install_checks import registry_release as registry_release
 from tests.ui_console_errors import PageErrors
@@ -22,7 +22,7 @@ def _open(browser, engine, width, theme, rows, sources=None):
     page.goto(URL, wait_until="networkidle")
     page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
     page.locator(".skills-card").first.wait_for()
-    page.wait_for_function("() => !document.querySelector('#skills-refresh').disabled")
+    open_rows(page)
     return page, skills, errors
 
 
@@ -146,6 +146,7 @@ def test_publication_visibility_survives_saved_sources_confirmation_and_task(ski
                 page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
             name = "private_origin" if target == "origin" else "rejected_newer"
             page.locator("#skills-installed-search").fill(name)
+            open_rows(page, name)
             card = page.locator(f'.skills-card[data-skill="{name}"]')
             card.locator("[data-skill-menu-trigger]").click()
             page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub").click()

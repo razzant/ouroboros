@@ -22,6 +22,8 @@ function writeHeight(state, height) {
 
 function measureHeight(state, entry = null) {
     if (state.root.hidden) { writeHeight(state, 0); return; }
+    // Over an open place it stands above the window, not in the list: the list keeps the room it had.
+    if (state.env.document?.documentElement?.dataset?.placeOpen) return;
     const box = entry?.borderBoxSize;
     const size = Array.isArray(box) ? box[0]?.blockSize : box?.blockSize;
     const height = Number.isFinite(size) && size > 0 ? size : state.root.getBoundingClientRect?.().height;

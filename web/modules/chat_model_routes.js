@@ -81,6 +81,18 @@ export function windowWords(tokens) {
     return n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.max(1, Math.round(n / 1000))}K`;
 }
 
+// ouroboros/context_budget.py MAIN_WINDOW_STARTS and MAIN_WINDOW_PROMISED (tests/test_model_window_words.py holds them equal).
+const MAIN_WINDOW = { starts: 45000, works: 80000 };
+/** What a stated window means for Main when it is under what Ouroboros needs; '' when it is enough or unknown. */
+export function smallMainWindow(tokens) {
+    const known = Number(tokens) || 0;
+    if (known <= 0 || known >= MAIN_WINDOW.works) return '';
+    const sizes = { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) };
+    return known < MAIN_WINDOW.starts
+        ? fmt('Too small for Ouroboros: its context window is {window}, it needs about {starts} to start and {works} to work.', sizes)
+        : fmt('Its context window is {window}. Ouroboros works best from about {works}.', sizes);
+}
+
 // A window source as the owner says it: where the value comes from, and who says another value.
 const WINDOW_SOURCES = { user_setting: ['set in Settings', 'Settings say'], owner_ack: ['your confirmation', 'your confirmation says'],
     provider_metadata: ['from the server', 'the server says'], local_health: ['the local serving window', 'the local server says'] };

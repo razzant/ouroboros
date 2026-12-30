@@ -12,7 +12,9 @@ Combines for ANY route (OpenRouter, direct API, Claudexor subscriptions, local):
    An answer's outcome is not its bill: ``accepted``/``failed``/``unresolved`` say what the
    send returned (a provider-stated failure, or a stream received whole and rejected, is
    ``failed`` and a cut wire ``unresolved``, priced or not; a price applied later proves money,
-   never an answer), ``settled_calls`` whose bill settled.
+   never an answer), ``settled_calls`` whose bill settled. ``unresolved_causes`` partitions unknown outcomes.
+   ``post_response_accounting_failed_calls`` includes known replies whose accounting also failed. Both are
+   counted in total and by upstream.
 4. Deterministic conditional cold/warm counterfactual arithmetic via ``pricing.py``
    (facts only — zero host-side scoring, ranking, or auto-routing).
 5. Full compatibility with configured subagents (delegates to ``inspect_subagent``,
@@ -61,6 +63,29 @@ def _response_outcome(provider, row, recorded):
     return ("accepted_calls" if accepted else "unresolved_calls"), None, ""
 
 
+def _unresolved_cause(row):
+    """Report only closed causes. A network event may precede a good answer, an incomplete stream can be malformed,
+    and a task's eventual end explains neither. Only the raised error and its explicit transport cause count. httpx's
+    ``RemoteProtocolError`` and urllib3's ``ProtocolError`` also name a malformed status line or framing: without a
+    typed loss beside them they stay unknown."""
+    from ouroboros.usage_ledger import WAIT_INTERRUPTION_CAUSES
+
+    if row["accounting_failed"]:
+        return "post_response_accounting_failed"
+    if row["interruption_cause"] in WAIT_INTERRUPTION_CAUSES:
+        return row["interruption_cause"]
+    if row["failure_stage"] == "raised_exception":
+        if row["failure_exception"] == "CancelledError":
+            return "cancelled"
+        errors = row["failure_exception"], row["transport_cause"]
+        if any(name in ("ReadTimeout", "WriteTimeout", "ReadTimeoutError", "APITimeoutError") for name in errors):
+            return "host_timeout"
+        if any(name in ("ReadError", "WriteError", "RemoteDisconnected", "ConnectionResetError",
+                        "ConnectionAbortedError", "BrokenPipeError") for name in errors):
+            return "connection_lost"
+    return "unknown"
+
+
 def _empirical_route_stats(
     drive_root: pathlib.Path,
     *,
@@ -72,7 +97,7 @@ def _empirical_route_stats(
 ) -> Dict[str, Any]:
     """Bounded indexed read of settled/failed attempts for one route over ``period``."""
     from ouroboros import usage_store
-    from ouroboros.usage_ledger import UsageLockUnavailable
+    from ouroboros.usage_ledger import UsageLockUnavailable, WAIT_INTERRUPTION_CAUSES
 
     until = time.time() if now is None else float(now)
     since = until - PERIODS[period]
@@ -99,6 +124,12 @@ def _empirical_route_stats(
                     "json_extract(extra, '$.physical_failure.provider_status_code') AS failure_status, "
                     "json_extract(extra, '$.physical_failure.stream_rejected') AS failure_rejected, "
                     "json_extract(extra, '$.physical_failure.exception_type') AS failure_exception, "
+                    "json_extract(extra, '$.physical_failure.transport_cause_type') AS transport_cause, "
+                    "json_extract(extra, '$.interruption_cause') AS interruption_cause, "
+                    # Administrative closure moves the original host reason. Never project its text.
+                    "CASE WHEN state='unresolved' OR settle_reason IN ('abandoned','late_receipt') THEN "
+                    "COALESCE(json_extract(extra, '$.unresolved_reason'), json_extract(extra, '$.reason')) "
+                    "GLOB 'post_response_accounting_failed:?*' END AS accounting_failed, "
                     "json_extract(extra, '$.physical_failure.words') AS failure_words, "
                     "json_extract(extra, '$.model_response.outcome') AS model_outcome, "
                     "json_extract(extra, '$.model_response.status') AS model_status, "
@@ -138,6 +169,9 @@ def _empirical_route_stats(
     total_calls = 0
     settled_calls = 0
     outcomes = {"accepted_calls": 0, "failed_calls": 0, "unresolved_calls": 0}
+    unresolved_causes = dict.fromkeys((*WAIT_INTERRUPTION_CAUSES, "connection_lost",
+                                       "post_response_accounting_failed", "unknown"), 0)
+    accounting_failures = 0
     priced_calls = 0
     unpriced_calls = 0
     open_calls = 0
@@ -167,8 +201,9 @@ def _empirical_route_stats(
         if expected_conn and row_conn and row_conn != expected_conn:
             continue
         if state in ("reserved", "dispatched"):
-            # A recovery can prove the reply while its bill is still at dispatch.
-            if state == "reserved" or provider != "claudexor" or row.get("model_outcome") not in ("accepted", "failed"):
+            # A local wait can end, or a recovered reply arrive, while its bill is still at dispatch.
+            recovered = provider == "claudexor" and row["model_outcome"] in ("accepted", "failed")
+            if state == "reserved" or not (recovered or row["interruption_cause"] in WAIT_INTERRUPTION_CAUSES):
                 open_calls += 1
                 continue
         elif state not in ("settled", "unresolved"):
@@ -179,7 +214,8 @@ def _empirical_route_stats(
         upstream = str(row.get("response_provider") or "").strip() or "(unlabelled)"
         up = by_upstream.setdefault(upstream, {
             "provider": upstream, "calls": 0, "settled_calls": 0, "accepted_calls": 0, "failed_calls": 0,
-            "unresolved_calls": 0, "priced_calls": 0,
+            "unresolved_calls": 0, "unresolved_causes": dict.fromkeys(unresolved_causes, 0),
+            "post_response_accounting_failed_calls": 0, "priced_calls": 0,
             "cost": 0.0, "prompt_tokens": 0, "priced_prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
             "cache_counted_calls": 0, "cache_counted_prompt": 0, "zero_cache_calls": 0,
             "_durations": [], "_ttfts": [],
@@ -192,6 +228,13 @@ def _empirical_route_stats(
         outcome, status, words = _response_outcome(provider, row, recorded)
         outcomes[outcome] += 1
         up[outcome] += 1
+        if row["accounting_failed"]:
+            accounting_failures += 1
+            up["post_response_accounting_failed_calls"] += 1
+        if outcome == "unresolved_calls":
+            cause = _unresolved_cause(row)
+            unresolved_causes[cause] += 1
+            up["unresolved_causes"][cause] += 1
         if outcome == "failed_calls":
             f_status = status if type(status) is int else None
             f_words = str(words or "").strip()[:160]
@@ -279,6 +322,8 @@ def _empirical_route_stats(
             "accepted_calls": up["accepted_calls"],
             "failed_calls": up["failed_calls"],
             "unresolved_calls": up["unresolved_calls"],
+            "unresolved_causes": up["unresolved_causes"],
+            "post_response_accounting_failed_calls": up["post_response_accounting_failed_calls"],
             "priced_calls": up["priced_calls"],
             "cost": round(up["cost"], 6) if up["priced_calls"] else None,
             "prompt_tokens": up["prompt_tokens"],
@@ -306,6 +351,8 @@ def _empirical_route_stats(
         "calls": total_calls,
         "settled_calls": settled_calls,
         **outcomes,
+        "unresolved_causes": unresolved_causes,
+        "post_response_accounting_failed_calls": accounting_failures,
         "open_calls": open_calls,
         "priced_calls": priced_calls,
         "unpriced_calls": unpriced_calls,
@@ -455,6 +502,7 @@ def inspect_route(
     work_routes: Any = None,
     active_route: str = "",
     active_use_local: bool = False,
+    tool_ctx: Any = None,
 ) -> Dict[str, Any]:
     """Inspect any route (active binding, subagent row, role, or explicit route string). ``work_routes`` is the
     caller's own work layer (``serving_preferences.work_route_state``), read for the inspected route only."""
@@ -480,6 +528,7 @@ def inspect_route(
     subagent_view: Optional[Dict[str, Any]] = None
     resolved_route = str(route or "").strip()
     target_use_local = False
+    role_key = str(role or "").strip().lower()
 
     if subagent_id:
         from ouroboros.subagent_inspection import inspect_subagent
@@ -493,6 +542,7 @@ def inspect_route(
                 "inspected_at": utc_now_iso(),
                 "target": {"kind": "subagent", "subagent_id": subagent_id},
                 **subagent_view,
+                "context_window": {"inspection": "subagent", "reason": avail_reason},
                 "controls": {"supported": False, "reason": avail_reason},
             }
         cfg_route = (subagent_view.get("configured") or {}).get("route") or {}
@@ -507,16 +557,17 @@ def inspect_route(
                 "inspected_at": utc_now_iso(),
                 "target": {"kind": "subagent", "subagent_id": subagent_id},
                 **subagent_view,
+                "context_window": {"inspection": "agent_session", "reason": "Session limits are separate from model calls."},
                 "controls": {"supported": False, "reason": "no_serving_choice_on_lane"},
             }
-    elif role and not resolved_route:
+    elif role:
         from ouroboros.model_slots import MODEL_ROLE_SETTINGS, parse_fallback_chain
 
-        role_key = str(role).strip().lower()
         single_roles = tuple(k for k in MODEL_ROLE_SETTINGS if k != "fallback")
         if role_key in single_roles:
-            resolved_route, target_use_local = route_choice.following_route(role_key)
-            resolved_route = str(resolved_route or "").strip()
+            if not resolved_route:
+                resolved_route, target_use_local = route_choice.following_route(role_key)
+                resolved_route = str(resolved_route or "").strip()
         elif role_key == "fallback" or role_key.startswith("fallback:"):
             idx = 0
             if ":" in role_key:
@@ -524,11 +575,13 @@ def inspect_route(
                 if not raw_idx.isdigit():
                     raise ValueError(f"Invalid fallback role '{role}'. Use 'fallback:0', 'fallback:1', ...")
                 idx = int(raw_idx)
-            chain = parse_fallback_chain()
-            if idx < 0 or idx >= len(chain):
-                raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
-            resolved_route = str(chain[idx] or "").strip()
-            target_use_local = route_choice.local_flag("USE_LOCAL_FALLBACK")
+            role_key = f"fallback:{idx}"
+            if not resolved_route:
+                chain = parse_fallback_chain()
+                if idx < 0 or idx >= len(chain):
+                    raise ValueError(f"Fallback slot '{role}' is not configured ({len(chain)} fallback(s) configured).")
+                resolved_route = str(chain[idx] or "").strip()
+                target_use_local = route_choice.local_flag("USE_LOCAL_FALLBACK")
         else:
             valid = ", ".join((*single_roles, "fallback:0"))
             raise ValueError(f"Unknown role '{role}'. Use one of {valid}, or pass route/subagent_id.")
@@ -537,6 +590,8 @@ def inspect_route(
         if resolved_route:
             target_use_local = bool(active_use_local)
         else:
+            # No work is running here: this is Main as Settings have it.
+            role_key = "main"
             resolved_route, target_use_local = route_choice.following_route("main")
             resolved_route = str(resolved_route or "").strip()
 
@@ -624,7 +679,8 @@ def inspect_route(
     if is_public_or:
         from ouroboros.model_slots import resolve_processing_preference
 
-        proc_mode = str(resolve_processing_preference(str(role or "").strip().lower()) or "").strip()
+        proc_mode = (subagent_view["configured"]["processing_on_route"] if subagent_view is not None else
+                     resolve_processing_preference(role_key, model=resolved_route, use_local=False))
         catalog_view = _openrouter_catalog_view(
             resolved_route,
             effective_routing,
@@ -677,6 +733,16 @@ def inspect_route(
         "catalog_claims": catalog_view,
         "empirical": empirical,
     }
+    if request_kind == "text":
+        from ouroboros.route_window import inspect_window
+
+        try:
+            result["context_window"] = inspect_window(
+                resolved_route, provider, target, ctx=tool_ctx, role=role_key,
+                named=bool(str(route or "").strip()), subagent=subagent_view)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+            # An unreadable observation cannot hide the independent route history or leak record contents.
+            result["context_window"] = {"reason": "Saved window evidence unavailable"}
     if subagent_view is not None:
         for key in ("request_kind", "configured", "start", "measurements", "availability", "execution_guaranteed", "engine", "computer"):
             if key in subagent_view:
@@ -739,6 +805,7 @@ def inspect_route_tool(
             work_routes=work_route_state(ctx),
             active_route=active_route,
             active_use_local=active_local,
+            tool_ctx=ctx,
         )
         result = ToolResult(status="ok", code="OK", text=json.dumps(body, ensure_ascii=False))
     except (ValueError, SubagentSelectionError) as exc:

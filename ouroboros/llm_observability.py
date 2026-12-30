@@ -98,7 +98,7 @@ def retain_stream(raw, partial, facts, error=None):
 
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
-                        dispatch_evidence: Any = None,
+                        dispatch_evidence: Any = None, unmeasured_state: str = "",
                         processing_last: Any = NO_NEW_ANSWER,
                         response_received_at: str | None = None) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
@@ -112,7 +112,9 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
         timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
               phase=phase, kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
     fact = attempt_fact(capture, str(round_id or ""))  # ``dispatched``: the ledger's own dispatch, while it waits
-    if event_queue is None or (phase == "observed" and not isinstance(activity, dict)) or (phase == "dispatched" and not fact):
+    if event_queue is None or (phase == "observed" and not isinstance(activity, dict)):
+        return
+    if phase == "dispatched" and not fact and not unmeasured_state:
         return
     try:
         timed("event_put", event_queue.put, {
@@ -123,6 +125,7 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
             **({"model_activity": activity} if phase == "observed" else {}),
             **({"dispatch_evidence": dispatch_evidence} if phase == "observed" and dispatch_evidence else {}),
             **({"context_attempt": fact} if fact else {}),
+            **({"unmeasured_ledger_state": unmeasured_state} if unmeasured_state else {}),
             **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
             **({"response_received_at": response_received_at} if terminal and response_received_at is not None else {}),
         })
@@ -379,7 +382,7 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
-    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
+    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set, *, helper: bool = False):
         """Capture this send's attempt IDs and publish its dispatch facts in observation order. A helper's send inside
         the call (the image caption of a reprepared route) goes with this tracker unbound: ``seen`` keeps its ID for
         the call's resend decisions, and nothing else counts or publishes it as a send of Main's."""
@@ -391,7 +394,9 @@ class SendRefusals:
             if physical_attempt_tracker() is not self:
                 return
             count_dispatch(self.usage, capture)  # before event delivery: only a sole send measures a history change
-            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
+            # A route without a fit plan still has a ledger mark. Report it to the parent without inventing a context.
+            state = capture.state if helper and capture.attempt_id and capture.physical_context is None else ""
+            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture, unmeasured_state=state)
             self.dispatched(capture)
 
         return observed
@@ -871,6 +876,7 @@ def record_main_response(
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
     processing receipt too (``lead_fact.PROCESSING_LAST_KEY``: the newest own one, an ended card's Details)."""
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
+    from ouroboros.model_slots import ACCELERATED_TIERS
     from ouroboros.transport_custody import attempt_end_known
 
     accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
@@ -909,6 +915,8 @@ def record_main_response(
             wire["provider_code"] = typed.strip().lower()
         if type(code) is int:
             wire["provider_body_status_code"] = code  # the body's code, never the HTTP envelope's status
+        if bound and body_error.get("kind") == "quota_exhausted" and getattr(physical, "refused_key", ""):
+            wire["refused_key"] = physical.refused_key
         from ouroboros.provider_connections import connection_account_matches
 
         if bound and connection_account_matches(revision := getattr(physical, "connection_revision", ""), model, bool(use_local)):
@@ -925,6 +933,9 @@ def record_main_response(
                 "dispatch_account": getattr(physical.physical_context, "dispatch_account", ""),
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
+                **({"processing_account": payer}  # who paid for this acceleration: a letter's return asks only there
+                   if getattr(physical, "processing_preference", "") in ACCELERATED_TIERS
+                   and (payer := getattr(physical.physical_context, "processing_account", "")) else {}),
             } if bound and physical.state == "settled" else {}),
             **({"media_recipient": dict(recipient)}  # the settled physical reply's own receipt (``accepted_recipient``)
                if bound and physical.state == "settled" and isinstance(recipient, dict) and recipient.get("key") else {}),

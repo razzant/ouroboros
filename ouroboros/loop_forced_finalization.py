@@ -38,7 +38,7 @@ from ouroboros.loop_llm_call import (
     forced_response_parts, timeout_repeat_blocked,
 )
 from ouroboros.llm_substitution import (
-    UnrepairedRequestParameter, recap_parameter_failure, recap_parameter_predicate,
+    UnrelievedOverflow, UnrepairedRequestParameter, recap_parameter_failure, recap_parameter_predicate,
 )
 from ouroboros.loop_nudges import accept_handover_selection, accept_preserved_handover_stop
 from ouroboros.model_wait import ModelWaitInterrupted
@@ -55,6 +55,7 @@ from ouroboros.tools.service_stop import finalization_evidence
 from ouroboros.transport_custody import legacy_resume_send, legacy_transport_round, round_provider_outcome_unknown
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable, PhysicalAttemptPreconditionFailed
 from ouroboros.utils import json_dumps_utf8
+from ouroboros.window_learning import forced_refresh_predicate
 
 if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_delivery import DeliveryCandidate
@@ -65,13 +66,7 @@ log = logging.getLogger("ouroboros.loop")
 
 
 def _loop():
-    """The parent loop module, read at call time.
-
-    Shared loop names stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there): each is resolved
-    through the module instead of a from-import's frozen object. The root
-    seal's release is called, and patched, directly at ``delivery_seal``.
-    """
+    """Resolve shared names at call time so patches to the loop facade apply."""
     from ouroboros import loop
 
     return loop
@@ -226,7 +221,7 @@ def _timeout_repeat_notice(usage: Dict[str, Any], task_id: str) -> str:
         rail = str(usage.get("reason_code") or "")
         forced_rail = rail in BEST_EFFORT_REASON_CODES  # it ended the round before the repeat could go
         restored = record.get("recovered") and record.get("state") == "granted" and record.get("max_ask")
-        cause = (last["error"] if last.get("failure_code") == "timeout_repeat_changed" else  # ``exact_repeat_admission``
+        cause = (last["error"] if last.get("failure_code") in {"timeout_repeat_changed", "work_finished"} else  # ``exact_repeat_admission``
                  "this call's retry budget was already spent" if record.get("budget_spent") else
                  "owner requested finalization" if rail == "owner_requested_finalization" else
                  "the task deadline left no room" if kind == "deadline_exhausted" or rail in {"deadline_local", "finalization_grace"}
@@ -528,7 +523,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
         schemas = list(getattr(ctx, "tool_schemas", None) or [])
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
-            tool_schemas=schemas, model_role=role, credential_profile_id=str(account) if account is not None else None,
+            tool_schemas=schemas, model_role=role, credential_profile_id=account,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
             start_mode=mode, reasoning_effort=ctx.active_effort, long_to_nano=True)
@@ -867,7 +862,7 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
 @receiver_abandonable()
 def _call_forced_model_once(
     ctx: _RoundLimitContext, *, initial_messages: Any = None, admitted_request: Any = None,
-    admission: Optional[Dict[str, Any]] = None, parameter_predicate: Any = None,
+    admission: Optional[Dict[str, Any]] = None, parameter_predicate: Any = None, refresh_fit=None,
 ) -> str:
     from ouroboros.context_view_facts import append_refused_sends
     from ouroboros.loop_routes import final_send
@@ -920,13 +915,13 @@ def _call_forced_model_once(
             allow_server_web_search=_loop()._server_web_allowed_by_task(owner_ctx),
             initial_messages=initial_messages,
             physical_context=physical,
-            candidate_predicate=task_pacing.forced_candidate_predicate(admitted_request, admission),
+            candidate_predicate=refresh_fit or task_pacing.forced_candidate_predicate(admitted_request, admission),
             **({"physical_fit_predicate": parameter_predicate} if parameter_predicate else {}),
             **task_pacing.wrapup_model_options(ctx),
             acting_account=forced_acting_account_fn(ctx),
             send_clock_policy=main_clock_policy(
                 getattr(owner_ctx, "task_metadata", {}), task_type=str(getattr(ctx, "task_type", "") or "")),
-            configured_api_child=is_configured_api_child(owner_ctx),  # a forced call is still that actor's call
+            configured_api_child=is_configured_api_child(owner_ctx), helper_ctx=owner_ctx,  # a forced call is still that actor's call
             **seam))
     from ouroboros.loop_transport import emit_route_notice
     emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))  # its route's words, as a round's
@@ -1055,7 +1050,7 @@ def _publish_stale_forced_candidate(
         "Some of what this answer rests on could not be read, so a change in it may have gone unseen.") if part) or (
         "This answer was written at an earlier step of the work.")
     set_terminal_host_notice(ctx.accumulated_usage, suffix, f"⚠️ {cause} The answer may be out of date and was not checked again. "
-                             "Continue the work or run it again for an up-to-date answer.")
+                             "Ask for an updated answer.")
     return candidate
 
 
@@ -1341,7 +1336,7 @@ def _forced_final_answer(
         return _loop()._forced_fallback_result(ctx, llm_trace, fallback_text, reason_code, source=source,
                                                provider_terminal=provider_terminal, host_words=fallback_host_words)
 
-    reprice = False
+    reprice, refresh_fit = False, None
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
     if not _prompt_prepared:
@@ -1386,6 +1381,8 @@ def _forced_final_answer(
     from ouroboros.loop_delivery import completion_observation
     from ouroboros.route_choice import ROUTE_MOVED_WAKE
     while attempt < (1 if single_semantic_turn else 2):
+        if _loop()._recap_uses_refused_key(ctx):
+            return without_a_reply("same_route_refusal_no_resend")
         if tools_ctx is not None:  # what this request carries, before it is priced again or sent
             tools_ctx._completion_observation = completion_observation(tools_ctx, llm_trace)
         try:
@@ -1403,8 +1400,8 @@ def _forced_final_answer(
             with acting_forced_call_scope(defer_clear=True, ctx=ctx):
                 if attempt == 0 and _admitted_request is not None:
                     forced = _send_admitted_forced_candidate(ctx, _initial_messages, _admitted_request, reason_code, admission=_admission)
-                elif parameter_predicate := (recap_parameter_predicate(parameter_failure, model=ctx.active_model, use_local=ctx.active_use_local) if parameter_failure else None):
-                    forced = _loop()._call_forced_model_once(ctx, parameter_predicate=parameter_predicate)
+                elif (parameter_predicate := recap_parameter_predicate(parameter_failure, model=ctx.active_model, use_local=ctx.active_use_local)) or refresh_fit:
+                    forced = _loop()._call_forced_model_once(ctx, parameter_predicate=parameter_predicate, refresh_fit=refresh_fit)
                 else:
                     with _loop().final_request(reason_code):  # only the round limit's own request decides my Max ask
                         forced = _loop()._call_forced_model_once(ctx)
@@ -1425,13 +1422,16 @@ def _forced_final_answer(
         except BudgetExceeded:
             _loop()._drain_forced_owner_directives(ctx, llm_trace)
             raise
-        except UnrepairedRequestParameter as refusal:
+        except (UnrepairedRequestParameter, UnrelievedOverflow) as refusal:
             _loop()._drain_forced_owner_directives(ctx, llm_trace)
             if not attempt:
                 raise  # the provider-terminal caller retains the original failed round
-            ctx.accumulated_usage.update(_acting_route_failure=refusal.failure)
+            why = "The request still exceeds the model's context window."
+            if isinstance(refusal, UnrepairedRequestParameter):
+                ctx.accumulated_usage.update(_acting_route_failure=refusal.failure)
+                why = "The provider rejected a request field."
             return _loop()._forced_fallback_result(
-                ctx, llm_trace, "⚠️ The provider rejected a request field. Your directive is saved; resume the task for a current answer.",
+                ctx, llm_trace, f"⚠️ {why} Your directive is saved but remains unanswered.",
                 reason_code, source="same_route_refusal_no_resend", provider_terminal=provider_terminal, host_words=True)
         except (BillingAuthorityUnavailable, ControlAuthorityUnavailable) as error:
             _loop()._drain_forced_owner_directives(ctx, llm_trace)
@@ -1465,15 +1465,19 @@ def _forced_final_answer(
             break
         if unknown:
             return _loop()._forced_fallback_result(
-                ctx, llm_trace,
-                "⚠️ Provider outcome unknown; directive retained. Resume the task without a blind resend.",
+                ctx, llm_trace, "⚠️ Provider outcome unknown. Your directive is saved. Check the result before trying again.",
                 reason_code, source="provider_outcome_unknown_no_resend", host_words=True)
+        if _loop()._recap_uses_refused_key(ctx):
+            return _loop()._forced_fallback_result(
+                ctx, llm_trace, "OpenRouter reported a key spending limit. Your directive is saved but remains unanswered.",
+                reason_code, source="same_route_refusal_no_resend", provider_terminal=provider_terminal, host_words=True)
         if single_semantic_turn or attempt == 1:
             return _loop()._forced_fallback_result(
-                ctx, llm_trace, "⚠️ Another directive arrived. Resume the task for a current answer.",
+                ctx, llm_trace, "⚠️ Your latest directive is saved but remains unanswered.",
                 reason_code, source="late_owner_directive_requires_resume",
                 provider_terminal=provider_terminal, host_words=True)
         parameter_failure = recap_parameter_failure(ctx.accumulated_usage) or parameter_failure
+        refresh_fit = forced_refresh_predicate(ctx.accumulated_usage, _loop().last_physical_attempt_capture())
         _loop()._finalize_forced_services(ctx, llm_trace)
         _loop()._append_or_merge_user_message(
             ctx.messages,

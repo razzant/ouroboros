@@ -16,10 +16,8 @@ import json
 import pathlib
 from typing import Tuple
 
-from ouroboros.settings_setup_contract import (
-    build_setup_bootstrap,
-    validate_setup_payload,
-)
+from ouroboros.settings_setup_contract import validate_setup_payload
+from ouroboros.setup_bootstrap import build_setup_bootstrap
 
 _ASSET_ROOT = pathlib.Path(__file__).resolve().parents[1] / "web"
 _TEMPLATE_PATH = _ASSET_ROOT / "onboarding_template.html"

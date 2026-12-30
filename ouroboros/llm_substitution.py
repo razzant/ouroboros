@@ -338,7 +338,8 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
         _FAILED_PROFILE.set((*expected, profile_id))
 
 
-def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:
+def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False,
+                       refused_key_cleared: bool = False) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
 
@@ -354,7 +355,8 @@ def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = 
                 and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or bool(acting.get("resource_refusal"))  # a later trial's failure can speak without reopening this route
+            # A fallback failure leaves the acting route closed unless its stamped payer changed.
+            or (bool(acting.get("resource_refusal")) and not (refused_key_cleared and acting.get("refused_key")))
             or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
             or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
 
@@ -393,6 +395,10 @@ def _comparable_output_limit(failure: dict) -> dict:
 def unrepairable_field_refused(usage: dict, *, compare_output_limit: bool = False) -> bool:
     failure = recap_parameter_failure(usage)
     return bool(failure and not (compare_output_limit and _comparable_output_limit(failure)))
+
+
+class UnrelievedOverflow(PhysicalAttemptPreparationFailed):
+    """A late directive grew a final request the provider had already measured as too large."""
 
 
 class UnrepairedRequestParameter(PhysicalAttemptPreparationFailed):

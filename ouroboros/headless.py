@@ -23,7 +23,7 @@ from ouroboros.post_task_checkpoint import (
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
 from ouroboros.history_retention import build_memory_export, has_readable_memory_export, recovery_memory_export
-from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts, share_earlier_saves
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
     terminal_source_present, validate_task_id, write_task_result,
@@ -371,14 +371,19 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 kept = {"late_attempt_results": _with_late(current.get("late_attempt_results"), late)} if late else {}
                 return {**(selected if replica is not None else {}), **patch, **kept, "status": selected["status"]}
 
-            def preserve_capture_owner(txn, current, document):
-                from ouroboros.task_custody import CustodyBusy
+            def accept_replica(txn, current, document):
+                if capture_basis is not None:
+                    from ouroboros.task_custody import CustodyBusy
 
-                held, debt = capture_basis
-                if (not _same_startup_capture_owner(held, current)
-                        or _startup_capture_state(held) != _startup_capture_state(current)
-                        or txn.get_row("pending_drives", task_id) != debt):
-                    raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                    held, debt = capture_basis
+                    if (not _same_startup_capture_owner(held, current)
+                            or _startup_capture_state(held) != _startup_capture_state(current)
+                            or txn.get_row("pending_drives", task_id) != debt):
+                        raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                if own and not keeps_ending and _ended(replica):
+                    from ouroboros.obligations import owe_project_letters
+
+                    return owe_project_letters(txn, current, document, replica=late_source)
                 return document
 
             # Only the worker's own clock is stamped over the projector's field; a foreign attempt's and a kept ending's stay their own.
@@ -386,7 +391,7 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
             try:
                 return write_task_result(parent, task_id, source["status"], _field_projector=project,
                                          strict_existing_dict=True, _terminal_time_source=replica,
-                                         _last_word=preserve_capture_owner if capture_basis is not None else None,
+                                         _last_word=accept_replica if replica is not None else None,
                                          **clock)
             except _RefPublicationChanged:
                 continue
@@ -400,7 +405,7 @@ def _child_result_adopted(child: pathlib.Path, result: Dict[str, Any]) -> bool:
     from ouroboros.task_custody import copied_child_drive
 
     source = copied_child_drive(result)
-    return (("result" in result or bool(result.get("late_attempt_results")))
+    return (_ended(result) and ("result" in result or bool(result.get("late_attempt_results")))
             and source is not None and source.resolve(strict=False) == child.resolve(strict=False))
 
 
@@ -1027,6 +1032,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                                                      drive_root=parent_drive_root, **evidence)
                 patch_artifacts, manifest = direct if direct is not None else write_workspace_patch_artifacts(
                     workspace_root, artifact_dir, task=task, scratch_dir=artifact_base, **evidence)
+                share_earlier_saves(parent_drive_root, task, patch_artifacts)
                 summary_path = (manifest.get("named_evidence") or {}).get("summary_path")
                 if summary_path and manifest["named_evidence"].get("status") == "retained":
                     patch_artifacts.append(_file_artifact("named_evidence_manifest", pathlib.Path(summary_path),

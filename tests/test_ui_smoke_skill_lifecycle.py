@@ -127,11 +127,16 @@ def test_installed_repair_reloads_tool_route_widget_and_companion(direct_server_
                 companion = api("/api/skills/daemons")["companions"][name + ":worker"]
                 pids.append(companion["pid"])
                 assert pid_is_alive(pids[-1])
-                page.goto(url + "/#widgets")
+                if value == "version one":
+                    page.goto(url + "/#widgets")
+                # The repaired widget comes into the open Widgets by itself: nothing is loaded again for it.
                 frame = page.frame_locator(f'[data-widget-key="{name}:main"] iframe')
-                frame.locator("#root").filter(has_text="Installed widget: " + value).wait_for(timeout=30000)
+                shown = frame.locator("#root").filter(has_text="Installed widget: " + value)
+                shown.wait_for(timeout=30000)
                 evidence = _evidence_dir(tmp_path)
                 page.screenshot(path=str(evidence / ("repaired-widget-" + value.replace(" ", "-") + ".png")))
+            page.reload()
+            shown.wait_for(timeout=30000)  # and a page loaded anew shows the same
             assert revisions[0] != revisions[1]
             assert pids[0] != pids[1]
             assert not pid_is_alive(pids[0])

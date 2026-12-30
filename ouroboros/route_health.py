@@ -62,6 +62,72 @@ _KEY_AUTH_CODES = frozenset({"invalid_api_key", "authentication_error"})
 _OPENROUTER_KEY_LIMIT = "openrouter_key_limit"
 
 
+def openrouter_key_limit(provider: str, status: Any, error: Any) -> bool:
+    """Only the router's own error names the key, never an upstream, a previous attempt or scope alone."""
+    # OpenRouter documents a pre-routing 403 (Errors and Debugging, Budget errors).
+    # On 2026-12-25 we also observed its structured error.metadata.limit_source on a 402.
+    meta = error.get("metadata") if isinstance(error, dict) else None
+    return (provider == "openrouter" and type(status) is int and status in (402, 403)
+            and isinstance(meta, dict) and meta.get("limit_source") == _OPENROUTER_KEY_LIMIT)
+
+
+def _payer(attempt_id, binding):
+    """Compare this send's price binding without publishing a key fingerprint or linking different attempts."""
+    from ouroboros.utils import sha256_text
+
+    if not (attempt_id and isinstance(binding, dict) and binding.get("endpoint") and binding.get("credential_sha256")):
+        return ""
+    return sha256_text(f"{attempt_id}:{binding['endpoint']}:{binding['credential_sha256']}")
+
+
+def refused_key_stamp(request, attempt_id, status, exc, payload) -> str:
+    """Keep the veto even when prior work leaves the bill open or the stream's words must stay private."""
+    from ouroboros._usage_response import provider_body_error, provider_failure_payload
+
+    if request.provider != "openrouter" or not request.provider_receipt_binding:
+        return ""
+    if exc is None:
+        error = provider_body_error(payload)
+        status = error and error.get("code")
+    elif status in (402, 403):
+        receipt = getattr(exc, "stream_receipt", None) or {}
+        if (not isinstance(receipt, dict) or receipt.get("generation_conflict") or receipt.get("generation_binding_error")
+                or receipt.get("attempt_id") not in (None, "", attempt_id)):
+            return ""
+        body = provider_failure_payload(exc)
+        error = body.get("error", body) if isinstance(body, dict) else None  # SDK may unwrap it
+    else:
+        return ""
+    return _payer(attempt_id, request.provider_receipt_binding) if openrouter_key_limit(request.provider, status, error) else ""
+
+
+def same_refused_key(stamp, attempt_id, model, llm) -> bool:
+    """A connection edit can change only routing. Compare the actual endpoint and credential."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.openrouter_cost import binding_for_target
+
+    if parse_model_route(model, use_local=False).kind != "openrouter":
+        return False
+    try:
+        target = resolve_target(model, api_key_override=getattr(llm, "_api_key_override", None))
+    except ConnectionUnavailable:
+        return False  # the ordinary missing-connection path owns this route
+    return bool(stamp and stamp == _payer(attempt_id, binding_for_target(target)))
+
+
+def refused_key_in_round(usage, round_idx, model, use_local, llm=None) -> dict:
+    """The unanswered round's refusal on this payer, across models, connection aliases and routing edits."""
+    from ouroboros.transport_custody import round_call_tail
+
+    for row in round_call_tail(usage, round_idx) if not use_local else ():
+        if row.get("usable_reply"):
+            break
+        if (stamp := row.get("refused_key")) and same_refused_key(stamp, row.get("physical_attempt_id"), model, llm):
+            return row
+    return {}
+
+
 def api_key_error_body(body: Any) -> bool:
     """Whether the returned JSON carries a terminal error envelope to read for key refusal, not its cause."""
     from ouroboros._usage_response import provider_body_error, responses_body
@@ -113,12 +179,8 @@ def api_key_refusal_reason(status: Optional[int], codes: List[str], *, provider:
         return ""
     if status == 401 or (status in {None, 400, 403} and declared & _KEY_AUTH_CODES):
         return API_KEY_AUTH
-    if status == 403 and provider == "openrouter" and answer and answer.objects:
-        # OpenRouter Errors and Debugging, Budget errors (2026-12-14, docs only): a key's own limit is a
-        # pre-routing 403 under this exact error.metadata field. Workspace and guardrail limits are separate.
-        metadata = answer.objects[0].value.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("limit_source") == _OPENROUTER_KEY_LIMIT:
-            return API_KEY_BILLING
+    if answer and answer.objects and openrouter_key_limit(provider, status, answer.objects[0].value):
+        return API_KEY_BILLING
     if qwencloud:  # its reference reads its own codes: `insufficient_quota` is its token rate, never money (qwencloud.py)
         if qwencloud_refusal(status, codes)[0] == "billing":
             return API_KEY_BILLING
@@ -218,10 +280,15 @@ def connection_revision_key(
     """
     if use_local:
         return ""
+    return connection_revision_for_id(api_connection_for_model(model, False),
+                                      dispatch_account=dispatch_account, connection_document=connection_document)
+
+
+def connection_revision_for_id(conn_id: str, *, dispatch_account: str, connection_document: str) -> str:
+    """Use the connection and document resolved for this send, even if the key has since changed."""
     account = str(dispatch_account or "").strip()
     if account:
         return account
-    conn_id = api_connection_for_model(str(model or ""), False)
     if not conn_id:
         return ""
     doc = str(connection_document or "").strip()
@@ -234,22 +301,14 @@ def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
     """Current non-secret revision identity for ``model`` from live settings/document state."""
     if use_local:
         return ""
-    account = ""
+    model = str(model or "")
     try:
-        account = live_connection_account(str(model or ""))
+        account = live_connection_account(model)
     except Exception:
         account = ""
-    doc = ""
-    if not account:
-        snap = settings_snapshot()
-        if snap:
-            doc = "document:" + ":".join(str(part) for part in snap[1:])
-    return connection_revision_key(
-        str(model or ""),
-        dispatch_account=account,
-        connection_document=doc,
-        use_local=False,
-    )
+    snap = None if account else settings_snapshot()
+    doc = "document:" + ":".join(map(str, snap[1:])) if snap else ""
+    return connection_revision_key(model, dispatch_account=account, connection_document=doc)
 
 
 def connection_display_for_route(
@@ -277,7 +336,7 @@ def connection_display_for_id(
     kind = str(provider or "").strip().lower()
     if kind not in PROVIDER_KINDS:
         return ""
-    conn = "" if str(connection or "").strip() in ("", "default") else str(connection).strip()
+    conn = _norm_connection(connection)
     try:
         if settings is not None:
             raw_rows = settings.get(CONNECTIONS_KEY)
@@ -779,13 +838,14 @@ def is_org_fixed_connection(conn_id: str) -> bool:
 
 
 def announce_api_key_wait(waiter: Any, error: Exception, model: str, reason: str) -> None:
-    """Use the normal broken-capability outbox before holding a work for key recovery, about the refused key itself:
-    once its saved connection has another revision, the wait wakes on that edit and no notice names the old refusal."""
+    """Report the refused connection through the normal outbox before waiting; a new revision retires the notice."""
     from ouroboros.failure_classification import exception_status_code
     from ouroboros.llm_substitution import announce_api_connection_refusal
 
-    refused = refused_dispatch_account(error, model)
     capture = getattr(error, "physical_attempt_capture", None)
+    if getattr(capture, "refused_key", ""):  # the card can follow a new alias, the refusal cannot
+        model = capture.model
+    refused = refused_dispatch_account(error, model)
     status = error.status_code if isinstance(error, ApiKeyBodyRefusal) else (
         None if getattr(error, "stream_rejected", False) is True else exception_status_code(error))
     announce_api_connection_refusal(

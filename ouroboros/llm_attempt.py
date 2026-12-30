@@ -133,6 +133,10 @@ def require_physical_dispatch_window(*, raise_busy: bool = True) -> Optional[flo
     remaining = dispatch_deadline_remaining_sec()
     if remaining is not None and remaining <= 0:
         raise _PhysicalSendNotStarted("deadline")
+    if owner is not None:
+        from ouroboros.llm_route_options import returning_primary_moved
+        if returning_primary_moved(owner):
+            raise _PhysicalSendNotStarted("route_moved")
     return remaining
 
 
@@ -290,7 +294,7 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     from ouroboros.context_budget import SIZE_REFUSAL_STATUSES
     from ouroboros.size_refusal import cited_size_refusal
     from ouroboros.qwencloud import is_qwencloud_target
-    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, openrouter_key_limit, provider_content_refusal
     from ouroboros.transport_custody import returned_refusal_conflicts
 
     answer = provider_answer(body if body is not None else {"error": error})
@@ -299,6 +303,9 @@ def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[d
     unproven_access = (api_key_refusal_reason(answer.status, answer.own_codes(), provider=str((target or {}).get("provider") or ""),
                                              qwencloud=is_qwencloud_target(target), answer=answer)
                        if answer.walk_complete and returned_refusal_conflicts(last_physical_attempt_capture(), body, answer.status) else "")
+    if openrouter_key_limit((target or {}).get("provider"), answer.status, error):
+        return {"code": answer.status, "kind": "quota_exhausted", "message": "OpenRouter reported a key spending limit.", "answer": {},
+                **({"unproven_access_kind": "quota_exhausted"} if unproven_access else {})}
     size = size_refusal(answer, answer.status)
     transient = transient and not size
     cited_param = cited_size_refusal(answer)
@@ -880,9 +887,9 @@ def _attempt_request(
         note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
-    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.provider_connections import PROVIDER_KINDS, connection_id, processing_account
     from ouroboros.density_identity import target_scope
-    from ouroboros.route_health import connection_revision_key
+    from ouroboros.route_health import connection_revision_for_id
 
     measured = _exact_local_measurement(target, payload)
     reply_cap = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or payload.get("max_output_tokens") or 0)
@@ -891,13 +898,15 @@ def _attempt_request(
     raw_conn = str(target.get("connection") or "").strip()
     attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
     skip_health_rev = (
-        target.get("settings_test")
+        provider not in PROVIDER_KINDS
+        or target.get("settings_test")
         or str(request_source or "") == "provider_test"
         or (target.get("_explicit_settings") and not target.get("dispatch_account"))
     )
-    conn_rev = ("" if skip_health_rev else connection_revision_key(
-        usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
-        connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
+    # A billing label such as openai/vision also names a model on OpenRouter.
+    conn_rev = "" if skip_health_rev else connection_revision_for_id(
+        connection_id(provider, raw_conn), dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""))
     priced, catalog, reseal = target.pop("_openrouter_priced_candidate", (None, None, False))
     return AttemptRequest(
         model=usage_model,
@@ -923,7 +932,7 @@ def _attempt_request(
         physical_context=with_media_departure(with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
             or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
-            recipient_scope(target)),
+            recipient_scope(target), processing_account(target)),
             _sent_start(payload, layout.get("system_parts"))), target.get(DEPARTED_TARGET_KEY)),  # noted at dispatch
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         density_scope=target_scope(target, model=payload.get("model") or ""),

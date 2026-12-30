@@ -198,7 +198,10 @@ def test_media_sharing_add_withdraw_cancel_and_unavailable(direct_server_with_da
                         sync.expect(notices).to_be_visible()
 
                     settings = open_settings(page, "engines/orchard", timeout=20_000)
-                    sync.expect(said).to_have_count(0)
+                    # A computer's room lives on under the window, and its notice there, out of reach, until its time is out.
+                    assert not said.evaluate_all("""nodes => nodes.some(node => { const at = node.getBoundingClientRect();
+                        return node.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); })""")
+                    sync.expect(said).to_have_count(0, timeout=10_000)
 
                     def settings_control(scope, name):
                         item = settings.locator(f'[data-computer-sends-review="{scope}"]')

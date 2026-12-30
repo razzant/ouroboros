@@ -511,8 +511,8 @@ def retained_attachments_note(files: Any) -> str:
     named = []
     for ref in files if isinstance(files, list) else []:
         if isinstance(ref, Mapping) and ref.get("unavailable") not in DELIVERY_FAILURES:
-            facts = ([str(ref["mime"])] * bool(ref.get("mime")) + [f"{ref['size']} bytes"] * (ref.get("size") is not None)
-                     + [str(ref[key]) for key in ("staged", "download_url") if ref.get(key)])
+            facts = ([str(ref["mime"])] if ref.get("mime") else []) + ([f"{ref['size']} bytes"] if ref.get("size") is not None else [])
+            facts += [str(ref[key]) for key in ("staged", "download_url") if ref.get(key)]
             if ref.get("unavailable"):
                 facts.append("unavailable")
             named.append(str(ref.get("name") or "attachment") + (f" ({', '.join(facts)})" if facts else ""))

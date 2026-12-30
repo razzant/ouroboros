@@ -3453,9 +3453,11 @@ test('a Continue from another tab turns the row live; a reload says the same fro
         f.frame(cutRow());
         const row = rowFor(f), reference = row.querySelector('[data-intent="open-project"]');
         assert.deepEqual(rowEnd(f), ['Continue']);
-        f.emit('log', admitted());
+        f.emit('log', { data: { ...admitted().data, held: true, blockers: [] } });
         assert.deepEqual(rowEnd(f), ['Continued'], 'the socket\'s word needs no card and no request');
         assert.deepEqual([f.posts, f.reads], [[], []]);
+        f.state(liveSuccessor({ activity: 'paused' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Paused'], 'the recovered admission kept the pause');
         f.state(liveSuccessor());
         assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the census says what the continuation does now');
         f.state(liveSuccessor({ activity: 'paused' }));

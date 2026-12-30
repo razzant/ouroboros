@@ -1,6 +1,7 @@
 """Owner model switches reprepare frozen review assignments, never their tools."""
 
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
 import asyncio
 import json
 from types import SimpleNamespace
@@ -16,6 +17,108 @@ from tests.test_model_wait import live_wait as wait_fixture
 
 setup = gateway_fixture
 live_wait = wait_fixture
+
+
+def _switch(model, profile="", local=False):
+    return {"model": model, "model_account_override": profile, "use_local": local}
+
+
+def _advertise_fast(monkeypatch):
+    from ouroboros import llm_claudexor
+
+    monkeypatch.setattr(llm_claudexor, "_PROCESSING_PREFERENCES", {})
+    monkeypatch.setattr(llm_claudexor, "model_sources", lambda **kw: {
+        "sources": [{"id": "codex", "processingPreferences": ["standard", "fast"]}]})
+
+
+@pytest.mark.parametrize("tier", ["fast", "ultrafast"])
+def test_remote_review_rechecks_the_recipient_even_when_the_engine_keeps_its_name(monkeypatch, tier):
+    from ouroboros import remote_placement
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+
+    route = "claudexor@lab::codex=first"
+    recipients = {"lab": "a" * 64, "other": "b" * 64}
+    monkeypatch.setattr(remote_placement, "processing_recipient", recipients.get)
+    seat = ReviewSlot("critic", route, processing_preference=tier)
+    executor = ApiChatReviewExecutor(ReviewAssignment(SimpleNamespace(), seat))
+    first = executor.assignment.slot
+    assert executor._api_binding()["processing_connection"] == ("remote:" + "a" * 64, "")
+    def move(slot, model):
+        return apply_review_model_override(slot, {slot.model_role: _switch(model)})
+
+    away = move(first, "claudexor@other::codex=first")
+    assert not away.processing_preference
+    for replaced in ("b" * 64, ""):
+        recipients["lab"] = replaced
+        assert not move(away, route).processing_preference
+    recipients["lab"] = "a" * 64
+    assert move(away, route).processing_preference == tier
+
+
+def test_catalog_placement_keeps_fast_and_the_pin_on_their_own_engine():
+    from ouroboros.remote_placement import bind_agent_fast
+    from ouroboros.reviewer_slot_config import (
+        PoolSeat, composed_review_pool, review_pool_rows, review_pool_slots, row_at_effort_order,
+    )
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    settings = {"OUROBOROS_SUBAGENTS": pool_roster(
+        pool_seat("critic", MODEL, processing_preference="fast", profile_id="mac-pin")),
+        "OUROBOROS_NEW_SESSIONS_COMPUTER": "lab"}
+    [legacy] = review_pool_rows(settings)
+    assert legacy.processing_preference == "" and legacy.held_processing is None
+    bind_agent_fast(settings, "critic", {})
+    [here] = review_pool_rows(settings)
+    assert (here.target_id, here.processing_preference, here.profile_id) == (MODEL, "fast", "mac-pin")
+    there = {**settings, "OUROBOROS_SUBAGENT_COMPUTERS": '{"critic":"vps"}'}
+    [row], [seat] = review_pool_rows(there), review_pool_slots(there)
+    assert (row.target_id, row.processing_preference, row.profile_id) == ("claudexor@vps::codex=exact-model", "", "")
+    assert (seat.model, seat.processing_preference, seat.session_profile) == (row.target_id, "", "")
+    ordered = row_at_effort_order(row, "high")
+    with composed_review_pool([PoolSeat(seat, ("change",))]):
+        [composed] = review_pool_slots(role_hint="critic")
+    assert ordered and ordered.effort and composed.role_hint == "critic"
+    for placed in (row, seat, ordered, composed):
+        assert placed.held_processing == here.held_processing and "held_processing" not in asdict(placed)
+        back = apply_review_model_override(placed, {"reviewer:critic": _switch(MODEL)})
+        assert back.processing_preference == "fast"
+    assert apply_review_model_override(seat, {"reviewer:critic": _switch(MODEL)}).session_profile == ""
+
+
+@pytest.mark.parametrize("tier", ["fast", "ultrafast", "standard", "economy", "", None])
+def test_switch_prices_the_effective_tier_and_keeps_the_reviewers_choice_for_its_return(tier, monkeypatch, tmp_path):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.usage_admission import review_slot_wave_fields
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("OPENAI_API_SURFACE", "chat_completions")
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
+    monkeypatch.setattr(ua, "estimate_cost_optional",
+                        lambda *a, **kw: 2.0 if kw.get("processing_mode") == "priority" else 0.25)
+    slot = ReviewSlot("critic", MODEL, processing_preference=tier, session_profile="a")
+    role = slot.model_role
+    expected = "" if tier in ("fast", "ultrafast") else tier
+    for choice in (_switch("claudexor@vps::codex=exact-model"), _switch("claudexor::claude=other"),
+                   _switch(MODEL, local=True), _switch("openai::test-model")):
+        changed = apply_review_model_override(slot, {role: choice})
+        assert changed.processing_preference == expected
+        assert apply_review_model_override(changed, {role: choice}) == changed
+        slot = changed
+    # A peer actually chose Fast on that API. Only that seat buys priority.
+    peer = ReviewSlot("peer", "openai::first", processing_preference="fast")
+    peer = apply_review_model_override(peer, {peer.model_role: _switch(slot.model)})
+    wave = review_slot_wave_fields([slot, peer])
+    assert wave["processing_preferences"] == [expected or "", "fast"]
+    price = ua.review_wave_admission(tmp_path, root_task_id="review", prompt_chars=400,
+                                     remaining_usd_override=10, **wave)
+    assert price["slot_bounds"] == [0.25, 2.0]
+    other = "claudexor::codex=another-model"
+    for choice in (_switch(other, "b"), _switch(other, "a"), _switch(MODEL, "b"), _switch(MODEL)):
+        slot = apply_review_model_override(slot, {role: choice})
+        assert slot.processing_preference == ("" if tier == "ultrafast" else tier)
+        assert slot.session_profile == choice["model_account_override"]
+    back = apply_review_model_override(slot, {role: _switch(MODEL, "a")})
+    assert back.processing_preference == tier and back.session_profile == "a"
 
 
 def test_pure_projection_preserves_native_delivery_and_changes_only_one_role():
@@ -219,6 +322,328 @@ def test_native_wait_switch_keeps_reads_and_sends_with_the_new_window_facts(live
     assert [row["state"] for row in ledger(root)].count("settled") == 2
 
 
+def test_native_switch_prices_both_api_reads_without_fast_and_returns_to_codex(live_wait, monkeypatch):
+    from ouroboros import pricing, reviewer_window, usage_accounting as ua
+    from ouroboros.model_slots import apply_wait_rebind
+    from ouroboros.review_execution import ReviewAssignment
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.review_records import ReviewRequest
+    from tests._native_model_testing import receipt
+
+    root, gateway, client, controller, _events, _decide = live_wait
+    subject = root / "subject"
+    subject.mkdir()
+    for i in (1, 2):
+        (subject / f"{i}.txt").write_text(f"evidence-{i}", encoding="utf-8")
+    monkeypatch.setattr(reviewer_window, "resolve_reviewer_window",
+                        lambda model, **_kw: reviewer_window.ReviewerWindow(model=model))
+    _advertise_fast(monkeypatch)
+    quota = result(outcome="failed", problem={"code": "subscription_window_exhausted", "message": "quota"})
+    answer = '[{"severity":"advisory","item":"x","evidence":"e","recommendation":"r"}]'
+    final = {**result(), "message": {"role": "assistant", "content": answer},
+             "processing": receipt("fast", "priority", "fast")}
+    gateway.results, gateway.dispatch = [quota, final], ["not_started", "response_received"]
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("OPENAI_API_SURFACE", "chat_completions")
+    monkeypatch.setattr("ouroboros.llm.transport_no_proxy", lambda: False)
+    monkeypatch.setattr(client, "_get_supported_parameters", lambda *a: None)
+    monkeypatch.setattr(pricing, "estimate_cost_optional", lambda *a, **kw: None)
+    monkeypatch.setattr(ua, "estimate_cost_optional",
+                        lambda *a, **kw: 2.0 if kw.get("processing_mode") == "priority" else 0.25)
+    sent = []
+
+    def create(**payload):
+        sent.append(deepcopy(payload))
+        i = len(sent)
+        data = json.dumps({"path": f"{i}.txt"})
+        call = {"id": f"read-{i}", "type": "function", "function": {"name": "read_file", "arguments": data}}
+        if payload["tools"][0]["type"] == "custom":
+            call = {"id": f"read-{i}", "type": "custom", "function": None, "custom": {"name": "read_file", "input": data}}
+        return SimpleNamespace(model_dump=lambda: {
+            "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [call]}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 7, "cost": 0}})
+
+    remote = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(client, "_get_remote_client", lambda target: remote)
+    monkeypatch.setattr(client, "_make_no_proxy_client", lambda *a, **kw: (remote, SimpleNamespace(close=lambda: None)))
+    slot = ReviewSlot("critic", MODEL, session_profile="account-a", processing_preference="fast")
+    request = ReviewRequest(surface="multi_model_review", goal="Review", task_id="task-one",
+                            session_root=str(subject), session_task="Read both files and review them.",
+                            policy={"output_contract": "JSON array of findings"})
+    executor = NativeToolRoundReviewExecutor(ReviewAssignment(request, slot, call_id="episode"), llm=client)
+    read = executor._execute_inspection_call
+
+    def switch(_client, _error, values):
+        assert not sent
+        controller.overrides[slot.model_role] = _switch("openai::test-model")
+        return apply_wait_rebind(values, ("openai::test-model", False, ""), explicit=True)
+
+    def inspect(*args, **kwargs):
+        message = read(*args, **kwargs)
+        if len(sent) == 2:
+            controller.overrides[slot.model_role] = _switch(MODEL, "account-a")
+        return message
+
+    monkeypatch.setattr(controller, "wait", switch)
+    monkeypatch.setattr(executor, "_execute_inspection_call", inspect)
+    assert executor.execute().raw_text == answer
+    assert executor.execute().raw_text == answer  # a format retry reads the completed episode
+    assert len(sent) == 2
+    assert all("service_tier" not in body and "service_tier" not in (body.get("extra_body") or {}) for body in sent)
+    assert "evidence-1" in str(sent[1]["messages"])
+    assert "evidence-2" in str(gateway.uploads[-1][0]["messages"])
+    assert [body["options"]["processingPreference"] for body, *_ in gateway.uploads] == ["fast", "fast"]
+    paid = [row for row in ledger(root) if row["provider"] == "openai"]
+    assert [row["reservation_upper_bound_usd"] for row in paid] == [0.25, 0.25]
+
+
+def test_packet_return_uses_frozen_tier_but_paid_identity_only_records_the_effective_choice(live_wait, monkeypatch):
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import ReviewRequest
+    from tests._native_model_testing import receipt
+
+    _root, gateway, client, controller, _events, _decide = live_wait
+    _advertise_fast(monkeypatch)
+    gateway.results = [{**result(), "message": {"role": "assistant", "content": "[]"},
+                        "processing": receipt("fast", "priority", "fast")}]
+    request = ReviewRequest(surface="multi_model_review", goal="Review", task_id="task-one",
+                            messages=[{"role": "user", "content": "Review this"}])
+    home = ReviewSlot("critic", MODEL, processing_preference="fast")
+    away = apply_review_model_override(home, {home.model_role: _switch("openai::test-model")})
+    saved = asdict(away)
+    assert "held_processing" not in saved and saved["processing_preference"] == ""
+    restored = ReviewSlot(**saved)
+    assert review_operation_binding(request, away, "once") == review_operation_binding(request, restored, "once")
+    assert review_reconciliation_identity(request, [away], root_task_id="task-one") == (
+        review_reconciliation_identity(request, [restored], root_task_id="task-one"))
+    controller.overrides[home.model_role] = _switch(MODEL, "account-a")
+    ApiChatReviewExecutor(ReviewAssignment(request, away, call_id="packet"), llm=client).execute()
+    assert [body["options"]["processingPreference"] for body, *_ in gateway.uploads] == ["fast"]
+
+
+def test_packet_retry_starts_on_the_switched_payer_and_can_return_to_fast(live_wait):
+    from ouroboros.model_wait import model_waitable
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import ReviewRequest
+
+    _root, _gateway, _client, controller, _events, _decide = live_wait
+    home = ReviewSlot("critic", MODEL, session_profile="account-a", processing_preference="fast")
+    away = _switch("openai::test-model")
+    sent = []
+
+    class Receiver:
+        @model_waitable
+        def chat(self, model, model_account_override, processing_preference, **kwargs):
+            sent.append((model, model_account_override, processing_preference))
+            return {"content": "" if len(sent) == 1 else "[]"}, {}
+
+    request = ReviewRequest(surface="multi_model_review", goal="Review", task_id="task-one")
+    executor = ApiChatReviewExecutor(ReviewAssignment(request, home), llm=Receiver())
+    controller.overrides[home.model_role] = away
+    assert executor.execute().raw_text == ""
+    retry = executor._kwargs()
+    assert (retry["model"], retry["model_account_override"], retry["processing_preference"]) == sent[0]
+    controller.overrides[home.model_role] = _switch(MODEL, "account-a")
+    assert executor.execute().raw_text == "[]"
+    assert sent == [(away["model"], "", ""), (MODEL, "account-a", "fast")]
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["packet-retry", "native-tool-round"])
+@pytest.mark.parametrize("change", ["unchanged", "before-return", "after-prepare", "during-wait", "through-reprepare",
+                                    "first-record", "first-record-after-prepare", "document-after-prepare"])
+def test_review_returns_only_to_the_original_api_revision(live_wait, monkeypatch, native, change):
+    """Switch back to a second model on the same named API. Replace it even after the next call was prepared."""
+    from ouroboros import provider_connections, reviewer_window
+    from ouroboros.model_slots import apply_wait_rebind
+    from ouroboros.route_health import API_KEY_AUTH, connection_revision_key, live_connection_revision_key
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.review_records import ReviewRequest
+    from tests._shared import saved_settings
+    from tests.test_api_key_wait import _write_recorded_settings
+
+    root, _gateway, client, controller, _events, _decide = live_wait
+    for key in ("OUROBOROS_CONNECTIONS", "OUROBOROS_SETTINGS_SHA256"):
+        monkeypatch.delenv(key, raising=False)
+    model = "openai@team::second"
+
+    def document(key):
+        return {"OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "team", "api_key": key}]}
+
+    def replace_key():
+        _write_recorded_settings(document("fixture-b"))
+        new = provider_connections.live_connection_account(model)
+        assert new.startswith("api:openai@team#") and new != old
+
+    def save_before_record(**extra):
+        # Pause the real settings writer between publishing the document and its revision record.
+        pending = []
+        with monkeypatch.context() as save:
+            save.setattr(provider_connections, "record_connection_revisions", lambda *args: pending.append(args))
+            _write_recorded_settings({**document("fixture-a"), **extra})
+        return pending.pop()
+
+    saved_settings(monkeypatch, root, **document("fixture-a"))
+    recorded = change not in ("first-record", "first-record-after-prepare", "document-after-prepare")
+    if recorded:
+        _write_recorded_settings(document("fixture-a"))
+    elif change == "first-record-after-prepare":
+        first = save_before_record()
+    old = live_connection_revision_key(model)
+    assert old.startswith("api:openai@team#") if recorded else ":openai@team:document:" in old
+    home = ReviewSlot("critic", "openai@team::first", processing_preference="fast")
+    wait = change in ("during-wait", "through-reprepare")
+    start = home if wait else apply_review_model_override(home, {home.model_role: _switch(MODEL)})
+    subject = root / "subject"
+    subject.mkdir()
+    (subject / "file.txt").write_text("evidence", encoding="utf-8")
+    request = ReviewRequest(surface="multi_model_review", task_id="task-one", goal="Review",
+                            session_root=str(subject), session_task="Read file.txt.", policy={"output_shape": "report"})
+    executor_type = NativeToolRoundReviewExecutor if native else ApiChatReviewExecutor
+    executor = executor_type(ReviewAssignment(request, start, call_id="return"), llm=client)
+    if not wait:
+        controller.overrides[home.model_role] = _switch(model)
+    if change == "before-return":
+        replace_key()
+    sent = []
+    resolve = client._resolve_remote_target
+
+    def switch(_client, _error, values):
+        assert wait and not controller.overrides
+        controller.overrides[home.model_role] = _switch(model)
+        rebound = apply_wait_rebind(values, (model, False, ""), explicit=True)
+        assert rebound["processing_preference"] == "fast"
+        # The same account becomes provable again just before or just after the seat is prepared.
+        pending = save_before_record(OUROBOROS_TOOL_TIMEOUT_SEC=601)
+        prepare = controller.reprepare
+
+        def publish(role, kwargs):
+            monkeypatch.setattr(controller, "reprepare", prepare)
+            assert kwargs["processing_preference"] == ""
+            prepared = prepare(role, kwargs) if change == "through-reprepare" else None
+            provider_connections.record_connection_revisions(*pending)
+            assert provider_connections.live_connection_account(model) == old
+            return prepared if prepared is not None else prepare(role, kwargs)
+
+        monkeypatch.setattr(controller, "reprepare", publish)
+        return rebound
+
+    def target(selected):
+        if len(sent) == 1:
+            if change == "after-prepare":
+                replace_key()
+            elif change == "first-record-after-prepare":
+                provider_connections.record_connection_revisions(*first)  # same file, first revision
+                assert provider_connections.live_connection_account(model).startswith("api:openai@team#")
+            elif change == "document-after-prepare":
+                saved_settings(monkeypatch, root, **document("fixture-edited"))
+        return resolve(selected)
+
+    def send(resolved, messages, *_args, **_kwargs):
+        if wait and not controller.overrides:
+            assert resolved["dispatch_account"] == old and resolved["processing_preference"] == "fast"
+            refused = RuntimeError("fixture refusal")
+            refused.task_resource_wait_reason = API_KEY_AUTH
+            refused.physical_attempt_capture = SimpleNamespace(connection_revision=old)
+            raise refused
+        actual = connection_revision_key(model, dispatch_account=resolved.get("dispatch_account", ""),
+                                         connection_document=resolved.get("connection_document", ""))
+        sent.append((resolved["usage_model"], actual == old, resolved["processing_preference"]))
+        message = {"role": "assistant", "content": "Done."}
+        if len(sent) == 1:
+            if change == "first-record":
+                replace_key()
+            message["content"] = ""
+            if native:
+                message["tool_calls"] = [{"id": "one", "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path":"file.txt"}'}}]
+        return message, {"prompt_tokens": 20, "completion_tokens": 7, "cost": 0}
+
+    monkeypatch.setattr(reviewer_window, "resolve_reviewer_window",
+                        lambda model, **_kw: reviewer_window.ReviewerWindow(model=model))
+    monkeypatch.setattr(controller, "wait", switch)
+    monkeypatch.setattr(client, "_resolve_remote_target", target)
+    monkeypatch.setattr(client, "_chat_remote", send)
+    if not native:
+        assert executor.execute().raw_text == ""
+    assert executor.execute().raw_text == "Done."
+    fast, ordinary = (model, True, "fast"), (model, False, "")
+    if wait:
+        assert sent == [(model, True, "")] * 2
+    else:
+        assert sent == [ordinary if change == "before-return" else fast, fast if change == "unchanged" else ordinary]
+
+
+@pytest.mark.parametrize("tier,expected", [("fast", "fast"), ("ultrafast", "")])
+def test_direct_review_only_fast_can_use_a_temporary_revision(monkeypatch, tmp_path, tier, expected):
+    from ouroboros import config, llm_routing
+    from ouroboros.model_slots import processing_on_target
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.review_records import ReviewRequest
+    from tests._shared import saved_settings
+    from tests.test_review_pool import provider_call
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-env")
+    slot = ReviewSlot("critic", "openai::first", processing_preference=tier)
+    request = ReviewRequest(surface="plan", goal="Review", messages=[{"role": "user", "content": "Review"}])
+    assignment = ReviewAssignment(request, slot)
+    packet = ApiChatReviewExecutor(assignment)._kwargs()
+    native = NativeToolRoundReviewExecutor(assignment)._chat_kwargs(request.messages, [], 8)
+    for kwargs in (packet, native):
+        assert kwargs["processing_connection"][0].startswith("proc:")
+        assert provider_call(monkeypatch, kwargs)[3] == expected
+    read = llm_routing.connection_values
+
+    def first_save(*args):
+        saved_settings(monkeypatch, tmp_path, OPENAI_API_KEY="fixture-saved")
+        return read(*args)
+
+    with monkeypatch.context() as during:
+        during.setattr(llm_routing, "connection_values", first_save)
+        mixed = llm_routing.resolve_target(slot.model)
+    assert mixed["connection_document"].startswith("unproven:")
+    for kwargs in (packet, native):
+        assert processing_on_target(mixed, tier, kwargs["processing_connection"]) == ""
+        assert provider_call(monkeypatch, kwargs)[3] == ""
+
+
+def test_unproven_reads_never_match_and_a_document_cannot_confirm_ultrafast():
+    from ouroboros.model_slots import processing_on_target
+    from ouroboros.provider_connections import processing_revision
+    from ouroboros.route_health import connection_revision_key
+
+    model = "openai::first"
+    target = {"capability_route": {"model": model}, "connection_document": "unproven:one"}
+    assert connection_revision_key(model, connection_document=target["connection_document"]) == ""
+    assert processing_on_target(target, "fast", ("", "economy")) == "economy"
+    target["connection_document"] = "document:1:2:3"
+    raw = connection_revision_key(model, connection_document=target["connection_document"])
+    key = processing_revision(raw, target=target)
+    assert not processing_on_target(target, "fast", (raw, ""))
+    assert processing_on_target(target, "fast", (key, "")) == "fast"
+    assert processing_on_target(target, "ultrafast", (key, "")) == ""
+
+
+def test_synthetic_prompt_keeps_the_paid_slot_and_omits_the_live_return_choice(monkeypatch, tmp_path):
+    from ouroboros import observability, route_health
+    from ouroboros.triad_review import review_query_error_payload
+
+    monkeypatch.setattr(route_health, "live_connection_revision_key", lambda model, **_kw: "api:openai#" + "a" * 32)
+    slot = ReviewSlot("critic", "openai::first", processing_preference="fast")
+    away = apply_review_model_override(slot, {slot.model_role: _switch(MODEL)})
+    writes = []
+    monkeypatch.setattr(observability, "persist_call", lambda _root, **call: writes.append(call) or {"stored": True})
+    review_query_error_payload(ctx=SimpleNamespace(drive_root=tmp_path), model=away.model, slot_id=away.slot_id,
+                               slot=away, messages=[], error="outer timeout")
+    prompt, _error = writes
+    assert prompt["manifest"]["synthetic"] is True
+    assert prompt["payload"]["slot"] == asdict(ReviewSlot("critic", MODEL, processing_preference=""))
+    assert "held_processing" not in prompt["payload"]["slot"]
+
+
 def test_plan_review_prepares_the_effective_slot_before_capacity(live_wait, monkeypatch):
     # The acceptance packet budget, the other caller this test once covered, left with task acceptance.
     from ouroboros.tools.plan_review_runtime import plan_slot_fit
@@ -245,7 +670,7 @@ def test_triad_density_switch_reprepares_cap_and_mutates_only_the_frozen_slot(li
     from ouroboros.tools import review, review_admission
 
     root, _gateway, _client, controller, _events, _decide = live_wait
-    slots = [ReviewSlot("critic", MODEL, session_profile="account-a")]
+    slots = [ReviewSlot("critic", MODEL, session_profile="account-a", processing_preference="fast")]
     models = [MODEL]
     caps = []
 
@@ -264,6 +689,7 @@ def test_triad_density_switch_reprepares_cap_and_mutates_only_the_frozen_slot(li
         ctx=SimpleNamespace(drive_root=root), slots=slots)
     assert not error and models == ["changed-model"]
     assert slots[0].model == "changed-model" and slots[0].session_profile == "account-b"
+    assert slots[0].processing_preference == ""
     assert caps == [(MODEL, "account-a"), ("changed-model", "account-b")]
 
 

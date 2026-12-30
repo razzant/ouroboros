@@ -17,7 +17,7 @@ import logging
 import pathlib
 from functools import cache
 from itertools import chain
-from typing import Any, Callable, Dict, Optional
+from typing import AbstractSet, Any, Callable, Dict, Optional
 
 from ouroboros import dialogue_store as ds
 from ouroboros.checkpoint_waits import wait_episode
@@ -36,7 +36,7 @@ from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint  # noq
 from ouroboros.gateway.history_paging import (
     HistoryCursorError, RegistryUnavailable, deferred_before, delivered_history_gaps, history_page_coverage, history_page_tokens, progress_quota_predicate,
     replay_evidence_rows, room_lens, room_view_fingerprint, select_history_page,
-    latest_arrival, notes_stamp, parse_around, QUESTION_EVIDENCE_KINDS, QUESTION_HISTORY_KINDS, show_rows,
+    history_quotes, latest_arrival, notes_stamp, parse_around, QUESTION_EVIDENCE_KINDS, QUESTION_HISTORY_KINDS, show_rows,
     chat_quota_predicate, window_metadata, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
 )
 from ouroboros.gateway.history_deliveries import delivery_fields
@@ -176,50 +176,46 @@ def _project_history_context(
     data_dir: pathlib.Path,
     thread_id: int,
     *, strict: bool = False,
-) -> tuple[set[int], list[dict], Dict[str, int], Any, bool]:
+) -> tuple[AbstractSet[int], list[dict], Dict[str, int], Any, bool]:
     """Read-only Project lenses and registry completeness, in the assembly worker.
 
     Preload bindings (the cursor fingerprint's explicit roots) and the room rule
     once per request; no per-row registry reads, no extra event-loop thread hops.
     ``strict`` (an exact row's destination) raises unreadable authority as StoreError.
     """
-    from ouroboros.projects_registry import readable_rooms, RoomResolver, all_task_bindings
+    from ouroboros.projects_registry import RoomResolver
 
-    # The archive's own readiness answer: importing raises StoreMigrating, an unconfirmed profile StoreError.
-    reserved = registry_reservations(data_dir)
-    classified = reserved is not None
-    # Unclassified, the rooms its readable rows name are still Projects; any other is unknown.
-    project_chat_ids = reserved if classified else readable_rooms(data_dir) or set()  # logs a lost registry once
-    if not classified:
-        if thread_id == WEB_UI_CHAT_ID:  # Main needs the full set of reservations
-            raise RegistryUnavailable("Project registry unavailable")
-        if strict:
-            raise StoreError("Project registry unavailable")
-    try:
-        rooms = RoomResolver(data_dir, strict=strict)
-    except ValueError:
-        raise StoreError("Project bindings unavailable") from None
+    index, classified = registry_reservations(data_dir, indexed=True)
+    if not classified and thread_id == WEB_UI_CHAT_ID:
+        raise RegistryUnavailable("Project registry unavailable")
+    if strict and not classified:
+        raise StoreError("Project registry unavailable")
+    index.direct_only = not classified and thread_id not in index.by_chat
+    rooms = RoomResolver(data_dir, strict=strict, indexed=True, reserved=index)
+    project_chat_ids = index.by_chat.keys()
+    destinations = {}
+    selected = index.select(rooms.bindings, thread_id, destinations=destinations)
     source_refs: list[dict] = []
     if thread_id in project_chat_ids:
-        bindings = rooms.bindings  # read outside the origins' guard: unreadable, the map raises its own typed error
         try:
             from ouroboros.project_dialogue import source_refs_for_project
 
-            source_refs = source_refs_for_project(data_dir, thread_id, bindings=bindings)
+            source_refs = source_refs_for_project(data_dir, thread_id, bindings=selected)
         except Exception:
             if strict:
                 raise StoreError("Project origins unavailable") from None
+            rooms.complete = False
             log.debug("Failed to load canonical Project source refs", exc_info=True)
-    return project_chat_ids, source_refs, all_task_bindings(data_dir, rooms.bindings), rooms, classified
+    return project_chat_ids, source_refs, destinations, rooms, classified
 
 
-def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=None, quotes=None) -> list:
+def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=None, quotes=None, bindings=None) -> list:
     """Render missing bound origins by source ref, with their files, receipt, question quote and any coverage gaps."""
     from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.chat_references import origin_projection
 
     gaps = {}
-    origin_rows = project_origin_rows(data_dir, thread_id, gap_notices=gaps)
+    origin_rows = project_origin_rows(data_dir, thread_id, snapshot=bindings, gap_notices=gaps)
     emitted_origins = {m.get("origin_id") for m in human_tail if m.get("origin_id")}
     synthesized: list = []
     omission = {
@@ -256,7 +252,8 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
             **({"chat_annotation": annotation} if annotation is not None else {}),
             "task_id": "",
             "origin_projected": True,
-            "origin_id": row["origin_id"], **projection,
+            "origin_id": row["origin_id"],
+            **({"forwarded_from": ""} if (row.get("source_input") or {}).get("source") == "owner_forward" else {}), **projection,
             **({"source_row_address": address} if address else {}),
             **({"attachments": attachment_views(row["attachments"], data_dir)} if row.get("attachments") else {}),
             **({"text_placeholder": True} if row.get("text_placeholder") is True else {}),
@@ -299,7 +296,7 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
 def _history_identity(entry, *, progress=False):
     from ouroboros.chat_references import projection_fields
     return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry, progress=progress)),
-            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default") if key in entry}}
+            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default", "forwarded_from") if key in entry}}
 
 
 _READS = ("task_reads",)  # the request's batch reader inside its result cache (never a task id)
@@ -519,10 +516,12 @@ def _annotate_terminal_task_truth(
             # and hashes those words once.
             rooms.reads = cache.get(_READS)  # never removed once the page's first read set it
             has_ending = task_id in finalizing_tasks or task_id in terminal_status_by_task
-            offer = continuation_offer(result, task_id) if has_ending else None
+            # An open result also states its refusal or successor. Omitting the offer leaves an older action on the card.
+            has_truth = has_ending or task_id in unfinished_tasks
+            offer = continuation_offer(result, task_id) if has_truth else None
             result = rooms.with_saved_publication(endings, result) if has_ending else result
             current = attach_current_outcomes(endings, result, data_dir, offer=offer, open_phase=open_phase, rooms=rooms)
-            if has_ending or task_id in unfinished_tasks:
+            if has_truth:
                 # An answered open result is its task's current truth too (its rows carry it with outcome_final False; a
                 # settled one, the root receipts copying its ending too); an unread one stays unknown, no axis invented.
                 terminal_truth_by_task[task_id] = restate_copied_endings(endings, result, same_attempt_ending(
@@ -645,7 +644,7 @@ def _make_thread_filter(
     rooms: Any,
 ):
     """One per-request room predicate shared by durable stream and evidence readers."""
-    from ouroboros.project_dialogue import matching_project_origin, room_membership
+    from ouroboros.project_dialogue import bound_room_chat, matching_project_origin, room_membership
 
     belongs = room_membership(thread_id, project_chat_ids, project_source_refs, rooms)
 
@@ -667,11 +666,11 @@ def _make_thread_filter(
         from ouroboros.presence_owner_contact import private_main_row
         if private_main_row(entry):
             return 0
-        chat = rooms(entry.get("task_id")) or _stored_chat_id(entry.get("chat_id"), 1)
+        chat = bound_room_chat(rooms, entry) or _stored_chat_id(entry.get("chat_id"), 1)
         return chat if chat in project_chat_ids else 0
 
     _row_matches_thread.chat_id = thread_id
-    _row_matches_thread.quotes = {}  # the read's shown quotes: one strict room read, each question looked up once
+    _row_matches_thread.quotes = history_quotes(rooms, thread_id, project_source_refs)
     _row_matches_thread.question_project_chat = _question_project_chat
     _row_matches_thread.evidence_matches = belongs
     _row_matches_thread.origin_identity = lambda entry: matching_project_origin(
@@ -1141,6 +1140,7 @@ def _apply_window_quotas(
     order: Optional[Callable[[dict], str]] = None,
     receipts=None,
     quotes=None,
+    bindings=None,
 ) -> tuple[list, Dict[str, Dict[str, Any]], bool, bool, bool, str, set]:
     """Quota slicing, origin fallback, and the lineage floor/cap (perf2 P3). ``order``: the rows'
     sort key, ``ts`` unless the room reads by its reading key (``_reading_order``).
@@ -1216,7 +1216,7 @@ def _apply_window_quotas(
     # post-quota, identity-deduped, capped with disclosed omissions.
     if thread_id in project_chat_ids and n_human > 0:
         try:
-            synthesized = _origin_fallback_rows(data_dir, thread_id, human_tail, receipts, quotes)
+            synthesized = _origin_fallback_rows(data_dir, thread_id, human_tail, receipts, quotes, bindings)
             human_tail = sorted(human_tail + synthesized, key=order) if synthesized else human_tail
         except (StoreBusy, StoreMigrating):
             raise
@@ -1363,9 +1363,12 @@ def _assemble_history_response(
     repair: str = "", *, live: dict | None = None,
 ) -> bytes:
     """Select from the stores with this request's serving facts (or local observations)."""
+    from ouroboros.store_bindings import one_read
+
     token = LIVE.set(live)
     try:
-        return _render_history_response(data_dir, thread_id, n_human, n_progress, cursor, around, profile_scope, live, repair)
+        with one_read():  # the exact landing and its ordinary page share the same binding revision
+            return _render_history_response(data_dir, thread_id, n_human, n_progress, cursor, around, profile_scope, live, repair)
     finally:
         LIVE.reset(token)
 
@@ -1398,7 +1401,8 @@ def _render_history_response(
                                "page_cursor": None, "window": {"complete": False, "truncated_by": []},
                                **({"profile_scope": profile_scope} if profile_scope else {})}).encode()
         from ouroboros.projects_registry import RoomResolver
-        rooms = RoomResolver(data_dir)  # strict authority chose the room; its page reads rows as every page does
+        # The ordinary display keeps the exact landing's reservations and binding revision.
+        rooms = RoomResolver(data_dir, indexed=True, reserved=rooms.index)
     row_matches_thread = _make_thread_filter(
         thread_id, project_chat_ids, project_source_refs, rooms
     )
@@ -1411,7 +1415,8 @@ def _render_history_response(
                                {"chat": chat_quota_predicate(row_matches_thread, _stored_chat_id),
                                 "progress": progress_quota_predicate(row_matches_thread, _stored_chat_id)},
                                {"human": _MAX_N_HUMAN, "progress": _MAX_N_PROGRESS},
-                               timed("lens", room_lens, data_dir, thread_id, project_chat_ids, project_source_refs, bindings_by_task),
+                               timed("lens", room_lens, data_dir, thread_id, project_chat_ids, project_source_refs,
+                                     bindings_by_task, strict=True),
                                notes, rooms.warm, around, (row_matches_thread, _stored_chat_id), row_target, repair)
     selections, before, recent = page["selections"], page["before"], page["recent"]
     order = _reading_order(selections["chat"][0])
@@ -1446,13 +1451,18 @@ def _render_history_response(
             ending_rows.setdefault(row["task_id"], []).append(row)
     result_cache[_READS].prefetch([*ending_rows, *(row.get("task_id") for row in combined)])
     named = thread_id in project_chat_ids or thread_id == WEB_UI_CHAT_ID  # an unclassifiable Main has already refused
-    arrival = latest_arrival(combined, page, data_dir, row_matches_thread, _stored_chat_id, chat_gaps, lambda task_id: (
-        _load_terminal_result(data_dir, task_id, result_cache))) if named else (
+
+    def speaker(task_id):
+        result = _load_terminal_result(data_dir, task_id, result_cache)
+        # A missing display document cannot prove absence when the same page read the task's lineage.
+        return {} if result.get("_history_result_absent") and rooms.lineage(task_id) else result
+
+    arrival = latest_arrival(combined, page, data_dir, row_matches_thread, _stored_chat_id, chat_gaps, speaker) if named else (
         {} if classified else {"latest_message": None})  # an unclassified room may be a Project
     if recent:  # arrival is named above, before the tail and the annotation
         (messages, result_cache, human_rows_dropped, lineage_truncated, review_overlays_truncated, floor, anchored_children) = _apply_window_quotas(
             data_dir, thread_id, project_chat_ids, combined, n_human, n_progress, result_cache, order, receipts,
-            quotes=row_matches_thread.quotes)
+            quotes=row_matches_thread.quotes, bindings=rooms.index.select(rooms.bindings, thread_id))
         for source in ("chat", "progress"):
             before[source] = deferred_before(source, selections[source][0], candidates, messages, before[source])
     else:
@@ -1532,12 +1542,22 @@ def _render_history_response(
                   if row.get("system_type") not in (*alone, *QUESTION_EVIDENCE_KINDS)} - {""}
         quiet, teams = timed("truth", quiet_helpers, reads, rooms, thread_id,
                              chain(filter(in_room, carded), evidence_anchors), carded, _LINEAGE_CAP)
-    partial = reads.failed or reads.projection_failed or PROJECTION_FAILED in (chat_gaps | progress_gaps)
-    tokens = history_page_tokens(page, messages, reads, partial)
-    messages.extend(quiet)
     stream_gaps = delivered_history_gaps(data_dir, page, {
         "chat": chat_gaps | selections["chat"][2], "progress": progress_gaps | selections["progress"][2]})
-    if not classified and not named:  # direct-address reads can miss rows a Project would inherit
+    if page.get("arrival_incomplete"):
+        arrival = {"latest_message": None}
+    uncertain = not rooms.complete or page.get("speaker_unavailable")
+    partial = (rooms.index.direct_only or uncertain or page.get("arrival_incomplete") or reads.failed or reads.projection_failed
+               or PROJECTION_FAILED in (chat_gaps | progress_gaps))
+    tokens = history_page_tokens(page, messages, reads, partial)
+    if uncertain:  # even the cursor's held rows can need lineage
+        reads.projection_failed = partial = True
+        arrival = {"latest_message": None}
+        # The same selection can be retried. Neither direction can advance past an unplaced row.
+        tokens.update(has_more=False, next_cursor=None)
+        tokens.pop("continues_page", None)
+    messages.extend(quiet)
+    if rooms.index.direct_only:  # direct-address reads can miss rows a Project would inherit
         for gaps in stream_gaps.values():
             gaps.add("room_unclassified")
     unread = reads.failed and any(result_cache.get(row.get("task_id")) == {} for row in messages)  # no store answer

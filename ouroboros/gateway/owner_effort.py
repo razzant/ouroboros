@@ -12,11 +12,11 @@ from starlette.routing import Route
 
 from ouroboros.composer_cognition import (
     MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, MAIN_CHAT_RULES_KEY, RULES_ULTRAFAST_REFUSAL, ChatRouteUnconfirmed,
-    chat_consent_word, main_chat_choice, main_chat_route_setting, main_chat_saved, main_cognition, model_choice_token,
-    normalize_model_choice, request_project_id, update_project_cognition, update_project_model_choice_with_processing,
-    update_project_processing_choice,
+    chat_consent_word, chat_route, main_chat_choice, main_chat_route_setting, main_chat_saved, main_cognition,
+    model_choice_token, normalize_model_choice, request_project_id, require_target, update_project_cognition,
+    update_project_model_choice_with_processing, update_project_processing_choice,
 )
-from ouroboros.gateway._helpers import request_drive_root, request_json_or
+from ouroboros.gateway._helpers import request_drive_root, request_json_or, request_profile_scope
 from ouroboros.gateway.owner_settings import (
     BindingRefused,
     _owner_audit,
@@ -28,6 +28,7 @@ from ouroboros.gateway.owner_settings import (
     unsaved_error,
 )
 from ouroboros.provider_connections import api_connection_for_model as _api_connection
+from ouroboros.room_choices import RoomProfileChanged, UnreadableRoomChoices, processing_target, remote_recipient
 from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, EFFORT_SCALE, effort_range, effort_rank
 
 # The body's fields, in the order of ``EFFORT_RANGE_KEYS`` (min, recommended = TASK, max).
@@ -49,6 +50,7 @@ def owner_composer_routes() -> list[Route]:
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
         Route("/api/owner/chat-model", endpoint=api_owner_chat_model, methods=["POST"]),
         Route("/api/owner/chat-processing", endpoint=api_owner_chat_processing, methods=["POST"]),
+        Route("/api/owner/chat-processing/batch", endpoint=api_owner_chat_processing_batch, methods=["POST"]),
         *model_routing_routes(),
     ]
 
@@ -178,16 +180,10 @@ MAIN_CONFIRMATION = ("Confirm Ultrafast for this model and account in Settings �
 
 
 def _effective_main_route(settings: dict) -> dict:
-    from ouroboros.gateway.settings import _active_main_route
-    from ouroboros.provider_models import parse_model_route
-    from ouroboros.route_choice import box_checked
-    from ouroboros.server_runtime import apply_runtime_provider_defaults
+    from ouroboros.provider_models import provider_for_model
 
-    normalized = apply_runtime_provider_defaults(settings)[0]
-    model = str(normalized.get("OUROBOROS_MODEL") or "").strip()
-    # The old unheaded spelling of a local Main (``qwen3 (local)``) keeps its label's lane; a headed id, its box's.
-    legacy = model.endswith(" (local)") and parse_model_route(model, use_local=False).model == model
-    return _active_main_route(normalized, use_local_override=None if legacy else box_checked(normalized.get("USE_LOCAL_MAIN")))
+    model, local = chat_route(settings, {"kind": "main"})
+    return {"model": model, "use_local": local, "provider": provider_for_model(model, use_local=local)}
 
 
 def _main_destination(settings: dict) -> list:
@@ -202,11 +198,13 @@ def _main_destination(settings: dict) -> list:
     return [route["model"], route["use_local"], pin or ""]
 
 
-def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -> None:
+def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None, *, owner_write: bool = True) -> None:
     """Compare the confirmed destination with what this locked write would actually enable or transfer."""
     from ouroboros.gateway.owner_settings import (
         CONNECTION_CONDITION, SettingsChangedElsewhere, connection_revision, settings_in_place_of,
     )
+    from ouroboros.provider_connections import launch_connection_inputs
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, parse_model_route
 
     after = settings_in_place_of(proposed)
     if _main_tier(after) != "ultrafast":
@@ -222,7 +220,11 @@ def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -
         if connection_revision(proposed, connection, effective=after) != shown:
             raise BindingRefused("Save the connection with Main on Standard or Default, then confirm Ultrafast "
                                  "for the updated connection in Settings → Models.")
-    if _main_tier(before) == "ultrafast" and target == _main_destination(before):
+    engine = claudexor_engine(model, use_local=local)
+    # A server, route, profile or key change may retire the proof without changing the slot.
+    # Only a fresh confirmation can replace it, even if the model and profile still read alike.
+    if (_main_tier(before) == "ultrafast" and target == _main_destination(before)
+            and "ultrafast" not in (condition or {})):
         return
     if not condition or not MAIN_BINDING_KEYS <= condition.keys():
         raise BindingRefused(MAIN_CONFIRMATION)
@@ -230,12 +232,16 @@ def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -
         chosen = json.loads(condition.get("ultrafast", ""))
     except (TypeError, ValueError):
         chosen = None
-    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
-
-    engine = claudexor_engine(model, use_local=local) if pin else ""
-    if (not isinstance(chosen, list) or len(chosen) != (6 if engine else 5)
+    if (not isinstance(chosen, list) or len(chosen) != (6 if engine and pin else 5)
             or chosen[:3] != target or type(chosen[1]) is not bool):
         raise BindingRefused(MAIN_CONFIRMATION)
+    if connection and launch_connection_inputs(parse_model_route(model, use_local=local)):
+        raise BindingRefused("Main's API connection uses startup variables. Choose a separately saved connection "
+                             "in Models, or restart without those variables before confirming Ultrafast.")
+    # The tier token covers the engines as read, including Auto. The same
+    # transaction cannot also install a different recipient behind that name.
+    if engine and (not (recipient := remote_recipient(target, after)) or recipient != remote_recipient(target, before)):
+        raise SettingsChangedElsewhere("Check the server engine, then confirm Ultrafast in Settings → Models.")
     if refusal := destination_refusal(condition, connection, True):
         raise BindingRefused(refusal)
     store, fingerprint = chosen[3:5]
@@ -257,6 +263,13 @@ def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -
             raise SettingsChangedElsewhere("The pinned account changed or could not be verified. Reopen Models and choose again.")
     elif store != "" or fingerprint != "":
         raise BindingRefused("Auto and API routes do not bind an individual subscription account.")
+    if not owner_write:
+        from ouroboros import config
+        from ouroboros.safety_config import SupervisorOwnerRefusal, _fast_row, _safety_values
+
+        if (not config.runtime_mode_at_least(config.get_runtime_mode(), "cyber_pro")
+                and _fast_row(_safety_values(after)) == "main"):
+            raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model.")
 
 
 def _main_tier(current: Dict[str, Any]) -> str:
@@ -282,6 +295,12 @@ def _scope_refusal(body: dict, project_id: str) -> str:
     if project_id:
         return "A room's write names its project_id alone." if "scope" in body else ""
     return "" if body.get("scope") == MAIN_CHAT_SCOPE else STALE_COMPOSER
+
+
+def _room_choice_refusal(exc: ValueError) -> JSONResponse:
+    if isinstance(exc, UnreadableRoomChoices):
+        return unsaved_error(str(exc), 409, code="project_choices_unreadable")
+    return unsaved_error(str(exc), 404, code="project_unavailable")
 
 
 def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
@@ -317,17 +336,14 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
 
                 require_room_rules(load_settings(), revision)
             try:  # its own model on a server engine: the owner's consent lands in this same room write
-                previous, choice, room_tier, room_tier_copied = update_project_model_choice_with_processing(
+                previous, choice, shown = update_project_model_choice_with_processing(
                     request_drive_root(request), project_id, choice)
             except ValueError as exc:
-                return unsaved_error(str(exc), 404, code="project_unavailable")
+                return _room_choice_refusal(exc)
         else:
-            previous, choice, room_tier = _write_main_chat_model_with_processing(request, choice, routing_revision=revision)
-            room_tier_copied = False
-        extra_processing = ({} if room_tier is None else
-                            {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied})
+            previous, choice, shown = _write_main_chat_model_with_processing(request, choice, routing_revision=revision)
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
-                  "choice_token": model_choice_token(project_id, choice), **extra_processing}
+                  "choice_token": model_choice_token(project_id, choice), "processing_choice_copied": False, **shown}
         if choice["kind"] == "model" and not (current_answer() or {}).get("media_scope"):  # a media answer picks no model
             from ouroboros.gateway.ui_preferences import record_model_recent
             from ouroboros.gateway.owner_settings import CommitBoundary, post_commit_failure_response
@@ -352,7 +368,8 @@ async def api_owner_chat_processing(request: Request) -> JSONResponse:
 
 
 def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse:
-    from ouroboros.model_slots import normalize_call_tier
+    from ouroboros.settings_tier_boot import CODE, ProcessingUpdatePending
+    from ouroboros.model_slots import ACCELERATED_TIERS, normalize_call_tier
 
     from ouroboros.gateway.client_contracts import OwnerChatProcessingRequest
     from ouroboros.gateway.schema import validate_ingress
@@ -370,25 +387,80 @@ def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse
         return unsaved_error(refusal, 400, code="chat_processing_invalid")
     try:
         asked = _chat_confirmation(body.get("confirmed")) if tier == "ultrafast" and not project_id else None
+        shown = {}
         with settings_document_mutation():
             if project_id:
                 try:
-                    previous, tier = update_project_processing_choice(request_drive_root(request), project_id, tier)
+                    previous, tier = update_project_processing_choice(
+                        request_drive_root(request), project_id, tier, if_target=body.get("if_target", ""), shown=shown)
                 except ChatRouteUnconfirmed:
                     raise
                 except ValueError as exc:
-                    return unsaved_error(str(exc), 404, code="project_unavailable")
+                    return _room_choice_refusal(exc)
             else:
-                previous, tier = write_main_chat_processing(request, tier, confirmed=asked)
-    except ChatRouteUnconfirmed as exc:
-        return unsaved_error(str(exc), 409, code="settings_changed_elsewhere")
-    result = {"ok": True, "project_id": project_id, "processing_choice": tier, "previous_processing_choice": previous}
+                previous, tier = write_main_chat_processing(request, tier, confirmed=asked, shown=shown,
+                                                            if_target=body.get("if_target"))
+    except (ChatRouteUnconfirmed, ProcessingUpdatePending) as exc:
+        return unsaved_error(str(exc), 409, code=CODE if isinstance(exc, ProcessingUpdatePending) else "settings_changed_elsewhere")
+    if not project_id and tier in ACCELERATED_TIERS and shown.get("processing_choice") != tier:
+        from ouroboros.gateway.owner_settings import CommitBoundary, post_commit_failure_response
+
+        boundary = CommitBoundary()
+        boundary.commit()
+        label = tier.capitalize()
+        boundary.at(f"{label} confirmation")
+        error = RuntimeError(f"Reopen the model sheet to check the saved {label} choice.")
+        return post_commit_failure_response(error, boundary)
+    result = {"ok": True, "project_id": project_id, "processing_choice": tier, "previous_processing_choice": previous,
+              **shown}
     _owner_audit(request, "chat_processing", result)
     return JSONResponse(result)
 
 
+async def api_owner_chat_processing_batch(request: Request) -> JSONResponse:
+    """Use a distinct route: a server with only the single-room writer must never accept a batch."""
+    from ouroboros.gateway._helpers import run_sync_to_completion
+    from ouroboros.gateway.onboarding_host import _reset_interrupted_response
+
+    if (refusal := _reset_interrupted_response(request, settings_write=True)) is not None:
+        return refusal
+    return await run_sync_to_completion(_chat_processing_batch, request, await request_json_or(request, {}))
+
+
+def _chat_processing_batch(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.composer_cognition import project_processing_batch
+    from ouroboros.gateway._helpers import json_error
+    from ouroboros.gateway.client_contracts import OwnerChatProcessingBatchRequest
+    from ouroboros.gateway.schema import validate_ingress
+    from ouroboros.settings_integrity import SettingsIntegrityError
+    from ouroboros.settings_tier_boot import CODE, ProcessingUpdatePending
+
+    if errors := validate_ingress(body, OwnerChatProcessingBatchRequest):
+        return unsaved_error(errors[0], 400, code="chat_processing_invalid")
+    profile = request_profile_scope(request)
+    try:
+        result = project_processing_batch(request_drive_root(request), body, profile_scope=profile)
+    except RoomProfileChanged as exc:
+        return unsaved_error(str(exc), 409, code="profile_scope_changed" if profile else "profile_scope_unavailable")
+    except ProcessingUpdatePending as exc:
+        return unsaved_error(str(exc), 409, code=CODE)
+    except SettingsIntegrityError as exc:
+        return unsaved_error(str(exc), 409, code="settings_snapshot_immutable")
+    except UnreadableRoomChoices as exc:
+        return _room_choice_refusal(exc)
+    except ValueError as exc:
+        return unsaved_error(str(exc), 400, code="chat_processing_invalid")
+    except OSError:
+        return json_error("Could not confirm the Project choices. Read them again.", 503,
+                          code="project_choices_unconfirmed", saved=None)
+    if result.get("updated_count"):
+        _owner_audit(request, "chat_processing_batch", {"operation": body["action"], **result})
+    return JSONResponse(result)
+
+
 def _write_main_chat(request: Request | None, key: str, value: str, origin: dict | None, *,
-                     confirmed: list | None = None, rules: bool = False, routing_revision: str | None = None) -> dict:
+                     confirmed: list | None = None, rules: bool = False, routing_revision: str | None = None,
+                     if_target: str | None = None) -> dict:
     """One of the Main chat's own two settings, written under the document's lock; a repeat of a server choice checks its recipient
     under the lock. Neither is a role's key, so Main's model, account, window and tier stay as they are. ``confirmed``: what
     an Ultrafast was asked for, which that locked read judges before anything lands (``keep_chat_ultrafast``), a
@@ -396,13 +468,30 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
     from ouroboros.provider_models import claudexor_engine
     from ouroboros.remote_recipients import current_answer, main_chat_choice_is_confirmed, main_chat_choice_write
 
-    held: dict = {}
+    held, view = {}, {}
     model_choice = key == MAIN_CHAT_MODEL_KEY
     remote = model_choice and bool(claudexor_engine(value))
     answered = model_choice and current_answer() is not None
 
     def transform(current):
+        view.update(current)
         held.update(main_chat_choice(current))
+        if not model_choice and (value == "fast" or confirmed is not None):
+            transform.confirming_processing = True
+            choice = held["model_choice"]
+            target = processing_target(choice, chat_route(current, choice), settings=current)
+            if value == "fast" or if_target is not None or claudexor_engine(target.route[0], use_local=target.route[1]):
+                require_target(target, if_target or "")
+            if confirmed is not None:
+                # Only the locked read supplies the durable payer behind the composer's target.
+                transform.chat_ultrafast = (confirmed, target.connection)
+            if value == "fast":
+                witness = target.fast_connection or target.recipient
+                if target.fast_connection:
+                    transform.chat_fast = True
+                    transform.complete_routing = lambda old, new, plan: _complete_chat_fast(old, new, plan, target)
+                place = [*target.route, witness] if witness else target.route
+                return {**current, key: "fast@" + json.dumps(place, ensure_ascii=False)}
         if rules:
             from ouroboros.routing_policy import require_room_rules
 
@@ -418,28 +507,54 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
             return None
         return {**current, key: value, **({MAIN_CHAT_RULES_KEY: False} if model_choice else {})}
 
-    transform.chat_ultrafast = confirmed  # server-made: no request names it
     with main_chat_choice_write() if remote or answered else nullcontext():
         receipt = _owner_update_settings(transform, settings_document_digest(),
                                          authored_keys=(MAIN_CHAT_RULES_KEY,) if rules else (key,))
     record_settings_change(request, receipt, origin=origin)
-    return held
+    # Include consequences such as clearing Ultrafast. Never read a later window's choice into this receipt.
+    if receipt is None:
+        return {**held, "shown": {}}  # saved without a receipt. A later read can name the resulting choice.
+    for name, change in receipt.items():
+        if name in (MAIN_CHAT_MODEL_KEY, MAIN_CHAT_RULES_KEY, MAIN_CHAT_PROCESSING_KEY):
+            view[name] = change.get("new")
+    shown = main_chat_choice(view, withheld=True)
+    shown.pop("model_choice")
+    return {**held, "shown": shown}
+
+
+def _complete_chat_fast(stored, proposed, plan, target):
+    """The file containing the choice cannot name its own future inode. Save the
+    payer from the locked plan and materialize a send witness only on a verified read."""
+    from ouroboros.gateway.owner_settings import connection_revision, settings_in_place_of
+    from ouroboros.provider_connections import fast_payer
+
+    name = _api_connection(*target.route)
+    after = settings_in_place_of(proposed)
+    choice = main_chat_saved(after)[0]
+    if (processing_target(choice, chat_route(after, choice), settings=after) != target
+            or connection_revision(stored, name) != connection_revision(proposed, name, effective=after)):
+        raise ChatRouteUnconfirmed("The connection changed. Reopen the model sheet and choose again.")
+    payer = fast_payer(target.route, revisions=plan["after"], settings=after, document=proposed)
+    if not payer or (target.connection and payer[-1] != target.fast_connection):
+        raise ChatRouteUnconfirmed("The API connection could not be confirmed. Check it in Settings.")
+    # A saved key without a revision (e.g. Colab) can gain one on this very save.
+    # A launch-supplied or shadowed key can still require the post-save file identity.
+    witness = payer if target.fast_connection.startswith("proc:") else payer[-1]
+    proposed[MAIN_CHAT_PROCESSING_KEY] = "fast@" + json.dumps([*target.route, witness], ensure_ascii=False)
 
 
 def _write_main_chat_model_with_processing(request: Request | None, choice: dict, *, origin: dict | None = None,
-                                           routing_revision: str | None = None) -> tuple[dict, dict, str | None]:
-    """Save the choice. A Rules pick returns the tier left by that same write, without a new settings read."""
+                                           routing_revision: str | None = None) -> tuple[dict, dict, dict]:
+    """Return the model and tier from this same write."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin,
                             rules=current["kind"] == "rules", routing_revision=routing_revision)
-    previous, tier = held["model_choice"], held["processing_choice"]
+    previous = held["model_choice"]
     if current["kind"] == "rules":
         from ouroboros.composer_cognition import ordinary_model_choice
 
         current["fallback"] = ordinary_model_choice(previous)
-        # A Rules save can only clear Ultrafast; it leaves every ordinary tier as the lock read it.
-        return previous, current, "" if tier == "ultrafast" else tier
-    return previous, current, None
+    return previous, current, held["shown"]
 
 
 def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None,
@@ -456,6 +571,8 @@ CONNECTION_NOT_SHOWN = ("Ultrafast on an API connection needs that connection's 
                         "Reopen the model sheet and choose Ultrafast again.")
 CONNECTION_MOVED = ("The connection this model is sent through changed after Ultrafast was asked for, so it was "
                     "not set. Choose Ultrafast again.")
+CONNECTION_UNRECORDED = ("This API connection has no saved revision. Save the connection in Accounts and keys or "
+                         "save another tier here, then reopen the model sheet and choose Ultrafast.")
 
 
 def _chat_destination(settings: Mapping, choice: Mapping | None = None) -> list:
@@ -466,21 +583,18 @@ def _chat_destination(settings: Mapping, choice: Mapping | None = None) -> list:
             else _main_destination(dict(settings)))
 
 
-def chat_ultrafast_route(settings: Mapping, choice: Mapping, consent: str) -> tuple[list, str] | None:
-    """The confirmed route and, for API, the random revision that still identifies its connection. A read only;
-    a missing or changed connection cannot come back on the old word. Named profiles need no engine witness."""
-    from ouroboros.provider_connections import live_connection_account
-
+def chat_ultrafast_route(settings: Mapping, choice: Mapping, consent: str, *, target=None) -> tuple[list, str, str] | None:
+    """Check the confirmed model, lane and pin, including the API revision or server identity when applicable."""
     if choice["kind"] == "rules":
         return None
     try:
         destination = _chat_destination(settings, choice)
-        account = ""
-        if _api_connection(*destination[:2]):
-            account = live_connection_account(destination[0])
-            if not account:
-                return None
-        return (destination, account) if consent and consent == chat_consent_word(destination, account) else None
+        target = target or processing_target(choice, destination[:2], settings=settings)
+        if (target.token and target.route == destination[:2]
+                and (target.connection or not _api_connection(*destination[:2]))
+                and consent == chat_consent_word(destination, target.connection or target.recipient)):
+            return destination, target.connection, target.recipient
+        return None
     except Exception:  # no destination is named: nothing is confirmed
         import logging
 
@@ -508,7 +622,8 @@ def _chat_confirmation(confirmed: Any) -> list:
 
 
 def write_main_chat_processing(request: Request | None, tier: Any, *, confirmed: list | None = None,
-                               origin: dict | None = None) -> tuple[str, str]:
+                               origin: dict | None = None, if_target: str | None = None,
+                               shown: dict | None = None) -> tuple[str, str]:
     """Save the Main chat's own processing tier for new work there (``""``: Default). ``(previous, saved)``.
 
     Ultrafast is its owner's consent to one destination's price: ``confirmed`` is what they were asked for
@@ -521,11 +636,14 @@ def write_main_chat_processing(request: Request | None, tier: Any, *, confirmed:
         raise ChatRouteUnconfirmed(ROUTE_NOT_ASKED)
     # The locked writer stamps the destination's word using its own current connection revision.
     held = _write_main_chat(request, MAIN_CHAT_PROCESSING_KEY, current, origin,
-                            confirmed=confirmed if current == "ultrafast" else None)
+                            confirmed=confirmed if current == "ultrafast" else None, if_target=if_target)
+    if shown is not None:
+        shown.update(held["shown"])
     return held["processing_choice"], current
 
 
-def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed: list | None = None) -> None:
+def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict,
+                        confirmation: tuple[list, str] | None = None) -> None:
     """The Main chat's Ultrafast, judged on the write's one locked read, ``stored``, and the document as it would
     land, ``proposed`` (changed in place).
 
@@ -533,12 +651,17 @@ def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed
     the resolver Main's own rule uses) and what that route's API connection sends to, compared by the connection's
     revision in this process and never stored. Only the chat's own write sets it, with the destination and revision
     its owner was asked for (``confirmed``, ``_chat_confirmation``): ``ChatRouteUnconfirmed`` where the read holds
-    another. The saved word also names the planned random API revision, never the confirmation receipt (which is
-    process-local). Other writes only preserve the word when route and API connection are unchanged. Admitted work
+    another. The planned API revision, scoped to the SDK account, must match the prepared payer. Only that
+    payer enters the saved word. Other writes preserve it only on the same route, connection and server. Admitted work
     never reads the chip again; its API calls compare their own connection (``route_choice.task_processing``)."""
     from ouroboros.gateway.owner_settings import connection_revision, settings_in_place_of
+    from ouroboros.provider_connections import processing_revision
 
+    confirmed, prepared = confirmation or (None, "")
     saved = proposed.get(MAIN_CHAT_PROCESSING_KEY)
+    if (saved == "fast" and stored.get(MAIN_CHAT_PROCESSING_KEY) == saved
+            and main_chat_saved(stored)[0] != main_chat_saved(proposed)[0]):
+        proposed[MAIN_CHAT_PROCESSING_KEY] = "fast@[]"  # the legacy choice has no authority on a new destination
     if not isinstance(saved, str) or saved.partition("@")[0] != "ultrafast":
         return
     if proposed.get(MAIN_CHAT_RULES_KEY) is True:
@@ -548,9 +671,12 @@ def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed
         before, after = settings_in_place_of(stored), settings_in_place_of(proposed)
         destination = _chat_destination(after)
         connection = _api_connection(destination[0], destination[1])
-        shown = connection_revision(stored, connection, effective=before) if connection else ""
-        same = (_chat_destination(before) == destination
-                and (connection_revision(proposed, connection, effective=after) if connection else "") == shown)
+        recipient = remote_recipient(destination, after)
+        shown = (connection_revision(stored, connection, effective=before, revisions=revisions["before"])
+                 if connection else "")
+        same_destination = _chat_destination(before) == destination and remote_recipient(destination, before) == recipient
+        same = same_destination and (not connection or connection_revision(
+            proposed, connection, effective=after, revisions=revisions["after"]) == shown)
     except Exception as exc:  # an account map or connection that cannot be read names no destination
         if confirmed is not None:
             raise ChatRouteUnconfirmed("Main's account could not be read, so Ultrafast was not set.") from exc
@@ -561,15 +687,22 @@ def keep_chat_ultrafast(stored: dict, proposed: dict, revisions: dict, confirmed
         proposed[MAIN_CHAT_PROCESSING_KEY] = ""
         return
     if confirmed is not None:
+        if (connection and same_destination and confirmed == [*destination, shown]
+                and not revisions["before"].get(connection)):
+            raise ChatRouteUnconfirmed(CONNECTION_UNRECORDED)
         if not same or confirmed[:3] != destination:
             raise ChatRouteUnconfirmed(ROUTE_NOT_ASKED)
         if confirmed[3] != shown:
             raise ChatRouteUnconfirmed(CONNECTION_MOVED if connection and confirmed[3].partition("#")[0] == connection
                                        else CONNECTION_NOT_SHOWN)
-        revision = revisions["after"].get(connection, "")
-        if connection and not revision:
-            raise ChatRouteUnconfirmed("This API connection has no saved revision, so Ultrafast was not set.")
-        account = f"api:{connection}#{revision}" if connection else ""
+        account = recipient
+        if connection:
+            revision = revisions["after"].get(connection)
+            if not revision or not prepared:
+                raise ChatRouteUnconfirmed("This API connection has no saved revision, so Ultrafast was not set.")
+            account = processing_revision(f"api:{connection}#{revision}")
+            if account != prepared:
+                raise ChatRouteUnconfirmed(CONNECTION_MOVED)
         proposed[MAIN_CHAT_PROCESSING_KEY] = f"ultrafast@{chat_consent_word(destination, account)}"
     elif not (same and stored.get(MAIN_CHAT_PROCESSING_KEY) == saved and (
             not connection or revisions["before"].get(connection) == revisions["after"].get(connection))):

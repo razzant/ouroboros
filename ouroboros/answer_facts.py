@@ -13,11 +13,14 @@ from typing import Any, Mapping, Optional
 
 OWNER_PRESS = "owner_press"
 OWNER_CARD_INPUT = "owner_card_input"  # retired submission: the input still reached this work, its words are unknown
+OWNER_FORWARD = "owner_forward"  # an act too: my human forwarded a message, and its words are whoever wrote them
 # How the line over a carried row begins and what stands under it: for its writer and for the texts that promise it.
 QUOTE_HEADINGS = {"": ("Owner words quoted verbatim", "their words, with call speech marked as recognized by a program"),
                   OWNER_PRESS: ("Owner card press", "an option they pressed"),
-                  OWNER_CARD_INPUT: ("Owner card input", "a card they submitted, its typed words unknown")}
-QUOTE_LINES = "{}, {} or {}".format(*(f'"[{heading}" ({under})' for heading, under in QUOTE_HEADINGS.values()))
+                  OWNER_CARD_INPUT: ("Owner card input", "a card they submitted, its typed words unknown"),
+                  OWNER_FORWARD: ("Owner forward", "a message they forwarded, under the host's line naming its writer")}
+# Saved work orders are proved by these bytes, so a forward, whose line explains itself, is not named among them.
+QUOTE_LINES = "{}, {} or {}".format(*(f'"[{heading}" ({under})' for kind, (heading, under) in QUOTE_HEADINGS.items() if kind != OWNER_FORWARD))
 AFTER_ANSWER = "post_answer_owner_context"  # restrictive evidence, never a corpus entry of its own
 ANSWER_INTERVAL = "_update_quiz_post_answer"  # one captured interval, in both the task record and a working checkpoint
 WAITING_ANSWER_SEQ = "_update_quiz_opening_seq"
@@ -163,6 +166,7 @@ def continued_card_lines(row: Mapping[str, Any]) -> list[str]:
               else "The owner answered with an attachment and no words, without choosing an offered option"
               if row.get("attachments") and not str(row.get("content") or "").strip()
               else f"The owner answered (verbatim): {row.get('content') or ''}")
+    answer += f"\n  {part}" if (part := quoted_part(card)) else ""
     return [f"- Card {card.get('quiz_id') or row.get('quiz_id')} of task {row.get('source_task_id')}, "
             f"asked {card.get('asked_at') or 'at an unrecorded time'}: {card.get('question')}",
             f"  Options: {'; '.join(f'{n}. {label}' for n, label in enumerate(options, 1)) or 'none recorded'}",
@@ -236,6 +240,14 @@ def option_answer(block: Mapping[str, Any], index: int, comment: Any, *, asker: 
     asked = "you asked" if whose == "your text" else "the question was asked" if program or model_input and not asker else "it asked"
     return (f"The owner pressed option {n} and wrote no words. The label «{options[index]}» is {whose}{also}, "
             f"from when {asked} ({block.get('asked_at') or 'time not recorded'}).")
+
+
+def quoted_part(block: Any) -> str:
+    """The host's line for the part of the card that my human's answer quotes, "" for none: what "this" in their words points
+    at. One line, the same for every reader. It "quotes", never "selects": beside a pressed option that reads as a choice."""
+    text = _mapping(_mapping(block).get("reply_excerpt")).get("text")
+    return (f"(host record: the owner's Reply quotes this part of the card, as their client reports it: "
+            f"{json.dumps(text, ensure_ascii=False)})" if isinstance(text, str) and text.strip() else "")
 
 
 def card_label_fact(author: Any = "") -> str:
@@ -668,16 +680,18 @@ def row_source(row: Any, words_source: str, root: Any = None) -> str:
     shows exactly that press, ``owner_quiz_answer`` for a quiz answer row's words, else ``words_source``."""
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import owner_text
+    from ouroboros.presence_message_facts import owner_forward
 
     if isinstance(row, Mapping) and isinstance(answer := row.get("corpus_answer"), Mapping):
-        if answer.get("source") in (OWNER_CARD_INPUT, OWNER_PRESS, "owner_quiz_answer", "owner_mailbox", "initial_user", "origin_message"):
+        if answer.get("source") in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, "owner_quiz_answer", "owner_mailbox", "initial_user", "origin_message"):
             return carried_form_reading(row).get("source", answer["source"])
     if submitted := card_input(row, root, words_source):
         return submitted["source"]
     block = answered_card_source(row)[0]
     if wordless_press(block) and owner_text(row) == late_answer_owner_text(block):
         return OWNER_PRESS
-    return "owner_quiz_answer" if isinstance(row, Mapping) and row.get("type") == "quiz_answer" else words_source
+    return ("owner_quiz_answer" if isinstance(row, Mapping) and row.get("type") == "quiz_answer"
+            else OWNER_FORWARD if owner_forward(row) else words_source)
 
 
 def _submitted_words(submitted: Mapping) -> str:
@@ -750,7 +764,7 @@ def mark_press_arrival(ctx: Any, message: dict) -> None:
 
 # What a successor reads of an answered card beside the owner's words (``answered_card``).
 CARD_FIELDS = ("quiz_id", "question", "options", "option_details", "stake", "assumption", "host_facts", "materials",
-               "answered_index", "comment", "asked_at", "answered_at")
+               "answered_index", "comment", "reply_excerpt", "asked_at", "answered_at")
 
 
 def answered_card(block: Any, words: str) -> dict[str, Any] | None:
@@ -802,6 +816,7 @@ def answered_card_reply(block: Any, task_id: Any) -> dict[str, str]:
     lines += [f"Materials: {', '.join(materials)}"] * bool(materials)
     if type(block.get("answered_index")) is int:
         lines.append(f"(host record: my human pressed option {block['answered_index'] + 1})")
+    lines += [part] if (part := quoted_part(block)) else []
     return {"address": f"quiz {block.get('quiz_id')} of task {task_id}",
             "author": PROGRAM_CARD_AUTHOR if host_written_card(block) else f"Ouroboros, task {task_id}",
             "text": "\n".join(lines)}

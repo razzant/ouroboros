@@ -40,11 +40,11 @@ def test_header_presence_comes_from_writers_and_telegram_owns_its_back():
     assert '.app-page-header[data-return]' in css and '[data-search-in-home]' in settings
     assert ':has([data-settings-search-slot]:empty)' not in settings
     assert 'data-page-back' not in css and '.dashboard-back' not in css
-    scope = 'html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header'
-    leading = re.search(re.escape(scope) + r' > \.app-page-leading \{([^}]+)\}', css)[1]
-    assert 'display: flex;' in leading, 'sections keep a visible way to the drawer in Telegram'
-    assert '--telegram-header-start: 108px;' in css and '--telegram-header-end: 100px;' in css
-    assert scope + ' {' in css, 'Telegram section placement excludes room bars'
+    # A × goes only where Telegram's Back answers the shell; a client without one keeps every way out.
+    for way_out in ('.place-close', '.project-panel-close', '.nav-drawer-close'):
+        hidden = [line for line in css.splitlines() if re.search(re.escape(way_out) + r' \{ display: none; \}$', line)
+                  and line.startswith('html[data-')]
+        assert hidden and all(line.startswith('html[data-host-back]') for line in hidden), (way_out, hidden)
     slot = re.search(r'(?m)^\.app-page-return \{([^}]+)\}', css)[1]
     assert 'flex: none;' in slot, 'the round Back never yields to the page controls'
     assert 'width' not in slot and '.shell-back-name' not in css, 'the slot itself has no width of its own'
@@ -71,9 +71,8 @@ def test_first_party_styles_do_not_uppercase_labels():
 # queries should become container queries, never another viewport breakpoint.
 MAX_WIDTH_DEBT = {
     'web/model_roles.css': {'720px': 1},  # existing model editor stack
-    'web/onboarding.css': {'900px': 1, '760px': 1, '720px': 1},  # wizard
     'web/room_work.css': {'900px': 1},  # existing Shade height recipe (L1)
-    'web/settings.css': {'980px': 2, '760px': 1, '640px': 1, '600px': 1},  # existing form/MCP layout debt
+    'web/settings.css': {'980px': 2, '760px': 1, '600px': 1},  # existing form/MCP layout debt
     'web/style.css': {'980px': 1, '640px': 2, '620px': 2},
 }
 

@@ -45,6 +45,8 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from fnmatch import fnmatchcase
+from functools import cache, partial
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -66,19 +68,33 @@ class LeftOut(Exception):
 
 # --- what was recorded -----------------------------------------------------------------------------------------------
 
+@cache
+def folded(folder: Path, pattern: str = "*") -> dict:
+    """A long finished task's cards leave its folder for its container, not their addresses (``ouroboros/call_cards.py``):
+    ``{address: reader}``. Asked before the run's own data folder is settled, so nothing that settles one is loaded."""
+    from ouroboros import task_source_dense as dense
+
+    container = folder.parent.parent / "call_containers" / f"{folder.name}.sqlite"
+    if folder.parent.name != "calls" or not container.is_file():
+        return {}
+    held = dense.by_hand(container)
+    return {folder / name: partial(dense.card, held, name) for name in dense.cards(held) if fnmatchcase(name, pattern)}
+
+
 def recorded(path: Path) -> dict:
     """The recorded request as arguments of ``LLMClient.chat``, and the answer it got. Both are the masked copies every
     record keeps, also where a debug setting keeps the raw ones beside them."""
+    from ouroboros import call_cards
     from ouroboros.llm import LLMClient
     from ouroboros.observability import read_blob_ref, read_call_manifest
     from ouroboros.reasoning_artifacts import retire_prefix_bound_reasoning
 
     if len(path.parents) < 4 or path.parents[1].name != "calls":
         raise LeftOut("it is not in its data folder; name it there, or in a copy of that folder (DATA/observability/calls/TASK)")
-    root, facts = path.parents[3], json.loads(path.read_text(encoding="utf-8"))
+    root, facts = path.parents[3], json.loads(call_cards.read(path))
     call, task = str(facts.get("call_id") or ""), facts.get("task_id")
     answer = call.removesuffix("_request") + "_response"
-    if not call.endswith("_request") or not path.with_name(f"{answer}.json").is_file():
+    if not call.endswith("_request") or call_cards.size(path.with_name(f"{answer}.json")) is None:
         raise LeftOut("no answer to it is recorded, so there is nothing to compare with and no proof of where it went")
     try:
         body, then = (read_blob_ref(root, read_call_manifest(root, task_id=task, call_id=name)[0]["redacted_projection_ref"],
@@ -457,11 +473,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"{args.save} is not a file of answers this command kept ({type(exc).__name__}: {exc})")
     for stream in (sys.stdout, sys.stderr):  # a pipe on Windows speaks the system's code page, not everyone's words
         stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
-    found = [Path(hit).resolve() for call in args.calls for hit in sorted(glob.glob(call)) or [call]]
-    if missing := [str(path) for path in [*found, *(path for files in args.files for path in files)] if not path.exists()]:
+    sys.path.insert(0, str(REPO))
+    found = [path for call in args.calls for path in sorted({Path(hit).resolve() for hit in glob.glob(call)} | {
+        path for folder in glob.glob(str(Path(call).parent)) for path in folded(Path(folder).resolve(), Path(call).name)})
+        or [Path(call).resolve()]]
+    if missing := [str(path) for path in [*found, *(path for files in args.files for path in files)]
+                   if not path.exists() and path not in folded(path.parent)]:
         parser.error(f"not there: {', '.join(missing)}")
-    kinds = {row: json.loads(row.read_text(encoding="utf-8")) for path in found
-             for row in (sorted(path.glob("*_request.json")) if path.is_dir() else [path])}
+    kinds = {row: json.loads(row.read_bytes() if row.exists() else folded(row.parent)[row]()) for path in found
+             for row in (sorted({*path.glob("*_request.json"), *folded(path, "*_request.json")}) if path.is_dir() else [path])}
     paths = [path for path, facts in kinds.items() if facts.get("call_type") not in COPIES]
     if not paths:
         parser.error("no recorded request of LLMClient.chat there")
@@ -470,7 +490,6 @@ def main(argv: list[str] | None = None) -> int:
     # The product's own door for a script beside an installation: its keys and engine are used, its settings and ledger
     # are not written, and the run keeps a ledger of its own. That folder also holds the private requests asked here,
     # so it goes when the run ends.
-    sys.path.insert(0, str(REPO))
     from ouroboros.review_run_isolation import ATTACH_HOME_ENV, isolate_review_data
 
     host = Path(os.environ.get("OUROBOROS_DATA_DIR") or [*paths[0].parents][:4][-1])  # DATA/observability/calls/TASK/CALL

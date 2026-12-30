@@ -11,11 +11,11 @@ review_substrate.py re-exports every name.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 import hashlib
 import json
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional
 
 from ouroboros.review_execution import ReviewRouteKind, delivery_retrieves
 
@@ -282,6 +282,64 @@ def review_slot_unresolved(row: Any) -> bool:
     return isinstance(row, dict) and row.get("operation_state") in {"in_flight", "custody_lost"}
 
 
+class ReviewTier(NamedTuple):
+    tier: str
+    source: tuple[str, bool | None]
+    revision: str  # Empty for local inference and the owned subscription engine.
+    profile: str = ""
+
+    def on(self, model: str, local: bool | None, profile: str) -> str:
+        """Use the wait loop's destination rule even when Switch preceded this call."""
+        from ouroboros.model_slots import WaitTier
+        from ouroboros.provider_models import parse_model_route
+
+        def route(name, lane, pin):
+            return dict(model=name, use_local=lane if lane is not None else parse_model_route(name).local,
+                        model_account_override=pin, processing_preference=self.tier)
+
+        # The seat checks its revision separately, including a remote Ultrafast recipient.
+        choice = WaitTier(route(*self.source, self.profile))
+        return choice.on(route(model, local, profile))["processing_preference"]
+
+
+def _review_revision(source: tuple) -> str | None:
+    """None means this route needs no witness. An empty witness can never authorize a send."""
+    from ouroboros.provider_connections import api_connection_for_model, live_processing_revision
+    from ouroboros.provider_models import claudexor_engine
+
+    model, local = source
+    if engine := claudexor_engine(model, use_local=local):
+        from ouroboros.remote_placement import processing_recipient
+
+        recipient = processing_recipient(engine)
+        return f"remote:{recipient}" if recipient else ""
+    if api_connection_for_model(model, local):
+        return live_processing_revision(model)
+    return None
+
+
+def review_processing(slot: Any, model: str, use_local: bool | None, *, profile: str | None = None) -> dict:
+    """Bind acceleration once, before placement or Switch. A saved API name can be reused by a new payer."""
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    captured = getattr(slot, "held_processing", None)
+    pin = getattr(slot, "profile_id", getattr(slot, "session_profile", ""))
+    if not captured:
+        tier = slot.processing_preference
+        if tier not in ACCELERATED_TIERS or getattr(slot, "is_session", False):
+            return {"processing_preference": tier}
+        source = (slot.target_id if hasattr(slot, "target_id") else slot.model, slot.use_local)
+        witness = _review_revision(source)
+        if witness == "":
+            return {"processing_preference": ""}
+        held = ReviewTier(tier, source, witness or "", pin)
+    else:
+        held = captured
+    active = held.on(model, use_local, pin if profile is None else profile)
+    if active and captured and (held.revision or None) != _review_revision((model, use_local)):
+        active = ""
+    return {"processing_preference": active, "held_processing": held}
+
+
 def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_id: str = "") -> Any:
     """Project an explicit owner model choice onto one frozen reviewer row.
 
@@ -300,7 +358,8 @@ def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_i
     changes = {"target_id" if configured else "model": value["model"],
                "profile_id" if configured else "session_profile": value["model_account_override"],
                "use_local": bool(value["use_local"])}
-    return replace(slot, **changes)
+    return replace(slot, **changes, **review_processing(
+        slot, value["model"], changes["use_local"], profile=value["model_account_override"] or ""))
 
 
 @dataclass(frozen=True)
@@ -349,12 +408,26 @@ class ReviewSlot:
     # agent_session rows only: the catalog row's remote engine connection (``route.engine``, ``remote_engines``);
     # '' = the owned engine (or the domain's). Execution starts the seat there, never locally in its place.
     engine: str = ""
+    # The live choice survives replace(), outside asdict() including synthetic prompts and paid identities.
+    held_processing: InitVar[ReviewTier | None] = None
+
+    def __post_init__(self, held_processing):
+        if held_processing:
+            object.__setattr__(self, "held_processing", held_processing)
 
     @property
     def model_role(self) -> str:
         from ouroboros.model_slots import reviewer_model_role
 
         return reviewer_model_role(self.slot_id, self.subagent_id)
+
+    def api_binding(self) -> dict:
+        """Use the seat's captured payer, including temporary proof, at the physical send."""
+        from ouroboros.model_slots import send_binding_options
+
+        held = self.held_processing
+        connection = (held.revision, "") if held and held.revision else None
+        return send_binding_options(self.session_profile, self.processing_preference, connection)
 
     @property
     def native_retrieval(self) -> bool:

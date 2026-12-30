@@ -812,6 +812,7 @@ def test_continuing_checkout_door_restores_history_only_on_proven_refusal(tmp_pa
     from ouroboros.gateway.history import make_chat_history_endpoint
     from supervisor import git_ops_reset
     from tests._dialogue import confirm_first_use, import_all
+    from tests._workspace_git import stub_switch_target
 
     repo, tx = _fixture(tmp_path, monkeypatch, "boot_finalize")
     root = tmp_path / "data"
@@ -819,8 +820,7 @@ def test_continuing_checkout_door_restores_history_only_on_proven_refusal(tmp_pa
     import_all(root)
     monkeypatch.setattr(git_ops, "current_drive_root", lambda: root)
     monkeypatch.setattr(git_ops, "BRANCH_STABLE", tx["pre_update_branch"])
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    stub_switch_target(monkeypatch)
     reader = history_reader.HistoryReader()
     reader.bind(root)
     monkeypatch.setattr(history_reader, "reader", reader)

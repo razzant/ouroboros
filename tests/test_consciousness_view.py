@@ -305,9 +305,9 @@ def test_a_wake_reads_its_cache_writes_once_and_carries_them_in_every_form(monke
     monkeypatch.setattr(consciousness_wake, "observe_wake", lambda root, **kw: SimpleNamespace(full_text=lambda: "EVENTS"))
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "none")
 
-    def bind(root, task, observation, render, *, opening, safety):
-        assert str(opening) == task["text"]
-        assert callable(safety[0])
+    def bind(root, task, observation, render, *, safety_mask, previous, place_views):
+        assert render(observation.full_text()) == task["text"] and previous == "none"
+        assert callable(safety_mask)
         forms.extend([render("OVERVIEW"), render("POINTER")])
 
     monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)

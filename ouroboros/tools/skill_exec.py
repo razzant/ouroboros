@@ -41,6 +41,7 @@ from ouroboros.skill_grant_follow import pending_fact
 from ouroboros.skill_review import publish_skill_review_refusal as _skill_review_refusal
 from ouroboros.skill_review import review_skill as _review_skill_impl
 from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+from ouroboros.review_waiting import begin_review_wait, review_invocation
 from ouroboros.skill_review_status import executable_review_requirement, normalize_skill_review_status
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
@@ -907,7 +908,6 @@ def _handle_review_skill(
     err = _skill_tool_preflight(ctx, binding)
     if err:
         return err
-    from ouroboros.skill_review import render_skill_review_block
     author_value = str(author_disposition or "").strip().lower()
     author_reason = " ".join(str(author_rationale or "").split()).strip()
     ref_id = (review_reference.get("record_id") or review_reference.get("job_id")) if isinstance(review_reference, dict) else None
@@ -921,6 +921,8 @@ def _handle_review_skill(
         if detached:
             return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", "A candidate reference only supports free readback or separate activation.")
     if author_value or author_reason:
+        from ouroboros.skill_review import render_skill_review_block
+
         if author_value not in {"accepted", "rejected", "partial", "deferred"} or not author_reason:
             return _skill_review_refusal(ctx, "TOOL_ARG_ERROR", "⚠️ SKILL_REVIEW_ERROR: explicit author finish requires a valid disposition and rationale.")
         from ouroboros.skill_source_install import run_in_lane
@@ -944,7 +946,14 @@ def _handle_review_skill(
         from ouroboros.skill_review import read_skill_review
 
         return read_skill_review(ctx, skill_name, review_reference, binding=binding)
+    return _review_installed_skill(ctx, skill_name, binding, review_reference, continue_seats, review_rebuttal,
+                                   reviewers, reason)
+
+
+@review_invocation
+def _review_installed_skill(ctx, skill_name, binding, review_reference, continue_seats, review_rebuttal, reviewers, reason):
     from ouroboros import review_pause
+    from ouroboros.skill_review import render_skill_review_block
     from ouroboros.skill_review_runner import run_skill_review_lifecycle_blocking
 
     def _review_with_optional_rebuttal(review_ctx: ToolContext, review_name: str):
@@ -956,7 +965,6 @@ def _handle_review_skill(
 
     # The tool's interactive author may leave the wave on an addressed message (owner, 13.10: it waits but
     # hears): the reviewers continue, the lifecycle settles later, and the same call collects at $0.
-    ctx._left_review_wait = None
     requested_record = review_reference if isinstance(review_reference, dict) else {}
     with review_pause.receptive_author(review_pause.receptive_binding(ctx, report_running=True)):
         payload = run_skill_review_lifecycle_blocking(
@@ -974,6 +982,8 @@ def _handle_review_skill(
 
         ref = {key: payload[key] for key in ("record_id", "job_id", "content_hash")}
         return read_skill_review(ctx, skill_name, ref, binding=binding, rejoin=True)
+    if not (ctx._left_review_wait or payload.get("paid") or payload.get("reused")):
+        begin_review_wait(ctx)  # a refusal or another author's job chose no wait
     markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash),
                                          ledger=drive_root)
     # The rendered block above already contains every finding (items x reviewers, full reasons, fix
@@ -990,8 +1000,11 @@ def _handle_review_skill(
         if payload.get("other_author"):
             return markdown + "The task that started it can collect its result for free."
         markdown += ("To read this version at $0, pass its Review reference to skill_review as review_reference. "
-                     "Setup resumes automatically for the reviewed files. Repeating the original call can buy a new review if the files changed or the last review had no verdict. "
-                     "A settlement notice follows while this task runs. After it ends, the outcome stays in its record.")
+                     "Setup resumes automatically if this job finishes and the installed files pass the review gate. "
+                     "Only the original task can retry a continuation with the same review_reference and continue_seats. "
+                     "A manual review in Skills may start a new paid review. "
+                     "Repeating the original call can buy a new review if the files changed or the last review had no verdict. "
+                     "If the review settles while this task runs, you may get a notice. The outcome stays in its record.")
     if payload.get("awaiting_checkpoint"):
         return markdown + "\n\nCheck again after the review starts for its reference."
     if payload.get("job_id") and payload.get("content_hash"):

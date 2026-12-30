@@ -10,7 +10,7 @@ In a row a name without a folder takes the last one shown before it (`ouroboros/
 agent.py, agent_task_pipeline.py, agent_startup_checks.py, task_carrier.py — a task from a worker to its end (§6.1)
 loop.py, loop_messages.py, transcript_prefix.py — the rounds of a work and the transcript they build (§6.1)
 loop_round_limits.py, loop_budget.py, task_pacing.py, loop_nudges.py, deadline_utils.py — round, time and money limits, and notices (§6.2)
-loop_model_call.py, loop_llm_call.py, loop_transport.py, loop_output_exhaustion.py — a round's model call: retries, outages, cut replies (§6.12)
+loop_model_call.py, loop_llm_call.py, loop_transport.py, helper_recovery.py, loop_output_exhaustion.py — a round's model call: retries, outages, cut replies (§6.12)
 loop_routes.py, route_rules.py, primary_route_observation.py, owner_model.py, lead_fact.py, agent_dispatch.py — which model and effort a work runs on (§6.2)
 loop_tool_execution.py, tool_result_delivery.py, tool_call_log.py, late_tool_results.py, tool_custody.py, tool_result_record.py, ouroboros/tools/process_facts.py — running tool calls and keeping their results (§6.1)
 loop_delivery.py, delivery_facts.py, delivery_seal.py, loop_forced_finalization.py, loop_completion_schema.py, task_finalization.py — which text is the final answer (§6.1)
@@ -70,7 +70,7 @@ memory_view.py, memory_view_job.py, memory_view_parts.py, memory_view_rows.py, m
 memory_view_conversations.py, memory_view_conversation_forms.py, memory_view_events.py, memory_view_work.py, memory_room_activity.py — other conversations and rooms (§6.11)
 memory_view_telling.py, memory_view_account.py, memory_view_legacy.py — tellings, accounts, old memory in my story (§6.11)
 memory_forms.py, memory_floor.py, memory_form_facts.py — shorter forms of memory for a tight window (§6.11)
-memory_reading.py, memory_coverage.py, memory_waiting.py — what I have read, may cover and still owe (§6.11)
+memory_reading.py, memory_coverage.py, memory_waiting.py, memory_occasion.py — what I have read, may cover and still owe (§6.11)
 memory_budget.py, nano_budget_reference.py, local_index_form.py, memory_budget_counter.py — exact token counts of a Nano start (§6.12)
 ```
 
@@ -108,15 +108,16 @@ context_attempt_reader.py, context_report_archive.py — viewers of saved model 
 context_timing.py, finalization_timing.py, checkpoint_waits.py — timing of context builds, delivery and host waits (§6.1, §6.14)
 process_logging.py — the logs `server.log` and `agent_stdout.log` (PERSISTENCE)
 task_source_store.py, task_source_views.py, task_source_export.py, source_retention.py, child_promotion_retry.py — a task's saved sources (§10 invariant 32)
+call_record_fold.py, task_source_dense.py, call_cards.py — a finished task's call records in a dense form, and a call's card wherever it lies (PERSISTENCE)
 evidence_packs.py, evidence_index_retry.py, evidence_part_cache.py, evidence_xz.py, unpack_evidence.py — evidence that older versions packed as `.xz` (PERSISTENCE)
 storage.py, storage_deleted.py, storage_removers.py — the count of what lies on disk (§3)
 storage_free.py, storage_free_view.py, storage_free_receipts.py, payload_release.py, ouroboros/tools/control_storage.py — freeing disk space (CLIENT_CONTRACT §15)
 ```
 
-**Safety, guards and runtime mode.** Before a handler runs, `ouroboros/tools/registry_guards.py` and then `ouroboros/safety.py` judge the call. One tool's check is set in `TOOL_POLICY` of `safety.py`, protected files in `ouroboros/runtime_mode_policy.py`.
+**Safety, guards and runtime mode.** Before a handler runs, `tools/registry_guards.py` checks rights, then `safety.py` applies the tool's `TOOL_POLICY`.
 
 ```
-safety.py, safety_gates.py, safety_evidence.py, safety_records.py — the Safety check of a tool call and its verdicts (§6.1)
+safety.py, safety_gates.py, safety_evidence.py, safety_wake.py, safety_records.py — checking calls, fitting wake evidence and keeping verdicts (§6.1)
 tools/registry_guards.py, registry_guard_process.py — refusal of a call or command before it runs (§6.1)
 runtime_mode_policy.py, credential_shapes.py — protected files of my body and places of credentials (§6.1)
 shell_parse.py, git_shell_policy.py, ouroboros/tools/shell_guards.py, deliverables_shell.py, write_shape.py — reading shell commands for the guards (§6.1, §6.14)

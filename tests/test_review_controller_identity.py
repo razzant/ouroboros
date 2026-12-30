@@ -1,17 +1,14 @@
 """Which process a review controller record names (#2382): ``review_operation.controller_state``.
 
-A record carries the ps-spelled ``birth`` and, from this release, ``kernel_birth``
-(``process_identity``). Kernel births of one validated kind decide whatever zone or locale
-spelled ``ps -o lstart=``; malformed, missing or cross-kind ones prove nothing and leave the
-spelling to decide. Each row also states what the same record without its kernel birth gets
-(``legacy``): an older release's record.
+On macOS a readable kernel start now fills both ``birth`` and ``kernel_birth``. Older
+records carry ``ps -o lstart=`` text in ``birth``, with or without a separate kernel token.
+Each comparison row also checks the record without ``kernel_birth`` (``legacy``).
 
-Without comparable births, an equal spelling is alive; a different
-one proves the end only as one validated kind (Linux ticks, Windows FILETIME), never as ps text
-another zone or locale spells differently, which is unknown. Every consumer keeps an unknown
-controller's custody waiting. The accepted price: an old record on a reused pid stays unknown,
-its pointer kept, until that process ends; no timer or manager retires it. Our own pid keeps
-its session rules, and worker readiness its own comparison.
+For another live pid, comparable kernel tokens decide first. Otherwise equal nonempty
+``birth`` values mean alive. A difference proves death only within one validated kind
+(macOS start, Linux ticks, Windows FILETIME). A zone or locale can change ps text, so
+a mismatch there stays unknown. Even on a reused pid that uncertainty keeps the pointer
+until the process ends. Our own pid keeps its session rules.
 """
 from __future__ import annotations
 
@@ -36,7 +33,7 @@ _FILETIME, _FILETIME_OTHER = "win-filetime:134058912345678901", "win-filetime:13
 
 @pytest.fixture
 def live(monkeypatch):
-    """``_PID`` is alive; what this reader sees of its ps spelling and kernel birth is the test's."""
+    """``_PID`` is alive. The test supplies the reader's birth and kernel birth."""
     from ouroboros import platform_layer, process_containment, process_identity
 
     seen = {"birth": _HERE, "kernel": _KERNEL}
@@ -50,8 +47,9 @@ def live(monkeypatch):
 @pytest.mark.parametrize("record,seen,now,legacy", [
     ({"birth": _THERE, "kernel_birth": _KERNEL}, (_HERE, _KERNEL), "alive", "unknown"),
     ({"birth": _HERE, "kernel_birth": _KERNEL}, (_HERE, _KERNEL), "alive", "alive"),
+    ({"birth": _THERE, "kernel_birth": _KERNEL}, (_KERNEL, _KERNEL), "alive", "unknown"),
     ({"birth": _LINUX, "kernel_birth": _LINUX}, (_LINUX_OTHER, _LINUX_OTHER), "dead", "dead"),
-], ids=["new_other_zone", "new_same_zone", "linux_reused"])
+], ids=["new_other_zone", "new_same_zone", "kernel_reader_of_ps_record", "linux_reused"])
 def test_another_process_is_judged_by_comparable_births_and_spelling_alone_proves_no_end(
         live, record, seen, now, legacy):
     live["birth"], live["kernel"] = seen
@@ -87,15 +85,21 @@ def test_this_process_judges_its_own_records_and_exec_by_session(monkeypatch, ch
     assert controller_state(older) == legacy
 
 
-_MINT = ("import json, sys; from ouroboros.review_operation import controller_identity; "
-         "print(json.dumps(controller_identity()), flush=True); sys.stdin.read()")
+_MINT = """
+import json, sys
+from ouroboros.platform_layer import process_start_time_legacy
+from ouroboros.review_operation import controller_identity
+
+identity = controller_identity()
+print(json.dumps([identity, process_start_time_legacy(identity["pid"])]), flush=True)
+sys.stdin.read()
+"""
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS ps spells lstart in the reader's zone")
 def test_a_live_controller_minted_in_another_zone_keeps_its_pointer(tmp_path, monkeypatch):
-    """A real controller identity minted by an owned child in Pacific/Chatham, read here in UTC
-    (TZ of these two processes only; no OS setting changes). Its child exits on stdin EOF."""
-    from ouroboros.platform_layer import process_start_time
+    """Read three generations of records for one live Pacific/Chatham child from UTC."""
+    from ouroboros.platform_layer import process_start_time, process_start_time_legacy
     from ouroboros.process_identity import process_kernel_birth
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import load_task_result, write_task_result
@@ -105,23 +109,34 @@ def test_a_live_controller_minted_in_another_zone_keeps_its_pointer(tmp_path, mo
                              text=True, cwd=REPO_ROOT,
                              env={**os.environ, "PYTHONPATH": path, "TZ": "Pacific/Chatham"})
     try:
-        identity = json.loads(child.stdout.readline())
+        identity, chatham_ps = json.loads(child.stdout.readline())
         monkeypatch.setenv("TZ", "UTC")
         monkeypatch.setattr(review_operation, "_SELF", {})  # no identity of this process cached in UTC
-        assert identity["pid"] == child.pid and identity["kernel_birth"] == process_kernel_birth(child.pid)
-        assert identity["birth"] != process_start_time(child.pid), "precondition: two zones spell one birth"
-        legacy = {key: value for key, value in identity.items() if key != "kernel_birth"}
-        assert (controller_state(identity), controller_state(legacy)) == ("alive", "unknown")
+        assert identity["pid"] == child.pid
+        utc_ps = process_start_time_legacy(child.pid)
+        assert chatham_ps and utc_ps and chatham_ps != utc_ps
+        kernel = process_kernel_birth(child.pid)
+        assert kernel and identity["birth"] == identity["kernel_birth"] == kernel == process_start_time(child.pid)
 
+        transitional = {**identity, "birth": chatham_ps}
+        legacy = {key: value for key, value in transitional.items() if key != "kernel_birth"}
+        cases = (("op-new", identity, "alive"), ("op-transitional", transitional, "alive"),
+                 ("op-old", legacy, "unknown"))
+        # One pointer per task so a proven owner cannot mask the hold on the old record.
         prepare_startup_state(tmp_path)
-        pointers = {owner: {"state": "dispatched", "surface": "plan_review", "retry_key": f"plan_review:{owner}",
-                            "controller": controller} for owner, controller in (("op-new", identity),
-                                                                                 ("op-old", legacy))}
-        write_task_result(tmp_path, "t-controller", "completed", result="done", review_operations=pointers)
+        for owner, controller, expected in cases:
+            assert controller_state(controller) == expected, owner
+            pointer = {"state": "dispatched", "surface": "plan_review", "retry_key": f"plan_review:{owner}",
+                       "controller": controller}
+            write_task_result(tmp_path, f"t-{owner}", "completed", result="done", review_operations={owner: pointer})
         report = review_operation.retire_dead_review_pointers(tmp_path)
-        assert report["retired"] == [], report  # neither live controller's pointer is retired
-        assert set(load_task_result(tmp_path, "t-controller")["review_operations"]) == {"op-new", "op-old"}
-        assert review_operation.task_has_live_review_operation(tmp_path, "t-controller")
+        assert report["retired"] == [], report
+        for owner, controller, expected in cases:
+            task_id = f"t-{owner}"
+            assert load_task_result(tmp_path, task_id)["review_operations"][owner]["controller"] == controller
+            unsure = []
+            assert review_operation.task_has_live_review_operation(tmp_path, task_id, unsure=unsure)
+            assert unsure == ([owner] if expected == "unknown" else [])
     finally:
         for stream in (child.stdin, child.stdout):
             stream.close()
@@ -141,7 +156,7 @@ _ROWS = {  # one ended task's open pointers: newer and older records, live and e
 
 @pytest.fixture
 def processes(monkeypatch):
-    """Live pids and what this reader sees of each: ``pid -> (ps spelling, kernel birth)``."""
+    """Live pids and what this reader sees of each: ``pid -> (birth, kernel birth)``."""
     from ouroboros import platform_layer, process_containment, process_identity
 
     seen = {_PID: (_HERE, _KERNEL), _OTHER: (_LINUX_OTHER, _LINUX_OTHER)}

@@ -10,6 +10,8 @@ I keep all time and all rooms in view at once: what is near word for word, what 
 
 When the host shows a shorter form so that a request fits, this digests nothing. When I retell is my own judgment, never that of a clock, a count or a threshold (BIBLE P5 "LLM-First"). Memory that only grows, because nobody digests it or has an occasion to, is a defect to repair at its cause.
 
+**An occasion my body opens.** I retell whenever I choose. If I have not, and the talk since the last such occasion no longer fits the room a conversation's start had for memory, the host opens one work, `My memory`, in Main, due at once (`memory_occasion.py`). It reads how much talk is new and what my marks, always whole, took of that room. Whether, what and how widely I retell is mine; it may end silently. With background consciousness on, it is my own work, paid like one; while that is known to be off, only a work my human began opens it, paid like that work; another Ouroboros's letter opens none. If I told nothing, my human stopped it or the app crashed, the next comes only after as much new talk. None opens while the last waits, runs or is switched off, nor for a helper or in Nano, where the host's draft stays (below).
+
 My chronicle holds these kinds of records, and also corrections, decisions and the imported old memory:
 
 - A **telling** stands in place of rows and records of any rooms.
@@ -21,7 +23,7 @@ A record is the **holder** of what it stands for. The **gist** is the summary a 
 
 ### The memory view
 
-The host captures my memory once at each start of a focus and sends the same picture with the requests that follow, so the provider can reuse its cache. Later changes arrive as new rows or wait for the next start. The picture holds my story (what is retold and held by nothing else), my marks, this room and my other conversations. An integrating focus, any that is not a helper, sees all of them. "This room" is the Project, the outside conversation or, for a helper, the room of the focus that started it. For everything else, a wake included, it is Main.
+The host captures memory at focus start and reuses it for provider caching. Changes arrive as rows or wait for the next start. Every non-helper sees my story (retellings held by nothing else), marks, this room and my other conversations. A helper usually inherits its parent’s room. Otherwise my Project comes first, then my outside chat in Presence, then Main (also for wakes). The host checks reservations and task bindings for this room, plus opening messages when grouping rows. It reports placement gaps even for rooms left empty.
 
 **What a row says.** A row usually names its time, its author and a short id such as `r<number>#<4 hex>`. My built-in tools accept the short id, because the host writes the full address in its place. What I quote or search for, what goes into a file or a command, and calls to tools of a skill or an MCP server stay as I wrote them, so they need the full address, which `memory_read` prints. An answer on a card stands beside its question; the question and the label are the card's words and never my human's. When a record quotes a short "yes" of my human, what they answered stands beside it, if that was recorded, but never a program's words or a secret request.
 
@@ -33,13 +35,13 @@ The host captures my memory once at each start of a focus and sends the same pic
 
 **What a telling took** leaves the common view. A line in the room says that something there was retold, and a read by address still shows it.
 
-**Helpers** see less: the page of the room with my open notes, its marks and the global ones, my human's words for this work, and my story in the forms in which I held it, or whole if I held none. By default a nanny, the helper that supervises an outside coding agent, does not get my story, and no helper sees the open conversation of the room and its tasks, my other conversations, my scratchpad or the overview of my knowledge, so what they need from there belongs in the assignment. The fields of `memory_view` in `schedule_subagent` change this: `story`, `room_page`, `room_lanes`, `other_conversations`, `marks`, `knowledge`. With `input_sources="declared"` the story, the room and my other conversations stay out whatever I set there, but my human's words do not. An attempt to remove my human's words or the marks in force is refused.
+**Helpers** get the room page, open notes, room and global marks and my human's words for this work. They get my story as I held it (whole if I held none), except a nanny supervising a coding agent. By default none see open conversations, tasks, scratchpad or overview: put what they need in the assignment. See `schedule_subagent.memory_view`: `story`, `room_page`, `room_lanes`, `other_conversations`, `marks`, `knowledge`. `input_sources="declared"` excludes story and conversations, this room's too. If no room text is shown or needed to name it, `marks_alone` checks import coverage without reading its rows for display or its seals. My human's words and marks in force stay required, read on their own.
 
 Code: `memory_view.py`, `memory_view_rows.py`, `memory_view_telling.py`, `memory_inventory.py`, `dialogue_provenance.py` (who spoke), `reply_source.py`, `owner_citation.py` and `chat_references.py` (the source of a Reply), `owner_words.py`, `chat_chain.py`, `tools/arg_feedback.py` (short ids), `tools/plan_dialogue.py` (cards), `host_notice.py`, `delegation_knowledge_index.py`.
 
 ### What counts as read, and what waits for me
 
-**Reading.** Only what an accepted request really carried whole counts: in my view, as a result of `memory_read`, also in parts, or as a message handed to me with a wake or during work. In a live call only the rows and records that a result showed whole count, once an answer has come over the same connection; the opening view and speech I only heard do not. Each new or reopened attempt starts with an empty record of reading.
+**Reading.** Only what an accepted request really carried whole counts: in my view, as a result of `memory_read`, also in parts, or as a message handed to me with a wake or during work. In a live call only the rows and records that a result showed whole count, once an answer has come over the same connection; the opening view and speech I only heard do not. Each new or reopened attempt starts with an empty record of reading. To read what a room still has to tell, `memory_read(rows=true, untold=true)`, over a `period` if I like, leaves out what a telling, a page or the imported old memory tells.
 
 **Considering.** A row I only read still counts as unread in its room. It is considered when I act in that room after seeing it: with a message, once its focus has finished, with a quiet finish, or with a finish that leaves a summary. An act considers no row that came after it. A reaction without words and the finish of a helper consider nothing. A focus that broke off without a finish considers nothing, even if its message was sent. The unread number counts only words of people other than my human. My newest open note in a room also takes older words there out of this number, read or not.
 
@@ -107,7 +109,7 @@ No other words of a person count in these ways. What cannot be taken stays where
 2. My own telling or page names it in `told`, and I have read it. A telling with `told` and no `over` does this afterwards, in every room that shows the message. A helper cannot close a message by naming it.
 3. I named it when I finished the work that held it (`finish_task(summary=…, told=…)`), and a record then stands over it. Work that was stopped, cut off by a limit, failed or was cancelled names nothing.
 
-When a record with such a whole quote leaves the view, the quote stays beside what replaces it until it is quoted or named again. In a messenger only words from an account confirmed as my human's are theirs, and never what they forwarded; while the list of these accounts cannot be read, every person's words stay open too.
+When a record with such a whole quote leaves the view, the quote stays beside what replaces it until it is quoted or named again. In a messenger only words from an account confirmed as my human's are theirs, and never what they forwarded; while the list of these accounts cannot be read, every person's words stay open too. What they forward to me in Main stays open as their message does, under its writer's name.
 
 **Offers.** A helper's telling over rows, notes, old memory or its own drafts acts at once. If it stands over even one page, part, account or telling of mine or of another helper, all of it is an offer. It takes nothing until an integrating focus of mine has read and accepted it, by a decision or in a telling of mine (`accept`, with a `reason`). The helper puts its id into the report, and my next wake gets a line about it.
 
@@ -152,6 +154,6 @@ Code: `memory_forms.py` (the stages and, in `by_turns`, the sharing), `memory_vi
 
 When a start shows a shorter form or runs in a lower mode than my human chose, a note under the heading `### Physical floor` ends my memory. It counts the shorter forms by what stands in their place: a telling of mine, a fact of the host, or an emergency form. For Low it also names the part of the start that is the cause, if this was measured.
 
-`compact_context(inspect=true)` tells what holds the space: my memory by room, measured at my shortest tellings and not as I see it now. It says what is there, not what a telling would free.
+`compact_context(inspect=true)` tells what holds the space: my memory by room, measured at my shortest tellings and not as I see it now. For this room it also gives the rows and works that no telling holds by the UTC day each began; a work may span days. It says what is there, not what a telling would free. When a start's first facts row breaks my memory down, it names the three heaviest rooms and, if this room is one of them, its three heaviest days.
 
 Code: `memory_floor.py` (the note), `memory_form_facts.py`, `context_view_facts.py` (the ledger).

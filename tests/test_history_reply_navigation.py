@@ -22,25 +22,14 @@ from ouroboros.projects_registry import bind_task_to_project, create_project
 from ouroboros.store import StoreError
 from tests import _dialogue as dialogue_test
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
-from tests.test_history_around import _read, _say, _ts
+from tests._history_navigation import _found, _read
+from tests.test_history_around import _say, _ts
 
 
 def _save(root, *, stream="chat", **fields):
     row = {"chat_id": 1, "ts": _ts(40), "direction": "in", "text": "Same words", **fields}
     ds.append(root, stream, row)
     return row, format_address(row_address(row))
-
-
-def _found(root, address, chat_id=1):
-    status, page = _read(root, chat_id=chat_id, around=address, n_human=8, n_progress=8)
-    assert status == 200, page
-    assert not validate_ingress(page, ChatHistoryResponse), validate_ingress(page, ChatHistoryResponse)
-    assert page["anchor"]["state"] == "found", page
-    assert page["anchor"]["row_address"] == address
-    assert page["anchor"]["chat_id"] == chat_id
-    row = next(row for row in page["messages"] if row.get("row_address") == address)
-    assert row["history_id"] == page["anchor"]["history_id"]
-    return page
 
 
 def _origin(row):
@@ -275,7 +264,9 @@ def test_bad_row_addresses_are_refused_and_cursor_is_mutually_exclusive(tmp_path
 
 
 def test_strict_authority_decides_only_the_destination_never_each_page_row(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
+    from ouroboros.projects_registry import RoomResolver
+    from tests._bindings import load_bindings, save_bindings
+
     project = create_project(tmp_path, "worked")
     addresses = []
     for index in range(5):
@@ -283,15 +274,26 @@ def test_strict_authority_decides_only_the_destination_never_each_page_row(tmp_p
         addresses.append(_save(tmp_path, ts=_ts(41 + index), task_id=f"work-{index}", direction="out",
                                text=f"Work {index}")[1])
     address = addresses[2]
-    strict_reads = []
-    original = projects_registry.get_reserved_project
-    def counted(root, project_id, *, strict=False):
-        strict_reads.append(project_id if strict else None)
-        return original(root, project_id, strict=strict)
-    monkeypatch.setattr(projects_registry, "get_reserved_project", counted)
+    strict_reads, lookup = [], RoomResolver.binding_chat
+
+    def counted(rooms, task_id):
+        chat = lookup(rooms, task_id)
+        if rooms.strict:
+            strict_reads.append((task_id, chat))
+        return chat
+
+    monkeypatch.setattr(RoomResolver, "binding_chat", counted)
     page = _found(tmp_path, address, project["chat_id"])
     assert {"Work 0", "Work 4"} <= {row.get("text") for row in page["messages"]}
-    assert [read for read in strict_reads if read] == [project["id"]], "only the quoted row's room is strict"
+    assert strict_reads == [("work-2", project["chat_id"])], "only the quoted row's room is strict"
+
+    # The reservation alone cannot repair a task binding whose address is no longer an integer.
+    data = load_bindings(tmp_path)
+    data["bindings"]["work-2"]["project_chat_id"] = str(project["chat_id"])
+    save_bindings(tmp_path, data)
+    status, refused = _read(tmp_path, chat_id=project["chat_id"], around=address)
+    assert status == 503 and refused["reason_code"] == "history_source_unavailable" and not refused["messages"]
+    _found(tmp_path, addresses[3], project["chat_id"])
 
 
 def test_unanswerable_lineage_of_other_page_rows_is_ordinary_unknown_never_a_bare_error(tmp_path, monkeypatch):
@@ -476,13 +478,15 @@ def test_latest_page_generated_replies_survive_project_creation_between_sources(
     assert during == expected  # the same recorded answer remains quotable on either side of the move
 
 
-def test_latest_page_recovers_distinct_generated_reply_after_one_registry_read_miss(tmp_path, monkeypatch):
+@pytest.mark.parametrize("page_loan", [False, True], ids=["fresh", "stale"])
+def test_latest_page_recovers_distinct_generated_reply_after_one_registry_read_miss(tmp_path, monkeypatch, page_loan):
     from pathlib import Path
 
     from ouroboros import chat_references
     from ouroboros.project_admission import registry_path
 
-    create_project(tmp_path, "existing-room")
+    if page_loan:
+        create_project(tmp_path, "existing-room")
     originals = [_save(tmp_path, ts=_ts(i), client_message_id=f"draft-{i}", text=f"Please check draft {i}.")[0]
                  for i in (1, 2)]
     answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate(originals, start=10)]
@@ -490,31 +494,42 @@ def test_latest_page_recovers_distinct_generated_reply_after_one_registry_read_m
     assert _shown_replies(*_read(tmp_path), answers) == [first, second]
     registry = registry_path(tmp_path)
     real, open_path = chat_references.visible_source_reply, Path.open
-    failures = []
+    key = ("source_reply_reservations", str(tmp_path))
+    failures, reads, loans = [], [], []
 
-    def open_once_unavailable(path, *args, **kwargs):
-        if path == registry and not failures:
-            failures.append(path)
-            raise PermissionError("Project registry temporarily unavailable")
-        return open_path(path, *args, **kwargs)
+    def read_quote(root, ref, chat_id, **kwargs):
+        address, visibility = kwargs["reply"]["address"], kwargs["visibility"]
+        if address == first["address"]:
+            # The page either saw first use or lent a registry that this creation supersedes.
+            create_project(root, "new-room")
 
-    def first_quote_misses_registry(root, ref, chat_id, **kwargs):
-        # The endpoint has already classified and selected this page. Fail one actual file read in the quote only.
-        if (kwargs.get("reply") or {}).get("address") == first["address"]:
-            with monkeypatch.context() as reading:
-                reading.setattr(Path, "open", open_once_unavailable)
-                return real(root, ref, chat_id, **kwargs)
-        return real(root, ref, chat_id, **kwargs)
+        def open_once_unavailable(path, *args, **options):
+            if path == registry and address == first["address"] and not failures:
+                failures.append(path)
+                raise PermissionError("Project registry temporarily unavailable")
+            source = open_path(path, *args, **options)
+            if path == registry:
+                reads.append(address)
+            return source
+
+        borrowed = key in visibility
+        with monkeypatch.context() as reading:
+            reading.setattr(Path, "open", open_once_unavailable)
+            result = real(root, ref, chat_id, **kwargs)
+        loans.append((address, borrowed, key in visibility))
+        return result
 
     with monkeypatch.context() as projection:
-        projection.setattr(chat_references, "visible_source_reply", first_quote_misses_registry)
+        projection.setattr(chat_references, "visible_source_reply", read_quote)
         shown = _shown_replies(*_read(tmp_path), answers)
     assert failures == [registry]
+    assert reads == [second["address"]]
+    assert loans == [(first["address"], page_loan, False), (second["address"], False, True)]
     assert shown == [{}, second]
     assert _shown_replies(*_read(tmp_path), answers) == [first, second]
 
 
-@pytest.mark.parametrize("sample", [1, 2, 3], ids=["before", "after-fresh", "after-loan"])
+@pytest.mark.parametrize("sample", ["before", "after-fresh", "after-loan", "page", "after-page-loan"])
 @pytest.mark.parametrize("filename", ["projects.json", "state.initialized.json"])
 def test_latest_page_uses_strict_reply_read_when_reservation_metadata_is_unavailable(
     tmp_path, monkeypatch, sample, filename,
@@ -524,15 +539,19 @@ def test_latest_page_uses_strict_reply_read_when_reservation_metadata_is_unavail
     from ouroboros import chat_references, projects_registry as projects
     from ouroboros.launch_roots import witness_path
 
-    create_project(tmp_path, "existing-room")
+    page_loan = sample in ("page", "after-page-loan")
+    if page_loan:
+        create_project(tmp_path, "existing-room")
     originals = [_save(tmp_path, ts=_ts(i), client_message_id=f"draft-{i}", text=f"Use draft {i}.")[0]
-                 for i in (1, 2)]
+                 for i in (1, 2, 3)]
     answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate(originals, start=10)]
     expected = [reply for _, reply in answers]
     target = projects._registry_path(tmp_path) if filename == "projects.json" else witness_path(tmp_path)
     key = ("source_reply_reservations", str(tmp_path))
     real, identity, stat = chat_references.visible_source_reply, projects._reply_registry_identity, Path.stat
-    samples, failures, shares = [], [], []
+    reservations = projects.reserved_rooms
+    failures, sources, reads, shares = [], [], [], []
+    phase = "page"
 
     def unavailable(path, *args, **kwargs):
         if path == target:
@@ -541,24 +560,48 @@ def test_latest_page_uses_strict_reply_read_when_reservation_metadata_is_unavail
         return stat(path, *args, **kwargs)
 
     def observe_identity(root):
-        samples.append(root)
-        if len(samples) == sample:
+        if phase == sample and not failures:
             with monkeypatch.context() as injection:
                 injection.setattr(Path, "stat", unavailable)
                 return identity(root)
         return identity(root)
 
+    def read_rooms(root):
+        nonlocal phase
+        rows = reservations(root)
+        reads[-1] += 1
+        phase = "after-fresh"
+        return rows
+
     def observe_quote(root, ref, chat_id, **kwargs):
-        shown = real(root, ref, chat_id, **kwargs)
-        if (kwargs.get("reply") or {}).get("address") in {reply["address"] for reply in expected}:
-            shares.append(key in kwargs["visibility"])
+        nonlocal phase
+        sources.append(kwargs["reply"]["address"])
+        if not shares and not page_loan:
+            # No registry on the page's first-use read. The first source must get its own.
+            create_project(root, "new-room")
+        phase = "before"
+        if key in kwargs["visibility"]:
+            phase = "after-loan" if shares else "after-page-loan"
+        reads.append(0)
+        with monkeypatch.context() as reading:
+            reading.setattr(projects, "reserved_rooms", read_rooms)
+            shown = real(root, ref, chat_id, **kwargs)
+        shares.append(key in kwargs["visibility"])
         return shown
 
     monkeypatch.setattr(projects, "_reply_registry_identity", observe_identity)
     monkeypatch.setattr(chat_references, "visible_source_reply", observe_quote)
     assert _shown_replies(*_read(tmp_path), answers) == expected
     assert failures == [target]
-    assert shares == ([True, False] if sample == 3 else [False, True])
+    assert sources == [reply["address"] for reply in expected]
+    # Per source: successful strict reads and whether the next source can borrow the result.
+    assert (reads, shares) == {
+        "before": ([1, 1, 0], [False, True, True]),
+        "after-fresh": ([2, 1, 0], [False, True, True]),
+        "after-loan": ([1, 1, 1], [True, False, True]),
+        "page": ([1, 0, 0], [True, True, True]),
+        "after-page-loan": ([1, 1, 0], [False, True, True]),
+    }[sample]
 
 
 def test_latest_page_drops_reservation_loan_on_witness_only_reset_between_quotes(tmp_path, monkeypatch):
@@ -919,21 +962,21 @@ def test_a_pages_quotes_cost_its_own_scope_however_many_questions_they_name(tmp_
     """Review 1: a page's quotes cost one read of its scope, never one per question: the strict room authority (the
     registry parses included, lent to every home check) and the cards of an asker published before cards were named
     (one read of that asker's rows) cost a page answering three of its questions what they cost a page answering one."""
-    from ouroboros import project_admission, projects_registry
+    from ouroboros import project_admission
 
     parses, probes = [], []
-    parse, probe = project_admission._strict_admission_snapshot, ds.iter_probes
+    parse, probe = project_admission.read_document, ds.iter_probes
 
-    def counted_parse(root, **kw):
-        parses.append(root)
-        return parse(root, **kw)
+    def counted_parse(source):
+        document = parse(source)
+        parses.append(source.name)
+        return document
 
     def counted_probe(root, stream, keys, **kw):
         probes.append(tuple(keys))
         return probe(root, stream, probes[-1], **kw)
 
-    for module in (project_admission, projects_registry):  # the registry facade holds its own name for it
-        monkeypatch.setattr(module, "_strict_admission_snapshot", counted_parse)
+    monkeypatch.setattr(project_admission, "read_document", counted_parse)
     monkeypatch.setattr(ds, "iter_probes", counted_probe)
     costs = {}
     for count in (1, 3):
@@ -950,7 +993,7 @@ def test_a_pages_quotes_cost_its_own_scope_however_many_questions_they_name(tmp_
         assert {quiz: shown[answers[quiz]]["reply_to"]["address"] for quiz in quizzes} == questions
         assert not any("room_label" in shown[address]["reply_to"] for address in answers.values())  # found here
         costs[count] = len(parses), probes.count((("task_id", "asker"),))
-    assert costs[3] == costs[1] and costs[1][1] == 1, costs
+    assert costs[3] == costs[1] == (1, 1), costs
 
 
 @pytest.mark.parametrize("asked, title", [

@@ -23,6 +23,26 @@ def _pin_at(repo_dir, sha):
     return load_runtime_pin(data=raw) if rc == 0 else None
 
 
+def records_impact(repo_dir, sha) -> dict:
+    """What the target cannot read of this install's saved calls: finished tasks' records in their dense form
+    (``call_record_fold``), for a body from before it: said by Restore, Replace and ``vcs_rollback``, which land on that
+    version exactly (a merge keeps its reader). ``lines`` is empty when it reads them all or none was folded:
+    ``began`` stands on the job's row before the first container changes; the number is only what the walks counted."""
+    from ouroboros import config, maintenance_jobs
+    from ouroboros.git_observation import read_target_files
+
+    reader = "ouroboros/task_source_dense.py"
+    try:
+        row = maintenance_jobs.job(config.DATA_DIR, "call_records") or {}
+        reads = not row.get("began") or read_target_files(repo_dir, sha, [reader])[reader] is not None
+    except Exception:  # an unread store, or a target Git could not show: unknown, never "nothing changes"
+        return {"lines": ["Whether that version reads the saved model calls of finished tasks could not be checked."]}
+    tasks = ((row.get("totals") or {}).get("calls") or {}).get("compressed") or 0
+    return {"lines": [] if reads else [
+        f"That version cannot read the saved model and tool calls of {f'{tasks:,} ' if tasks else ''}finished tasks "
+        "until you update again: they are compressed. Nothing is lost."]}
+
+
 def _bundle_runtime(sha):
     """The target's published documentation, not an assertion about a downloaded artifact.
 
@@ -119,6 +139,7 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     from ouroboros.claudexor_runtime import get_runtime_manager
     from ouroboros.claudexor_served_runtime import read_served
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+    from ouroboros.git_observation import local_git_objects
 
     pin = serving = current = record = None
     errors, unknown = ([unresolved], "the selected version could not be resolved") if unresolved else ([], "")
@@ -134,7 +155,8 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
         unread = "the record of the engine that served this data could not be read"
         errors.append(str(exc))
     try:
-        pin = _pin_at(repo_dir, sha)
+        with local_git_objects():  # Restore and vcs_rollback share this read. Apply has its own preflight.
+            pin = _pin_at(repo_dir, sha)
     except Exception as exc:
         errors.append(str(exc))
     if pin is None and sha:  # no pin file, no release in it, or one this reader refuses

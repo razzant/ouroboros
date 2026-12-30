@@ -168,8 +168,13 @@ def start_review_delivery(thread_name: str, deliver: Callable[[], None], *, task
             with _state_lock:
                 _review_deliveries.pop(thread, None)
 
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
-                              name=thread_name, daemon=True)
+    from ouroboros.review_wave import copy_review_context
+    from ouroboros.tool_custody import carry_invocation
+
+    # Setup and update settlement can launch an extension even after a cached verdict.
+    context = copy_review_context()
+    carry_invocation(context)
+    thread = threading.Thread(target=context.run, args=(run,), name=thread_name, daemon=True)
     with _state_lock:
         _review_deliveries[thread] = task_id
         try:

@@ -42,7 +42,9 @@ Code: `tools/shell_audit.py` (undeclared files), `workspace_executor_paths.py` a
 
 **SQL** runs one read-only statement in a process of its own, for 1 second by default and 10 at most. Writers of tasks wait 10 seconds for the lock such a read holds, so a direct read of the task store for more than 5 is refused; a longer one needs `snapshot=true`, which queries a temporary copy.
 
-Code: `tools/query_data.py`, `query_data_sql.py`.
+**The records of model and tool calls** lie in `observability/` under the root `runtime_data`: a card for each call, `calls/<task>/<call>.json`, and the bodies it names by SHA-256 (`query_data` with `op=blob`). Once a task has been over for as long as my human keeps finished work (a day at least), the maintenance job `call_records` compresses its records to about a fifth: the bodies stay in its container `call_containers/<task>.sqlite`, and most cards move there from their files, every byte kept. The address stays: `read_file`, `list_files` and `search_code` open, list and search them there. A script finds no file any more, so mine asks `ouroboros.call_cards.read(path)`, or writes all records of a task out as files with `python3 ouroboros/task_source_dense.py CONTAINER FOLDER`.
+
+Code: `tools/query_data.py`, `query_data_sql.py`, `call_cards.py`.
 
 ### How my view is built
 
@@ -86,9 +88,11 @@ When I report a finding from the web, I say which of the three ways brought it. 
 
 A task that sets the web or the network to false stops all three. One that disables only the tool `web_search` still has native search.
 
-**Which source answers `web_search`.** On Auto the host tries OpenAI, OpenRouter, Anthropic and DDGS, without those that lack a key or package; a Model saved in Settings can change the order and leave sources out. A Source that my human names is the only one used, and DeepSeek or a skill is reached only that way. A model named in the call is not replaced. If the outcome is unknown or the answer arrived broken, Auto does not go on to the next source, because that query may have been paid for.
+**Which source answers `web_search`.** Auto tries OpenAI, OpenRouter, Anthropic and DDGS with the required keys or packages. A saved Model can reorder or narrow the list. Naming a Source pins it and is required for DeepSeek or a skill. A call's model is never replaced. Auto stops on unknown or broken replies to avoid paying twice.
 
-**A skill as the source** (`plugin:<skill>`) needs my human's confirmation of the exact recipient, and a new release, installation or address needs a new one, so that no update can send my queries elsewhere unseen. The host does not see what the skill then sends; its review checks that in the code. Such a query is never repeated or sent to another source.
+Plan each leg's tier with its route. Fast belongs to the configured primary connection even if unavailable. Only Auto with no saved Model uses the first eligible model route. A substitute on another connection never inherits Fast.
+
+**A skill** (`plugin:<skill>`) needs my human's exact recipient confirmation, renewed on release, installation or address change. Review checks what the skill sends because the host cannot see it. Never retry or redirect that query.
 
 **The browser** is my own, without a window (§6.5 "My own browser"). A restricted helper (outside Cyber Pro every helper, in Cyber Pro one that just reads) reaches a private network address only if the task's `resource_policy.allowed_origins` names its origin; `localhost` and other loopback addresses need no grant. It can pass on only the origins it has.
 
@@ -104,7 +108,7 @@ Code: `search_routes.py`, `search_sources.py` (a skill as the source), `tools/co
 
 **If a provider refuses the pictures,** my round is usually tried once more on the same route, with notes, or in Auto captions, in place of the pictures new to that route. A refusal about money, access, policy or length, an unknown outcome, the last answer of a forced ending and a call of an image tool are not repeated.
 
-**The image tools** `vlm_query` and `analyze_screenshot` refuse when they have no pixels or no model, because an answer without the picture would be invented. First comes the model my human chose on the work's card during a wait (§6.8), then the one the call names, which has no substitute, then the Vision setting. If that is blank or its model cannot be used, the host asks my current model, Main, Light or a Fallback, unless the work is restricted to this computer.
+**For pictures,** `vlm_query` and `analyze_screenshot` need pixels and a model: without them the answer would be invented. My human's wait choice (§6.8) comes first, then the named model alone, then Vision. If Vision cannot serve, the host tries my active model, Main, Light or a Fallback unless work must stay here. Task time bounds dispatch; the route's timeout (§6.12) and Stop apply. Only automatic captions use the caption clock.
 
 Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision_image_limits.py` (the fitted copy), `tools/vision_process.py`, `context.py`, `llm_messages.py`.
 
@@ -118,7 +122,7 @@ Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision
 
 **After a refusal that allows a media retry** the round first leaves out originals that no answer received, in every image mode, while keeping its pictures. An answer keeps those originals out for the task. If the engine proves it sent nothing and names a file, the retry omits it, then all originals if required; if it names a picture, the retry omits the picture while keeping the other admissible media. An unnamed engine refusal drops originals before pictures, with a final attempt carrying neither. A picture refused beside an original is held only when a request carries one (`vision_routing.retry_refused_image_round`).
 
-**`vlm_query(file_path=…)`** sends only to my human's chosen Vision recipient, selected in Settings or on the work's wait card. A named model must match; there is no fallback. The adapter and recipient must be confirmed; subscription input still needs engine proof, but the tool makes no separate model-catalog check. The reply names the recipient, choice and digest. A PDF through public OpenRouter explicitly uses native file input to avoid paid text recognition.
+**`vlm_query(file_path=…)`** sends only to the Vision recipient chosen in Settings or on the wait card. A named model must match; no fallback. Retry and Switch copy the original bytes, not the live task: the parent reads its clocks and Stop anew. Confirm the adapter and recipient; subscriptions need engine proof, with no separate model catalog check. The reply names the recipient, choice and digest. Public OpenRouter PDFs use native input to avoid paid text recognition.
 
 ### Cuts of recordings and PDFs
 

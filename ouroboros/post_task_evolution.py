@@ -36,6 +36,15 @@ log = logging.getLogger(__name__)
 _REQUEST_REL = "state/post_task_evolution_request.json"
 _COUNTER_REL = "state/post_task_evolution_counter.json"
 _SKIP_TYPES = frozenset({"evolution", "deep_self_review"})
+# DEVELOPMENT "Capability placement" for a mind that chooses an improvement: one wording for the chooser below, which
+# sees no other prompt, and for the cycle's own task text.
+SMALLEST_MEANS = (
+    "Take the smallest means that is enough: a setting (where it is the owner's, propose its value); an external "
+    "skill, existing or new, which can also restyle the page; a pinned wording of the interface; a separate client "
+    "folder, only to serve a whole client; the core, its built-in skills included, where the cause or a missing "
+    "seam lies. An update leaves an external skill alone, but a private edit of the core has to be merged again with "
+    "each one."
+)
 
 
 def drop_pending_request(drive_root: Any) -> None:
@@ -158,51 +167,52 @@ _DECISION_PROMPT = """You decide whether Ouroboros should run ONE reviewed self-
 [IMPROVEMENT BACKLOG — the complete authored note while it is active (its structure, statuses and any counts are its author's text), otherwise its archived or missing state]
 {backlog}
 
-[SOLVE-CAPABILITY HISTORY — what past evolution cycles actually landed]
+[SOLVE-CAPABILITY HISTORY — the newest cycles: what is recorded of each, its rounds and cost]
 {capability}
 
-[PAST ATTEMPTS — objectives earlier cycles shipped (ABSORBED), dropped (ABANDONED / NO_OP) or found hard-blocked (BLOCKED); evidence about what happened, not a permanent verdict]
+[PAST ATTEMPTS — the latest closed attempt at each objective, newest first. The tag says what became of its code, or BLOCKED when its goal was found blocked; the line below says what is recorded of its goal, who judged it and its reviews. Evidence about what happened, not a permanent verdict]
 {closed}
 
-[ACTIVE CAMPAIGN OBJECTIVE — a reviewed cycle is ALREADY running this; do NOT re-propose it]
-{active_objective}
+[CAMPAIGN ON RECORD — the saved campaign. Its objective stays saved after a pause, a stop or the end of its cycle, so its text alone is no sign of running work]
+{campaign}
+
+[OFFICIAL VERSION — as the last check recorded it, with a saved description only where it covers the update on offer; nothing was checked for this question]
+{official}
 
 Return ONLY a JSON object:
-{{"promote": true|false, "objective": "<one concrete, self-contained improvement to Ouroboros's own code/process; empty if not promoting>", "requires_plan_review": true|false, "backlog_id": "<the backlog entry this maps to, as the note names it; else empty>"}}
+{{"promote": true|false, "objective": "<one short, self-contained paragraph: what gets better, the smallest sufficient means and a check. For a repeat, give the new reason. Leave implementation planning to the cycle. Empty if not promoting>", "requires_plan_review": true|false, "backlog_id": "<the backlog entry this maps to, as the note names it; else empty>"}}
 
-Rules: set promote=true ONLY when there is a concrete, high-value, self-contained code/process improvement worth a reviewed cycle right now. Weigh the solve-capability history: objective classes that historically got ABSORBED are better bets than classes that kept ending no_op/abandoned. Bias toward SMALL, TARGETED objectives that directly improve the ability to solve tasks (a sharper tool, a fixed failure mode, a removed bottleneck) over broad refactors or speculative platform work — small reviewed wins absorb; sprawling objectives historically die as no_op. Do NOT restate the ACTIVE CAMPAIGN OBJECTIVE: a cycle is already running it. Proposing any past objective again (absorbed, abandoned, no-op or blocked) needs a reason its earlier outcome does not cover. If nothing is clearly worthwhile, return promote=false."""
+Rules: set promote=true ONLY for a concrete, high-value improvement that one cycle can reach and check now (a failure that stops happening, a sharper tool, a removed bottleneck), not a broad refactor or speculative platform work. What counts is what gets better: a commit has no worth by itself, and a cycle can meet its goal without one. {means} Do not duplicate a fix already in the official version. Taking an update is the owner's step. Do not propose the recorded campaign's objective while a cycle is attached or its switch is not known to be off: it may still be worked on, and a second proposal would only double it. Proposing any past objective again (absorbed, abandoned, no-op or blocked) needs a reason its earlier outcome does not cover; write that reason into the objective, the only text of yours the cycle gets. If nothing is clearly worthwhile, return promote=false."""
 
 
-def _closed_objectives_digest(drive_root: pathlib.Path) -> Optional[str]:
-    """BUG3 Layer A: past attempt outcomes the chooser weighs as evidence.
+def _closed_objectives_digest(drive_root: pathlib.Path, lines: Optional[list[str]] = None) -> Optional[str]:
+    """The latest closed attempt at each objective, newest first, with its recorded facts (``cycle_facts``).
 
     Built from the STRUCTURED ledger (state/evolution_checkpoints.jsonl), not prose,
-    so it cannot rot when prose formatting changes. An objective is closed when its latest cycle
-    outcome is absorbed (already shipped), abandoned/no_op (attempted and dropped), or the
+    so it cannot rot when prose formatting changes. An attempt is closed when its code was absorbed or
+    abandoned, when it ended without a commit (no_op, by itself neither a failure nor a success), or when the
     objective/review axis recorded outcome_tier == "blocked_with_evidence" (hard-blocked).
     A typed review-cap/unavailable stop, or a result review of the task still pending
     in the review ledger, is only this attempt's limit, not a
     permanently closed objective. Its retained task source remains discoverable;
     this readout neither schedules a retry nor resets campaign counters.
-    Deduped by the SSOT fingerprint so the same base objective appears once. "" when nothing.
+    Deduped by the SSOT fingerprint so the same base objective appears once; an attempt whose own objective is
+    unknown (``fold_cycle_row``) closes none. "" when nothing.
     """
     import json as _json
 
+    from ouroboros.evolution_checkpoints import checkpoint_lines, cycle_facts, fold_cycle_row
     from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
     from ouroboros.outcomes import (
         ACCEPTANCE_FINALIZED_UNACCEPTED, REASON_REVIEW_CYCLES_EXHAUSTED,
         REASON_REVIEW_QUORUM_UNREACHABLE,
     )
 
-    path = pathlib.Path(drive_root) / "state" / "evolution_checkpoints.jsonl"
-    if not path.exists():
+    if lines is None:
+        lines = checkpoint_lines(drive_root)
+    if not lines:
         return ""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except Exception:
-        return None
-    by_task: Dict[str, Dict[str, Any]] = {}
-    order: list = []
+    by_task: Dict[str, Dict[str, Any]] = {}  # in the order the cycles first appear
     for line in lines:
         try:
             row = _json.loads(line)
@@ -213,17 +223,8 @@ def _closed_objectives_digest(drive_root: pathlib.Path) -> Optional[str]:
         task_id = str(row.get("task_id") or "")
         if not task_id:
             continue
-        if task_id not in by_task:
-            order.append(task_id)
-        merged = by_task.setdefault(task_id, {})
-        obj = str(row.get("campaign_objective") or "")
-        if obj:
-            merged["objective"] = obj
-        if str(row.get("kind") or "") == "cycle_outcome" and row.get("cycle_outcome"):
-            merged["cycle_outcome"] = str(row.get("cycle_outcome") or "")
-        else:
-            tx = row.get("transaction") if isinstance(row.get("transaction"), dict) else {}
-            merged.setdefault("cycle_outcome", str(tx.get("cycle_outcome") or ""))
+        info = by_task.setdefault(task_id, {})
+        fold_cycle_row(info, row)
         axes = row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
         objective = axes.get("objective") if isinstance(axes.get("objective"), dict) else {}
         review = axes.get("review") if isinstance(axes.get("review"), dict) else {}
@@ -232,35 +233,30 @@ def _closed_objectives_digest(drive_root: pathlib.Path) -> Optional[str]:
         if (objective.get("reason") in {REASON_REVIEW_CYCLES_EXHAUSTED, REASON_REVIEW_QUORUM_UNREACHABLE}
                 or (decision.get("status") == ACCEPTANCE_FINALIZED_UNACCEPTED
                     and decision.get("reason") in {REASON_REVIEW_CYCLES_EXHAUSTED, "review_degraded"})):
-            merged["waiting_for_review"] = True
-        for axis in ("objective", "review"):
-            axis_obj = axes.get(axis) if isinstance(axes.get(axis), dict) else {}
-            if str(axis_obj.get("outcome_tier") or "") == "blocked_with_evidence":
-                merged["blocked"] = True
+            info["waiting_for_review"] = True
+        if "blocked_with_evidence" in (objective.get("outcome_tier"), review.get("outcome_tier")):
+            info["blocked"] = True
     pending = _pending_result_review_tasks(drive_root)
     seen = set()
     out: list = []
-    for task_id in reversed(order):  # newest first
-        info = by_task.get(task_id) or {}
+    for task_id, info in reversed(list(by_task.items())):  # newest first
         blocked = bool(info.get("blocked"))
         outcome = str(info.get("cycle_outcome") or "")
         waiting = (info.get("waiting_for_review") or task_id in pending) and outcome not in {"absorbed", "abandoned"}
         if not waiting and outcome not in {"absorbed", "abandoned", "no_op"} and not blocked:
             continue
-        objective = str(info.get("objective") or "").strip().replace("\n", " ")
-        if not objective:
-            continue
-        fp = canonical_objective_fingerprint(objective)
+        objective = str(info.get("objective") or "").strip()
+        fp = canonical_objective_fingerprint(objective)  # of the stored text, whose plan-review hint has a blank line
         if not fp or fp in seen:
             continue
         seen.add(fp)
         if waiting:
             # The current independently initiated attempt supersedes an older
-            # dropped attempt of this objective; its history is still in the
+            # closed attempt of this objective; its history is still in the
             # solve-capability digest, without a permanent "do not reconsider".
             continue
-        tag = "BLOCKED" if blocked else (str(info.get("cycle_outcome") or "DROPPED").upper())
-        out.append(f"- [{tag}] {objective}")
+        out.append(f"- [{'BLOCKED' if blocked else outcome.upper()}] " + objective.replace("\n", " ")
+                   + f"\n  {cycle_facts(info)}")
     return "\n".join(out)
 
 
@@ -279,13 +275,53 @@ def _pending_result_review_tasks(drive_root: pathlib.Path) -> set:
             if row.get("state") == ledger.STATE_PENDING and not advisers_only(row)}
 
 
-def _active_campaign_objective() -> str:
-    """BUG3 Layer A: the current campaign objective (a cycle is already running it)."""
+def _campaign_on_record(drive_root: pathlib.Path) -> str:
+    """The saved campaign with what its objective alone does not say: its status, its switch and the cycle attached to
+    it. A record that cannot be read is said to be unknown, never that there is no campaign."""
+    from ouroboros.evolution_checkpoints import own_objective
+    from ouroboros.utils import read_json_strict
+    from supervisor.evolution_lifecycle import EVOLUTION_CAMPAIGN_FILE
+    from supervisor.state import control_in_copy
+
     try:
-        from supervisor.evolution_lifecycle import _read_evolution_campaign
-        return str(_read_evolution_campaign().get("objective") or "").strip()
-    except Exception:
-        return ""
+        campaign = read_json_strict(drive_root / EVOLUTION_CAMPAIGN_FILE) or {}
+    except OSError as exc:
+        return f"(not readable now, {type(exc).__name__}: whether a campaign is open is unknown)"
+    objective = str(campaign.get("objective") or "").strip()
+    if not objective:
+        return "(no campaign on record)"
+    known, on = control_in_copy(drive_root / "state" / "state.json", "evolution_mode_enabled")
+    cycle, attached = campaign.get("active_transaction"), "no cycle attached"
+    if isinstance(cycle, dict) and cycle:
+        waits = cycle.get("cycle_outcome") == "waiting_for_restart"
+        attached = (f"cycle {cycle.get('task_id')} attached, "
+                    + ("no start had adopted its commit when last recorded" if waits else "no end of it recorded"))
+        if not own_objective(cycle.get("objective_fp"), objective):
+            attached += f", started for another objective ({cycle.get('objective') or 'not recorded'})"
+    reason = campaign.get("pause_reason") or campaign.get("completion_reason")
+    return (f"Status: {campaign.get('status') or 'not recorded'}{f' ({reason})' if reason else ''}; "
+            f"its switch: {('on' if on else 'off') if known else 'unknown'}; {attached}.\nObjective: {objective}")
+
+
+def _official_version(env: Any, drive_root: pathlib.Path) -> str:
+    """What the last check recorded of the official version, for comparison; it starts no check, call or notice.
+    A saved description is shown only where its commits are the whole update on offer or a recorded earlier part of
+    it, with the range, channel and ref it was written for: another range says nothing about this one."""
+    from ouroboros.update_letter import official_update_projection
+    from ouroboros.utils import get_git_info
+
+    repo_dir = getattr(env, "repo_dir", None)
+    fact = official_update_projection(get_git_info(pathlib.Path(str(repo_dir)))[1] if repo_dir else "",
+                                      drive_root=drive_root)
+    shown = {key: fact[key] for key in ("status", "error", "status_as_of", "running", "update_channel", "target",
+                                        "behind", "ahead", "local_changes") if key in fact}
+    letter = fact.get("letter") if isinstance(fact.get("letter"), dict) else {}
+    whole = letter.get("description_current") is True
+    if whole or letter.get("target_in_offer") is True:
+        shown["description"] = {"covers": "the whole update" if whole else "an earlier part of the update",
+                                "written_for": letter.get("key"),
+                                **{key: letter.get(key) for key in ("target_version", "written_at", "text")}}
+    return json.dumps(shown, ensure_ascii=False)
 
 
 def _task_facts(task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]]) -> str:
@@ -309,25 +345,25 @@ def _task_facts(task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]]) ->
 def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]],
                       llm_client: Any) -> Optional[Dict[str, Any]]:
     from ouroboros.improvement_backlog import authored_backlog_text
+    from ouroboros.evolution_checkpoints import build_solve_capability_digest, checkpoint_lines
 
     drive_root = pathlib.Path(str(env.drive_root))
+    # Without the past attempts a closed objective was suggested again 4-5 times. They come from the structured
+    # ledger alone, each objective once by its fingerprint: evidence, not a verdict.
     try:
-        from ouroboros.evolution_checkpoints import build_solve_capability_digest
-        capability = build_solve_capability_digest(drive_root, whole_objectives=True)
-    except Exception:
-        capability = ""
-    # BUG3 Layer A: give the chooser the past attempt outcomes (without them a CLOSED
-    # objective was re-suggested 4-5x). Sourced from the structured ledger plus the
-    # campaign-local dropped set, deduped by fingerprint; evidence, not a verdict.
-    closed = _closed_objectives_digest(drive_root)
+        lines = checkpoint_lines(drive_root)
+        closed = _closed_objectives_digest(drive_root, lines)
+    except (OSError, UnicodeError):
+        closed = None
     if closed is None:
         log.warning("post_task_evolution: closed-objective history unavailable; abstaining")
         return None
-    active_objective = _active_campaign_objective()
+    capability = build_solve_capability_digest(drive_root, whole_objectives=True, lines=lines)
+    del lines
     prompt = _DECISION_PROMPT.format(
         task_facts=_task_facts(task, sealed_final), backlog=authored_backlog_text(drive_root),
-        capability=capability or "(no evolution-cycle history yet)",
-        closed=closed or "(none)", active_objective=active_objective or "(no active campaign)",
+        capability=capability or "(no evolution-cycle history yet)", closed=closed or "(none)",
+        campaign=_campaign_on_record(drive_root), official=_official_version(env, drive_root), means=SMALLEST_MEANS,
     )
     # Failures raise to the post-task stage: an abstention is the chooser's ``promote: false``.
     from ouroboros.llm import LLMClient
@@ -411,10 +447,15 @@ def maybe_promote(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[st
     # A project-scoped task never triggers GLOBAL self-evolution (defense in
     # depth; the post-task pipeline also gates this). Project work stays isolated.
     # Its globalized view is asked: the id it keeps is bound to the Project, its scope is not there.
-    from ouroboros.project_facts import resolve_project_id
+    if not (task.get("metadata") or {}).get("globalized_from_project_task"):
+        from ouroboros.project_facts import unbound_project_id
+        from ouroboros.store_bindings import observe_result_project
 
-    if not (task.get("metadata") or {}).get("globalized_from_project_task") and resolve_project_id(task):
-        return None
+        if task.get("project_id"):
+            return None
+        bound, error = observe_result_project(env.drive_root, str(task.get("id") or task.get("task_id") or ""))
+        if bound or error or unbound_project_id(task):
+            return None
     cadence = get_post_task_evolution_cadence()
     if cadence == "off":
         return None

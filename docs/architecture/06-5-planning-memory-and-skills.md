@@ -30,7 +30,7 @@ For a plan that changes my body the host adds `BIBLE.md`, the invariants (§10),
 
 **Live files or a copy.** A reviewer that may write gets a private copy of a Git folder, frozen for this ask. Any other reviewer with tools, and in a folder without Git every reviewer with tools, reads the live files, so what I change meanwhile reaches it. While a reviewer may still be working in its copy, a new ask that would let it write skips this reviewer and records it as not sent.
 
-**The room:** a reviewer gets the newest rows that fit, with my human's answers on cards. Other rooms are only named, and I may attach one. In a managed deployment the host copies the room, the evidence and the books to the engine, but only for the reviewers that it sends there.
+**The room:** chat, progress, retained openings and my human's Project words share one placement read. Live chat attachments use the same checks. An unverified address leaves a gap beside the confirmed rows. The positions of those rows establish authorship without a second room selection. `chat:<id>@<sha256>` reads the saved copy. Reviewers get the newest rows that fit, including card answers. Other rooms are named unless attached. Managed engines get the room, evidence and books only for their reviewers.
 
 **Independent first.** Nobody sees what others answered to the current ask; the next ask carries the replies that a reviewer has not had yet. A reviewer may have lost what it was told before, so I repeat what matters.
 
@@ -76,10 +76,10 @@ Code: `deep_self_review.py`, `tools/review_change.py`.
 
 I write my lessons myself, and the host writes none. I put a lesson where it acts: into a test, a tool, a prompt, a setting, a skill, a note or a mark tied to an action. Nothing after a task buys a reflection, rewrites my notes, or ranks or closes entries of the `improvement-backlog`. The accepted price: an experience may stay unrecorded after a crash or while my wakes are off.
 
-**The late phase of a root** begins when its result is saved. The host writes a free row of facts, and up to two paid stages follow:
+**The late phase of a root** begins when its result is saved. The host writes a free row of facts. If the talk new to my memory has outgrown its room, it also puts a work about that into the schedule (§6.11 "How memory is digested"). Up to two paid stages follow:
 
 - Unless background consciousness is known to be on, the Light model may draft one piece of memory (§6.11 "The older kinds, and what the host writes").
-- If my human switched on evolution after tasks, a chooser may propose one improvement of my code (§6.13 "Evolution").
+- If my human switched on evolution after tasks, a chooser may propose one improvement (§6.13 "Evolution").
 
 A helper has no late phase, and a root that my human stopped before its end buys nothing here. A background root keeps its worker until the phase has ended, so the next root may wait although the answer has been delivered.
 
@@ -143,9 +143,9 @@ Code: `mcp_client.py`, `mcp_discovery.py` and `mcp_catalog.py` (the listing), `m
 
 #### My own browser
 
-`browse_page` and `browser_action` drive a browser of mine without a window, not my human's Chrome with its sign-ins. A task keeps one page between calls, also while I wait for my human's answer. The page and the sign-ins made in it are lost when the task's loop ends, so also at a Pause that unloads the task, a cold sleep, a move to the background and a restart, and when the browser breaks down or a call hits the outer time limit (`OUROBOROS_TOOL_TIMEOUT_SEC`) or asks for another engine or device. A click may have taken effect before a timeout, so I look at the page before I repeat it.
+`browse_page` and `browser_action` share one headless page per task, separate from my human's browser. It survives a wait for an answer. The page and its sign-ins are lost on a crash, timeout (`OUROBOROS_TOOL_TIMEOUT_SEC`), engine or device change, or loop exit (unloading Pause, cold sleep, backgrounding, restart). I check before repeating a timed-out click.
 
-The browser is as a rule Chromium in one pinned build, in its sandbox unless an administrator sets `OUROBOROS_CHROMIUM_SANDBOX=off`.
+Pinned Chromium is the default, sandboxed unless an administrator sets `OUROBOROS_CHROMIUM_SANDBOX=off`. Launch flags mute it. In each frame `tools/browser_quiet.js` blocks speech and, in WebKit, mutes media and sets Web Audio speaker gain to zero. Page scripts cannot mute the device.
 
 **What a page may reach outside Cyber Pro:**
 

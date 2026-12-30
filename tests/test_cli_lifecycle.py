@@ -13,6 +13,7 @@ import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from websockets.exceptions import InvalidStatus
 
 from ouroboros import cli_local_http, cli_rooms
 from ouroboros import cli_interactive as cli
@@ -22,16 +23,16 @@ LOCAL = "http://127.0.0.1:8766"
 REMOTE = "https://terminal.example.invalid"
 
 
-async def _until(ready):
+async def _until(ready, timeout=3):
     async def wait():
         while not ready():
             await asyncio.sleep(0.01)
 
-    await asyncio.wait_for(wait(), 3)
+    await asyncio.wait_for(wait(), timeout)
 
 
 @asynccontextmanager
-async def _editor(gateway, *, network=False):
+async def _editor(gateway, *, network=False, folder=""):
     chunks = []
 
     class Output(DummyOutput):
@@ -44,7 +45,7 @@ async def _editor(gateway, *, network=False):
         await asyncio.Event().wait()
 
     with create_pipe_input() as keys, create_app_session(input=keys, output=Output()):
-        session = cli.Session(gateway, "")
+        session = cli.Session(gateway, folder)
         if not network:
             session.network = idle  # use the fixture's selected room/socket, with no dial
         running = asyncio.create_task(session.run())
@@ -192,10 +193,16 @@ def local_gateway(monkeypatch):
 def test_exit_does_not_join_a_blocked_read(local_gateway, monkeypatch, during):
     blocked = _Blocked()
 
-    def request(_client, method, path, _body=None):
-        assert method == "GET" and path == ("/api/state" if during == "state" else "/api/projects?all=1")
+    def request(_client, method, path, body=None):
+        if during == "picker":
+            assert (method, path, body) == ("POST", "/api/projects/page", {"mode": "cli", "limit": 30})
+        else:
+            assert (method, path) == ("GET", "/api/state")
         blocked.read()
-        return {"projects": [], "works": [], "complete": True}
+        if during == "picker":
+            return {"projects": [], "basis": "message", "next_key": None, "complete": True,
+                    "remaining": 0, "total": 0, "catalog_revision": None}
+        return {"works": []}
 
     monkeypatch.setattr(cli_local_http.LocalOwnerClient, "request", request)
     if during == "matching":
@@ -207,6 +214,7 @@ def test_exit_does_not_join_a_blocked_read(local_gateway, monkeypatch, during):
                 await _ready(session)
                 session.refresh_state()
             else:
+                session.ws = object()
                 session.first_connection.set()
                 if during == "picker":
                     await _until(lambda: "Open another Project" in text())
@@ -257,12 +265,14 @@ def test_local_mutation_cancels_before_write_or_discloses_the_unknown(
 
     monkeypatch.setattr(cli_local_http, "_VerifiedLocalHTTPConnection", Connection)
     if which == "project":
-        placement = cli_rooms.Placement(options=(cli_rooms.Option("Create this Project", attach=("New room", str(tmp_path))),))
+        option = cli_rooms.Option("Create this Project", attach=("New room", str(tmp_path)))
+        placement = cli_rooms.Placement(options=(option,), profile="", binding=cli_local_http.main_binding())
         monkeypatch.setattr(cli_rooms, "place", lambda *_: placement)
 
     async def check():
         async with _editor(local_gateway) as (session, keys, running, text):
             if which == "project":
+                session.ws = object()
                 session.first_connection.set()
                 await _until(lambda: "Create this Project" in text())
                 keys("1\r")
@@ -291,6 +301,174 @@ def test_local_mutation_cancels_before_write_or_discloses_the_unknown(
         expected.append(("POST", "/api/projects", {"name": "New room", "path": str(tmp_path)}) if which == "project"
                         else ("POST", "/api/tasks/target/pause", {"request_id": "one"}))
     assert sent == expected
+
+
+@pytest.mark.parametrize("change, scope", [
+    ("disconnected", "profile-a"), ("reconnected", "profile-a"), ("disconnected", ""),
+    ("restart", ""), ("connect", "profile-a"), ("handoff", "profile-a"), ("conflict", ""), ("unchanged", ""),
+], ids=["offline", "new-socket", "offline-legacy", "new-process", "process-at-send", "offline-at-send",
+        "name-conflict", "same-legacy"])
+def test_create_stays_with_the_connection_and_process_that_offered_it(local_gateway, monkeypatch, tmp_path, change, scope):
+    """Exercise the session's real reader, chooser and local write handoff. Only the transports are doubles."""
+    record = {"host": "127.0.0.1", "port": 8766, "pid": 17, "fingerprint": {"start_time": "first"}}
+    named = {"profile_scope": scope} if scope else {}
+    posted = []
+    armed, connecting = threading.Event(), _Blocked()
+    monkeypatch.setattr(cli_local_http, "main_binding", lambda: record)
+    monkeypatch.setattr(cli_rooms, "attach_folder", lambda path: path)
+
+    def restart():
+        record["fingerprint"]["start_time"] = "second"  # even the PID and address were reused
+
+    class Connection:
+        def __init__(self, binding, timeout):
+            pass
+
+        def connect(self):
+            if change == "connect" and armed.is_set():
+                restart()
+            elif change == "handoff" and armed.is_set():
+                connecting.read()
+
+        def request(self, method, path, *, body, headers):
+            self.status = 200
+            if path == "/api/health":
+                self.reply = {"status": "ok", "abi_version": "fixture"}
+            elif path == "/api/projects/resolve-folder":
+                empty = {"status": "no_match", "candidates": []}
+                self.reply = {"complete": True, "found": empty, "closed_match": empty, **named}
+            elif method == "POST" and path == "/api/projects":
+                posted.append((record["fingerprint"]["start_time"], json.loads(body)))
+                conflict = change == "conflict" and len(posted) == 1
+                self.status, self.reply = 409, {"error_code": "project_exists" if conflict else "busy"}
+            else:
+                pytest.fail(f"unexpected request {method} {path}")
+
+        def getresponse(self):
+            return SimpleNamespace(status=self.status, read=lambda: json.dumps(self.reply).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli_local_http, "_VerifiedLocalHTTPConnection", Connection)
+
+    async def check():
+        dropped, sockets = asyncio.Event(), []
+
+        @asynccontextmanager
+        async def socket():
+            if sockets and change in ("disconnected", "handoff"):
+                await asyncio.Event().wait()
+            incoming = asyncio.Queue()
+            if named:
+                incoming.put_nowait(json.dumps({"type": "connection_profile", **named}))
+
+            async def recv():
+                if incoming.empty() and len(sockets) == 1:
+                    await dropped.wait()
+                    raise OSError("connection lost")
+                return await incoming.get()
+
+            sockets.append(SimpleNamespace(recv=recv))
+            yield sockets[-1]
+
+        monkeypatch.setattr(local_gateway, "socket", socket)
+        async with _editor(local_gateway, network=True, folder=str(tmp_path)) as (session, keys, running, text):
+            await _until(lambda: "Create Project" in text())
+            if change in ("disconnected", "reconnected"):
+                dropped.set()
+                if change == "disconnected":
+                    await _until(lambda: session.ws is None)
+                else:
+                    await _until(lambda: len(sockets) == 2 and session.profile_heard.is_set())
+            elif change == "restart":
+                restart()
+            armed.set()
+            keys("1\r")
+            if change == "handoff":
+                try:
+                    await _until(connecting.entered.is_set)
+                    dropped.set()
+                    await _until(lambda: session.ws is None)
+                finally:
+                    connecting.release.set()
+            if change == "conflict":
+                await _until(lambda: session.term.question and session.term.question.drawn
+                             and session.term.question.prompt.startswith("New Project name"))
+                restart()
+                keys("Other name\r")
+            await _until(lambda: session.modal.done() or "Check Projects" in text())
+            assert posted == ([("first", {"name": tmp_path.name, "path": str(tmp_path)})]
+                              if change in ("unchanged", "conflict") else [])
+            if change in ("disconnected", "restart", "connect", "handoff", "conflict"):
+                assert session.ws is None and not session.socket_profile and not session.profile_heard.is_set()
+            elif change == "reconnected":
+                assert session.ws is sockets[-1] and not session.net_task.done()
+            keys("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
+
+    asyncio.run(check())
+
+
+def test_reconnect_waits_through_temporary_health_and_socket_refusals(monkeypatch):
+    gateway = wire.Gateway(REMOTE)
+    calls = []
+
+    async def health(method, path):
+        calls.append((method, path))
+        if len(calls) == 3:
+            raise wire.WireError("Restarting", 503)
+        return {"status": "ok", "abi_version": "fixture"}
+
+    @asynccontextmanager
+    async def socket():
+        calls.append(("WS", "/ws"))
+        if len(calls) == 5:
+            raise InvalidStatus(SimpleNamespace(status_code=502))
+        yield SimpleNamespace(recv=recv)
+
+    async def recv():
+        if len(calls) == 2:
+            raise OSError("lost")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway, "call", health)
+    monkeypatch.setattr(gateway, "socket", socket)
+
+    async def check():
+        async with _editor(gateway, network=True) as (session, keys, running, _):
+            await _until(lambda: session.net_task.done() or (len(calls) == 7 and session.ws is not None), timeout=6)
+            assert session.ws is not None
+            keys("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
+
+    asyncio.run(check())
+    probe, upgrade = ("GET", "/api/health"), ("WS", "/ws")
+    assert calls == [probe, upgrade, probe, probe, upgrade, probe, upgrade]
+
+
+def test_reconnect_cannot_prove_a_legacy_remote_by_the_new_servers_profile(monkeypatch):
+    gateway = wire.Gateway(REMOTE)
+
+    async def history(method, path):
+        assert method == "GET" and path.startswith("/api/chat/history?")
+        return {"profile_scope": "new-profile", "messages": []}
+
+    monkeypatch.setattr(gateway, "call", history)
+
+    async def check():
+        async with _editor(gateway) as (session, keys, running, _):
+            await _ready(session)
+            session.profile = ""  # the previous remote connection supplied no identity
+            session.ws, session.online, session.ready = object(), False, False
+            session.receive({"type": "connection_profile", "profile_scope": "new-profile"})
+            session.sync()
+            await asyncio.wait_for(session.sync_task, 1)
+            assert session.ws is None and not session.ready
+            keys("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
+
+    asyncio.run(check())
 
 
 def test_cancelled_remote_control_warns_instead_of_claiming_work_continues():

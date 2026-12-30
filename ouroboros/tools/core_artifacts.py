@@ -466,7 +466,7 @@ def _known_sign_in_places(actions: list) -> None:
 
 
 def _known_mcp_servers(actions: list) -> None:
-    """An MCP server's place names a server saved in Extensions → MCP servers, one switched off or with invalid
+    """An MCP server's place names a server saved in Settings → Extensions, one switched off or with invalid
     settings included, as the saved settings hold it: nothing is configured, listed or contacted for this check."""
     from ouroboros.config import get_mcp_servers
     from ouroboros.link_actions import mcp_server_place
@@ -476,8 +476,8 @@ def _known_mcp_servers(actions: list) -> None:
     saved = {raw_server_id(entry) for entry in get_mcp_servers()} if wanted else set()
     for server in wanted:
         if server not in saved:
-            raise LinkActionsValidationError("SEND_LINKS_ARG_ERROR", f"no MCP server {server} is saved in Extensions → "
-                                             "MCP servers; use the id its tools' mcp_<server>__<tool> names carry.")
+            raise LinkActionsValidationError("SEND_LINKS_ARG_ERROR", f"no MCP server {server} is saved in Settings → "
+                                             "Extensions; use the id its tools' mcp_<server>__<tool> names carry.")
 
 
 def _send_links(

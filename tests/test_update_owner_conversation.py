@@ -105,7 +105,10 @@ def test_open_gate_admits_and_unreadable_markers_fail_closed(tx_repo):
 
 
 def _wire_gate(monkeypatch, reason: str, notices: list):
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: reason)
+    # Admission and handoff must see the same local latch over the marker written by _write_tx.
+    if not reason.startswith("managed_update_tx:"):
+        workers.close_repo_writer_admission(reason)
+    assert workers.repo_writer_admission_closed() == reason
     monkeypatch.setattr(workers, "send_with_budget", lambda _chat_id, text, **_k: notices.append(text))
 
 
@@ -157,7 +160,8 @@ def test_words_written_while_the_tree_changes_are_saved_and_start_by_themselves(
     assert lane_rows(workers) == {} and dispatched_tasks(spare) == []
     assert notices == [SAVED_NOTICE]
     row = _saved_words("hello?")
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    assert update_merge.clear_update_tx()
+    workers.open_repo_writer_admission()
     assert worker_assignment._assign_returned_turns(queue, 10.0, set())
     assert [task["id"] for task in dispatched_tasks(spare)] == [row["id"]] and not workers.PENDING
 
@@ -189,8 +193,7 @@ def test_saved_words_start_beside_a_resolver_that_holds_the_tree(tx_repo, tmp_pa
     lane.handle_chat_direct(1, "hello?", task_metadata={"origin_message_ref": {"chat_id": 1, "client_message_id": "typed"}})
     row = _saved_words("hello?")
     assert worker_assignment._assign_returned_turns(queue, 10.0, set()) and dispatched_tasks(spare) == []
-    monkeypatch.setattr(workers, "repo_writer_admission_closed",
-                        lambda: update_merge.assisted_writer_gate_reason(_write_tx("assisted_resolution")))
+    workers.close_repo_writer_admission(update_merge.assisted_writer_gate_reason(_write_tx("assisted_resolution")))
     assert not workers.repo_writer_task_allowed({"id": "work", "type": "task", "metadata": {}})
     assert worker_assignment._assign_returned_turns(queue, 10.0, set())
     assert [task["id"] for task in dispatched_tasks(spare)] == [row["id"]] and not workers.PENDING
@@ -229,7 +232,7 @@ def test_the_next_words_join_the_ones_the_closed_door_saved(tx_repo, tmp_path, m
     workers.PENDING.clear()  # my human stops it while the next message is on its way: the words start a turn of their own
     assert server_owner_routing._route_main_followup(ctx, 1, "Are you there?", "fourth", task_metadata={}, roots=chosen) == ""
     workers.PENDING.extend(waiting)  # or it starts meanwhile and has read its last words, its answer not stored yet
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
+    assert update_merge.clear_update_tx()
     assert worker_assignment._assign_returned_turns(queue, 10.0, set())
     [started] = dispatched_tasks(spare)
     assert started["id"] == row["id"] and lane.open_owner_intake(started, workers.DRIVE_ROOT)

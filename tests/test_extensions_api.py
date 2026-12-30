@@ -20,6 +20,7 @@ import asyncio
 import pytest
 
 
+from tests._extension_dispatch_harness import _make_client, _stop_patches
 from tests._room_history_lifespan import own_room_history_generations
 from tests._shared import clean_extension_runtime_state
 
@@ -65,45 +66,6 @@ def _write_ext(
     )
     (skill_dir / "plugin.py").write_text(plugin, encoding="utf-8")
     return skill_dir
-
-
-def _make_client(tmp_path: pathlib.Path, monkeypatch):
-    """Return ``(client, drive_root, patches)`` — Starlette TestClient with drive_root pinned.
-
-    Tests that prefer the auto-cleanup variant should use the ``client_env``
-    fixture below instead of calling this directly.
-    """
-    from unittest.mock import patch
-    from starlette.testclient import TestClient
-
-    import server as srv
-
-    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-    drive_root = tmp_path / "drive"
-    drive_root.mkdir()
-    # ``srv.app`` is the NetworkAuthGate wrapper; the inner Starlette is at
-    # ``srv.app.app``. Pin ``drive_root`` / ``repo_dir`` on the inner state.
-    srv.app.app.state.drive_root = drive_root  # type: ignore[attr-defined]
-    srv.app.app.state.repo_dir = tmp_path / "repo"  # type: ignore[attr-defined]
-
-    patches = [
-        patch.object(srv, "_start_supervisor_if_needed", lambda *_a, **_k: None),
-        patch.object(srv, "_apply_settings_to_env", lambda *_a, **_k: None),
-        patch.object(srv, "apply_runtime_provider_defaults", lambda s: (s, False, [])),
-        patch("ouroboros.server_auth.get_configured_network_password", return_value=""),
-    ]
-    for p in patches:
-        p.start()
-    client = TestClient(srv.app)
-    return client, drive_root, patches
-
-
-def _stop_patches(patches):
-    for p in patches:
-        try:
-            p.stop()
-        except RuntimeError:
-            pass
 
 
 class _FakeUvicornServer:
@@ -556,11 +518,20 @@ def test_extensions_index_rows_carry_publication_receipt_fields(tmp_path, monkey
         assert row["published_malformed"] is False
         assert "left_running" not in row
         with monkeypatch.context() as patch:  # what a stopped companion had set apart is this row's while it runs
-            patch.setattr("ouroboros.extension_liveness.left_running", lambda name: {"812": "node"} if name == "alpha" else {})
-            assert _row()["left_running"] == {"812": "node"}
+            def survivors(name, pending):
+                if name == "alpha":
+                    pending["bridge"] = "stop_unconfirmed"
+                    return {"812": "node"}
+                return {}
+
+            patch.setattr("ouroboros.extension_liveness.left_running", survivors)
+            listing = _row()
+            assert listing["left_running"] == {"812": "node"}
+            assert listing["retained_companions"]["bridge"] == "stop_unconfirmed"
 
         write_publication_record(drive_root, "alpha", published)
         row = _row()
+        assert "retained_companions" not in row
         assert row["published"] == published
         assert row["published_malformed"] is False
 

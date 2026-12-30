@@ -792,8 +792,10 @@ def test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check(t
 
 
 
-def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
+def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_path):
+    from unittest.mock import patch
+
+    from ouroboros import project_admission
     from ouroboros.projects_registry import create_project
 
     project = create_project(tmp_path, "alpha", name="Alpha")
@@ -805,18 +807,14 @@ def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_pat
         for n in range(many):
             _say(tmp_path, f"2026-11-0{many}T10:0{n}:00Z", f"archive{many} bound {n}", chat_id=0, direction="out",
                  task_id=f"task{n}")
-        real, counted = projects_registry._load, [0]
-
-        def load(root, *args, strict=False, **kwargs):
-            counted[0] += bool(strict)
-            return real(root, *args, strict=strict, **kwargs)
-
-        monkeypatch.setattr(projects_registry, "_load", load)
-        found = _search(tmp_path, f"archive{many}", count=100)
-        monkeypatch.setattr(projects_registry, "_load", real)
+        # Both lists and addressed lookups validate here. Count all parses too, including display labels.
+        with (patch.object(project_admission, "validated_registry", wraps=project_admission.validated_registry) as strict,
+              patch.object(project_admission, "read_document", wraps=project_admission.read_document) as parsed):
+            found = _search(tmp_path, f"archive{many}", count=100)
         assert found["total"] == many
-        reads[many] = counted[0]
-    assert reads[8] == reads[2], reads  # never one registry read per bound task
+        strict.assert_called_once()
+        reads[many] = parsed.call_count
+    assert reads[8] == reads[2] > 0, reads  # never one registry read per bound task
 
 
 @pytest.mark.parametrize("damage", ["lineage", "null_binding"])
@@ -849,12 +847,12 @@ def test_scoped_words_distinguish_readable_matches_and_an_unknown_absence(tmp_pa
     if damage == "lineage":
         real = projects_registry._read_lineage
 
-        def busy(root, ids, *, strict=False):
+        def busy(root, ids, *, strict=False, local=None):
             if "other-child" in ids:
                 if strict:
                     raise StoreBusy("Synthetic task-lineage read timed out")
                 return None
-            return real(root, ids, strict=strict)
+            return real(root, ids, strict=strict, local=local)
 
         monkeypatch.setattr(projects_registry, "_read_lineage", busy)
         hidden_words, partial_count = "heirloom", 2

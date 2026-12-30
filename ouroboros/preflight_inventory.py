@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import uuid
 
 from ouroboros.preflight_case_facts import PHASES
@@ -477,22 +478,35 @@ def inventory_problem(selection, inventory, settled=None):
     return "floor modules collected no tests: " + ", ".join(missing) if missing else ""
 
 
-def note_lane_process(exc: BaseException, container, proc) -> None:
+def lane_teardown(container, proc, answer: str, lane: str) -> tuple:
+    """A lane's first ``reap`` ``answer`` as its two facts: what was not proven gone, and the memory stop or ``None``.
+
+    Only a container that names a stop has the two apart: any other text is something not proven gone. The lane's own
+    process, if it does not exit now, is added to that, whatever else the answer says."""
+    stop = getattr(container, "overload_stop", None)
+    unproven = container.unproven if stop else answer
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            unproven = "; ".join(filter(None, (unproven, f"direct {lane} process did not exit after reap")))
+    return unproven, stop
+
+
+def note_lane_process(exc: BaseException, container, proc, lane: str) -> None:
     """What a contained lane that raised had acquired, for ``launching``: ``True`` once
     ``spawn`` returned its process, ``False`` while the container never created one,
     ``None`` (unknown) when it created one but raised before handing it over, or cannot
-    say. Its first reap's answer travels too: a missing handle proves nothing either way.
-    Never raises: the lane's own exception is what propagates."""
+    say. Its first reap's answer (``lane_teardown``) travels too: a missing handle proves nothing
+    either way. Never raises: the lane's own exception is what propagates."""
     created = getattr(container, "root_created", None)
     try:
-        teardown = container.reap()
-        if not teardown and proc is not None and proc.poll() is None:
-            proc.wait(timeout=5)
+        teardown, stop = lane_teardown(container, proc, container.reap(), lane)
     except Exception as failure:
-        teardown = f"the lane's teardown is unconfirmed: {failure}"
+        teardown, stop = f"the lane's teardown is unconfirmed: {failure}", getattr(container, "overload_stop", None)
     try:
         exc.preflight_lane_process = True if proc is not None else False if created is False else None
-        exc.preflight_lane_teardown = teardown
+        exc.preflight_lane_teardown, exc.preflight_lane_stop = teardown, stop
         exc.preflight_lane_token = container.token
     except (AttributeError, TypeError):  # an exception that takes no attributes stays unknown
         pass
@@ -505,7 +519,8 @@ def launching(evidence: dict):
     returns only after its spawn did; the node lane then states its own phase). A lane that
     raises leaves ``executed`` once its process was acquired, the earlier phase when it
     never created one, and ``attempted`` (unknown) otherwise. Only a raising lane's own
-    teardown answer may later replace the runner's armed "did not return"."""
+    teardown answer may later replace the runner's armed "did not return"; it has no lane
+    row, so its memory stop is kept beside that answer."""
     before, evidence["execution"] = evidence.get("execution", "not_run"), "attempted"
     try:
         yield
@@ -514,6 +529,8 @@ def launching(evidence: dict):
         evidence["execution"] = "executed" if acquired is True else before if acquired is False else "attempted"
         if isinstance(teardown := getattr(exc, "preflight_lane_teardown", None), str):
             evidence["lane_teardown"] = teardown
+        if stop := getattr(exc, "preflight_lane_stop", None):
+            evidence["overload_stop"] = str(stop)
         evidence.setdefault("containment_tokens", []).append(getattr(exc, "preflight_lane_token", ""))
         raise
     evidence["execution"] = "executed"
@@ -522,22 +539,22 @@ def launching(evidence: dict):
 def attempt_outcome(run) -> str:
     """What a run that minted no green proof observed, read from the runner's own
     execution phase and lane exits (its evidence dict, or the ``result.json`` it wrote):
-    ``not_started`` (no lane process was created), ``failed`` (a lane exited red),
+    ``not_started`` (no lane process was created), ``failed`` (a test lane exited red, never the bytecode warm),
     ``interrupted`` (a lane process was acquired but the run stopped before an accepted
-    verdict: a timeout, a containment, worker, inventory or empty-collection refusal, or
-    a later lane that never started) or ``start_unknown`` (the first lane raised before
-    the runner could tell whether its process was created). The phase says ``executed``
-    only for an acquired process (``launching``); a recorded lane is
-    one that returned. A missing terminal is the reader's ``no_terminal``, never
-    ``running``."""
+    verdict: a timeout, a memory stop, a containment, worker, inventory or empty-collection
+    refusal, or a later lane that never started) or ``start_unknown`` (the first lane raised
+    before the runner could tell whether its process was created). The phase says ``executed``
+    only for an acquired process (``launching``); a recorded lane is one that returned. A
+    missing terminal is the reader's ``no_terminal``, never ``running``."""
     from ouroboros.preflight_runner import _PYTEST_EXIT_NO_TESTS
 
     execution = str(run.get("execution") or "not_run")
     if execution == "not_run":
         return "not_started"
     lanes = [lane for lane in run.get("lanes") or [] if isinstance(lane, dict)]
-    red = [lane for lane in lanes if lane.get("returncode") not in (0, _PYTEST_EXIT_NO_TESTS, None)
-           and not lane.get("containment_error")]
+    red = any(lane.get("lane") != "warm" and lane.get("returncode") not in (0, None)
+              and not (lane.get("lane") == "pytest" and lane["returncode"] == _PYTEST_EXIT_NO_TESTS)
+              and not (lane.get("containment_error") or lane.get("overload_stop")) for lane in lanes)
     return "failed" if red else "interrupted" if execution == "executed" or lanes else "start_unknown"
 
 
@@ -559,9 +576,18 @@ def record_failed_attempt(ctx, selection, subject, inventory, evidence=None):
              **(scope_record(subject, inventory) if subject else selection.record() if selection else {}),
              **({"workload_fingerprint": workload_fingerprint(subject.workload)} if subject else {}),
              "lanes": [{key: lane.get(key) for key in ("lane", "pass", "returncode") if key in lane}
-                       | ({"containment_error": lane["containment_error"]} if lane.get("containment_error") else {})
+                       | {key: lane[key] for key in ("containment_error", "overload_stop", "peak_rss_bytes") if lane.get(key)}
                        for lane in run.get("lanes") or [] if isinstance(lane, dict)],
              "evidence": str(run["path"]) if run.get("path") else None}
+    # A stopped lane that raised has no exit row. The runner moved its lane_teardown
+    # to cleanup before calling us. Keep the scratch root for masking if result.json is lost.
+    if cleanup := run.get("cleanup"):
+        event["scratch"] = str(cleanup[1])
+    if stop := run.get("overload_stop"):
+        event["overload_stop"] = stop
+        teardown = run.get("lane_teardown", cleanup[4] if cleanup else None)
+        if isinstance(teardown, str):
+            event["lane_teardown"] = teardown
     ctx._preflight_test_disclosure = event
     try:
         root = canonical_data_root(ctx)

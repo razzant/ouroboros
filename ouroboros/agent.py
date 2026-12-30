@@ -48,7 +48,7 @@ from ouroboros.agent_startup_checks import (
     verify_restart,
     verify_system_state,
 )
-from ouroboros.agent_task_pipeline import build_review_context, emit_task_results
+from ouroboros.agent_task_pipeline import apply_post_task_skip, build_review_context, emit_task_results
 from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields, unregistered_exception_answer,
 )
@@ -68,8 +68,9 @@ from ouroboros.subagents import (
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
+from ouroboros.presence_message_facts import with_told_objective
 from ouroboros.project_placement import live_card_origin_meta
-from ouroboros.subagent_messages import stamp_progress_observations, subagent_message_meta
+from ouroboros.subagent_messages import TaskProgress, subagent_message_meta
 from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
@@ -113,14 +114,13 @@ def _worker_immediate_stop(error: BaseException, waiter: Any) -> bool:
 
 
 def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, drive_logs: pathlib.Path,
-                             *, keep_terminal: bool = False, answer_delivery: dict | None = None):
+                             *, keep_terminal: bool = False, answer_delivery: dict | None = None, winner: dict | None = None):
     """Project captured loop evidence, or its explicit absence, without recovery.
 
     A failed cold-source read is never permission to read unverified checkpoint
     bytes as usage. The loop tally stays in loop_outcome; top-level money and
-    counters remain the existing ledger reconstruction's answer. ``keep_terminal``
-    (the worker's ``handle_task`` boundary) never replaces a row that is already
-    truly terminal: a late exception does not rewrite an earlier outcome.
+    counters remain the existing ledger reconstruction's answer. At the worker's
+    ``handle_task`` boundary (``keep_terminal``) no result pipeline follows.
     """
     captured_usage = getattr(exc, "_ouroboros_loop_usage", None)
     captured_trace = getattr(exc, "_ouroboros_loop_trace", None)
@@ -139,24 +139,49 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     })
     try:
         from ouroboros.outcomes import collect_trace_refs, derive_loop_outcome
-        from ouroboros.agent_task_pipeline import build_trace_summary
-        from ouroboros.task_results import STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
+        from ouroboros.agent_task_pipeline import build_trace_summary, exception_result
+        from ouroboros.post_task_checkpoint import is_root_post_task, result_placement
+        from ouroboros.task_results import STATUS_FAILED, task_result_ended, write_task_result
 
+        # A caught loop error is already the attempt's end, even if the worker dies
+        # before choosing its delivery. A skipped phase still needs the same handoff.
+        skip = task.get("_skip_post_task_synthesis")
+        root = is_root_post_task({**task, "_skip_post_task_synthesis": False})
+        handoff = root and not keep_terminal
+        if handoff:
+            usage["_exception_end"] = None  # if this write raises, the final write must claim the end itself
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
-        write_task_result(
+        place = result_placement(env, task) if handoff and not skip else None
+        attempt = source_task_attempt(task)
+        accepted = False
+
+        def first(txn, current, document):
+            nonlocal accepted
+            document = exception_result(task, None, current, document)
+            if document is not None and place:
+                document = place(txn, current, document)
+            accepted = document is not None
+            return document
+
+        stored = write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
-                                               else admitted_opening(task, row, new)),
+            _field_projector=lambda row, new: None if task_result_ended(row) else admitted_opening(task, row, new),
+            _last_word=first if handoff or (root and skip) else None,
+            **({"ts": utc_now_iso(), "_is_direct_chat": bool(task.get("_is_direct_chat"))} if place else {}),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
-            **({"task_attempt": n} if (n := source_task_attempt(task)) is not None else {}),
+            **({"task_attempt": attempt} if attempt is not None else {}),
             outcome_axes=loop_outcome.get("outcome_axes") or infra_failed_axes(
                 "task_exception", review_trigger="agent_exception"),
             trace_summary=build_trace_summary(llm_trace),
             trace_refs=loop_outcome.get("trace_refs") or collect_trace_refs(usage, llm_trace),  # the one stored copy: the saved ``loop_outcome`` carries none
             **effort_result_fields(task), **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}), **terminal_result_fields(usage, title=task.get("title"), metadata=task.get("metadata"), task_contract=task.get("task_contract")),
         )
+        if handoff:
+            usage["_exception_end"] = (stored["task_id"], stored["terminal_time"]) if accepted else False
+            if not accepted and winner is not None:
+                winner.update(stored)  # the same transaction's winner, never put the row in usage
     except Exception:
         log.debug("Failed to persist task exception projection", exc_info=True)
     return text, usage, llm_trace
@@ -675,7 +700,7 @@ class OuroborosAgent:
         if realtime_refusal := recovery_refusal(task, getattr(self, "_realtime_turn", None)):
             return None, [], {"realtime_refusal": realtime_refusal}
         drive_logs = self.env.drive_path("logs")
-        task = attach_task_contract(apply_consciousness_authority(task))
+        task = with_told_objective(attach_task_contract(apply_consciousness_authority(task)))
         from types import SimpleNamespace
         from ouroboros.settings_integrity import restore_cognition
         saved_start = _load_start_continuation(SimpleNamespace(
@@ -809,9 +834,10 @@ class OuroborosAgent:
         from ouroboros.model_wait import current_model_wait
 
         ctx.model_wait_context = waiter = current_model_wait()
-        if waiter is not None:
-            waiter.tool_context, waiter.reply_wait.emit_progress = ctx, self._bind_task_progress_for_task(task)
         ctx.task_started_at = self._task_started_ts
+        if waiter is not None:
+            waiter.started_wall = ctx.task_started_at
+            waiter.tool_context, waiter.reply_wait.emit_progress = ctx, ctx.emit_progress_fn
         ctx.owner_wait_callback = getattr(self, "owner_wait_callback", None)
         ctx.review_wait_callback = getattr(self, "review_wait_callback", None)  # Presence review park (#1536)
         _restore_saved_clocks(ctx, task, saved_start)
@@ -959,16 +985,7 @@ class OuroborosAgent:
     ) -> Callable[[str], Any]:
         """Keep a task's progress address stable after its worker turn ends. ``record_only`` is the originating
         task's own fact (``schedule_report_run``): an older schedule's held report is its record, never narration."""
-        def emit_task_progress(text: str, **kwargs: Any) -> Optional[bool]:
-            if record_only and kwargs.get("narration"):
-                return None
-            # A producer can attach per-row facts; the callback's frozen task provenance still wins after this worker changes tasks.
-            meta = dict(kwargs.pop("_progress_meta_override", None) or {})
-            meta.update(progress_meta or {})
-            return self._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id,
-                                       _progress_meta_override=meta, _task_attempt_override=task_attempt, **kwargs)
-
-        return emit_task_progress
+        return TaskProgress(self._event_queue, task_id, chat_id, dict(progress_meta or {}), task_attempt, record_only)
 
     @task_timing_scope()
     def handle_task(self, task: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1157,9 +1174,11 @@ class OuroborosAgent:
             # stamped onto the task, never re-derived per surface.
             self._record_executor_facts(task, cap_info)
             # Executor facts are part of the same by-value identity snapshot
-            # used by late custody callbacks.
+            # used by late custody callbacks and by the wait of this work's reply.
             if ctx is not None:
                 ctx.emit_progress_fn = self._bind_task_progress_for_task(task)
+                if (waiter := getattr(ctx, "model_wait_context", None)) is not None:
+                    waiter.reply_wait.emit_progress = ctx.emit_progress_fn
 
             authority_refusal = cap_info.get("authority_source_unavailable")
             if isinstance(authority_refusal, dict) and authority_refusal:
@@ -1263,8 +1282,15 @@ class OuroborosAgent:
                         # Empty events leave its queue slot/project owned until
                         # supervisor cancellation kills and settles this task.
                         return []
-                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs,
+                    _sync_task_project_scope(task, ctx)
+                    apply_post_task_skip(task, ctx)
+                    winner = {}
+                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs, winner=winner,
                         answer_delivery=unregistered_exception_answer(task, None, will_enqueue=self._event_queue is not None))
+                    if usage.get("_exception_end") is False:
+                        from ouroboros.agent_task_pipeline import retained_end_events
+
+                        return retained_end_events(task, winner)
                     try:
                         from ouroboros.task_continuation import capture_review_continuation_from_state
                         capture_review_continuation_from_state(
@@ -1402,57 +1428,19 @@ class OuroborosAgent:
         model's display ``reasoning`` (stamped only when true) may claim the card title and
         collapsed line."""
         self._last_progress_ts = time.time()
-        chat_id = (
-            self._current_chat_id if _chat_id_override is _PROGRESS_ID_UNSET else _chat_id_override
-        )
-        task_id = (
-            self._current_task_id if _task_id_override is _PROGRESS_ID_UNSET else _task_id_override
-        )
+        chat_id = self._current_chat_id if _chat_id_override is _PROGRESS_ID_UNSET else _chat_id_override
+        task_id = self._current_task_id if _task_id_override is _PROGRESS_ID_UNSET else _task_id_override
         if self._event_queue is None or chat_id is None:
             return False
-        try:
-            event = {
-                "type": "send_message", "chat_id": chat_id,
-                "text": f"💬 {text}", "format": "markdown", "is_progress": True,
-                "role": "assistant" if narration else "system",
-                "system_type": "model_narration" if narration else "host_progress",
-                "task_id": task_id or "",
-                "ts": utc_now_iso(),
-            }
-            if type(_task_attempt_override) is int:
-                event["task_attempt"] = _task_attempt_override
-            progress_meta: Dict[str, Any] = {}
-            progress_meta.update(incident or {})
-            if card_row:
-                progress_meta["card_row"] = card_row
-                if card_row_id:
-                    progress_meta["card_row_id"] = card_row_id
-            if _progress_meta_override is _PROGRESS_ID_UNSET:
-                progress_meta.update(self._subagent_progress_meta("progress"))
-            else:
-                progress_meta.update(_progress_meta_override or {})
-            observation_attempt = _task_attempt_override
-            if observation_attempt is _PROGRESS_ID_UNSET:
-                # A bound callback's explicit None stays unknown even on a reused worker.
-                observation_attempt = (
-                    getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
-                    if executor_observation is not None else None
-                )
-            stamp_progress_observations(
-                progress_meta, task_id=event["task_id"], expected_task_attempt=observation_attempt,
-                executor_observation=executor_observation, delegated_activity=delegated_activity,
-                narration=narration, reasoning=reasoning,
-            )
-            from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
-
-            if ancestors := progress_meta.pop(PROGRESS_ANCESTORS_FIELD, None):
-                event[PROGRESS_ANCESTORS_FIELD] = ancestors
-            event["progress_meta"] = progress_meta
-            self._event_queue.put(event)
-            return True
-        except Exception:
-            log.warning("Failed to emit progress event", exc_info=True)
-            return False
+        meta = self._subagent_progress_meta("progress") if _progress_meta_override is _PROGRESS_ID_UNSET else _progress_meta_override
+        attempt = None if _task_attempt_override is _PROGRESS_ID_UNSET else _task_attempt_override
+        observation_attempt = (getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
+                               if executor_observation is not None and _task_attempt_override is _PROGRESS_ID_UNSET else attempt)
+        emit_progress = TaskProgress(self._event_queue, task_id, chat_id, meta or {}, attempt)
+        return emit_progress(
+            text, incident=incident, executor_observation=executor_observation, delegated_activity=delegated_activity,
+            narration=narration, reasoning=reasoning, card_row=card_row, card_row_id=card_row_id,
+            observation_attempt=observation_attempt)
 
     def _emit_typing_start(self) -> None:
         if self._event_queue is None or self._current_chat_id is None:

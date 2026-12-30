@@ -22,6 +22,10 @@ class QuietHandler(SimpleHTTPRequestHandler):
 
 
 def probe(output):
+    # Read the core's guard without importing the app.
+    quiet = (REPO / "ouroboros/tools/browser_quiet.js").read_text(encoding="utf-8").strip()
+    if not quiet:
+        raise RuntimeError("Empty browser_quiet.js")
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(REPO)))
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -30,11 +34,12 @@ def probe(output):
     try:
         with sync_playwright() as playwright:
             for engine in (playwright.chromium, playwright.webkit):
-                browser = engine.launch()
+                browser = engine.launch(args=["--disable-audio-output", "--mute-audio"] if engine.name == "chromium" else None)
                 try:
                     for width, height, telegram in [(1280, 900, False), (390, 844, False), (390, 780, True), (800, 780, True)]:
                         context = browser.new_context(viewport={"width": width, "height": height}, has_touch=width < 980,
                                                       color_scheme="light", timezone_id="UTC")
+                        context.add_init_script(f"{quiet}({json.dumps(engine.name)})")
                         page = context.new_page()
                         errors = []
                         page.on("pageerror", lambda error: errors.append(str(error)))

@@ -7,6 +7,7 @@ import { bindOptionPress } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { failureValue } from './harness_presentation.js';
 import { fmt, tr, translateNow } from './i18n.js';
+import { isShown } from './layout.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
@@ -804,7 +805,7 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
     const menuOpen = () => Boolean(sections[0].root.querySelector('[data-act][aria-expanded="true"]'));
     async function follow() {
         const { root } = sections[0];
-        if (destroyed || menuOpen() || !mount.getClientRects().length) return;
+        if (destroyed || menuOpen() || !isShown(mount)) return;
         if (root.hasAttribute('aria-busy')) { again = true; return; }
         const revision = refreshRevision;
         again = false;
@@ -1033,7 +1034,7 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
     const shown = (event) => {
         if (settling || (event?.detail?.tab !== 'activity' && event?.detail?.page !== 'dashboard')) return;
         settling = true;
-        queueMicrotask(() => { settling = false; if (mount.getClientRects().length) refresh(); });
+        queueMicrotask(() => { settling = false; if (isShown(mount)) refresh(); });
     };
     // Its words are said here, never by the page overlay (`said`): a dictionary that arrives says what each section drew again.
     const resay = () => sections.forEach(redraw);

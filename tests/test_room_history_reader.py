@@ -1638,6 +1638,7 @@ def test_live_lane_rows_share_one_queue_lease(tmp_path, monkeypatch):
 @pytest.fixture
 def continuing_switch(isolated_runtime, reader, monkeypatch):  # noqa: F811
     from ouroboros import store, store_switch
+    from tests._workspace_git import stub_switch_target
 
     root = isolated_runtime.resolve()
     confirm_first_use(root)
@@ -1645,13 +1646,13 @@ def continuing_switch(isolated_runtime, reader, monkeypatch):  # noqa: F811
     dialogue_store.append(root, "chat", {"direction": "in", "text": "synthetic transfer", "chat_id": 1})
     reader.bind(root)
     monkeypatch.setattr(store, "_HANDED_OFF", {"synthetic mark"})
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
     endpoint = make_chat_history_endpoint(root)
 
     def switch(reset, **kwargs):
-        return store_switch.switch_or_reset(root, root, target_sha="1" * 40, target_ref="fixture", reason="test",
-                                          door="ui_rollback", reset=reset, **kwargs)
+        with monkeypatch.context() as synthetic:
+            stub_switch_target(synthetic)
+            return store_switch.switch_or_reset(root, root, target_sha="1" * 40, target_ref="fixture", reason="test",
+                                                door="ui_rollback", reset=reset, **kwargs)
 
     async def get_async():
         response = await endpoint(SimpleNamespace(query_params={}))
@@ -1744,16 +1745,17 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
     from ouroboros import store_switch
     from ouroboros.gateway import control
     from supervisor import git_ops, update_merge
+    from tests._workspace_git import current_store_files
     from tests.test_git_lock_owners import _commit, _git, _repo
 
     world = continuing_switch
     expected = world.get()
     repo = _repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
-    target = _commit(repo, "replacement", {
-        "ouroboros/store_bindings.py": "# fixture with task bindings\n",
-        "ouroboros/task_source_store.py": "# OBSERVABILITY_BLOB_CATEGORY\n",
-    })
+    files = {**current_store_files(), "BIBLE.md": b"constitution\n"}
+    if outcome == "deferred":
+        del files["ouroboros/store.py"]
+    target = _commit(repo, "replacement", {path: data.decode() for path, data in files.items()})
     _git(repo, "reset", "--hard", base)
     state, restarts, checkouts = {}, [], []
     plan = {"available": True, "kind": "conflicting", "base_sha": base, "target_sha": target,
@@ -1765,14 +1767,14 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
         assert (strategy, expected_base_sha, expected_target_sha, arm_intent) == ("replace", base, target, False)
         return True, {"update_intent": {"target_sha": target}}
 
-    def checkout(branch, *, reason, unsynced_policy):
+    def checkout(branch, *, reason, unsynced_policy, verified_replace_sha):
+        assert verified_replace_sha == target
         checkouts.append((branch, reason, unsynced_policy))
         return True, "updated"
 
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _arg: None)
     monkeypatch.setattr(git_ops, "prepare_managed_update", prepare)
     monkeypatch.setattr(git_ops, "checkout_and_reset", checkout)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": outcome == "deferred"})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: plan)
     monkeypatch.setattr(update_merge, "acquire_update_lock", object)
@@ -1809,10 +1811,11 @@ def test_boot_smoke_rollback_pairs_history_with_its_actual_exit(continuing_switc
     import server
     from ouroboros import store_switch
     from supervisor import git_ops, update_merge
-    from tests._workspace_git import git_repository
+    from tests._workspace_git import git_repository, stub_switch_target
 
     world = continuing_switch
     repo = git_repository(tmp_path / "repo")
+    stub_switch_target(monkeypatch)
     expected = world.get()
     tx = {"pre_update_sha": "1" * 40}
     exits = []

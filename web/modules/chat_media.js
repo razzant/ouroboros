@@ -16,6 +16,7 @@ import { cardPublicationWords, createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
 import { takeFileDrops } from './window_file_drop.js';
+import { bindImagePaste } from './composer_paste.js';
 import { authorOf, DEFAULT_AUTHOR } from './chat_reply_quote.js';
 import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
 import { mcpServerPath, mcpServerPlace } from './mcp_recovery.js';
@@ -261,33 +262,16 @@ export function resayMediaChrome(feed, retained) {
     for (const node of feed.querySelectorAll('.chat-message-copy')) paintCopyWords(node);
 }
 
-export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles }) {
+export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles, paste }) {
     // The two implicit routes a file takes into the composer beside
-    // "+" → Attach file: an image pasted into the textarea, and a file dragged
-    // from the desktop and let go anywhere in the window while the room is on
-    // screen (window_file_drop.js: who receives, what lights). Both end in the
-    // caller's local stager, so nothing uploads before Send; the returned
-    // disposer withdraws the room from the window's drags with the composer.
-    input.addEventListener('paste', (e) => {
-        const items = e.clipboardData && e.clipboardData.items;
-        if (!items) return;
-        const pastedImages = [];
-        for (let i = 0; i < items.length; i += 1) {
-            const item = items[i];
-            if (item && item.kind === 'file' && typeof item.type === 'string' && item.type.startsWith('image/')) {
-                const blob = item.getAsFile();
-                if (!blob) continue;
-                const ext = (item.type.split('/')[1] || 'png').split(';')[0].trim() || 'png';
-                const ts = Date.now() + i;
-                pastedImages.push(new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type }));  // getAsFile gives a File
-            }
-        }
-        if (!pastedImages.length) return;
-        e.preventDefault();
-        stagePendingFiles(pastedImages);
-    });
-
-    return takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
+    // "+" → Attach file: an image pasted into the textarea (composer_paste.js),
+    // and a file dragged from the desktop and let go anywhere in the window
+    // while the room is on screen (window_file_drop.js: who receives, what
+    // lights). Both end in the caller's local stager, so nothing uploads before
+    // Send; the returned disposer withdraws the room from both.
+    const releasePaste = bindImagePaste(input, stagePendingFiles, paste);
+    const releaseDrops = takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
+    return () => { releasePaste(); releaseDrops(); };
 }
 
 export function createChatMedia({

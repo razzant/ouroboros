@@ -117,7 +117,7 @@ test('with no skill to apply them and none saved, the page names what is needed,
     assert.deepEqual([page.obstacles(), page.$('[data-form-body]').hidden, page.titles], [['none'], true, []]);
     assert.match(page.$('[data-form-state]').textContent, /Model rules need a skill that applies them\.\s*Install one, or turn it on if you have it\./);
     await page.press('[data-door]');
-    assert.deepEqual(page.opened, ['page:skills']);
+    assert.deepEqual(page.opened, ['extensions']);
 });
 
 test('a first draft stands on Main\'s model and guesses no router model; Save says what it still needs and sends nothing', async (t) => {
@@ -402,7 +402,7 @@ test('a skill\'s page is titled by the skill\'s own name, which no dictionary ch
     const env = setup(t), path = 'models/skill/recap', overlay = createTranslator();
     let state = null, header;
     env.routes.set('/api/state', async () => { if (!state) throw new TypeError('Failed to fetch'); return response(state); });
-    const section = createSectionLevels({ place: 'settings', pane: new NodeStub(), title: settingsPageFor(path).title,
+    const section = createSectionLevels({ pane: new NodeStub(), title: settingsPageFor(path).title,
         onTitled: (level) => { header = level.literalTitle; } });  // settings.js paints the header's title from it
     t.after(() => section.destroy());
     const { el } = section.open(path);
@@ -501,7 +501,7 @@ test('a skill that is off or asks no model says so over its saved model, with th
     assert.deepEqual(page.obstacles(), ['gone']);
     assert.match(page.$('[data-form-state]').textContent, /This skill is off, not installed, or asks no model\./);
     await page.press('[data-door]');
-    assert.deepEqual(page.opened, ['page:skills']);
+    assert.deepEqual(page.opened, ['extensions']);
 });
 
 test('Settings › Models has a card for the rules and each skill\'s model only where the server has them', async (t) => {

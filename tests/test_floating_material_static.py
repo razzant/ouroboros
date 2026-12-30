@@ -62,7 +62,7 @@ def test_scanners_see_the_shape_they_refuse():
 
 # One glass and one shadow for what floats: each object below rests on the float shadow token, the toast and the staged
 # file wear the float surface and the one glass with no visible rim (the staged file also its resting shadow, its edge on a
-# light room), the status badge the one glass, and the three named veils soften with the one scrim filter. The bars whose
+# light room), the status badge the one glass, and the two named veils soften with the one scrim filter. The bars whose
 # own words stand over words that scroll under them (Search in a chat, Agents' choice of who reviews) wear the menus'
 # opaque backing instead: a glass under a scroller's edge mask is flattened and lets those words through. Every
 # unconditioned rule naming the bare selector (alone or in a list) counts, so a later override is seen too.
@@ -71,7 +71,7 @@ FLOAT_SHADOW = (".toast", ".files-preview-image", ".files-drop-card", ".onboardi
 OPAQUE = (".chat-find", ".agents-choice")
 FLOAT_SURFACE = (".toast", ".attach-badge")
 GLASS = (".toast", ".attach-badge", ".status-badge")
-SCRIMS = (".onboarding-overlay-backdrop", ".files-drop-overlay", ".project-panel-backdrop")
+SCRIMS = (".files-drop-overlay", ".project-panel-backdrop", ".place-scrim")
 _NO_RIM = re.compile(r"^(?:none|0|0px|transparent|\d+px solid transparent|0 none)$")
 
 
@@ -127,9 +127,8 @@ GOOD = (".toast { background: var(--surface-float); box-shadow: var(--elev-float
         ".chat-file-dialog, .document-reader { box-shadow: var(--elev-float); }"
         ".project-panel { box-shadow: var(--elev-float); } .chat-find { background: var(--popup-float); }"
         ".agents-choice { background: var(--popup-float); box-shadow: var(--elev-float); outline: 1px solid transparent; }"
-        ".onboarding-overlay-backdrop { backdrop-filter: var(--scrim-filter); }"
         ".files-drop-overlay { backdrop-filter: var(--scrim-filter); }"
-        ".project-panel-backdrop { backdrop-filter: var(--scrim-filter); }")
+        ".project-panel-backdrop, .place-scrim { backdrop-filter: var(--scrim-filter); }")
 
 
 def test_floating_material_scanner_sees_drift():

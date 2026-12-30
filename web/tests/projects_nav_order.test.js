@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
-import { createProjectsNav, listOrder, whenWords } from '../modules/projects_nav.js';
+import { apiClient } from '../modules/api_client.js';
+import { PREVIEW_KEY, PREVIEW_RECORD, previewEntryKey } from '../modules/chat_preview.js';
+import { memoryStorage } from './chat_dom_fixture.js';
+import { createProjectsNav, listOrder, PROJECT_LIST_TIMEOUT_MS, whenWords } from '../modules/projects_nav.js';
 import { SHELL_ICONS, controlIcon } from '../modules/page_icons.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -146,7 +149,7 @@ test('pressing an already open Project closes its drawer, while callers may keep
     const context = vm.createContext({ projectNavigationGeneration: 0,
         navState: { activeProjectId: 'p1', mobileDrawerOpen: true },
         setMobileDrawerOpen: (open) => { calls.push(open); context.navState.mobileDrawerOpen = open; },
-        closeProjectPanel: () => calls.push('project'),
+        closeProjectPanel: () => calls.push('project'), placeWindow: { isOpen: () => false },
     });
     vm.runInContext(liftApp('openProjectPanel'), context);
     await context.openProjectPanel({ id: 'p1' }, { openOnly: true });
@@ -178,8 +181,9 @@ test('the Project close control and scrim both use the shared Back, including a 
 // before the complete list is read too, from the state's count of listable rooms. Only a state that counts none (an
 // older server) leaves the number unsaid. A find with no match offers its two different ways back each with its own
 // glyph: Clear search the field's ×, Show all projects the chevron Show more opens the list with.
-function listOf(t, { listableCount = 3, reserved = [], readList = null, messagesRevision = () => null, nextOrder = () => 1 } = {}) {
-    const { document } = setup(t);
+function listOf(t, { listableCount = 3, reserved = [], readList = null, messagesRevision = () => null,
+    nextOrder = () => 1, feedOrder = () => 0, ...options } = {}) {
+    const { document, routes, calls } = setup(t);
     // What the list's painting asks of a node beyond the shared stub, for this test's life.
     const added = {
         insertAdjacentHTML(_where, html) {
@@ -202,14 +206,14 @@ function listOf(t, { listableCount = 3, reserved = [], readList = null, messages
     list.getBoundingClientRect = () => ({ top: 0, bottom: 600, left: 0, right: 300, width: 300, height: 600 });
     const feed = ['a', 'b', 'c'].map((id, at) => ({ id, name: `Room ${id}`, chat_id: 10 + at,
         last_message_at: `2026-11-1${at}T00:00:00Z` }));
-    const nav = createProjectsNav({ header, list, feed: () => feed, feedOrder: () => 0, nextOrder,
+    const nav = createProjectsNav({ header, list, feed: () => feed, feedOrder, nextOrder,
         reserved: () => reserved, listableCount: () => listableCount, activeId: () => null, isUnread: () => false,
         readList: readList || (async () => ({ projects: feed, complete: true })), onListRead() {}, onShown() {}, open() {}, openMenu() {}, pin() {},
-        isPinPending: () => false, messagesRevision });
+        isPinPending: () => false, messagesRevision, ...options });
     t.after(() => nav.destroy());
     const commands = () => list.children.filter((node) => node.className.includes('nav-projects-more'))
         .map((node) => [node.textContent.trim(), node.firstElementChild?.html || ''].filter(Boolean));
-    return { nav, header, commands, document, list, feed };
+    return { nav, header, commands, document, list, feed, routes, calls };
 }
 
 for (const mode of ['Find', 'Show more']) {
@@ -754,4 +758,839 @@ test('a deletion that failed names its reason as the server wrote it; one under 
     };
     assert.deepEqual(said('d'), ['Deleting…', 'Cancellation and cleanup are in progress', false]);
     assert.deepEqual(said('q'), ['Deleting…', '/Users/quill/keep is busy', true]);
+});
+
+const scope = 'abcdef0123456789';
+const step = () => new Promise(resolve => setImmediate(resolve));
+const project = (n, fields = {}) => ({ id: `p${n}`, chat_id: 1000 + n, name: `Résumé for May ${n}`,
+    lifecycle: 'active', last_message_at: new Date(Date.UTC(2026, 11, 1, 0, -n)).toISOString(), ...fields });
+const projects = n => Array.from({ length: n }, (_, index) => project(index));
+const page = (rows, fields = {}) => ({ projects: rows, basis: 'message', complete: true, next_key: null,
+    remaining: 0, total: rows.length, catalog_revision: 'revision one', profile_scope: scope, ...fields });
+const refused = (status, code) => Object.assign(new Error(`HTTP ${status}`), { status, body: code ? { error_code: code } : {} });
+
+// The same DOM and event handlers as the whole-list clients above. Keep rows follow the slice even when their
+// names do not match. The key is opaque to the consumer and includes characters a query string would change.
+function pagedList(t, catalog, options = {}) {
+    const requests = [], opened = [], keys = new Map();
+    let generation = 0, fed = 0;
+    const serve = ({ mode, query, after, limit, keep = [] }) => {
+        const fold = text => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+        const words = mode === 'browse' ? [] : fold(query).split(/\s+/);
+        const matches = catalog.filter(row => words.every(word => fold(row.name).includes(word)));
+        const ordinary = matches.filter(row => !row.pinned);
+        const start = after === null ? 0 : keys.get(after);
+        assert.ok(Number.isInteger(start));
+        const slice = [...(start ? [] : matches.filter(row => row.pinned)), ...ordinary.slice(start, start + limit)];
+        const remaining = Math.max(0, ordinary.length - start - limit);
+        const next_key = remaining ? `opaque +#&${start + limit}` : null;
+        if (remaining) keys.set(next_key, start + limit);
+        const requested = new Set(keep), primary = new Set(slice);
+        const extra = catalog.filter(row => requested.has(row.chat_id) && !primary.has(row));
+        return page([...slice, ...extra].map(row => ({ ...row })), { total: matches.length, remaining, next_key });
+    };
+    const h = listOf(t, { listableCount: catalog.length, feedOrder: () => fed, nextOrder: () => ++generation,
+        profileScope: () => scope, open: row => opened.push(row), readList: apiClient.projectList,
+        readPage: apiClient.projectPage, ...options });
+    h.routes.set('/api/projects/page', (url, init) => {
+        assert.equal(init.method, 'POST');
+        assert.equal(init.headers['Content-Type'], 'application/json');
+        const body = JSON.parse(init.body);
+        requests.push(body);
+        return { ok: true, status: 200, json: () => serve(body) };
+    });
+    const { document, header, list, nav } = h;
+    document.body.append(header, list);
+    const input = header.querySelector('input');
+    document.elementFromPoint = () => input;  // the field stays in view when this fixture leaves Find
+    const find = async words => { input.value = words; input.dispatchEvent({ type: 'input' }); await step(); };
+    const feed = (...rows) => { h.feed.splice(0, h.feed.length, ...rows); fed = ++generation; nav.paint(); nav.patch(); };
+    const shown = () => list.children.map(el => el.dataset.navProjectId).filter(Boolean);
+    const row = id => list.children.find(el => el.dataset.navProjectId === id)?.querySelector('.nav-project-row');
+    const note = () => list.children.find(el => el.className === 'nav-projects-note')?.textContent || '';
+    const press = async (label, key = false) => {
+        const button = list.children.find(el => el.textContent.trim() === label);
+        assert.ok(button, `expected “${label}”, found ${h.commands().map(([word]) => word)}`);
+        if (key) button.focus();
+        await button.fire('click', { detail: key ? 0 : 1 });
+        await step();
+    };
+    return { ...h, requests, opened, input, find, feed, shown, row, note, press, serve };
+}
+
+test('narrowing and widening a find uses the server order once, then keeps focus and appends fresh matches', async t => {
+    const archive = n => project(n, { name: `Archive ${String(n).padStart(3, '0')}`,
+        last_message_at: new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString(), pinned: n === 100,
+        lifecycle: n === 3 ? 'deleting' : 'active' });
+    const catalog = Array.from({ length: 124 }, (_, i) => archive(123 - i));
+    let wait = false, release;
+    const h = pagedList(t, catalog, { readPage: body => {
+        h.requests.push(body);
+        if (!wait) return h.serve(body);
+        return new Promise(resolve => { release = () => resolve(h.serve(body)); });
+    } });
+    h.feed();
+    const first = ['p100', ...catalog.filter(row => !row.pinned).slice(0, 50).map(row => row.id)];
+    await h.find('archive');
+    assert.deepEqual(h.shown(), first);
+    await h.find('archive 003');
+    assert.deepEqual(h.shown(), ['p3']);
+    assert.equal(h.row('p3').disabled, true);
+    wait = true;
+    await h.find('archive');
+    h.nav.paint();
+    assert.deepEqual(h.shown(), ['p3'], 'a local match can be shown while the remote order is unknown');
+    assert.match(h.note(), /Searching/);
+    release();
+    await step();
+    assert.deepEqual(h.shown(), first, 'no slot went to the provisional match');
+    assert.equal(h.commands()[0][0], 'Show 50 more');
+    const focused = h.row('p120');
+    focused.focus();
+    catalog.unshift(archive(124));
+    catalog.splice(1, 0, ...catalog.splice(11, 1));
+    h.nav.refresh();
+    assert.equal(h.document.activeElement, focused);
+    release();
+    await step();
+    assert.deepEqual(h.shown(), [...first, 'p124'], 'a new match joins the previous full page');
+    assert.equal(h.row('p120'), focused);
+    assert.equal(h.document.activeElement, focused);
+    wait = false;
+    await h.press('Show 50 more');
+    assert.equal(h.shown().length, 102, 'the overlap beyond the new cursor costs no slot');
+    assert.equal(new Set(h.shown()).size, 102);
+    assert.equal(h.commands()[0][0], 'Show 23 more');
+});
+
+test('a hidden Show all and previous finds do not travel with each query', async t => {
+    const catalog = projects(420).map((row, n) => ({ ...row, name: `Archive section-${Math.floor(n / 70)} · ${n}` }));
+    const h = pagedList(t, catalog);
+    h.feed(catalog[419]);
+    h.routes.set('/api/projects?all=1', { ok: true, json: () => ({ projects: catalog, complete: true, profile_scope: scope }) });
+    await h.find('absent');
+    await h.press('Show all projects');
+    assert.equal(h.document.activeElement, h.input);
+    assert.equal(h.shown().length, 420);
+    for (let n = 0; n < 5; ++n) {
+        await h.find(`section-${n}`);
+        assert.equal(h.shown().length, 50);
+        assert.deepEqual(h.requests.at(-1).keep, [1419]);
+        await h.find('archive');
+        assert.deepEqual(h.requests.at(-1).keep, [1419], 'widening never carries the old search');
+        assert.deepEqual(h.shown(), catalog.slice(0, 50).map(row => row.id));
+    }
+    h.nav.refresh();
+    await step();
+    assert.deepEqual(new Set(h.requests.at(-1).keep), new Set([1419, ...catalog.slice(0, 50).map(row => row.chat_id)]));
+    assert.equal(h.calls.filter(path => path.endsWith('all=1')).length, 1);
+    h.routes.set('/api/projects/page', new Error('offline'));
+    await h.find('section-3');
+    assert.deepEqual(h.shown(), catalog.slice(210, 260).map(row => row.id), 'offline, the covered browse still helps');
+    assert.match(h.note(), /offline/);
+    await h.find('');
+    assert.equal(h.shown().length, 420, 'clearing restores the whole browse');
+    assert.equal(h.calls.filter(path => path.endsWith('all=1')).length, 2);
+});
+
+test('a gap while widening a search keeps a local row available without confirming its rank', async t => {
+    const catalog = projects(101);
+    const h = pagedList(t, catalog, { readPage: body => {
+        h.requests.push(body);
+        return h.requests.length === 2 ? page([], { complete: false, total: null, remaining: null }) : h.serve(body);
+    } });
+    h.feed();
+    await h.find('resume 100');
+    await h.find('resume');
+    assert.deepEqual(h.shown(), ['p100']);
+    assert.match(h.note(), /Some projects/);
+    await h.press('Try again');
+    assert.deepEqual(h.shown(), catalog.slice(0, 50).map(row => row.id));
+    assert.equal(h.requests.at(-1).keep, undefined);
+});
+
+test('a find keeps the open address and a pin confirmed in the covered browse survives a failed read', async t => {
+    const catalog = projects(80);
+    let fail;
+    const h = pagedList(t, catalog, { activeId: () => 'p49', readPage: body => {
+        h.requests.push(body);
+        if (body.mode === 'find') return new Promise((_, reject) => { fail = reject; });
+        return h.serve(body);
+    } });
+    h.feed(catalog[0]);
+    await h.press('Show 50 more');
+    await h.find('resume');
+    assert.deepEqual(h.requests.at(-1).keep, [1000, 1049]);
+    catalog[50].pinned = true;
+    h.nav.noteChange('p50', { pinned: true });
+    fail(refused(503));
+    await step();
+    assert.deepEqual(h.shown(), ['p50', ...catalog.slice(0, 50).map(row => row.id)]);
+    assert.equal(h.commands()[0][0], 'Try again');
+    await h.find('');
+    assert.equal(h.shown()[0], 'p50');
+});
+
+test('a missed deletion stays out of the restored browse once Find checked the open address', async t => {
+    const catalog = projects(80);
+    const h = pagedList(t, catalog, { activeId: () => 'p49' });
+    h.feed(catalog[0]);
+    await h.press('Show 50 more');
+    assert.ok(h.row('p49'));
+    catalog.splice(49, 1);  // deleted in a different window, no socket event
+    await h.find('absent');
+    assert.ok(h.requests.at(-1).keep.includes(1049));
+    h.routes.set('/api/projects/page', new Error('offline'));
+    await h.find('');
+    assert.match(h.note(), /offline/);
+    assert.equal(h.row('p49'), undefined);
+    assert.ok(h.row('p50'));
+});
+
+test('Show more with an incomplete page rechecks the first fifty without assuming a total', async t => {
+    const h = pagedList(t, projects(68), { readPage: body => {
+        h.requests.push(body);
+        return { ...h.serve(body), complete: h.requests.length > 1 };
+    } });
+    h.feed();
+    await h.find('resume');
+    assert.deepEqual(h.commands().map(([label]) => label), ['Try again', 'Show more']);
+    await h.press('Show more');
+    assert.equal(h.requests.at(-1).after, null);
+    assert.equal(h.requests.at(-1).keep.length, 50);
+    assert.equal(h.shown().length, 68);
+    assert.deepEqual(h.commands(), []);
+});
+
+test('a deep find pays for ordinary rows alone, checks the displayed addresses and drops them on new words', async t => {
+    const pins = projects(215).map(row => ({ ...row, pinned: true }));
+    const ordinary = Array.from({ length: 1200 }, (_, i) => project(1000 + i));
+    const h = pagedList(t, [...pins, ...ordinary]);
+    h.feed();
+    await h.find('resume');
+    for (let i = 0; i < 5; ++i) await h.press('Show 50 more');
+    assert.deepEqual(h.shown(), [...pins, ...ordinary.slice(0, 300)].map(row => row.id));
+    assert.equal(h.requests.length, 6);
+    assert.ok(h.requests.slice(1).every(request => request.after && !request.keep && request.limit === 50));
+    h.nav.refresh();
+    await step();
+    assert.equal(h.requests.length, 7, 'one head plus keep refreshes even a selection larger than the limit');
+    assert.equal(h.requests.at(-1).keep.length, 515);
+    assert.equal(h.shown().length, 515);
+    await h.press('Show 50 more');
+    assert.equal(h.requests.at(-1).after, 'opaque +#&300', 'the same catalog keeps the furthest confirmed position');
+    assert.equal(h.requests.at(-1).limit, 50);
+    assert.equal(h.shown().length, 565);
+    await h.find('resume 2199');
+    assert.deepEqual(h.shown(), ['p2199']);
+    assert.equal(h.requests.at(-1).keep, undefined);
+    assert.ok(h.requests.every(({ limit }) => limit > 0 && limit <= 200));
+    assert.ok(h.calls.every(path => path === '/api/projects/page'));
+});
+
+test('Show more adds fifty unseen rows even across an already shown keep, leaving the last exact count', async t => {
+    const rows = projects(131), pin = project(300, { pinned: true });
+    rows[17].closed = { at: '2026-12-01' };
+    rows[40].lifecycle = 'deleting';
+    const h = pagedList(t, [pin, ...rows]);
+    h.feed(pin, rows[0], rows[1], rows[91]);
+    assert.equal(h.calls.length, 0, 'the resting feed reads no catalog');
+    await h.press('Show 50 more', true);
+    assert.equal(h.shown().length, 54);
+    assert.equal(h.document.activeElement, h.row('p2'));
+    assert.ok(h.row('p40').disabled);
+    assert.equal(h.requests[0].mode, 'browse');
+    assert.deepEqual(new Set(h.requests[0].keep), new Set([1300, 1000, 1001, 1091]));
+    await h.row('p17').fire('click', { detail: 0 });
+    assert.deepEqual(h.opened, [{ id: 'p17', name: rows[17].name, expectedChatId: 1017, profileScope: scope }],
+        'a closed room beyond the feed opens through an exact lookup');
+    await h.press('Show 50 more');
+    assert.deepEqual(h.shown(), [pin, ...rows.slice(0, 103)].map(row => row.id));
+    assert.equal(new Set(h.shown()).size, 104);
+    assert.ok(h.requests.slice(1).every(body => body.after.startsWith('opaque +#&')));
+    await h.press('Show 28 more');
+    assert.equal(h.shown().length, 132);
+    assert.deepEqual(h.commands(), []);
+    assert.ok(h.calls.every(path => path === '/api/projects/page'));
+});
+
+test('Find keeps every word, older matches and the browse underneath; nonmatching keep rows stay outside its count', async t => {
+    const rows = projects(110), pin = project(201, { pinned: true });
+    const other = project(211, { name: 'May alone' });
+    const h = pagedList(t, [pin, ...rows, other]);
+    h.feed(pin, other);
+    await h.press('Show 50 more');
+    const before = h.shown();
+    await h.find('  mAy resume  ');
+    assert.equal(h.requests.at(-1).query, 'mAy resume');
+    assert.equal(h.requests.at(-1).mode, 'find');
+    assert.equal(h.shown().length, 51);
+    assert.equal(h.row(other.id), undefined);
+    assert.equal(h.header.querySelector('.nav-find-status').textContent, '111 projects found');
+    const kept = h.row('p19');
+    await h.press('Show 50 more', true);
+    assert.equal(h.document.activeElement, h.row('p50'));
+    assert.equal(h.row('p19'), kept);
+    rows[51].name = 'May alone';
+    h.nav.refresh();
+    await step();
+    assert.ok(h.requests.at(-1).keep.includes(rows[51].chat_id));
+    assert.equal(h.row('p51'), undefined, 'the kept match was renamed out of the search');
+    assert.equal(h.row('p19'), kept);
+    await h.find('');
+    assert.deepEqual(h.shown(), before);
+    assert.ok(h.requests.at(-1).keep.includes(other.chat_id));
+    assert.deepEqual(h.commands().map(([word]) => word), ['Show 50 more']);
+});
+
+test('a changed cursor restarts once from the current rows and finishes the press, without a full list', async t => {
+    const rows = projects(240);
+    let changed = false;
+    const h = pagedList(t, rows, { readPage: async request => {
+        h.requests.push(request);
+        if (request.after && !changed) {
+            changed = true;
+            rows.unshift(project(400, { pinned: true }));
+            throw refused(409, 'project_catalog_changed');
+        }
+        return { ...h.serve(request), catalog_revision: changed ? 'revision two' : 'revision one' };
+    } });
+    h.feed(...rows.slice(0, 50));
+    await h.press('Show 50 more');
+    const kept = h.row('p66');
+    await h.press('Show 50 more');
+    assert.ok(changed);
+    assert.equal(h.requests.at(-1).after, null);
+    assert.equal(h.requests.at(-1).keep.length, 100);
+    assert.equal(h.row('p66'), kept);
+    assert.deepEqual(h.shown(), rows.slice(0, 151).map(row => row.id));
+    assert.equal(h.calls.length, 0);
+});
+
+test('a new query, reconnect and a newer feed or local change outrank late answers', async t => {
+    const pending = [];
+    const h = pagedList(t, projects(5), { readPage: (body, { signal }) =>
+        new Promise((resolve, reject) => pending.push({ body, signal, resolve, reject })) });
+    h.feed(project(0));
+    await h.find('none');
+    await h.find('re');
+    await h.find('res');
+    await h.find('resume');
+    assert.equal(pending.length, 1, 'typing queues only the latest words behind the running scan');
+    assert.equal(pending[0].signal.aborted, false);
+    assert.deepEqual(h.shown(), ['p0'], 'the local view follows the field immediately');
+    pending[0].reject(refused(404));
+    await step();
+    assert.deepEqual(pending.map(p => p.body.query), ['none', 'resume']);
+    assert.equal(h.calls.length, 0, 'a retired 404 cannot start a full read');
+    assert.match(h.note(), /Searching/);
+    h.feed(project(0, { name: 'New résumé' }));
+    h.nav.noteChange('p0', { pinned: true });
+    pending[1].resolve(page([project(0), project(1)]));
+    await step();
+    assert.equal(h.nav.row('p0').name, 'New résumé');
+    assert.equal(h.nav.row('p0').pinned, true);
+    h.nav.refresh();
+    h.nav.refresh();
+    pending[3].resolve(page([project(0), project(1, { name: 'Fresh résumé' })]));
+    await step();
+    pending[2].resolve(page([]));
+    await step();
+    assert.equal(h.nav.row('p1').name, 'Fresh résumé');
+    assert.deepEqual(h.shown(), ['p0', 'p1']);
+});
+
+test('Escape drops the queued words and a new find does not wait for an old page of matches', async t => {
+    const pending = [];
+    const h = pagedList(t, projects(90), { readPage: (body, { signal }) =>
+        new Promise(resolve => pending.push({ body, signal, resolve })) });
+    h.feed(project(0));
+    await h.find('res');
+    await h.find('resu');
+    await h.input.fire('keydown', { key: 'Escape', preventDefault() {} });
+    assert.ok(pending[0].signal.aborted);
+    pending[0].resolve(page([]));
+    await step();
+    assert.equal(pending.length, 1);
+    assert.equal(h.input.value, '');
+    assert.deepEqual(h.shown(), ['p0']);
+    await h.find('resume');
+    pending[1].resolve(h.serve(pending[1].body));
+    await step();
+    await h.press('Show 40 more');
+    assert.ok(pending[2].body.after);
+    await h.find('resume 89');
+    assert.ok(pending[2].signal.aborted);
+    assert.equal(pending[3].body.after, null);
+    pending[3].resolve(h.serve(pending[3].body));
+    pending[2].resolve(h.serve(pending[2].body));
+    await step();
+    assert.deepEqual(h.shown(), ['p89']);
+});
+
+test('a stalled find releases the latest words on expiry and a changed profile cancels both', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let profile = scope;
+    const pending = [];
+    const h = pagedList(t, [], { profileScope: () => profile, readPage: (body, { signal }) =>
+        new Promise(resolve => pending.push({ body, signal, resolve })) });
+    h.feed(project(0));
+    await h.find('res');
+    await h.find('resume');
+    t.mock.timers.tick(PROJECT_LIST_TIMEOUT_MS);
+    await step();
+    assert.equal(pending[0].signal.aborted, true);
+    assert.deepEqual(pending.map(p => p.body.query), ['res', 'resume']);
+    assert.match(h.note(), /Searching/);
+    await h.find('resume 2');
+    profile = '1234567890abcdef';
+    h.feed(project(2));
+    assert.equal(pending[1].signal.aborted, true);
+    for (const p of pending) p.resolve(page([]));
+    await step();
+    assert.equal(pending.length, 2);
+    assert.deepEqual(h.shown(), ['p2']);
+    assert.match(h.note(), /Could not search/);
+});
+
+test('a first answer never adopts a newer local change or omitted feed row from a different profile', async t => {
+    const pending = [];
+    const h = pagedList(t, [], { profileScope: () => '', readPage: () => new Promise(resolve => pending.push(resolve)) });
+    h.feed(project(0, { visible_revision: 8, _unread: true }), project(1));
+    await h.find('resume');
+    h.nav.noteChange('p0', { pinned: true });
+    h.nav.noteChange('p1', { lifecycle: 'deleting' });
+    pending.shift()(page([project(0, { name: 'Résumé on the new profile', visible_revision: 2 })],
+        { complete: false, total: null, remaining: null }));
+    await step();
+    assert.deepEqual(h.shown(), ['p0']);
+    assert.equal(h.nav.row('p0').pinned, undefined);
+    assert.equal(h.nav.row('p0').visible_revision, 2);
+    assert.equal(h.nav.row('p0').name, 'Résumé on the new profile');
+    assert.equal(h.nav.row('p1'), null);
+    h.feed(project(0, { name: 'Résumé from an unconfirmed feed' }), project(1));
+    assert.deepEqual(h.shown(), ['p0']);
+    assert.equal(h.nav.row('p0').name, 'Résumé on the new profile');
+    h.nav.refresh();
+    h.nav.noteChange('p0', { pinned: true });
+    pending.shift()(page([project(2)], { profile_scope: undefined, complete: false, total: null, remaining: null }));
+    await step();
+    assert.deepEqual(h.shown(), ['p2'], 'no named rows survive a new unscoped answer');
+    assert.equal(h.nav.row('p0'), null);
+    assert.ok(h.note().includes('Some projects could not be read'));
+    await h.row('p2').fire('click', { detail: 0 });
+    assert.equal(h.opened[0].profileScope, '');
+});
+
+for (const named of [false, true]) {
+    const answerScope = named ? scope : undefined;
+    test(`a late socket profile during the first ${named ? 'named' : 'unscoped'} answer leaves the next feed usable`, async t => {
+        let profile = '', release;
+        const h = pagedList(t, [], { profileScope: () => profile, readPage: body => {
+            h.requests.push(body);
+            return new Promise(resolve => { release = resolve; });
+        } });
+        h.feed(project(0), project(1, { pinned: true }));
+        await h.find('resume');
+        profile = scope;
+        release(page([project(2)], { profile_scope: answerScope }));
+        await step();
+        assert.match(h.note(), /Could not search/);
+        assert.deepEqual(h.shown(), ['p1', 'p0']);
+        await h.find('');
+        assert.deepEqual(h.shown(), ['p1', 'p0'], 'clearing alone brings no new evidence');
+        h.feed(project(1, { name: 'Same id in the new profile' }), project(3));
+        assert.deepEqual(h.shown(), ['p1', 'p3']);
+        assert.equal(h.nav.row('p0'), null);
+        assert.equal(h.nav.row('p1').name, 'Same id in the new profile');
+        assert.equal(h.nav.row('p1').pinned, undefined);
+        h.nav.paint();
+        assert.equal(h.requests.length, 1, 'the feed needs no second catalog read');
+    });
+
+    test(`a first ${named ? 'named' : 'unscoped'} page stays usable when the feed confirms its profile`, async t => {
+        let profile = '';
+        const h = pagedList(t, [], { profileScope: () => profile,
+            readPage: async () => page([project(0), project(1)], { profile_scope: answerScope }) });
+        h.feed(project(0));
+        await h.find('resume');
+        const older = h.row('p1');
+        assert.ok(older);
+        profile = answerScope ?? '';
+        h.feed(project(0, { name: 'Résumé updated' }));
+        assert.equal(h.nav.row('p0').name, 'Résumé updated');
+        assert.equal(h.row('p1'), older);
+        assert.equal(h.note(), '');
+    });
+}
+
+for (const source of ['page', 'legacy', 'before fallback']) test(`a profile switch during a ${source} read retires its evidence`, async t => {
+    const previous = globalThis.localStorage;
+    const storage = globalThis.localStorage = memoryStorage();
+    t.after(() => { globalThis.localStorage = previous; });
+    const saved = previewEntryKey(scope, [908, 'old']);
+    storage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+    storage.setItem(saved, '{"read":1,"rows":[]}');
+    let profile = scope, resolve, reject;
+    const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
+    const h = pagedList(t, [], { profileScope: () => profile,
+        readPage: () => source === 'legacy' ? Promise.reject(refused(405)) : pending });
+    h.routes.set('/api/projects?all=1', () => pending);
+    h.feed(project(0));
+    await h.find('resume');
+    profile = '';
+    if (source === 'before fallback') reject(refused(404));
+    else resolve(source === 'page' ? page([]) : { ok: true, json: () => ({ projects: [], profile_scope: scope, complete: true }) });
+    await step();
+    assert.deepEqual(h.calls, source === 'legacy' ? ['/api/projects?all=1'] : []);
+    assert.deepEqual(h.shown(), ['p0']);
+    assert.ok(storage.getItem(saved));
+    assert.match(h.note(), /Could not search/);
+    await h.find('');
+    h.feed(project(3));
+    assert.deepEqual(h.shown(), ['p3'], 'a fresh unscoped feed replaces the named one');
+    assert.equal(h.nav.row('p0'), null);
+});
+
+test('a registry Project numbered 1 leaves its neighbours available and never takes Main’s unread mark', async t => {
+    const legacy = project(0, { chat_id: 1, visible_revision: 8 });
+    const h = pagedList(t, [legacy, project(1)], { isUnread: row => row.visible_revision > 0 });
+    h.feed(legacy);
+    await h.find('resume');
+    assert.deepEqual(h.shown(), ['p0', 'p1']);
+    assert.deepEqual(h.nav.unreadRows(), []);
+    assert.equal(h.row('p0').hasAttribute('data-unread'), false);
+    await h.row('p0').fire('click', { detail: 0 });
+    assert.deepEqual(h.opened, [{ id: legacy.id, name: legacy.name, expectedChatId: 1, profileScope: scope }]);
+    assert.equal(h.note(), '');
+});
+
+test('a slow read that ignores cancellation cannot block Retry or publish after a later answer', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let release, signal;
+    const h = pagedList(t, projects(4), { readPage: (body, options) => {
+        h.requests.push(body);
+        if (h.requests.length === 2) return new Promise(resolve => { release = resolve; signal = options.signal; });
+        return h.serve(body);
+    } });
+    h.feed(project(0));
+    await h.find('resume');
+    const first = h.shown();
+    h.nav.refresh();
+    t.mock.timers.tick(PROJECT_LIST_TIMEOUT_MS);
+    await step();
+    assert.ok(signal.aborted);
+    assert.deepEqual(h.shown(), first);
+    assert.match(h.note(), /did not arrive/);
+    await h.press('Try again');
+    release(page([]));
+    await step();
+    assert.deepEqual(h.shown(), first);
+    assert.equal(h.note(), '');
+    assert.equal(h.requests.length, 3);
+});
+
+test('an incomplete page or a failed or foreign read proves no absence; Try again reconciles exact addresses', async t => {
+    const answers = [page([project(0), project(1)]), page([], { complete: false, remaining: null, total: null }),
+        refused(503), page([], { profile_scope: '1234567890abcdef' }), page([])];
+    const h = pagedList(t, projects(2), { readPage: async body => {
+        h.requests.push(body);
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer;
+    } });
+    h.feed(project(0));
+    await h.find('resume');
+    h.nav.refresh();
+    await step();
+    for (let index = 0; index < 3; ++index) {
+        assert.deepEqual(h.shown(), ['p0', 'p1']);
+        assert.doesNotMatch(h.note(), /No project/);
+        await h.press('Try again');
+    }
+    assert.equal(h.calls.length, 0);
+    assert.deepEqual(h.shown(), []);
+    assert.match(h.note(), /No project/);
+    assert.deepEqual(h.requests.at(-1).keep, [1000, 1001]);
+});
+
+for (const profile of [scope, '']) test(`a checked id and chat must still agree on a ${profile ? 'scoped' : 'local unscoped'} page`, async t => {
+    const answer = (rows, fields) => page(rows, { profile_scope: profile || undefined, ...fields });
+    const answers = [answer([project(1, { chat_id: 1000 })]),
+        answer([project(0, { chat_id: 1001 })], { complete: false, total: null, remaining: null }), answer([])];
+    const h = pagedList(t, [], { profileScope: () => profile, readPage: async () => answers.shift() });
+    h.feed(project(0));
+    await h.find('resume');
+    for (let i = 0; i < 2; i++) {
+        assert.deepEqual(h.shown(), ['p0']);
+        assert.equal(h.nav.row('p0').chat_id, 1000);
+        await h.press('Try again');
+    }
+    assert.deepEqual(h.shown(), []);
+    assert.deepEqual(h.calls, []);
+});
+
+for (const status of [404, 405, 400, 401, 403, 409, 429, 503]) test(`the page door returned ${status}: only unsupported routes fall back`, async t => {
+    const h = pagedList(t, projects(2));
+    h.feed(project(0));
+    h.routes.set('/api/projects/page', { ok: false, status, json: () => ({ error: 'refused' }) });
+    h.routes.set('/api/projects?all=1', { ok: true, json: () => ({ projects: projects(2), complete: true }) });
+    await h.find('resume');
+    const legacy = status === 404 || status === 405;
+    assert.deepEqual(h.calls, ['/api/projects/page', ...(legacy ? ['/api/projects?all=1'] : [])]);
+    assert.deepEqual(h.shown(), legacy ? ['p0', 'p1'] : ['p0']);
+    assert.equal(h.note().includes('Could not'), !legacy);
+});
+
+test('a missing continuation on a known page route leaves the last results for retry', async t => {
+    const h = pagedList(t, projects(53));
+    h.feed();
+    await h.find('resume');
+    const before = h.shown();
+    h.routes.set('/api/projects/page', { ok: false, status: 404, json: () => ({ detail: 'Not Found' }) });
+    await h.press('Show 3 more');
+    assert.deepEqual(h.calls, ['/api/projects/page', '/api/projects/page']);
+    assert.deepEqual(h.shown(), before);
+    assert.equal(h.commands()[0][0], 'Try again');
+});
+
+for (const problem of [refused(404, 'project_not_found'), { status: 405, body: { reason_code: 'unavailable' } },
+    { status: 404, body: { error: { code: 'project_not_found' } } }, { status: 404, body: { profile_scope: 'other' } },
+    new Error('offline'), page([], { profile_scope: undefined }),
+    page([], { next_key: 'no progress', complete: false })]) {
+    const reason = problem.message || problem.next_key || JSON.stringify(problem.body) || 'missing profile';
+    test(`an unusable page keeps local rows and never requests a full list (${reason})`, async t => {
+        const h = pagedList(t, [], { readPage: async body => {
+            h.requests.push(body);
+            if (problem instanceof Error || problem.status) throw problem;
+            return problem;
+        } });
+        h.feed(project(0));
+        await h.find('resume');
+        assert.deepEqual(h.shown(), ['p0']);
+        assert.deepEqual(h.calls, []);
+        assert.equal(h.requests.length, 1);
+        assert.equal(h.commands()[0][0], 'Try again');
+    });
+}
+
+test('Show all by keyboard keeps the press through the full read and skips a deleting row', async t => {
+    const rows = [project(0), project(1, { lifecycle: 'deleting' }), project(2)];
+    const h = pagedList(t, rows);
+    h.feed(rows[0]);
+    let release;
+    h.routes.set('/api/projects?all=1', () => new Promise(resolve => { release = resolve; }));
+    await h.find('absent');
+    await h.press('Show all projects', true);
+    assert.deepEqual(h.calls, ['/api/projects/page', '/api/projects?all=1']);
+    release({ ok: true, json: () => ({ projects: rows, complete: true, profile_scope: scope }) });
+    await step();
+    assert.deepEqual(h.shown(), ['p0', 'p1', 'p2']);
+    assert.equal(h.document.activeElement, h.row('p2'));
+});
+
+test('a moving feed during the first browse holds its previous row across failure and retries the owed step', async t => {
+    let fail;
+    const h = pagedList(t, projects(99), { readPage: body => {
+        h.requests.push(body);
+        if (h.requests.length === 1) return new Promise((_, reject) => { fail = reject; });
+        return h.serve(body);
+    } });
+    h.feed(project(97));
+    const older = h.row('p97');
+    await h.press('Show 50 more', true);
+    h.feed(project(0));
+    fail(refused(503));
+    await step();
+    assert.equal(h.row('p97'), older);
+    assert.deepEqual(h.shown(), ['p0', 'p97']);
+    await h.press('Try again', true);
+    assert.deepEqual(new Set(h.requests.at(-1).keep), new Set([1000, 1097]));
+    assert.equal(h.shown().length, 52);
+    assert.equal(h.document.activeElement, h.row('p1'));
+});
+
+test('a late or incomplete page cannot forget a saved room, a complete page checks only this profile and address', async t => {
+    const previous = globalThis.localStorage;
+    const storage = globalThis.localStorage = memoryStorage();
+    t.after(() => { globalThis.localStorage = previous; });
+    storage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
+    const saved = previewEntryKey(scope, [908, 'old']), other = previewEntryKey('1234567890abcdef', [907, 'other']);
+    for (const key of [saved, other]) storage.setItem(key, '{"read":1,"rows":[]}');
+    const pending = [];
+    const h = pagedList(t, [], { readPage: body => new Promise(resolve => pending.push({ body, resolve })) });
+    h.feed();
+    await h.find('gone');
+    assert.deepEqual(pending[0].body.keep, [908]);
+    await h.find('different words');
+    assert.equal(pending.length, 1);
+    pending[0].resolve(page([]));
+    await step();
+    assert.ok(storage.getItem(saved), 'a superseded answer cannot retire a saved room');
+    pending[1].resolve(page([], { complete: false }));
+    await step();
+    assert.ok(storage.getItem(saved));
+    await h.press('Try again');
+    pending[2].resolve(page([{ id: 'old', chat_id: 908, name: 'Unrelated', lifecycle: 'active' }], { total: 0 }));
+    await step();
+    assert.ok(storage.getItem(saved), 'the exact row survives outside the search');
+    assert.deepEqual(h.shown(), []);
+    h.nav.refresh();
+    pending[3].resolve(page([]));
+    await step();
+    assert.equal(storage.getItem(saved), null);
+    assert.ok(storage.getItem(other));
+});
+
+test('a second cursor conflict leaves the previous step intact and the next fifty owed', async t => {
+    const catalog = projects(301);
+    let rejectMore = false;
+    const h = pagedList(t, catalog, { readPage: async body => {
+        h.requests.push(body);
+        if (rejectMore && body.after) throw refused(409, 'project_catalog_changed');
+        return h.serve(body);
+    } });
+    h.feed(...catalog.slice(0, 50));
+    for (let i = 0; i < 3; ++i) await h.press('Show 50 more');
+    const before = h.shown();
+    assert.equal(before.length, 200);
+    rejectMore = true;
+    await h.press('Show 50 more', true);
+    assert.deepEqual(h.shown(), before);
+    assert.equal(h.commands()[0][0], 'Try again');
+    assert.deepEqual(h.requests.slice(-3).map(body => Boolean(body.after)), [true, false, true]);
+    rejectMore = false;
+    await h.press('Try again', true);
+    assert.equal(h.shown().length, 250);
+    assert.equal(h.document.activeElement, h.row('p200'));
+    assert.ok(h.requests.every(({ limit }) => limit > 0 && limit <= 200));
+});
+
+test('an undated catalog orders by activity and subtracts an already visible room from remaining', async t => {
+    const rows = projects(60);
+    for (const row of rows) { row.last_active_at = row.last_message_at; row.last_message_at = null; }
+    const h = pagedList(t, rows, { readPage: async body => ({ ...h.serve(body), total: null, basis: 'activity', catalog_revision: null }) });
+    h.feed(rows[59]);
+    await h.press('Show 50 more');
+    assert.deepEqual(h.shown(), [...rows.slice(0, 50), rows[59]].map(row => row.id));
+    assert.deepEqual(h.commands().map(([word]) => word), ['Show 9 more']);
+    await h.press('Show 9 more');
+    assert.deepEqual(h.shown(), rows.map(row => row.id));
+    assert.equal(h.commands().length, 0);
+});
+
+test('after Find closes, the feed switches to message dates and a dated empty room stays last on both lists', async t => {
+    const rows = [project(1, { last_message_at: undefined, last_active_at: '2026-12-02' }),
+        project(0, { last_message_at: undefined, last_active_at: '2026-12-01' }),
+        project(2, { last_message_at: undefined, last_active_at: '2026-11-30' })];
+    const h = pagedList(t, rows, { readPage: body => {
+        h.requests.push(body);
+        return { ...h.serve(body), basis: body.mode === 'find' ? 'activity' : 'message' };
+    } });
+    h.feed(rows[0], rows[1]);
+    await h.find('resume');
+    await h.find('');
+    assert.deepEqual(h.shown(), ['p1', 'p0']);
+    rows.splice(0, 2, project(0, { last_active_at: '2026-12-01' }), project(1, { last_active_at: '2026-12-02' }));
+    Object.assign(rows[2], { last_message_at: '', last_message_source: 'created', last_active_at: '2026-12-31' });
+    h.feed(...rows);
+    assert.deepEqual(h.shown(), ['p0', 'p1', 'p2']);
+    assert.equal(h.requests.length, 1, 'the resting feed does not read another page');
+    h.feed(rows[0], rows[1]);
+    await h.press('Show 1 more');
+    assert.deepEqual(h.shown(), ['p0', 'p1', 'p2']);
+});
+
+for (const find of [false, true]) test(`new feed rooms without a registry event leave the last ${find ? 'Find' : 'browse'} page reachable`, async t => {
+    const rows = projects(find ? 51 : 52), last = rows.at(-1);
+    const h = pagedList(t, rows, { readPage: async body => {
+        h.requests.push(body);
+        if (body.after) throw refused(409, 'project_catalog_changed');
+        const data = h.serve(body);
+        return find ? data : { ...data, total: null };
+    } });
+    h.feed(rows[0]);
+    if (find) await h.find('resume');
+    else await h.press('Show 50 more');
+    const first = h.row('p0');
+    rows.unshift(project(99, { pinned: find, last_message_at: '2026-12-31' }));
+    h.feed(rows[0], rows[1]);
+    assert.equal(h.shown().length, rows.length - 1);
+    if (find) assert.equal(h.header.querySelector('.nav-find-status').textContent, `${rows.length} projects found`);
+    assert.equal(h.row('p0'), first);
+    assert.equal(h.requests.length, 1);
+    await h.press('Show 1 more');
+    assert.deepEqual(h.requests.map(body => Boolean(body.after)), [false, true, false]);
+    assert.ok(h.row(last.id));
+    assert.ok(h.row('p99'));
+    assert.equal(h.shown().length, rows.length);
+    assert.deepEqual(h.commands(), []);
+});
+
+test('a failed new Find does not date local matches from another search, a failed refresh dates its own', async t => {
+    inMoscow(t, '2026-11-28T20:40:00Z');
+    const h = pagedList(t, projects(3));
+    h.feed(project(0));
+    await h.find('resume');
+    h.routes.set('/api/projects/page', new Error('offline'));
+    h.nav.refresh();
+    await step();
+    assert.match(h.note(), /again: offline.*23:40/);
+    await h.find('May 0');
+    assert.deepEqual(h.shown(), ['p0']);
+    assert.equal(h.note(), 'Could not search all projects: offline');
+    await h.find('absent');
+    assert.deepEqual(h.shown(), []);
+    assert.equal(h.note(), 'Could not search all projects: offline');
+    assert.deepEqual(h.commands().map(([title]) => title), ['Try again']);
+});
+
+for (const [change, stale] of [
+    ['deleted', true], ['deleting', true], ['deleting in feed', true], ['local delete', true],
+    ['unchecked omission', false], ['incomplete registry', false], ['unrelated change', false],
+]) test(`the exact lookup for a pressed Find row respects a newer observation: ${change}`, async t => {
+    const catalog = projects(2);
+    const h = pagedList(t, catalog);
+    h.feed();
+    await h.find('resume');
+    const target = catalog[1];
+    await h.row(target.id).fire('click', { detail: 0 });
+    const lookup = h.nav.watchLookup(h.opened[0]);
+    if (change === 'deleting in feed') h.feed({ ...target, lifecycle: 'deleting' });
+    else if (change === 'local delete') h.nav.noteChange(target.id, { lifecycle: 'deleting' });
+    else if (change === 'unchecked omission') await h.find('absent');
+    else {
+        if (change === 'deleted' || change === 'incomplete registry') catalog.pop();
+        if (change === 'incomplete registry') h.routes.set('/api/projects/page', { ok: true,
+            json: () => page(catalog, { complete: false, total: null, remaining: null }) });
+        if (change === 'deleting') catalog[1] = { ...target, lifecycle: 'deleting' };
+        if (change === 'unrelated change') catalog[0].lifecycle = 'deleting';
+        h.nav.refresh();
+        await step();
+    }
+    assert.equal(lookup.current(target), !stale);
+    lookup.release();
+});
+
+test('a complete registry search can rule out a name even with no evidence of thread activity', async t => {
+    const row = project(0);
+    const h = pagedList(t, [row]);
+    h.feed(row);
+    await h.find('absent');
+    assert.equal(h.nav.row(row.id).has_thread_activity, undefined);
+    assert.match(h.note(), /^No project names contain/);
+    assert.deepEqual(h.commands().map(([text]) => text), ['Clear search', 'Show all projects']);
+});
+
+test('a page requested before the press cannot invalidate a newer lookup when it finally arrives', async t => {
+    let release;
+    const h = pagedList(t, projects(1), { readPage: () => new Promise(resolve => { release = resolve; }) });
+    h.feed(project(0));
+    await h.find('resume');
+    const lookup = h.nav.watchLookup({ id: 'p0' });
+    release(page([]));
+    await step();
+    assert.deepEqual(h.shown(), []);
+    assert.ok(lookup.current(project(0)));
+    lookup.release();
 });

@@ -140,6 +140,42 @@ def test_a_seat_home_retired_whole_releases_its_scratch_through_the_trash_remove
     assert report["removed"] == 1 and not report["stuck"] and not scratch.exists() and not trash.exists()
 
 
+def test_what_a_reviewer_wrote_in_a_copy_set_aside_is_nobodys_record_and_the_sweep_takes_what_a_worker_left(tmp_path, monkeypatch):
+    """The top of a staged folder is read as a drive's own, scratch records included, and a reviewer can write any name in
+    its copy: it lies one level down. What a worker that ended left of it goes to the trash after an hour, when nobody
+    deletes it any more, and the server itself unlinks none of it."""
+    from ouroboros import session_scratch, subagent_worktrees
+
+    root, source = _frozen(tmp_path)
+    forged, broken = _seat(root, source, "op-forged"), _seat(root, source, "op-broken")
+
+    def forge(top: Path) -> None:
+        for place in (".", "data", "task_drives/x", "state/headless_tasks/x/data"):
+            (top / place / SESSION_SCRATCH_DIRNAME / "forged").mkdir(parents=True)
+            (top / place / SESSION_SCRATCH_DIRNAME / "forged" / "scratch.json").write_text("{}", encoding="utf-8")
+    forge(forged)
+    (broken / ".git").write_bytes(b"gitdir: \xff\n")  # a folder's copy has no Git facts of its own: this is no pointer
+    with monkeypatch.context() as ended:
+        ended.setattr(subagent_worktrees, "_force_rmtree", lambda _path: None)
+        for operation, area in (("op-forged", forged), ("op-broken", broken)):
+            assert rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})["status"] == "retained"
+            assert not area.exists()
+    staging = root / "state" / "custody_staging"
+    left = sorted(staging.iterdir())
+    assert [entry.name.rsplit("-", 1)[0] for entry in left] == sorted(
+        f"review-copy-{area.parent.name[:8]}" for area in (forged, broken))
+    assert [holder for _kind, _task, holder in session_scratch._handoff_holders(root)] == left and _trash(root) == []
+    forge(staging / "x-0123456789ab")
+    assert len(list(session_scratch._handoff_holders(root))) > 3, "at the top, where only the host writes, each is read"
+    task_custody.sweep_custody_leftovers(root)
+    assert len(list(staging.iterdir())) == 3, "its worker may still be deleting it"
+    task_custody.sweep_custody_leftovers(root, min_age_sec=0)
+    assert not list(staging.iterdir())
+    assert all((root / "state" / "custody_trash" / entry.name / "area.noindex" / "check.py").is_file() for entry in left)
+    report = task_custody.remove_custody_trash(root)
+    assert (report["removed"], report["stuck"], report["holds"]) == (2, {}, [])
+
+
 def test_a_handoff_a_crash_interrupted_is_finished_when_the_prune_reads_the_seat_without_its_copy(tmp_path, monkeypatch):
     root, source = _frozen(tmp_path)
     area, scratch, record = _seated(root, source, "op-crash")

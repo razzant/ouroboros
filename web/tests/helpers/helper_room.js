@@ -1,6 +1,7 @@
 // One room over the chat DOM double with a task and its helpers, fed what the server sends: rows of a history page, the
 // carrier of a helper that has none on it, live frames, log events and state bodies (docs/CLIENT_CONTRACT.md §5).
 import { createChatInstance } from '../../modules/chat.js';
+import { ownLiveActionsEl } from '../../modules/chat_render_batch.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from '../chat_dom_fixture.js';
 import { projection, room, work } from '../work_fixture.js';
 
@@ -43,13 +44,18 @@ function deepQueries(t) {
     t.after(() => { ElementStub.prototype.querySelector = query; });
 }
 
-/** `page()` answers each history read: its `messages` and, from a server that lists them, `teams`; `tasks` are the stored results. */
-export function helperRoom(t, page = () => ({ messages: [rootRow()] }), tasks = {}) {
+/** `page()` answers each history read: its `messages` and, from a server that lists them, `teams`; `tasks` are the stored results;
+ *  `answer(url, init)` may answer any request first. */
+export function helperRoom(t, page = () => ({ messages: [rootRow()] }), tasks = {}, answer = () => undefined) {
     deepQueries(t);
     const reads = [], handlers = new Map();
-    const { prior, mount } = installDom(async (raw) => {
+    let online = true;
+    const emit = (type, frame) => handlers.get(type).forEach((fn) => fn(frame));
+    const { prior, mount } = installDom(async (raw, init = {}) => {
         const url = String(raw);
         reads.push(url);
+        const own = await answer(url, init);
+        if (own) return own;
         if (url.startsWith('/api/chat/history')) {
             const { messages, teams } = page();
             return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, page_cursor: 'page:0', next_cursor: null, has_more: false,
@@ -58,26 +64,37 @@ export function helperRoom(t, page = () => ({ messages: [rootRow()] }), tasks = 
         const task = url.startsWith('/api/tasks/') && tasks[url.slice('/api/tasks/'.length).split('?')[0]];
         return task ? { ok: true, json: async () => task } : { ok: !url.startsWith('/api/tasks/'), status: 404, json: async () => ({ active_direct_turns: [] }) };
     });
-    let revision = 0, generation = 0;
+    // The room keeps its card records to itself; a test of what a record knows meets them where the room files them.
+    let revision = 0, generation = 0, records = null;
+    const file = Map.prototype.set;
+    Map.prototype.set = function (key, value) {
+        if (value?.reviewsHostEl && value.groupId === key) records = this;
+        return file.call(this, key, value);
+    };
     const instance = createChatInstance({
-        ws: { on(type, fn) { handlers.set(type, fn); return () => {}; }, isConnected: () => true, send() {} },
+        ws: { on(type, fn) { handlers.set(type, [...handlers.get(type) || [], fn]); return () => {}; }, isConnected: () => online, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
             isCurrent: () => true, apply() {} },
         chatId: 1, idPrefix: 'chat', mountEl: mount,
     });
-    t.after(() => { instance.destroy(); restoreDom(prior); });
+    t.after(() => { Map.prototype.set = file; instance.destroy(); restoreDom(prior); });
     const messages = globalThis.document.byId.get('chat-messages');
     const card = (id) => walkCard(messages, id), part = (id, name) => card(id)?.querySelector(`[data-live-${name}]`);
     return {
-        card, reads,
+        card, reads, record: (id) => records?.get(id),
         line: (id) => part(id, 'activity').textContent, lead: (id) => part(id, 'activity').dataset.lead || '',
         title: (id) => part(id, 'title').textContent, chip: (id) => part(id, 'phase').textContent, lineEl: (id) => part(id, 'activity'),
         meta: (id) => part(id, 'meta').innerHTML.replace(/<[^>]*>/g, '').replaceAll('&nbsp;', ' '), facts: (id) => part(id, 'facts').innerHTML,
         open: (id) => part(id, 'disclosure').listeners.get('click')[0]({ detail: 0 }),
         refresh: () => instance.refreshHistory({ revision: ++revision }),
-        chat: (frame) => handlers.get('chat')({ chat_id: 1, ...frame }),
-        log: (data) => handlers.get('log')({ chat_id: 1, data }),
+        chat: (frame) => emit('chat', { chat_id: 1, ...frame }),
+        // The button that stops this very card, and the helper's card in the place the task's map shows (task_map.js).
+        stopOf: (id) => ownLiveActionsEl(records.get(id))?.querySelector('[data-cancel-run]') ?? null,
+        shown: (id, on = true) => { card(id).dataset.mapPlace = on ? 'plate' : 'off'; },
+        offline: () => { online = false; emit('close', {}); },
+        online: () => { online = true; },
+        log: (data) => emit('log', { chat_id: 1, data }),
         state: (states) => instance.hydrateStateSnapshot(stateOf(states), Infinity, ++generation),
     };
 }

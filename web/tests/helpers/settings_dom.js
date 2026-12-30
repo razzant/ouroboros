@@ -10,6 +10,7 @@ import { NodeStub, setup } from '../dashboard_dom_fixture.js';
 export class Stub extends NodeStub {
     // No layout in this fixture; a geometry test supplies its own boxes.
     getBoundingClientRect() { return { x: 0, y: 0, top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 }; }
+    scrollIntoView() {}
     toggleAttribute(name, force = !this.hasAttribute(name)) {
         if (force) this.setAttribute(name, ''); else this.removeAttribute(name);
         return force;

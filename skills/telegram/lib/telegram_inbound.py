@@ -46,6 +46,54 @@ def _texts(lang: str) -> Mapping[str, str]:
     return _TEXTS[lang]
 
 
+def _rich_words(rich: Any) -> str:
+    """The words of one of Telegram's rich texts: a string, a list of them, or a node that styles its own ``text``."""
+    if isinstance(rich, (list, tuple)):
+        return "".join(map(_rich_words, rich))
+    return _rich_words(rich.get("text")) if isinstance(rich, Mapping) else rich if isinstance(rich, str) else ""
+
+
+def _passage(message: Mapping[str, Any]) -> tuple[str, bool]:
+    """The part of the replied message that stands in his Reply, and whether he selected it himself."""
+    quote = message.get("quote") if isinstance(message.get("quote"), Mapping) else {}
+    words = str(quote.get("text") or "") or "\n".join(filter(None, map(_rich_words, quote.get("rich_texts") or ())))
+    return words if words.strip() else "", bool(quote.get("is_manual"))
+
+
+def selected_excerpt(message: Mapping[str, Any]) -> Dict[str, Any]:
+    """The passage he selected of what he answers, as the host takes a Reply's excerpt (``reply_excerpt``): without a
+    position, since Telegram counts its bubble, not the stored text. {} for none and for one Telegram added itself: that
+    is no choice of his, and the host has the whole message."""
+    words, chosen = _passage(message)
+    return {"reply_excerpt": {"text": words, "start_utf16": None}} if words and chosen else {}
+
+
+def told_with(message: Mapping[str, Any], address: str) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """What the owner's message says besides his words: ``(reply_excerpt field, transport.message)``, each empty when it
+    says nothing. The passage he selected of a message the host holds (``address`` names its row) goes as his Reply's
+    excerpt (``selected_excerpt``). The rest travels in Telegram's own fields for the host's one reader of them
+    (``presence_message_facts``): who wrote a forwarded text, the message of another chat he answers, a passage no row
+    stands for, and the addresses behind linked words."""
+    facts: Dict[str, Any] = {}
+    if origin := message.get("forward_origin"):
+        facts["forward_origin"] = origin
+    if isinstance(elsewhere := message.get("external_reply"), Mapping):
+        facts["external_reply"] = {key: elsewhere[key] for key in ("origin", "chat", "message_id") if elsewhere.get(key)}
+    held = address.startswith("row:")
+    if not held and (passage := _passage(message)[0]):
+        facts["quote"] = {"text": passage}
+    typed = str(message.get("text") or "")
+    lead = len(typed) - len(typed.lstrip())  # the bridge hands typed words on without their outer blanks
+    for key, skipped in (("entities", lead), ("caption_entities", 0)):
+        links = [{"type": "text_link", "offset": start, "length": end - start, "url": entity.get("url")}
+                 for entity in message.get(key) or () if isinstance(entity, Mapping) and entity.get("type") == "text_link"
+                 and type(entity.get("offset")) is int and type(entity.get("length")) is int
+                 and (start := max(0, entity["offset"] - skipped)) < (end := entity["offset"] + entity["length"] - skipped)]
+        if links:
+            facts[key] = links
+    return selected_excerpt(message) if held else {}, facts
+
+
 def owner_client_id(bot: str, chat_id: int, message_id: int) -> str:
     return f"tg:{f'{bot}:' if bot else ''}{chat_id}:{message_id}"
 

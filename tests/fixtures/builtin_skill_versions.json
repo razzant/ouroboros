@@ -12,8 +12,8 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "e9cdc69d5ada7cd58aebd2616604aa0899bd28d2bb313c34f631c40168bdcb43",
-  "version": "1.1.5"
+  "content_hash": "0b8f9dffa9ed7e69bf6c01df92d7d3a3b3f1ee4aa304c188f9bd951750ac60f4",
+  "version": "1.1.9"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
@@ -28,35 +28,35 @@
   "version": "0.1.26"
  },
  "live_conversation": {
-  "content_hash": "2e736dddfca3efa0b7013a836b51cee4f16358b2db5a89e40daa9313933adad9",
-  "version": "0.1.67"
+  "content_hash": "821499296602f439e6c438d35b4de073e57f50b956de9868baf28fcdb9538d5e",
+  "version": "0.1.68"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "4948f6bf6bac8d5544d7bc8a391f99ad4959a58ba118502fd8fa6a86ee0997bc",
-  "version": "1.6.27"
+  "content_hash": "8da6b848f9232c69e5dd3d578df36cb1544d955194f6d58653d0d9e03f717a61",
+  "version": "1.6.30"
  },
  "templates": {
   "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
   "version": "1.1.0"
  },
  "ui_design": {
-  "content_hash": "95917dce44b37cd2b0f3675a10507ef364b7f70714794b6676239446f5696a61",
-  "version": "2.0.13"
+  "content_hash": "fd04f3675cde19d153fb6374e9ec9ae99c65f6689c36a962e44c651328bb2c8b",
+  "version": "2.0.16"
  },
  "ui_look": {
-  "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",
-  "version": "0.1.2"
+  "content_hash": "6b417f7aa9ca95b98b7482cb428c7191cce175048bbaf5ac3a77e4346489d885",
+  "version": "0.1.3"
  },
  "unix_computer_use": {
-  "content_hash": "8c9ed69b4a4854fa5bcecc05720a7f12c18245e1d633eeb45b6b121cbe6dd2d2",
-  "version": "0.11.0"
+  "content_hash": "646c6c15d44ae0a57e225a8c673ad47210ce1e284e1b39989eccd7c54d9b0b93",
+  "version": "0.11.1"
  },
  "windows_computer_use": {
-  "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",
-  "version": "0.1.1"
+  "content_hash": "99b055271a103b14803dde7c41f772b3dce7f2226cec0fc61cc018b949adde21",
+  "version": "0.1.2"
  }
 }

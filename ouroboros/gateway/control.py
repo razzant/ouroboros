@@ -20,13 +20,14 @@ from ouroboros.gateway._helpers import (UTF8JSONResponse, boot_precondition, jso
                                         take_panic, unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
-from ouroboros.git_observation import local_git_objects
+from ouroboros.git_observation import TargetReadError, local_git_objects
 from ouroboros.owner_commands import read_command
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
 from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
 
 if TYPE_CHECKING:
+    from ouroboros.store_switch import _TargetReaders
     from ouroboros.update_letter import CheckedReplacement
 
 log = logging.getLogger(__name__)
@@ -110,11 +111,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
 
 def _acquire_repo_mutation_lock() -> tuple[Any, JSONResponse | None]:
     """Serialize owner-triggered repo/reset mutations with managed updates."""
-    from supervisor.update_merge import (
-        acquire_update_lock,
-        active_update_tx,
-        release_update_lock,
-    )
+    from supervisor.update_merge import acquire_update_lock, active_update_tx
 
     try:
         lock_fh = acquire_update_lock()
@@ -123,13 +120,13 @@ def _acquire_repo_mutation_lock() -> tuple[Any, JSONResponse | None]:
             "Another update or recovery operation is already changing the checkout.",
             409,
         )
-    if active_update_tx():
-        release_update_lock(lock_fh)
-        return None, json_error(
-            "A managed update transaction is still active; finish or recover it first.",
-            409,
-        )
-    return lock_fh, None
+    try:
+        if active_update_tx():
+            return None, json_error("A managed update transaction is still active; finish or recover it first.", 409)
+        acquired, lock_fh = lock_fh, None
+        return acquired, None
+    finally:
+        _release_repo_mutation_lock(lock_fh)
 
 
 def _release_repo_mutation_lock(lock_fh: Any) -> None:
@@ -312,6 +309,36 @@ def _body_refusal() -> dict:
     return {"error": refusal, "code": _deployment_policy.body_owner()} if refusal else {}
 
 
+def _unreadable_target(reason: str, detail: str, status: dict | None = None) -> dict:
+    """Keep Git diagnostics in the preparation facts, outside the owner's message."""
+    log.warning("Cannot read the selected version: %s", detail)
+    return {"error": "Ouroboros could not read the selected version. Try again when it is available locally.",
+            "status": {**(status or {}), "details": detail}, "reason": reason, "outcome": "not_applied"}
+
+
+def _switch_precondition(root: Any, repo: Any, sha: str, *, restore: bool) -> tuple[_TargetReaders | None, dict | None]:
+    """Restore and Replace qualify the pinned commit before stopping work."""
+    from ouroboros.store_switch import ResetRecordError, target_readers
+    from supervisor.git_ops_rescue import ignored_transition_refusal
+
+    try:
+        readers = target_readers(root, repo, sha, restore=restore, replace=not restore)
+    except ResetRecordError as exc:
+        return None, {"error": str(exc), "reason": "reset_record_unreadable", "outcome": "not_applied"}
+    except TargetReadError as exc:
+        return None, _unreadable_target("restore_not_applied" if restore else "target_unreadable", str(exc))
+    if readers.constitution is False:
+        return None, {"error": "Choose a version with a nonempty BIBLE.md.", "reason": "replace_checkout_refused", "outcome": "not_applied"}
+    if readers.reset_refusal:
+        return None, {"error": readers.reset_refusal, "reason": "reset_profile_unavailable_in_target",
+                      "outcome": "not_applied"}
+    if risk := ignored_transition_refusal(sha, via_head=not restore):
+        error = (f"Restore was not applied because Git-ignored files could not be kept safe: {risk}. No work was stopped."
+                 if restore else risk)
+        return None, {"error": error, "reason": _IGNORED_UPDATE_RISK, "outcome": "not_applied"}
+    return readers, None
+
+
 def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
                           label: str = "") -> tuple[int, dict]:
     """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer the store switch until
@@ -319,9 +346,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
     lock refusal (409 ``restore_not_applied``) does not restart; the aborted-update path decides task readmission."""
     from supervisor.restart_returns import RestoreRestartReceiptUnavailable, interrupt_restart_return
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
-    from supervisor.git_ops_rescue import ignored_transition_refusal
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
-    from ouroboros.store_switch import HistoryHandoff, no_switch_intent, reset_profile_refusal, switch_or_reset
+    from ouroboros.store_switch import HistoryHandoff, UnreadableSwitch, no_switch_intent, switch_or_reset
 
     reason = {"ui_rollback": "ui_rollback", "vcs_rollback": "agent_rollback_tool"}[door]
     if managed := _body_refusal():
@@ -335,23 +361,20 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
     if lock_error is not None:
         return lock_error.status_code, json.loads(lock_error.body)
     try:
-        rc, target_sha, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        with local_git_objects():
+            rc, target_sha, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         if rc != 0:
             return 400, {"error": error or f"cannot resolve {target}"}
-        if incompatible := reset_profile_refusal(DRIVE_ROOT, REPO_DIR, target_sha.strip()):
-            return 409, {"error": incompatible, "reason": "reset_profile_unavailable_in_target"}
-        if at_risk := ignored_transition_refusal(target_sha.strip(), via_head=False):
-            return 409, {"error": "Restore was not applied because Git-ignored files could not be kept safe: "
-                                  f"{at_risk}. No work was stopped.",
-                         "reason": "ignored_files_at_risk", "outcome": "not_applied"}
-        with local_git_objects():
-            legacy_reader = git_capture(["git", "cat-file", "-e", f"{target_sha.strip()}:ouroboros/delegate_restart_records.py"])[0] != 0
+        target_sha = target_sha.strip()
+        readers, refusal = _switch_precondition(DRIVE_ROOT, REPO_DIR, target_sha, restore=True)
+        if refusal is not None:
+            return 409, refusal
         if (fence := _refused_stop("manual_rollback")) is not None:
             return fence.status_code, json.loads(fence.body)
         handoff = HistoryHandoff()
         try:
-            with interrupt_restart_return(DRIVE_ROOT, legacy_reader=legacy_reader) as settle:
-                outcome = switch_or_reset(DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=label or target,
+            with interrupt_restart_return(DRIVE_ROOT, legacy_reader=readers.legacy_reader) as settle:
+                outcome = switch_or_reset(DRIVE_ROOT, REPO_DIR, target_sha=target_sha, target_ref=label or target, readers=readers,
                     reason=reason, door=door, reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
                 settle(outcome)
         except Exception as exc:
@@ -368,6 +391,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         if not ok:
             if getattr(outcome, "before_tree_effects", False) and no_switch_intent(DRIVE_ROOT):
                 _respawn_workers_after_failed_update()
+                if isinstance(outcome, UnreadableSwitch):
+                    return 409, _unreadable_target("restore_not_applied", msg)
                 return 409, {"error": msg, "reason": "restore_not_applied", "outcome": "not_applied"}
             return 500, {"error": msg, "restart_required": True}
         try:
@@ -375,7 +400,10 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         except Exception:
             log.warning("rollback restart request failed", exc_info=True)
             restarting = False
-        if not restarting:
+        if restarting:
+            from supervisor.worker_health import record_update_restart
+            record_update_restart()
+        else:
             handoff.resume_inline()
         return 200, {"status": "ok" if restarting else "restart_required", "message": msg,
                      "restarting": restarting, "switch_deferred": deferred}
@@ -659,49 +687,51 @@ def _index_lock_precondition() -> JSONResponse | None:
 
 
 def _quiesce_repo_writers(reason: str) -> list[str]:
-    """Stop the repository writers with admission paused: a launch or Resume already writing its marks
-    hands over to the still-running pool first, and nothing new starts until the pool is stopped
-    (``workspace_preparation.pause_admission``); admission reopens for whatever follows."""
+    """Pause launches while existing launch and Resume writes hand over to the still-running pool."""
+    from supervisor.conversation_lane import retry_after_update_refusal
     from supervisor.workspace_preparation import pause_admission, resume_admission
 
     pause_admission()
     try:
-        return _stop_repo_writers(reason)
+        blockers = _stop_repo_writers(reason)
     finally:
         resume_admission()
+    if blockers:
+        retry_after_update_refusal()
+    return blockers
 
 
 def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor.workers import (
-        close_repo_writer_admission,
-        drain_repo_writers,
-        kill_workers_for_update,
-        open_repo_writer_admission,
-        repo_writer_gate_held,
-    )
+    from supervisor import conversation_lane, restart_retention as returns, workers as worker_state
+    from supervisor.worker_health import observe_stopping_calls
+    from supervisor.workers import begin_repo_writer_drain, drain_repo_writers
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
-    held = repo_writer_gate_held()  # an earlier refused stop still holds work: this one opens nothing it did not close
-    close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
+    undo_gate = begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = [f"active:{label}" for label in drain_repo_writers()]
-    if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
+    blocked = drain_repo_writers()
+    if blocked:
+        blocked[:] = [f"active:{label}" for label in blocked]  # keep the drain's matching writer facts
+    else:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
         from ouroboros.config import REPO_WRITER_DRAIN_SEC
 
         lanes = getattr(sys.modules.get("ouroboros.maintenance"), "child", None)  # never loaded: no lane, no child
         blocked = [f"maintenance:{lane}" for lane in (lanes.settle(REPO_WRITER_DRAIN_SEC) if lanes else ())]
     if blocked:
-        open_repo_writer_admission()
+        undo_gate()
         return blocked
-    from supervisor import restart_retention as returns, workers as worker_state
-
     try:
         with worker_state._queue_lock:
+            # An admitted turn can still be publishing. Teardown cannot return it on proof of a worker's exit.
+            if waiting := conversation_lane.awaiting_turns(include_reserved=True):
+                undo_gate()
+                return [f"conversation_handoff:{meta['task']['id']}" for meta in waiting]
             update_returns = returns.capture_update_returns(DRIVE_ROOT, worker_state.RUNNING, worker_state.WORKERS,
                                                             return_ids=())
     except Exception as exc:
+        undo_gate(keep_closed=True)  # an unverified return batch must still hold admission
         return [f"saved_work_handoff:{type(exc).__name__}: {exc}"]
     preserve_running_task_ids: set[str] = set()
     return_ids: set[str] = set()
@@ -730,21 +760,20 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 transaction_id=restart_transaction_id, direct=worker_state.direct_chat_turns(),
                 owner_wait_ids=owner_wait_ids, delegate_ids=preserve_running_task_ids, quiz_reader=False)
         except Exception as exc:
-            open_repo_writer_admission()
+            undo_gate()
             log.warning("Managed update owner-wait handoff preparation failed", exc_info=True)
             return [f"owner_wait_handoff:{type(exc).__name__}: {exc}"]
     with worker_state._queue_lock:
         for task_id, captured in update_returns["rows"].items():
             captured["returning"] = task_id in return_ids
     update_progress.advance("stopping_workers")
-    survivors = kill_workers_for_update(
-        result_reason="Task interrupted by an owner-requested managed update.",
-        terminal_status="interrupted",
-        preserve_running_task_ids=preserve_running_task_ids,
-    )
+    with observe_stopping_calls(DRIVE_ROOT, worker_state.RUNNING) as interrupted:
+        survivors = worker_state.kill_workers_for_update(
+            result_reason="Task interrupted by an owner-requested managed update.",
+            terminal_status="interrupted", preserve_running_task_ids=preserve_running_task_ids)
     if survivors:
-        if not held and survivors[0].startswith("services: "):
-            open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
+        if survivors[0].startswith("services: "):
+            undo_gate()  # refused before any work was asked to end
         return survivors
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
@@ -769,16 +798,16 @@ def _stop_repo_writers(reason: str) -> list[str]:
     except Exception as exc:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
-    if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
-        returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
+    if not blockers:
+        if restart_transaction_id:  # a helper started after the returns were named (#3192)
+            returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)
+        update_returns["interrupted_calls"] = (restart_transaction_id, interrupted)
     return blockers
 
 
 def _refused_stop(reason: str) -> JSONResponse | None:
-    """Stop the writers for one door (Update, Replace, Restore, ``vcs_rollback``): ``None``, or its refusal with the
-    work already given back. A service that did not end forbids the change of files, not the tasks, so the return asks
-    only that every worker of THIS attempt's pool ended. A survivor, an unsaved queue, a failed capture, an earlier
-    attempt's batch and the empty pool an earlier refused stop left prove no such thing: the gate stays closed."""
+    """Update, Replace and both Restore doors can return work despite a surviving service, but only with
+    this attempt's saved batch and proof its pool stopped. An earlier batch or an empty pool cannot prove that."""
     from supervisor import restart_retention as returns
     from supervisor.workers import repo_writer_gate_held
 
@@ -794,28 +823,30 @@ def _refused_stop(reason: str) -> JSONResponse | None:
 
 
 def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
-    """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
-    Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
-    refused stop) and when the return of work after a teardown (RETURNED) left no pool to take it. An open gate
-    with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself, so no
-    sentence beside one calls the repository unchanged."""
-    from supervisor.workers import repo_writer_gate_held
+    """A held gate or a failed return needs Restart. A stash note alone speaks for local files."""
+    from supervisor.workers import RUNNING, repo_writer_gate_held
 
     held = repo_writer_gate_held()
     restart_required = held or returned is False
-    active = [str(item)[len("active:"):] for item in blockers if str(item).startswith("active:")]
+    writers = getattr(blockers, "writers", {})
     files = "" if stash_note else " The repository was not changed."
-    if restart_required:
+    handoff = all(item.startswith("conversation_handoff:") for item in blockers)
+    if returned is None and blockers and (handoff or all(item.startswith("active:") for item in blockers)):
+        # Only the lane row's own folder fact: a placement retry alone can have other causes.
+        folder = handoff and any(RUNNING.get(item.partition(":")[2], {}).get("_placement_folder_wait") for item in blockers)
+        turns = {row["kind"] for row in writers.values() if row.get("executor") != "inline_call"}
+        advice = ("New work is held. Restart Ouroboros to continue." if held
+                  else "A conversation is waiting for its Project folder. Restore the folder or choose a usable one, then try again." if folder
+                  else "A conversation was waiting to start. Please try again shortly." if handoff
+                  else "Answer any open question, then try again when the work finishes." if turns
+                  else "Try again when it finishes.")
+        if not held and "direct_chat" in turns:
+            advice = "If you paused the chat, resume it. " + advice
+        error = f"No work was stopped by this request.{files} {advice}"
+    elif restart_required:
         left = ("Work is held: it could not be proven stopped or brought back." if held
                 else "Work was interrupted and the workers did not start again.")
-        error = (f"Nothing was applied.{files} {left} Restart Ouroboros to continue; the blockers name what did "
-                 "not settle.")
-    elif active and len(active) == len(blockers):
-        error = (
-            f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
-            "was not changed; wait for it to finish, pause it, or restart Ouroboros to clear the blocker. Paused work "
-            "stays paused until you resume it, and a review that is already running can still block the request."
-        )
+        error = f"Nothing was applied.{files} {left} Restart Ouroboros to continue. The blockers name what did not settle."
     elif returned:
         error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
                  "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
@@ -823,16 +854,12 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
     else:
         error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
-    return JSONResponse(
-        {
-            "error": error,
-            "reason": "update_writer_fence_blocked",
-            "blockers": blockers,
-            "restart_required": restart_required,
-            **({"stash_note": stash_note} if stash_note else {}),
-        },
-        status_code=409,
-    )
+    summary = " " + update_progress.writer_summary(writers) if writers else ""
+    return JSONResponse({
+        "error": error + summary, "reason": "update_writer_fence_blocked", "blockers": blockers,
+        **({"active_writers": writers} if writers else {}),
+        "restart_required": restart_required, **({"stash_note": stash_note} if stash_note else {}),
+    }, status_code=409)
 
 
 def _rollback_fenced_update(reason: str, error: str, *, handoff=None, **extra: Any) -> JSONResponse:
@@ -876,7 +903,7 @@ def _rollback_fenced_update(reason: str, error: str, *, handoff=None, **extra: A
 def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Exception, payload: dict) -> JSONResponse | None:
     """Only a producer's no-tree-effect proof can disarm this Replace without rollback."""
     import subprocess
-    from ouroboros.store_switch import SwitchIntentPending, UnappliedSwitch
+    from ouroboros.store_switch import SwitchIntentPending, UnappliedSwitch, UnreadableSwitch
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
     from supervisor.update_merge import settle_replace_refusal
 
@@ -904,11 +931,14 @@ def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Except
         # Even failed custody cleanup cannot justify a destructive rollback of untouched local files.
         return JSONResponse({**payload, "error": str(exc), "rolled_back": False, "restart_required": True}, status_code=500)
     _respawn_workers_after_failed_update("managed_update:replace_recovery")
-    if git_failure:
-        detail = f"Git refused its first checkout step: {detail}"
-    return JSONResponse({**payload, "error": f"the update was not applied: {detail}", "outcome": "not_applied",
-                         "reason": "replace_not_applied" if git_failure else "replace_checkout_refused",
-                         "abandoned": True, "rolled_back": False}, status_code=409)
+    reason = "replace_not_applied" if git_failure else "replace_checkout_refused"
+    if isinstance(failure, UnreadableSwitch):
+        refusal = _unreadable_target(reason, detail, payload.get("status"))
+    else:
+        if git_failure:
+            detail = f"Git refused its first checkout step: {detail}"
+        refusal = {"error": f"the update was not applied: {detail}", "reason": reason, "outcome": "not_applied"}
+    return JSONResponse({**payload, **refusal, "abandoned": True, "rolled_back": False}, status_code=409)
 
 
 def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branch: str = "", handoff=None) -> JSONResponse:
@@ -922,6 +952,8 @@ def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branc
         restarting = False
         restart_error = f"{type(exc).__name__}: {exc}"
     if restarting:
+        from supervisor.worker_health import record_update_restart
+        record_update_restart()
         update_progress.advance("restart_requested")
         return UTF8JSONResponse({"status": "ok", "restarting": True, **details})
     if handoff is not None:
@@ -1291,26 +1323,17 @@ def _apply_smart_update_fenced(
     expected_target_sha: str,
     strategy: str = "auto_merge",
 ) -> JSONResponse:
-    from supervisor.update_merge import (
-        acquire_update_lock,
-        active_update_tx,
-        plan_managed_update_merge,
-        release_update_lock,
-    )
+    from supervisor.update_merge import active_update_tx, plan_managed_update_merge
 
-    refusal = _index_lock_precondition()
-    if refusal is not None:
+    if (refusal := _index_lock_precondition()) is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
     if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, strategy=strategy):
         return UTF8JSONResponse(invalid, status_code=409)
+    lock_fh, lock_error = _acquire_repo_mutation_lock()
+    if lock_error is not None:
+        return lock_error
     try:
-        lock_fh = acquire_update_lock()
-    except RuntimeError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=409)
-    try:
-        if active_update_tx():
-            return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
         from supervisor.queue_snapshot import saved_queue_ready
         if plan.get("kind") == "conflicting" and not saved_queue_ready():
             from supervisor.update_recovery import assisted_dispatch_refusal
@@ -1350,9 +1373,7 @@ def _apply_smart_update_fenced(
         return _apply_clean_merge_fenced(request, plan2, tx)
     except Exception as exc:
         log.error("managed smart update failed after writer fence", exc_info=True)
-        from supervisor.update_merge import active_update_tx as _active_tx
-
-        pending = _active_tx()
+        pending = active_update_tx()
         restore = pending.get("stash_restore")
         if restore or pending.get("phase") == "stashing_local_work":
             # Stash push/restore may already have moved files. Keep its recovery marker; rolling back
@@ -1377,23 +1398,7 @@ def _apply_smart_update_fenced(
         _respawn_workers_after_failed_update()
         return json_exception(exc, 500)  # recorded once above, with its stack
     finally:
-        release_update_lock(lock_fh)
-
-
-async def _apply_smart_update(
-    request: Request,
-    *,
-    expected_base_sha: str,
-    expected_target_sha: str,
-    strategy: str = "auto_merge",
-) -> JSONResponse:
-    return await asyncio.to_thread(
-        _apply_smart_update_fenced,
-        request,
-        strategy=strategy,
-        expected_base_sha=expected_base_sha,
-        expected_target_sha=expected_target_sha,
-    )
+        _release_repo_mutation_lock(lock_fh)
 
 
 @update_progress.observe_result
@@ -1412,32 +1417,27 @@ def _apply_replace_recovery_fenced(
         checkout_and_reset,
         prepare_managed_update,
     )
-    from supervisor.git_ops_rescue import ignored_transition_refusal
     from supervisor.update_merge import (
-        acquire_update_lock,
         active_update_tx,
         plan_managed_update_merge,
-        release_update_lock,
         update_restart_smoke,
         write_update_tx,
     )
 
-    refusal = _index_lock_precondition()
-    if refusal is not None:
+    if (refusal := _index_lock_precondition()) is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
     if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, strategy="replace"):
         return UTF8JSONResponse(invalid, status_code=409)
-    try:
-        lock_fh = acquire_update_lock()
-    except RuntimeError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=409)
+    lock_fh, lock_error = _acquire_repo_mutation_lock()
+    if lock_error is not None:
+        return lock_error
     handoff = HistoryHandoff()
+    deferred = False
     try:
-        if active_update_tx():
-            return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
-        if at_risk := ignored_transition_refusal(expected_target_sha):
-            return json_error(at_risk, 409, reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
+        readers, refusal = _switch_precondition(DRIVE_ROOT, REPO_DIR, expected_target_sha, restore=False)
+        if refusal is not None:
+            return UTF8JSONResponse(refusal, status_code=409)
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
         if (fence := _refused_stop("replace_recovery")) is not None:
             return fence
@@ -1475,13 +1475,11 @@ def _apply_replace_recovery_fenced(
         _write_update_intent(dict(payload["update_intent"]))
         try:
             update_progress.advance("applying")
-            # A target without the store: the switch intent, the checkout moves at the restart exit
-            # (store_switch); its smoke is the post-boot one the pending transaction already runs. The intent names
-            # this attempt, so only the seam's refusal of THIS intent abandons it at the next boot (update_merge).
+            # A deferred checkout gets its smoke at boot. Only refusal of this attempt disarms it.
             checkout = switch_or_reset(
                 DRIVE_ROOT, REPO_DIR, target_sha=expected_target_sha, target_ref=str(tx["target_ref"]),
-                reason="ui_update_apply", door="update_replace",
-                reset=lambda: checkout_and_reset(BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset"),
+                reason="ui_update_apply", door="update_replace", readers=readers,
+                reset=lambda: checkout_and_reset(BRANCH_DEV, reason="ui_update_apply", unsynced_policy="rescue_and_reset", verified_replace_sha=readers.sha),
                 handoff=handoff, attempt_id=tx["attempt_id"])
         except Exception as exc:
             from supervisor.git_ops_reset import refusal_text
@@ -1512,6 +1510,9 @@ def _apply_replace_recovery_fenced(
                                  keep_branch=str(payload.get("keep_branch") or ""), handoff=handoff)
     except Exception as exc:
         log.error("managed replace recovery failed after writer fence", exc_info=True)
+        if deferred:  # The recorded switch still needs both Git markers, even in applying_replace.
+            return json_error("Replace is pending. Quit and reopen the app or restart the server process to recover.",
+                              rolled_back=False, restart_required=True)
         if active_update_tx():
             return _rollback_fenced_update(
                 "replace_update_exception", f"managed recovery failed: {type(exc).__name__}: {exc}", handoff=handoff,
@@ -1519,7 +1520,7 @@ def _apply_replace_recovery_fenced(
         _respawn_workers_after_failed_update()
         return json_exception(exc, 500)  # recorded once above, with its stack
     finally:
-        release_update_lock(lock_fh)
+        _release_repo_mutation_lock(lock_fh)
 
 
 async def api_update_apply(request: Request) -> JSONResponse:
@@ -1561,7 +1562,8 @@ async def api_update_apply(request: Request) -> JSONResponse:
         return await asyncio.to_thread(_apply_replace_recovery_fenced, request, expected_base_sha=expected_base_sha,
                                        expected_target_sha=expected_target_sha)
     # Both plans must respect the owner's choice. Only assisted permits a resolver.
-    return await _apply_smart_update(
+    return await asyncio.to_thread(
+        _apply_smart_update_fenced,
         request,
         strategy=strategy,
         expected_base_sha=expected_base_sha,

@@ -94,7 +94,7 @@ class Worker:
     active_capacity: bool = True
     # Unlike temporary reaping, the readiness owner exhausted its bounded attempts.
     readiness_exhausted: bool = False
-    process_birth: str = ""  # measured between two answers that this Process lives; it admits rows, never a signal
+    process_birth: str = ""  # surely this Process's own (``child_births``, or its row); admits rows, never a signal
     ready_identity: tuple[int, str] | None = None
     booting: bool = False  # positive readiness-owner reservation, not arbitrary reaping
     quiescence_token: str = ""
@@ -341,6 +341,7 @@ def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = Fal
 import threading as _threading
 # Admission and activity registration share this short lock; execution never holds it.
 _repo_writer_gate_lock = _threading.RLock()
+_repo_writer_gate_owner: object | None = None  # two Restore requests can have the same reason and no return id
 _repo_writer_gate_reason = ""
 _repo_writer_return_id = ""
 _repo_writer_boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None
@@ -349,10 +350,33 @@ _repo_writer_boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None
 def close_repo_writer_admission(reason: str, return_id: str = "", *,
                                boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None) -> None:
     """Close the gate with this Apply's return ID or boot's queue-only proof, if any."""
-    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof, _repo_writer_gate_owner
     with _repo_writer_gate_lock:
+        _repo_writer_gate_owner = object()
         _repo_writer_gate_reason = str(reason or "managed update")
         _repo_writer_return_id, _repo_writer_boot_quiz_proof = return_id, boot_quiz_proof
+
+
+def begin_repo_writer_drain(reason: str, return_id: str):
+    """Close for this attempt. Only a refusal before teardown may undo that exact change."""
+    with _repo_writer_gate_lock:
+        prior, old_id, proof = _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
+        previous = _repo_writer_gate_owner
+        close_repo_writer_admission(reason, return_id)
+        installed = _repo_writer_gate_owner
+
+    def undo(*, keep_closed: bool = False) -> None:
+        global _repo_writer_gate_owner
+        with _repo_writer_gate_lock:
+            if _repo_writer_gate_owner is not installed:
+                return
+            if prior:
+                close_repo_writer_admission(prior, old_id, boot_quiz_proof=proof)
+                _repo_writer_gate_owner = previous
+            elif not keep_closed:
+                open_repo_writer_admission()
+
+    return undo
 
 
 def handoff_repo_writer_admission(reason: str, *, replacing: str) -> None:
@@ -366,10 +390,11 @@ def handoff_repo_writer_admission(reason: str, *, replacing: str) -> None:
 
 def open_repo_writer_admission(expected_reason: str = "") -> bool:
     """Open the process-local gate, optionally only for the exact current owner."""
-    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof, _repo_writer_gate_owner
     with _repo_writer_gate_lock:
         if expected_reason and _repo_writer_gate_reason != expected_reason:
             return False
+        _repo_writer_gate_owner = None
         _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof = "", "", None
     return True
 

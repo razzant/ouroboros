@@ -1312,12 +1312,13 @@ test('a Project away keeps the typed pending photo once and retains nested check
     assert.equal(first.image_base64.length, 2_796_204, 'another subscriber keeps the original frame bytes');
 });
 
-test('Main suspended keeps what it would draw; back, that is drawn before the census reads; a Project keeps nothing', () => {
+test('a room only covered keeps what it would draw; back, that is drawn before the census reads; a Project replaced keeps its pending rows', () => {
     const instances = new Map();
     const order = [];
     const rooms = createRoomRetirement({ instances, latestSnapshot: () => ({ data: { works: [] } }) });
-    const main = room();
-    main.keeps = { admits: () => true, receipt: () => false };
+    const main = room(), keeps = { admits: () => true, receipt: () => false, pending: { admits: () => false } };
+    main.keeps = keeps;
+    main.leave = (under) => order.push(['leave', under]);
     main.ws.pause = function (...args) { this.paused = true; order.push(['pause', ...args]); };
     main.ws.resume = function () { this.paused = false; order.push('resume'); };
     main.stay = () => order.push('stay');
@@ -1325,12 +1326,26 @@ test('Main suspended keeps what it would draw; back, that is drawn before the ce
     main.hydrateStateSnapshot = () => order.push('census');
     rooms.suspend(main);
     rooms.restore(main);
-    assert.deepEqual(order, [['pause', main.keeps.admits, main.keeps.receipt], 'stay', 'resume', 'back', 'census']);
-    const project = room();
-    project.ws.pause = function (...args) { this.paused = true; order.push(['project', ...args]); };
-    instances.set('p1', project);
-    rooms.putAway('p1');
-    assert.deepEqual(order.at(-1), ['project', undefined, undefined]);
+    assert.deepEqual(order, [['leave', 'room'], ['pause', keeps.admits, keeps.receipt], 'stay', 'resume', 'back', 'census']);
+    // A Project under an open place is only covered, as Main is; one another place replaces keeps less.
+    const usual = ['pause', keeps.admits, keeps.receipt], pending = ['pause', keeps.pending.admits, undefined];
+    for (const [how, steps, expected] of [
+        ['covered by a place', ['suspend'], [['leave', 'place'], usual]],
+        ['covered twice', ['suspend', 'suspend'], [['leave', 'place'], usual]],
+        ['put away', ['putAway'], [['leave', ''], pending]],
+        ['replaced', ['retire'], [['leave', ''], pending]],
+        ['really left while it rests under a place', ['suspend', 'putAway'], [['leave', 'place'], usual, ['leave', ''], pending]],
+        ['and only once', ['suspend', 'putAway', 'putAway', 'suspend'], [['leave', 'place'], usual, ['leave', ''], pending]],
+    ]) {
+        const project = room(), said = [];
+        project.keeps = keeps;
+        project.leave = (under) => said.push(['leave', under]);
+        project.ws.pause = function (...args) { this.paused = true; said.push(['pause', ...args]); };
+        instances.set('p1', project);
+        for (const step of steps) if (step === 'suspend') rooms.suspend(project, 'place'); else rooms[step]('p1');
+        assert.deepEqual(said, expected, how);
+        rooms.retiring.clear();
+    }
 });
 
 test('a room hears its window only while it is not away; a read the hidden window held waits for a show or a leaving', async () => {

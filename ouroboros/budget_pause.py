@@ -235,7 +235,8 @@ def _bind_tool_future(row: dict, future: Any) -> None:
         row["future"] = future
     def done(_future):
         with _TOOL_LOCK:
-            row["done"] = True
+            # Holds may outlive a completed tool. Its callbacks and traceback belong to the caller.
+            row["done"], row["future"] = True, None
         _finish_tool_row(row)
     future.add_done_callback(done)
 
@@ -261,7 +262,8 @@ def _tool_owner_release(row: dict) -> Callable[[], None]:
             # No logical timeout/control wait here: it would abandon this tail
             # again. Direct Stop remains cooperative; Panic/process exit is independent.
             try:
-                future.exception()  # physical join, without adopting its result or exception
+                if future is not None:  # else it already finished and only its holds remain
+                    future.exception()  # physical join, without adopting its result or exception
             except Exception:  # a cancelled-before-entry Future has also finished
                 pass
             _finish_tool_row(row)  # passive done callbacks need not have run
@@ -1345,7 +1347,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         ready, start = row.get("sleep_ready") or {}, grant["consumed_at"]  # it slept until ready; its turn came after
         slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
         messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
-                        by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
+                        ctx=ctx, by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
         if row.get("external_custody"):
             messages.append({"role": "user", "content": (
                 "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
@@ -1433,6 +1435,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
         refresh = _refresh_planning_threshold(ctx, budget_remaining_usd, usage)
     waiter = getattr(ctx, "model_wait_context", None)
     restored, published, exposure = len(messages), "", getattr(ctx, "_sleep_interaction_seen", None)
+    attention = getattr(ctx, "_wait_attention_cursors", None)
     # Grant to consumption is still the sleep, or the bounded task's Pause (the grant's
     # live exclusion, #939): folded once below. Otherwise the legacy clock runs on.
     excluded = row.get("reason") == REASON_SLEEP or bool((getattr(ctx, "budget_pause_resume", None) or {})
@@ -1473,6 +1476,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
             break
         except Exception as exc:
             ctx._budget_paused_sec, ctx._sleep_interaction_seen = live[0], exposure  # unshown with its disclosure
+            ctx._wait_attention_cursors = attention
             if waiter is not None:
                 with waiter.lock:
                     waiter.budget_paused_sec, waiter.sleep_started_monotonic = live[1:]

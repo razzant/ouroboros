@@ -48,8 +48,336 @@ def forget_dating(root):
         conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (room_messages.GENERATION_KEY, room_messages.REVISION_KEY))
 
 
+def test_dating_and_evidence_select_a_retained_opening_by_the_projects_reservation(bus):
+    from ouroboros import chat_references, dialogue_evidence, owner_words
+    from ouroboros.chat_chain import format_address
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._bindings import save_bindings
+
+    root = bus.root
+    room = registry.create_project(root, "garden")["chat_id"]
+    stale = registry.create_project(root, "shed")["chat_id"]
+    ref, text = owner_row_source({"chat_id": 1, "ts": PAST("08:00"), "direction": "in",
+                                  "client_message_id": "opening", "text": "Retained request"})
+    save_bindings(root, {"bindings": {"first": {"project_id": "garden", "project_chat_id": stale,
+                                               "source_ref": ref, "source_text": text, "source_projectable": True}}})
+    reply = {"address": format_address(ref)}
+    for chat, expected in ((stale, False), (room, True)):
+        assert room_messages.newest(root, chat) == (ref["ts"] if expected else "")
+        assert (text in dialogue_evidence.read_room_source(root, chat)["text"]) is expected
+        ctx = ToolContext(repo_dir=root, drive_root=root, task_id="reader", current_chat_id=chat, task_metadata={})
+        captured = dialogue_evidence.WorkRoom(chat, chat)
+        assert (text in owner_words.owner_words_text(ctx, room=captured)) is expected
+        assert bool(chat_references.visible_source_reply(root, ref, chat, reply=reply, visibility={})) is expected
+
+
 def room_facts(root, room):
     return {key: value for key, value in (ds.room(root, room) or {}).items()}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_correction_uses_the_rooms_in_history_without_validating_unrelated_routing(bus, stale):
+    from ouroboros import chat_chain
+    from ouroboros.owner_relay import owner_row_source
+    from tests._bindings import save_bindings
+
+    root = bus.root
+    room = registry.create_project(root, "alpha", name="Alpha")["chat_id"]
+    other = registry.create_project(root, "other", name="Other")["chat_id"]
+    opening = {"chat_id": 1, "direction": "in", "text": "Open", "ts": PAST("06:00")}
+    ds.append(root, "chat", opening)
+    ds.append(root, "chat", {"chat_id": other, "direction": "out", "text": "Reply",
+                             "task_id": "work", "ts": PAST("07:00")})
+    ref, _ = owner_row_source(opening)
+    # A numeric string admits the physical opening but does not move the work's speech.
+    held = str(other if stale else room)
+    save_bindings(root, {"bindings": {"work": {"task_id": "work", "project_id": "alpha",
+                                               "project_chat_id": held, "source_ref": ref}}})
+    with pytest.raises(ValueError):
+        registry.RoomResolver(root, current=True)("work")
+    expected = {room: PAST("06:00"), other: PAST("07:00")}
+    for chat, stamp in expected.items():
+        assert [entry.row["ts"] for entry in chat_chain.room_rows(root, chat)] == [stamp]
+    path = registry._registry_path(root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    next(row for row in data["projects"] if row["id"] == "other")["routing_generation"] = "broken"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    forget_dating(root)
+    dated(root)
+    assert {chat: time_of(root, chat) for chat in expected} == expected
+
+
+@pytest.mark.parametrize("remaining", ["", PAST("06:00")], ids=["empty", "earlier"])
+def test_replacing_an_incorrect_date_advances_once_and_only_after_a_good_read(bus, monkeypatch, remaining):
+    from ouroboros import project_dialogue, store_bindings
+    from ouroboros.gateway.state_publication import _dialogue_revision
+    from ouroboros.owner_relay import owner_row_source
+
+    root = bus.root
+    room = registry.create_project(root, "correct", name="Correct")["chat_id"]
+    ref, text = owner_row_source({"direction": "in", "chat_id": 1, "text": "Missing", "ts": PAST("08:00")})
+    registry.bind_task_to_project(root, "old", "correct", room, origin={"ref": ref, "text": text})
+    dated(root)
+    if remaining:
+        message_bus.send_with_budget(room, "Original", ts=remaining)
+    with ds.transaction(root, write=True) as conn:
+        room_messages.note(conn, [(room, PAST("09:00"))])
+    revision = ds.meta(root, room_messages.REVISION_KEY)
+    key = _dialogue_revision(root)
+    assert key is not None
+
+    def missing(*_args, **_kwargs):
+        raise ds.StoreBusy("unreadable")
+
+    readers = [(registry, "reserved_rooms"), (store_bindings, "projection"), (store_bindings, "room_rows"),
+               (project_dialogue, "resolve_owner_message_source")]
+    if remaining:
+        readers.append((ds, "rows_at"))
+    for source, name in readers:
+        with monkeypatch.context() as failed:
+            failed.setattr(source, name, missing)
+            with pytest.raises(ds.StoreBusy):
+                room_messages.reread(root, room, replace=True)
+        assert _dialogue_revision(root) == key and time_of(root, room) == PAST("09:00")
+    for _ in range(2):
+        assert room_messages.reread(root, room, replace=True)
+        assert time_of(root, room) == remaining and _dialogue_revision(root) != key
+        assert ds.meta(root, room_messages.REVISION_KEY) == revision + 1
+        [project] = registry.projects_summary(root, by_message=True)
+        assert project["last_message_source"] == ("message" if remaining else "created")
+
+
+def test_an_unreadable_retained_opening_cannot_erase_its_date(bus):
+    from ouroboros import store
+    from ouroboros.owner_relay import owner_row_source
+
+    root = bus.root
+    room = registry.create_project(root, "copy", name="Copy")["chat_id"]
+    dated(root)
+    ref, text = owner_row_source({"direction": "in", "chat_id": 1, "text": "Open", "ts": PAST("08:00")})
+    registry.bind_task_to_project(root, "copy", "copy", room,
+                                  origin={"ref": ref, "text": text, "snapshot": {"projectable": True}})
+    before = room_messages.read(root)
+    assert before[0][room] == ref["ts"]
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    with pytest.raises(ds.StoreError):
+        room_messages.reread(root, room, replace=True)
+    assert room_messages.read(root) == before
+    forget_dating(root)
+    dated(root)
+    assert room not in room_messages.read(root)[0]
+
+
+def test_a_damaged_opening_keeps_its_date_without_blocking_the_next_project(bus, monkeypatch, caplog):
+    from ouroboros import project_dialogue, store
+    from ouroboros.owner_relay import owner_row_source
+
+    root = bus.root
+    first, other = sorted((registry.create_project(root, name, name=name.title()) for name in ("copy", "other")),
+                          key=lambda project: project["chat_id"])
+    room, healthy = first["chat_id"], other["chat_id"]
+    dated(root)
+    ref, text = owner_row_source({"direction": "in", "chat_id": 1, "text": "Open", "ts": PAST("08:00")})
+    registry.bind_task_to_project(root, "copy", first["id"], room,
+                                  origin={"ref": ref, "text": text, "snapshot": {"projectable": True}})
+    assert time_of(root, room) == ref["ts"]
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    # A second opening still needs a lookup. Its read failure must win over the known gap.
+    missing, words = owner_row_source({"direction": "in", "chat_id": 1, "text": "Missing", "ts": PAST("05:00")})
+    registry.bind_task_to_project(root, "lookup", first["id"], room, origin={"ref": missing, "text": words})
+    message_bus.send_with_budget(healthy, "Actual message", ts=PAST("07:00"))
+    with ds.transaction(root, write=True) as conn:
+        room_messages.note(conn, [(healthy, PAST("09:00"))])
+        ds._set_meta(conn, room_messages.GENERATION_KEY, 1)
+    revision = ds.meta(root, room_messages.REVISION_KEY)
+    for failure in (ds.StoreBusy, ds.StoreMigrating, ds.StoreError, OSError):
+        def unavailable(*_args, error=failure):
+            raise error("lookup failed")
+
+        with monkeypatch.context() as held:
+            held.setattr(project_dialogue, "resolve_owner_message_source", unavailable)
+            with pytest.raises(failure, match="lookup failed"):
+                room_messages.run(root, lambda: False)
+        assert room_messages.read(root) == (None, None) and room_messages.due(root, {}, {}, False)
+    caplog.clear()
+    dated(root)
+    assert any(record.name == room_messages.__name__ and room in record.args for record in caplog.records)
+    assert ds.meta(root, room_messages.REVISION_KEY) == revision + 1
+    assert [(p["chat_id"], p["last_message_at"]) for p in registry.projects_summary(root, by_message=True)] == [
+        (room, ref["ts"]), (healthy, PAST("07:00"))]
+
+
+def test_replaced_bindings_keep_a_date_for_an_unknown_reply_but_retry_a_failed_probe(bus, monkeypatch, caplog):
+    from ouroboros import room_appearances, room_membership
+    from ouroboros.chat_references import reference_from_row
+    from tests._dialogue import import_all, seed
+
+    root = bus.root
+    room = registry.create_project(root, "reply", name="Reply")["chat_id"]
+    target = {"chat_id": room, "direction": "out", "text": "Target", "ts": PAST("06:00")}
+    legacy = reference_from_row(target)
+    legacy.pop("target_home")
+    reply = {"chat_id": 1, "direction": "in", "text": "Answer", "ts": PAST("08:00"), "reply_to": legacy}
+    seed(root, archives={"chat_20261001T000000.jsonl": [json.dumps(target)[:20] + "\n", reply]})
+    import_all(root)
+    room_appearances.run(root, lambda: False)
+    dated(root)
+    with ds.transaction(root, write=True) as conn:
+        room_messages.note(conn, [(room, reply["ts"])])
+        ds._set_meta(conn, room_messages.BINDINGS_KEY, ["replaced", 1])
+    before = room_messages.read(root)
+
+    def unavailable(*_args):
+        raise ds.StoreBusy("held")
+
+    with monkeypatch.context() as held:
+        held.setattr(room_membership, "unknown_target_rooms", unavailable)
+        with pytest.raises(ds.StoreBusy):
+            room_messages.run(root, lambda: False)
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == ["replaced", 1]
+    caplog.clear()
+    dated(root)
+    assert room_messages.read(root) == before
+    assert any(record.name == room_messages.__name__ and room in record.args for record in caplog.records)
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_a_reply_index_rebuild_prevents_a_destructive_correction(bus, monkeypatch, during):
+    from ouroboros import room_appearances
+
+    root = bus.root
+    room = registry.create_project(root, "reply", name="Reply")["chat_id"]
+    dated(root)
+    message_bus.send_with_budget(room, "Earlier", ts=PAST("06:00"))
+    with ds.transaction(root, write=True) as conn:
+        room_messages.note(conn, [(room, PAST("09:00"))])
+    before, newest = room_messages.read(root), room_messages.newest
+
+    def reopen():
+        with ds.transaction(root, write=True) as conn:
+            room_appearances.owe_restored_targets(conn)
+
+    def change_coverage(*args, **kwargs):
+        result = newest(*args, **kwargs)
+        if during:
+            reopen()  # a progress import can reopen the pass without moving the chat end
+        else:
+            room_appearances.run(root, lambda: False)
+        return result
+
+    if not during:
+        reopen()
+    with monkeypatch.context() as race:
+        race.setattr(room_messages, "newest", change_coverage)
+        with pytest.raises(ds.StoreError):
+            room_messages.reread(root, room, replace=True)
+    assert room_messages.read(root) == before
+    if during:
+        room_appearances.run(root, lambda: False)
+    assert room_messages.reread(root, room, replace=True) and time_of(root, room) == PAST("06:00")
+
+
+def test_an_incomplete_archive_allows_a_proven_increase_but_cannot_lower_a_date(bus, monkeypatch, caplog):
+    from ouroboros import dialogue_import, maintenance, room_appearances
+    from ouroboros.owner_relay import owner_row_source
+    from tests._dialogue import seed
+
+    root = bus.root
+    first, second = sorted((registry.create_project(root, name, name=name.title()) for name in ("early", "busy")),
+                           key=lambda project: project["chat_id"])
+    room = second["chat_id"]
+    segment = "chat_20261001T000000.jsonl"
+    seed(root, archives={segment: [{"direction": "in", "chat_id": 1, "text": "Earlier", "ts": PAST("05:00")}]})
+    dialogue_import.cutover(root)
+    dated(root)
+    message_bus.send_with_budget(1, "Work", ts=PAST("07:00"), task_id="late")
+    seed(root, archives={segment: ["\n"]})
+    dialogue_import._plan(root, "chat", dialogue_import.segment_plan(root, "chat"))
+    assert ds.range_coverage(root, "chat")["mismatch"] == 1
+    ref, text = owner_row_source({"direction": "in", "chat_id": 1, "text": "Missing", "ts": PAST("08:00")})
+    held = ds.meta(root, room_messages.BINDINGS_KEY)
+    binding = registry.bind_task_to_project(root, "early", first["id"], first["chat_id"],
+                                            origin={"ref": ref, "text": text})
+    assert binding["source_text"] == text and "source_projectable" not in binding
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == held
+    with pytest.raises(ds.StoreError):
+        room_messages.newest(root, first["chat_id"])
+    with busy_store_and_job_row(monkeypatch):
+        registry.bind_task_to_project(root, "late", second["id"], room, origin={"absent": "system"})
+    caplog.clear()
+    assert maintenance.run_job(root, room_messages.JOB)["items"] == 2
+    assert any(record.name == room_messages.__name__ and first["chat_id"] in record.args for record in caplog.records)
+    assert first["chat_id"] not in room_messages.read(root)[0]
+    assert time_of(root, room) == PAST("07:00")
+    with ds.transaction(root, write=True) as conn:
+        room_messages.note(conn, [(room, PAST("09:00"))])
+    before = room_messages.read(root)
+    with pytest.raises(ds.StoreError):
+        room_messages.reread(root, room, replace=True)
+    assert room_messages.read(root) == before
+
+    # An appearance job cannot start while this archive has a recorded mismatch.
+    # A real pending import must still hold back the correction until it finishes.
+    with ds.transaction(root, write=True) as conn:
+        ds._set_meta(conn, room_messages.GENERATION_KEY, 1)
+        room_appearances.owe_restored_targets(conn)
+    assert not room_appearances.due(root, {}, {}, False)
+    pending = "chat_20261002T000000.jsonl"
+    seed(root, archives={pending: ["\n"]})
+    dialogue_import._plan(root, "chat", dialogue_import.segment_plan(root, "chat"))
+    assert ds.range_coverage(root, "chat")["pending"] == 1
+    with pytest.raises(ds.StoreMigrating):
+        room_messages.run(root, lambda: False)
+    assert room_messages.read(root) == (None, None)
+    assert dialogue_import.import_segment(root, "chat", pending)["status"] == "done"
+    assert not room_appearances.due(root, {}, {}, False)
+    caplog.clear()
+    dated(root)
+    assert room_messages.read(root) == before
+    assert any(record.name == room_messages.__name__ and room in record.args for record in caplog.records)
+    listed = {p["chat_id"]: p for p in registry.projects_summary(root, by_message=True)}
+    assert listed[room]["last_message_at"] == PAST("09:00")
+    assert listed[first["chat_id"]]["last_message_source"] == "created"
+
+
+@pytest.mark.parametrize("race", ["caught-up", "behind", "resumed-history"])
+def test_incremental_dating_moves_only_the_witness_it_read(bus, monkeypatch, race):
+    root = bus.root
+    room = registry.create_project(root, "race", name="Race")["chat_id"]
+    dated(root)
+    original = ds.meta(root, room_messages.BINDINGS_KEY)
+    registry.bind_task_to_project(root, "first", "race", room, origin={"absent": "system"})
+    assert ds.meta(root, room_messages.BINDINGS_KEY) != original
+    deferred = []
+    if race != "caught-up":
+        with monkeypatch.context() as delayed:
+            delayed.setattr(room_messages, "bound", lambda *args: deferred.append(args))
+            registry.bind_task_to_project(root, "earlier", "race", room, origin={"absent": "system"})
+        assert deferred
+    catch_up = room_messages._catch_up
+
+    def concurrent(*args):
+        assert catch_up(*args)
+        if race == "resumed-history":
+            # A resumed full pass just published its original (earlier) input boundary.
+            with ds.transaction(root, write=True) as conn:
+                ds._set_meta(conn, room_messages.BINDINGS_KEY, original)
+            return True
+        for binding in deferred:
+            room_messages.bound(*binding)
+        registry.bind_task_to_project(root, "later", "race", room, origin={"absent": "system"})
+        assert ds.meta(root, room_messages.BINDINGS_KEY) == room_messages.bindings_witness(root)
+        return True
+
+    monkeypatch.setattr(room_messages, "_catch_up", concurrent)
+    assert room_messages.run(root, lambda: False)["state"] == "done"
+    expected = original if race == "resumed-history" else room_messages.bindings_witness(root)
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == expected
+    assert room_messages.due(root, {}, {}, False) == (race == "resumed-history")
 
 
 def test_messages_results_and_questions_date_a_project_and_host_rows_do_not(bus):

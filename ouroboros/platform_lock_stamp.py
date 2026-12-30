@@ -63,3 +63,12 @@ def read(header: bytes, *, windows: bool) -> tuple[int, str, bool]:
     birth = fields[1][6:].decode("ascii", "replace") if has_birth else ""
     slot = 2 if windows and has_birth else 1
     return pid, birth, len(fields) > slot and fields[slot] == _marker(windows)
+
+
+def stamped_pid(path: os.PathLike) -> str:
+    """For diagnostics only. The stamp can change between a refused acquisition and this read."""
+    with contextlib.suppress(OSError), open(path, "rb", buffering=0) as stream:
+        pid, _, _ = read(stream.read(512), windows=os.name == "nt")
+        if pid:
+            return str(pid)
+    return "unknown"

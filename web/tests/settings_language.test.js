@@ -722,33 +722,6 @@ test('a control mounted while the SPA boot read is in flight waits for it instea
     assert.equal(p.select.value, 'ru');
 }));
 
-test('with a stage callback the control hands the choice over instead of writing it', () => withDocument(async () => {
-    const p = page();
-    const client = fakeClient(ENGLISH);
-    const staged = [];
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: (value) => staged.push(value) });
-    await settle();
-    p.select.value = 'ru';
-    p.select.fire('change');
-    await settle();
-    assert.deepEqual(staged, ['ru']);
-    assert.equal(client.calls.filter(([name]) => name === 'saveUiLanguage').length, 0, 'nothing is written before setup completes');
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: ru');
-    assert.equal(p.select.value, 'ru');
-    p.select.value = OTHER_VALUE;
-    p.select.fire('change');
-    p.otherInput.value = 'Quenya';
-    p.otherApply.fire('click');
-    await settle();
-    assert.deepEqual(staged, ['ru', 'Quenya']);
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: Quenya');
-    assert.equal(p.select.value, OTHER_VALUE);
-    assert.equal(p.otherInput.value, 'Quenya');
-    p.otherInput.value = 'ru';
-    p.otherApply.fire('click');
-    assert.deepEqual([staged.at(-1), p.select.value, p.other.hidden], ['ru', 'ru', true], 'a listed language typed there is that choice');
-}));
-
 test('the status line names refused strings, and an invented tag sends no engine direction', () => withDocument(async () => {
     const p = page();
     const client = fakeClient({ ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 10, pending: 0, refused: 2 } });
@@ -763,24 +736,6 @@ test('the status line names refused strings, and an invented tag sends no engine
     assert.equal(body.plural_select, undefined);
 }));
 
-
-test('a re-mounted staging control shows the draft its caller still holds', () => withDocument(async () => {
-    const p = page();
-    const client = fakeClient(ENGLISH);
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: () => {}, staged: 'de' });
-    await settle();
-    assert.equal(p.status.textContent, 'Will be applied when setup finishes: de');
-    assert.equal(p.select.value, OTHER_VALUE);
-    assert.equal(p.otherInput.value, 'de');
-    assert.equal(client.calls.filter(([name]) => name === 'saveUiLanguage').length, 0);
-    // Setup's Import reads the memory again while the draft is being retyped, and now the list has it: the words typed stay, and so does the draft.
-    p.otherInput.value = 'de-AT';
-    p.importFile.files = [{ text: async () => JSON.stringify({ language: 'de', entries: {} }) }];
-    p.importFile.fire('change');
-    await settle();
-    assert.ok(p.select.children.some((option) => option.value === 'de'));
-    assert.deepEqual([field(p), p.status.textContent], [[OTHER_VALUE, false, 'de-AT', 0], 'Will be applied when setup finishes: de']);
-}));
 
 test('a tag whose script the engine knows carries its direction even when the engine has no plural data for it', () => withDocument(async () => {
     const { localeDirection } = await import('../modules/i18n.js');
@@ -805,38 +760,17 @@ test('saving a choice paints the page from the answer; a refused save leaves the
     assert.equal(currentLanguage(), 'de');
     await assert.rejects(saveLanguageChoice('Quenya', client));
     assert.equal(currentLanguage(), 'de', 'a refused save applies nothing');
-    // The wizard re-renders after a save that landed with a failed later step: the control it
-    // mounts again paints the language the page now has, without another read.
-    const p = page();
-    bindLanguageSettings(p.doc, { client, toast: () => {}, navigatorLanguages: [], stage: () => {}, staged: '' });
-    await settle();
-    assert.equal(p.select.value, 'de');
-    assert.notEqual(p.status.textContent, 'English, the source text; no language chosen yet.');
-    assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, 0);
 }));
 
-test('the block mounted in the wizard offers Import only and hides what is hidden; Settings keeps Export and Regenerate', () => {
+test('the language stands in rows of a card, Import, Export and Regenerate in the fold', () => {
     const settings = languageBlockHtml();
-    const wizard = languageBlockHtml({ onboarding: true });
-    for (const marker of ['data-i18n-select', 'data-i18n-other hidden', 'data-i18n-other-input', 'data-i18n-status', 'data-i18n-import', 'data-i18n-import-file hidden']) {
-        assert.ok(settings.includes(marker) && wizard.includes(marker), marker);
+    for (const marker of ['data-i18n-select', 'data-i18n-other hidden', 'data-i18n-other-input', 'data-i18n-status', 'data-i18n-import', 'data-i18n-import-file hidden', 'data-i18n-export', 'data-i18n-regenerate']) {
+        assert.ok(settings.includes(marker), marker);
     }
-    for (const marker of ['data-i18n-export', 'data-i18n-regenerate']) {
-        assert.ok(settings.includes(marker), `${marker} in Settings`);
-        assert.ok(!wizard.includes(marker), `${marker} acts on a language a first run does not have yet`);
-    }
-    // Setup's step is the card: the block in it is no second card (DESIGN principle 2). Settings draws rows in a card,
-    // the status in the language row's own line, and the rare actions in the page's fold, named by what it holds.
     assert.match(settings, /<section class="ui-card settings-card"[^>]*>\s*<h3 class="settings-card-title"[^>]*>Everywhere<\/h3>/);
     assert.match(settings, /data-setting-row="OUROBOROS_UI_LANGUAGE"[\s\S]*?<label class="ui-row-title" for="ui-language-select">Language<\/label>/);
     assert.match(settings, /<details class="ui-disclosure" data-settings-fold>\s*<summary>More: translations<\/summary>/);
     assert.ok(settings.indexOf('data-settings-fold') < settings.indexOf('data-i18n-import'), 'Import, Export and Regenerate sit in the fold');
     // The select is the language block's own control: the row helper never takes its change as a second writer.
     assert.doesNotMatch(settings, /data-setting-control/);
-    assert.doesNotMatch(wizard, /ui-card|settings-row/);
-    // The wizard loads neither style.css (the global [hidden] rule) nor settings.css (the toolbar row):
-    // its own stylesheet states both for this block, or "Other language" shows before "Other…" is chosen.
-    const css = readFileSync(new URL('../onboarding.css', import.meta.url), 'utf8');
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \[hidden\] \{ display: none; \}/);
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \.settings-toolbar \{ display: flex;/);
 });

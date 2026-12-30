@@ -189,6 +189,11 @@ class SizeRefusal:
     def has_numbers(self) -> bool:
         return any((self.window, self.requested, self.reply, self.requested_total))
 
+    def overflow_input(self, reply_allowance: int) -> int:
+        """Input behind this send's own measured excess. An ambiguous limit sizes only this retry."""
+        limit, reply, size = refusal_measure(self, reply_allowance)
+        return size if self.own and limit and size + reply > limit else 0
+
     @property
     def token_window(self) -> int:
         """The window a plan may be sized by: a number in tokens, else 0."""
@@ -494,12 +499,14 @@ def for_usage(usage: Any) -> SizeRefusal:
     return found or _from_text(refusal_sentence(usage or {})) or SizeRefusal()
 
 
-def refusal_measure(usage: Dict[str, Any], reply_allowance: int, *, response_only: bool = False,
+def refusal_measure(usage: Dict[str, Any] | SizeRefusal, reply_allowance: int, *, response_only: bool = False,
                     load_statement: Optional[Tuple[str, Optional[int]]] = None) -> Tuple[Optional[int], int, int]:
     """Limit, reply and input for this recovery. Only the matching native load supplies its total;
     the response alone decides whether the first memory pass has a stated limit."""
-    fact = for_usage(usage)
-    cited = usage.get("_last_llm_provider_answer") or {}
+    if isinstance(usage, SizeRefusal):
+        fact, cited = usage, {}
+    else:
+        fact, cited = for_usage(usage), usage.get("_last_llm_provider_answer") or {}
     stated, kind = fact.token_window or None, fact.store_kind
     if response_only:
         stated, kind = (fact.window or None) if fact.units == "tokens" else None, fact.meaning
@@ -511,6 +518,15 @@ def refusal_measure(usage: Dict[str, Any], reply_allowance: int, *, response_onl
     requested, reply, total = (fact.requested, fact.reply, fact.requested_total) if stated else (0, 0, 0)
     reply = 0 if stated and kind == "input" else reply or reply_allowance
     return stated, reply, requested or max(0, total - reply)
+
+
+def chat_overflow(answer, status, sent, typed=()):
+    """The refused input and the actual reply cap another Chat endpoint would have to carry."""
+    if fact := from_answer(answer, status, typed=typed):
+        cap = sent.get("max_completion_tokens") or sent.get("max_tokens") or fact.reply
+        if size := fact.overflow_input(cap):
+            return size, cap
+    return None
 
 
 def refusal_sentence(usage: Dict[str, Any]) -> str:

@@ -23,7 +23,6 @@ import pytest
 
 from ouroboros import owner_words as ow
 from ouroboros.tools.review_helpers import build_goal_section
-from ouroboros.utils import append_jsonl
 from tests._review_substrate_shared import user_text
 from tests._seat_brief import seat_brief
 from tests.test_plan_task_tool import _call, _record, _write
@@ -279,12 +278,13 @@ def _participant_content(manifest):
 
 
 def test_the_plan_delivery_puts_the_words_after_the_objective_and_never_trims_them(harness):
+    from ouroboros import dialogue_store
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, fit_dialogue_view
     from ouroboros.tools.plan_packet import plan_user_stable_len
 
     ctx = _plan_ctx(harness)
     for text in ("ROW_ONE", "ROW_TWO", "ROW_THREE"):
-        append_jsonl(harness.drive / "logs" / "chat.jsonl", {"direction": "in", "chat_id": 1, "text": text})
+        dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": text})
     manifest = attach_own_dialogue(ctx, harness.drive, {}, "plan-ask-task-1-a1", persist=True)
     words = ow.owner_words_text(ctx, audience="plan")
     assert manifest["owner_words"] == words and OWNER in words and "not the owner's" not in words
@@ -523,11 +523,14 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
 def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(harness):
     """Outside every Project a result ask reads the room the work's own memory view reads: a place turn's own
     conversation with that conversation's late reviews, connected or not any more, never Main's or another person's; bound to a Project, the Project's; work from a transport chat that is no place turn, Main."""
+    from ouroboros import store_bindings
     from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.late_review_marks import publish_late_review
-    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project, project_chat_for_task
     from ouroboros.review_evidence_sections import readings_lines, readings_words_material
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools.review_result import _ask
 
     store = ChronicleStore(harness.drive)
     assert store.ensure_activated()["kind"] == "activation"
@@ -550,9 +553,11 @@ def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(har
     works = {
         "place-turn": (555, place, 555, "conversation 555"),
         "place-in-project": (555, place, project, f"Project room {project}"),
-        "transport-work": (777, {}, 1, "Main"),
+        "transport-work": (777, {"root_task_id": ""}, 1, "Main"),
     }
     bind_task_to_project(harness.drive, "place-in-project", "quotas", project, origin={"absent": "system"})
+    # A neighbouring history row supplies a parent for its own display only.
+    assert RoomResolver(harness.drive)("transport-work", "place-in-project") == project
     for task_id, (chat, metadata, room, name) in works.items():
         ctx = _plan_ctx(harness, "root", task_id=task_id)
         ctx.current_chat_id, ctx.task_metadata = chat, {**ctx.task_metadata, **metadata}
@@ -564,6 +569,32 @@ def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(har
         heads = [line for line in lines if not line.startswith("- ")]
         assert len(heads) == 2 and all(name in head for head in heads), (task_id, heads)
         assert all(head.replace(str(room), "⟨room⟩") in readings_words_material() for head in heads if room != 1), heads
+
+    child = _plan_ctx(harness, "child", task_id="helper")
+    child.task_metadata["parent_task_id"] = "moving"
+    child.drive_root, child.budget_drive_root = harness.drive.parent / "execution", str(harness.drive)
+    child.drive_root.mkdir()
+    before = _ask(child)
+    bind_task_to_project(harness.drive, "moving", "quotas", project, origin={"absent": "system"})
+    assert project_chat_for_task(harness.drive, "moving") == project
+    assert "moving" not in store_bindings.last_known(harness.drive)  # only the individual read saw the move
+
+    def busy(*_args):
+        raise StoreBusy("busy", reason="contention")
+
+    with harness.monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        during = _ask(child)
+    assert "its task bindings cannot be read now" in during  # the owner's words still require a current read
+    assert texts[1] in before and late[1] in before and texts[project] not in before
+    assert "full source unavailable" in before and "task_results/artifacts/done-1/" not in before
+    assert "room unavailable" in during and "A reading for every room." in during
+    assert not any(words in during for words in (*texts.values(), *late.values()))
+    asked = _ask(child)
+    assert [room for room in texts if texts[room] in asked] == [project]
+    assert [room for room in late if late[room] in asked] == [project]
+    assert "A reading for every room." in asked and f"Late review feedback (host) of Project room {project}" in asked
+    assert "full source unavailable" in asked and f"task_results/artifacts/done-{project}/" not in asked
 
 
 # --- the mind's own reader of the same section ----------------------------------------------------------------
@@ -603,3 +634,10 @@ def test_the_mind_reads_the_section_its_reviewers_get_whole_and_nothing_beside_i
     assert all(account in asked for account in ("Deliver the thing", "exactly 5 slides", "Their standing ask",
                                                 "SCHEDULE TEXT"))
     assert "TOOL_ARG_ERROR" in _memory_read(ctx, owner_words=True, room_id="1")  # one mode, this work's set
+    ctx.task_metadata["budget_drive_root"] = str(harness.drive)
+    ctx.drive_root = harness.drive.parent / "execution"
+    ctx.drive_root.mkdir()
+    assert "target [My human" in asked and asked[asked.index("Readings:"):] in _ask(ctx)
+    store.log_path.rename(store.log_path.with_suffix(".missing"))
+    broken = _ask(ctx)
+    assert "Readings: the marks in force could not be read here" in broken and OWNER in broken

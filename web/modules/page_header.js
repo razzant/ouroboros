@@ -11,15 +11,13 @@ function classAttr(parts) {
 }
 
 // The control is Ouroboros's own picture: press him, and his places open, with his card on top.
-// The shell's ☰: one of the shell's icon controls (style.css .shell-icon-control), shown in the stack layout. A
-// page's header carries it in its leading slot, where the drawer's × then sits; a room (Main, a Project) carries it
-// as the composer row's first control instead, under the thumb (owner 19.10, 1A), as tall as the capsules beside it
-// with the touch minimum as its finger target. Its status dot says what waits
-// behind it, in the drawer the ☰ opens (app.js paints it and the name's words).
-export function renderMobileNavToggle({ inComposer = false } = {}) {
-    const classes = inComposer ? 'shell-icon-control mobile-nav-toggle composer-menu ui-hit-area' : 'shell-icon-control mobile-nav-toggle';
+// The shell's ☰: one of the shell's icon controls (style.css .shell-icon-control), shown in the stack layout. A room
+// (Main, a Project) carries it as the composer row's first control, under the thumb (owner 19.10, 1A), as tall as the
+// capsules beside it with the touch minimum as its finger target; an open place has none, its window lies over the list.
+// Its status dot says what waits behind it, in the drawer the ☰ opens (app.js paints it and the name's words).
+export function renderMobileNavToggle() {
     return `
-        <button class="${classes}" type="button" data-mobile-nav-toggle aria-label="Open navigation" aria-controls="primary-sidebar" aria-expanded="false"><span class="places-face" aria-hidden="true"></span>${statusMarkHtml()}</button>
+        <button class="shell-icon-control mobile-nav-toggle composer-menu ui-hit-area" type="button" data-mobile-nav-toggle aria-label="Open navigation" aria-controls="primary-sidebar" aria-expanded="false"><span class="places-face" aria-hidden="true"></span>${statusMarkHtml()}</button>
     `;
 }
 
@@ -73,19 +71,18 @@ export function watchRoomEdges(win, place, refreshLabels, reflow) {
 
 /**
  * The one header of every page AND the Project panel (docs/DESIGN.md "Shell", plan P5): one row, one height,
- * one title style, one close control. `☰ · title · status … actions · ×`: the leading slot holds ☰ (the stack
- * layout shows it), the title row takes the room's status after the title (room_work.js), the toolbar and the
- * trailing slot end the row. A page has no caption line: the sidebar's row and its tabs name it. `named` says the
- * sidebar's chosen row already names this place: on a desk such a header shows no title (the h2 stays for readers)
- * and its lead slot takes the title's place with the page's own navigation (bindPageHeader); a header with nothing
- * to show draws no bar. A tab strip is written under the row, where the stack layout keeps it. A Project keeps its
- * name. No icon anywhere: the place is named by words, never a glyph (owner 5A).
+ * one title style, one close control. `title · status … actions · ×`: the title row takes the room's status after
+ * the title (room_work.js), the toolbar and the trailing slot end the row; an open place's × is its window's
+ * (place_window.js), over the row's end. A page has no caption line. `named` says the place is told by its own navigation
+ * on a desk: such a header shows no title there (the h2 stays for readers) and its lead slot takes the title's place with
+ * that navigation (bindPageHeader); a header with nothing to show draws no bar. A tab strip is written under the row,
+ * where the stack layout keeps it. A Project keeps its name. No icon anywhere: the place is named by words, never a
+ * glyph (owner 5A).
  */
 export function renderPageHeader({
     page = '',   // a registry id: the title is its label unless `title` says otherwise
     title,
     titleId = '',
-    leadingHtml,
     toolbarHtml = '',
     trailingHtml = '',
     actionsHtml = '',
@@ -93,16 +90,12 @@ export function renderPageHeader({
     variant = '',
     className = '',
     toolbarClass = '',
-    showMobileNav = true,
     named = true,
     leadHtml = '',  // the page's own navigation written straight into the lead (Settings): the bar is never empty
     roomEdge = false,  // a room's bar floats over its feed and carries the room's edge
 } = {}) {
     const variantClass = variant ? `app-page-header-${escapeHtml(variant)}` : '';
     const words = title ?? pageLabel(page);
-    const leading = leadingHtml !== undefined
-        ? leadingHtml
-        : (showMobileNav ? renderMobileNavToggle() : '');
     const toolbar = (toolbarHtml || actionsHtml)
         ? `<div class="${classAttr(['app-page-toolbar', 'app-page-actions', escapeHtml(toolbarClass)])}">${toolbarHtml || actionsHtml}</div>`
         : '';
@@ -120,7 +113,6 @@ export function renderPageHeader({
     const id = titleId ? ` id="${escapeHtml(titleId)}"` : '';
     return `
         <div class="${classAttr(['page-header', 'app-page-header', variantClass, className])}"${facts}>${roomEdge ? ROOM_EDGE_HTML : ''}
-            <div class="app-page-leading">${leading}</div>
             <div class="app-page-title-block">
                 <div class="app-page-title-row">
                     <h2 class="app-page-title"${id}>${escapeHtml(words)}</h2>
@@ -175,18 +167,22 @@ function nameBack(button, steps, own, doc) {
 
 /** An owed jump occupies the level's one Back slot until spent. Placement is a writer fact;
  * late children never decide layout through :has(:empty). A return to another place names it (nameBack) and marks the
- * header `data-return-named`, so the page's own name stands after it. */
+ * header `data-return-named`, so the page's own name stands after it. A header left for another gives its Back up, once
+ * its page has gone; a room's bar that an open place only covers keeps it, due again as the window closes. */
 export function bindPageBack({ layers, currentHeader, doc = document, win = window }) {
-    let previous = null;
+    const held = new Set();  // the headers that hold a Back
+    const inWindow = (header) => Boolean(header?.closest?.('.place-window'));
     function paint() {
-        const header = currentHeader();
-        if (previous && previous !== header) {
-            previous.removeAttribute('data-return');
-            previous.removeAttribute('data-return-named');
-            previous.querySelector('[data-page-return]')?.replaceChildren();
+        const header = currentHeader(), covers = inWindow(header);
+        for (const left of held) {
+            if (left === header || (covers && !inWindow(left)) || left.closest?.('[data-leaving]')) continue;
+            left.removeAttribute('data-return');
+            left.removeAttribute('data-return-named');
+            left.querySelector('[data-page-return]')?.replaceChildren();
+            held.delete(left);
         }
-        previous = header;
         if (!header) return;
+        held.add(header);
         const slot = header.querySelector('[data-page-return]');
         const column = slot?.closest('.section-lead-page');
         const primary = layers.page();  // the top page layer: a level opened after a jump peels before the jump
@@ -243,9 +239,9 @@ export function markPageControls(header) {
  * it has two ends as Main's bar has; in the stack layout the same nodes return under the row, where a phone keeps
  * them. `lead` defaults to what renderPageHeader wrote under the row (the tab strip). `stack` lists the stack layout's
  * own places, `[node, place]`: each node joins the end of its place while the band stands under the row, and goes
- * home on a desk and in Telegram's fullscreen row (Files' filter beside its location, its Hidden files switch after
- * the row's actions). Nodes move and are never re-rendered, so their listeners, what is typed in them, selection and
- * focus stay theirs; the selected tab is revealed again by its strip's own observer. Returns the disposer.
+ * home on a desk (Files' filter beside its location, its Hidden files switch after the row's actions). Nodes move and are
+ * never re-rendered, so their listeners, what is typed in them, selection and focus stay theirs; the selected tab is
+ * revealed again by its strip's own observer. Returns the disposer.
  */
 export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
     if (!header) return () => {};
@@ -275,8 +271,7 @@ export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
     };
     const place = (layout) => {
         const active = doc.activeElement;
-        const next = (typeof layout === 'string' ? layout : currentLayout()) === 'docked'
-            || doc.documentElement?.dataset.telegramFullscreen === 'active';
+        const next = (typeof layout === 'string' ? layout : currentLayout()) === 'docked';
         if (next === docked) return;
         if (composing.size) { waiting = true; return; }
         docked = next;
@@ -295,9 +290,8 @@ export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
     for (const { node } of moves) for (const type of composition) node.addEventListener?.(type, compose);
     const disposeFade = bindScrollFade(header, { axis: 'x' });
     const offLayout = onLayoutChange(place);
-    doc.defaultView?.addEventListener?.('ouro:host-chrome', place);
     return () => {
-        disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place);
+        disposeFade(); offLayout();
         for (const { node } of moves) for (const type of composition) node.removeEventListener?.(type, compose);
         clearTimeout(timer);
     };

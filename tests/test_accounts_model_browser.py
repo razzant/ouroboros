@@ -329,16 +329,19 @@ def test_an_empty_family_login_confirms_only_the_engine_resolved_row(direct_serv
     assert set(outcomes) == {"unconfirmed", "success"}
 
 
-def test_onboarding_accounts_step_explains_a_pre_unified_engine(subscription_ui, tmp_path):
+def test_setups_helpers_explain_a_pre_unified_engine(subscription_ui, tmp_path):
     ui, page = subscription_ui, subscription_ui["page"]
     ui["fixture"]["status"] = produced_status(tmp_path, "onboarding-legacy", SCENES["legacy"])
+    page.route("**/api/providers/test", lambda route: route.fulfill(json={"ok": True}))
     page.goto(ui["url"] + "/onboarding")
+    page.click('[data-turn="key"]')
+    page.fill("[data-first]", "sk-or-v1-fixture")
+    page.click('[data-use="key"]')
     page.wait_for_function("(text) => document.querySelector('#agents-status-note')?.textContent === text",
                            arg=UNSUPPORTED_TEXT)
     rows = page.locator("#agents-family-list")
     assert rows.locator("[data-agent-connect]").count() == 0
     assert rows.inner_text().count(NOT_LISTED) == 4
-    assert "newer Claudexor" in page.locator("#agents-outcome").inner_text()
     shot = _evidence("built__onboarding-legacy__light__1360x900.png")
     if shot:
         page.screenshot(path=str(shot), animations="disabled")

@@ -4,7 +4,6 @@
 // a save that asks, then sends the same change once more with the answer; Cancel sends nothing. The wait card and the
 // first-run Start use the same dialog. Synthetic previews of invented engines; no server is reached.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     CONFIRMATION_FIELD, PREVIEWED, UNCONFIRMED, blockedChecker, confirmRecipients, mountDisclosure, recipientsOf,
@@ -13,6 +12,7 @@ import {
 import { sendDecision } from '../modules/model_wait.js';
 import { readCompletionAnswer } from '../modules/onboarding_agents_step.js';
 import { ElementStub } from './chat_dom_fixture.js';
+import { receipt, signedIn } from './helpers/setup_page.js';
 
 const doc = { createElement: (tag) => new ElementStub(tag, doc), byId: new Map() };
 const words = (node) => [node.textContent, ...(node.children || []).map(words)].join(' ');
@@ -220,16 +220,26 @@ test('the wait card sends its switch, shows what goes there, and goes again with
     assert.equal(posted.length, 1, 'declined: the switch is not sent again');
 });
 
-test('the first-run Start keeps the server\'s preview on its failure, and its glue goes again with the answer', () => {
+test('the first-run Start keeps the server\'s preview on its failure, and goes again with the answer', async (t) => {
     const failure = readCompletionAnswer({ status: 409, ok: false, parsed: true,
         data: { ok: false, saved: false, code: UNCONFIRMED, error: 'Not confirmed there.', recipients: PREVIEW } }).failure;
     assert.equal(failure.code, UNCONFIRMED);
     assert.equal(failure.recipients, PREVIEW);
     assert.equal(recipientsOf(Object.assign(new Error(failure.message), failure)), PREVIEW, 'as the wizard throws it');
     assert.equal(readCompletionAnswer({ status: 400, ok: false, parsed: true, data: { error: 'x' } }).failure.recipients, undefined);
-    // The wizard's one completion seam (an IIFE): the same payload again with the answer, through the shared dialog.
-    const wizard = readFileSync(new URL('../modules/onboarding_wizard.js', import.meta.url), 'utf8');
-    assert.match(wizard, /return withRecipients\(async \(confirmation\) => \{\s*const answer = await postCompletion\(ONBOARDING_COMPLETE_ENDPOINT,\s*confirmation \? \{ \.\.\.payload, \[CONFIRMATION_FIELD\]: confirmation \} : payload\);/);
+    // The real Start: its refusal is asked in the shared dialog, and the same request goes again with the answer.
+    const mainOnly = { needed: true, fingerprint: FINGERPRINT, recipients: [{ ...recipient, sends: [sends[0]] }] };
+    const answers = [{ status: 409, body: { ok: false, saved: false, code: UNCONFIRMED, error: 'Not confirmed there.', recipients: mainOnly } },
+        { body: receipt() }];
+    const shown = [];
+    const page = await signedIn({ server: (call) => (call === 'POST /api/onboarding/complete' ? answers.shift() : undefined),
+        ask: async (question) => { shown.push(question.title); question.content.mount(page.doc.createElement('section')); return true; } });
+    t.after(() => page.close());
+    await page.press('skip-btn');
+    await page.press('next-btn');
+    assert.deepEqual(shown, ['What goes to a server engine']);
+    assert.equal(page.posted.length, 2);
+    assert.deepEqual(page.posted[1], { ...page.posted[0], [CONFIRMATION_FIELD]: { fingerprint: FINGERPRINT } });
 });
 
 test('an engine\'s page reviews what routes there with no consent and confirms it with nothing else in the save', async () => {

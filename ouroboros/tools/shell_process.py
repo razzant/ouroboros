@@ -268,8 +268,8 @@ def tracked_start():
 
 @contextmanager
 def exit_finalization():
-    """The restart exit's own finalization (``store_switch.switch_at_restart``), entered after the
-    generation's one stop finished: tracked starts on THIS thread pass that stop's closed admission and
+    """The restart exit reads the next engine's capabilities and pin, then switches stores after cleanup.
+    Tracked starts on THIS thread pass the generation stop's closed admission and
     publication under their own timeouts. Emergency Stop still refuses and ends them; other threads, and
     this one after the block, stay refused."""
     previous = getattr(_FINALIZING, "active", False)

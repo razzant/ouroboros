@@ -95,9 +95,9 @@ test('a saved source this version cannot use stands in the list with its reason,
     }
 });
 
-// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
-// chevron), Permissions and checks leaves for Settings (↗).
-test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {
+// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions,
+// Permissions and checks opens Settings in the same window: none leaves for a conversation (↗).
+test("Sources' footer doors all open a page: the chevron", async (t) => {
     const { mount } = setup(t);
     const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
         catalog: async () => CATALOG, installedSkills: () => [] } });
@@ -106,7 +106,7 @@ test("Sources' footer doors say where each leads: two stay in Extensions, Permis
         const sign = mount.querySelector(`[data-source-action="${action}"]`).querySelector('.ui-door-sign');
         return sign ? (sign.hasAttribute('data-out') ? 'out' : 'in') : 'none';
     };
-    assert.deepEqual(['made_here', 'auto_grant', 'skill_sources'].map(kind), ['in', 'out', 'in']);
+    assert.deepEqual(['made_here', 'auto_grant', 'skill_sources'].map(kind), ['in', 'in', 'in']);
     view.destroy();
 });
 

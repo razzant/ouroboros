@@ -49,11 +49,11 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
     ))
 
 
-# Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
-# declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
-# busy rooms; too low sends more of the discussion by file. Every release up to 6.11.0 has this bound, and
-# ``delegate_accepted.decide_unclaimed`` takes that for proof that a larger request was never accepted: before it is
-# lowered here, that proof needs a bound of its own.
+# Claudexor through 6.12.0 uses the same 10 MiB HTTP body limit to create or look up runs and thread
+# turns. Its catalog only declares some harnesses' text limits. Recheck all four routes at an engine
+# pin: too high brings back HTTP 413 for busy rooms; too low sends more of the discussion by file.
+# ``delegate_accepted.decide_unclaimed`` uses this bound to prove a larger request was never accepted:
+# before lowering it here, give that proof a bound of its own.
 ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
 # What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
 _POST_OPTIONS_BYTES = 64 * 1024
@@ -634,12 +634,31 @@ def _start_refused(cause: str, continuing: bool) -> Exception:
 
 
 def continuation_window_ended() -> Exception:
-    """Refuses the POST of a continuation start at or after its window's end: UNKNOWN, its key and bytes kept."""
+    """Only a confirmed local closure can replace the original uncertainty about this start."""
     from ouroboros.review_execution import ReviewRouteUnavailable
 
-    return ReviewRouteUnavailable("this continuation's original review window ended before its recorded start was "
-                                  "sent; a POST now could begin new work, so its outcome stays unknown and it is "
-                                  "never re-posted", code="continuation_window_ended")
+    reason = "this continuation's original review window ended before its recorded start was sent"
+    refusal = ReviewRouteUnavailable(f"{reason}; a POST now could begin new work, so its outcome stays unknown and "
+                                     "it is never re-posted", code="continuation_window_ended")
+    refusal.if_unsent = (refusal.code, "The original review window ended. This continuation was never sent.")
+    return refusal
+
+
+def continuation_budget_refusal(admission: dict) -> Exception:
+    """Keep the payer's fence and remedy even when the claim sender proves nothing left."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.tools.review_helpers import review_wave_binding_fence
+
+    fence, remedy = review_wave_binding_fence(admission)
+    unread = admission.get("reason") == "billing_authority_unavailable"
+    reason = fence if unread else "known spend has reached the " + fence
+    retry = f"To review again, {remedy} first."
+    refusal = ReviewRouteUnavailable(
+        f"{reason}, so this continuation's recorded start was not POSTed: its outcome stays unknown, its key and "
+        f"bytes kept, and no collection re-posts it. {retry}",
+        code="continuation_billing_authority_unavailable" if unread else "continuation_budget_insufficient")
+    refusal.if_unsent = (refusal.code, f"{reason}. This continuation was never sent. {retry}")
+    return refusal
 
 
 def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) -> Optional[int]:

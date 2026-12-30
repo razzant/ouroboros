@@ -1266,7 +1266,6 @@ def session_memory_references(ctx: Any, named: str = "", prompt_heads: list | No
     from ouroboros.context_sections import helper_navigation_sections
     from ouroboros.contracts.task_contract import task_input_sources
     from ouroboros.held_note_sources import flat, session_selection
-    from ouroboros.memory_inventory import membership_facts
     from ouroboros.memory_view import (MemoryViewSnapshot, ROLE_DEFAULTS, _capture_marks, render_room, room_labeler,
                                        view_role, view_room_id)
     from ouroboros.memory_view_events import helper_names
@@ -1294,8 +1293,7 @@ def session_memory_references(ctx: Any, named: str = "", prompt_heads: list | No
             inventory = navigation.get("inventory", ())
         presence = (bool(knowledge.active_claims(root, inventory=inventory))
                     and view_role({"metadata": task}) == "presence")
-        room = view_room_id(task, ctx, root, project_chat_ids=membership_facts(root).project_chat_ids,
-                            presence=presence)
+        room = view_room_id(task, ctx, root, presence=presence)
         spec = dataclasses.replace(ROLE_DEFAULTS["child"], room_id=room)
         store = ChronicleStore(root)  # a chronicle never activated holds no mark; nothing activates it here
         marks = tuple(_capture_marks(store, spec, room_labeler(root))) if store.log_path.exists() else ()

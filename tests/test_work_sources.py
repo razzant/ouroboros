@@ -85,6 +85,27 @@ def test_speech_in_a_call_is_shown_to_a_skill_as_recognized_speech_with_its_corr
         ("Do not send the report before Friday.", "A program's later recognition of the owner's speech, not a new message")]
 
 
+def test_a_forward_is_never_signed_as_the_owner_for_a_skill_and_its_work_opens_under_the_writers_line(tmp_path):
+    """The same words typed are the owner's; forwarded, a skill reads their writer first, on the page and over the work's text."""
+    from ouroboros.presence_message_facts import forwarded_text
+
+    words, sent = "Publish it today.", {"source": "skill:telegram", "user_id": 4200, "sender_label": "Telegram (owner)"}
+    origin = {"type": "user", "date": 1_790_000_000, "sender_user": {"id": 7700, "first_name": "Vera"}}
+    typed = _row(tmp_path, 1, words, **sent)
+    forward = _row(tmp_path, 2, words, **sent, transport={"kind": "telegram", "message": {"forward_origin": origin}})
+    told = forwarded_text(forward)
+    assert told.endswith(f"\n{words}") and '"Vera" (id 7700)' in told
+    for opening, text, owners in ((typed, words, True), (forward, told, False)):
+        task = _send(tmp_path, opening)
+        view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+        work = view.read_source("work")
+        assert (view.request["work"]["text"], work["text"], work["author"] == "Owner") == (text, text, owners)
+    task = _send(tmp_path, _row(tmp_path, 3, "Go on."))
+    rows = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"]).request["conversation"]["rows"]
+    assert [(row["text"], row["author"] == "Owner", row["author"].startswith('"Vera", forwarded by Telegram (owner)')) for row in rows[:2]] == [
+        (words, True, False), (words, False, True)]
+
+
 def test_send_identical_requests_get_different_exact_reply_sources(tmp_path):
     first = _row(tmp_path, 1, "Translate the line. " + "é" * 10_000, direction="out")
     second = _row(tmp_path, 2, "Refactor the scheduler.", direction="out")
@@ -612,7 +633,8 @@ def test_published_quiz_decision_reaches_reader_from_far_away(tmp_path, monkeypa
         _row(tmp_path, i, "Unrelated chat", direction="out")
     _row(tmp_path, 45, "host display", direction="out", type="quiz_answer", source="owner_quiz_answer", task_id=ASKER,
          client_message_id=f"quiz_answer:{ASKER}:{QUIZ}",
-         quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": comment})
+         quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": comment,
+               "reply_excerpt": {"text": f"Example: {secret}", "start_utf16": None}})
     work = _send(tmp_path, _row(tmp_path, 46, "Go ahead", reply_to=_reply(card)))
     view = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["decisions"])
     assert view.request["conversation"]["rows"] == []
@@ -622,7 +644,8 @@ def test_published_quiz_decision_reaches_reader_from_far_away(tmp_path, monkeypa
     assert "after_order" not in decision
     assert decision["question"] == (question.replace(secret, "***") +
                                     "\n1. UI (Use Settings)\n2. Storage (Fix the journal)\nStake: User data")
-    assert "pressed option 2" in decision["answer"] and decision["answer"].endswith(comment.replace(secret, "***"))
+    assert "pressed option 2" in decision["answer"] and decision["answer"].endswith(
+        comment.replace(secret, "***") + " (host record: the owner's Reply quotes this part of the card, as their client reports it: \"Example: ***\")")
     assert "Unrelated chat" not in json.dumps(view.request)
     assert view.read_source(decision["ref"])["kind"] == "decision"
     full = {field: decision[field] for field in ("question", "answer")}

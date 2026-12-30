@@ -18,9 +18,11 @@ def settle(page):
 
 # The shell at rest (shell_motion.js): no room still leaving and no animation or transition running that ends (the
 # moving marks' wave loops for good). A place picked in the phone drawer changes inside the room card over a beat and
-# the drawer's close, so what a test reads next is read once that motion is over.
+# the drawer's close, so what a test reads next is read once that motion is over. The window of a place stands, or has
+# gone, when the room under it rests, or no longer does (`data-still`).
 AT_REST = """() => !document.querySelector('[data-leaving]') && document.getAnimations().every((a) =>
-    a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)"""
+    a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)
+    && Boolean(document.documentElement.dataset.placeOpen) === Boolean(document.querySelector('#content[data-still]'))"""
 
 
 def rest(page, timeout=5000):
@@ -28,27 +30,38 @@ def rest(page, timeout=5000):
     settle(page)
 
 
-def open_nav(page, name):
-    door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
-    if door:
-        # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
-        # place that holds the door, its list back in view where one column shows a page, then the door's row.
-        open_nav(page, door)
-        opener = page.locator(f'#page-{door} [data-settings-open="page:{name}"]').first
-        while not opener.is_visible():
-            if page.locator('html').get_attribute('data-telegram-back') == 'back':
-                page.evaluate('Telegram.WebApp.BackButton.callback()')
-                rest(page)
-                continue
-            back = page.locator(f'#page-{door} .app-page-header .shell-back:visible').first
-            if not back.count():
-                break
-            back.click()
-            rest(page)
-        opener.click()
-        page.locator(f'#page-{name}').wait_for(state='visible')
+def close_place(page):
+    """Close the window of an open place as a person does before pressing anything it covers: by its own ×, or where
+    Telegram's Back stands in its place by that, one step at a time through what is open inside."""
+    for _step in range(9):
+        if not page.locator('html').get_attribute('data-place-open'):
+            return
+        cross = page.locator('.place-close')
+        if cross.is_visible():
+            cross.click()
+        else:
+            page.evaluate('Telegram.WebApp.BackButton.callback()')
         rest(page)
-        return
+    raise AssertionError('the place never closed')
+
+
+# The closing of a place held still on its way out (place_window.js): its × pressed, its motion paused; then let go.
+HOLD_CLOSING = """() => new Promise((held) => {
+    document.querySelector('.place-close').click();
+    const look = () => {
+        const tracks = document.getAnimations().filter((track) => /^place-/.test(track.effect?.target?.className || ''));
+        if (!tracks.length || !document.querySelector('.place-window[data-leaving]')) { requestAnimationFrame(look); return; }
+        for (const track of tracks) track.pause();
+        window.__heldClosing = tracks;
+        held(true);
+    };
+    look();
+})"""
+LET_CLOSE = "() => window.__heldClosing.forEach((track) => track.play())"
+
+
+def open_nav(page, name):
+    close_place(page)
     row = page.locator(f'[data-nav-page="{name}"]')
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     # A one-column section page has Back in place of Places. Return through its real header controls.

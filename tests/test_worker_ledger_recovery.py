@@ -3,15 +3,21 @@
 A pool child writes its own row (``worker_process._register_own_process``). The pool only measures births: what it
 reads of a child from outside may already belong to another program that was given the child's number."""
 
+import json
 import multiprocessing
 import os
+import re
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import platform_layer, process_identity
 from ouroboros import process_custody as custody
+from ouroboros.platform_process_target import HeldChild
 from ouroboros.server_maintenance import _startup_worker_pids
+from ouroboros.utils import jsonl_append_lock_path
 from supervisor import worker_pool_lifecycle, worker_process, workers
 
 
@@ -76,19 +82,120 @@ def test_the_pool_measures_a_child_between_two_answers_and_ledgers_nobody(tmp_pa
         assert worker_pool_lifecycle._own_ready_row(slot, [ready]) is None
 
 
-def test_a_worker_cannot_register_while_the_ledger_is_being_replaced(tmp_path, monkeypatch):
-    from ouroboros.utils import jsonl_append_lock_path
+@pytest.mark.parametrize("began, boot, birth", [
+    (4242, "ab" * 16, "4242." + "ab" * 16), (0, "ab" * 16, ""), (4242, "", "")],
+    ids=["proven at its launch", "unproven", "the boot unread"])
+def test_the_pool_has_a_held_childs_births_from_its_launch_and_measures_no_number(
+        tmp_path, monkeypatch, began, boot, birth):
+    """On Linux any later look at the number may show a stranger. What the launch did not prove stays open until the
+    child's own ``worker_ready`` row tells it."""
+    child = type("Popen", (HeldChild,), {"began": began, "runs": lambda _self: pytest.fail("no answer is needed")})()
+    slot = workers.Worker(wid=0, proc=SimpleNamespace(pid=111, is_alive=lambda: True, _popen=child), in_q=None)
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(platform_layer, "_proc_boot_id", lambda: boot)
+    for owner, name in ((platform_layer, "process_start_time"), (process_identity, "process_kernel_birth")):
+        monkeypatch.setattr(owner, name, lambda _pid: pytest.fail("a number was measured"))
+    worker_pool_lifecycle._measure_worker_births({0: slot})
+    assert (slot.process_birth, slot.kernel_birth) == (birth, birth)
+    assert not custody.ledger_path(tmp_path).exists()
 
-    ledger = custody.ledger_path(tmp_path)
-    lock = jsonl_append_lock_path(ledger)
+
+@pytest.fixture
+def worker_ledger(tmp_path, monkeypatch):
+    """A synthetic child never looks up a real process by its number."""
+    monkeypatch.setattr(custody, "process_group_id", lambda pid: 0)
+    monkeypatch.setattr(custody, "process_fingerprint", lambda pid, cmd: {})
+    return custody.ledger_path(tmp_path)
+
+
+def test_worker_registration_lock(tmp_path, worker_ledger, monkeypatch):
+    """The child waits in one acquisition. Only publishing to the ownership set takes a second lock."""
+    from ouroboros import config, owned_shutdown
+
+    lock = jsonl_append_lock_path(worker_ledger)
+    acquire = platform_layer.acquire_exclusive_file_lock
+    fd = acquire(lock, owner_aware_stale=True)
+    assert fd is not None
+    release = threading.Timer(3, platform_layer.release_exclusive_file_lock, args=(lock, fd))
+    waits = []
+
+    def observed(path, **kwargs):
+        if path == lock:
+            waits.append(kwargs["timeout_sec"])
+            if len(waits) > 1:
+                return None  # the ownership set must still accept the row as pending
+        return acquire(path, **kwargs)
+
+    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", observed)
+    started = time.monotonic()
+    release.start()
+    try:
+        _registers_itself(monkeypatch, tmp_path, 111)
+        assert time.monotonic() - started >= 3
+    finally:
+        release.join()
+    [row] = [json.loads(line) for line in worker_ledger.read_bytes().splitlines()]
+    assert (row["pid"], row["purpose"]) == (111, "worker:0")
+    assert waits == [config.WORKER_READY_WINDOW_SEC / config.WORKER_READY_MAX_ATTEMPTS, 2.0]
+    [pending] = (tmp_path / "state" / owned_shutdown.PENDING_DIRNAME).glob("*.json")
+    assert json.loads(pending.read_bytes())["host_pid"] == 111
+
+
+def test_worker_registration_expired(tmp_path, worker_ledger, monkeypatch):
+    """Exercise the worker's real crash path without running a lifeline in the test runner."""
+    from ouroboros import config, preflight_receipts
+
+    lock = jsonl_append_lock_path(worker_ledger)
+    monkeypatch.setattr(config, "WORKER_READY_WINDOW_SEC", 0.125 * config.WORKER_READY_MAX_ATTEMPTS)
+    monkeypatch.setattr(preflight_receipts, "capture_executing_source_baseline", lambda: "")
+    monkeypatch.setattr(worker_process, "_bind_worker_repo_root", lambda *_: None)
+    monkeypatch.setattr(worker_process, "_configure_worker_logging", lambda: None)
+    monkeypatch.setattr(worker_process, "write_bytecode_to_prefix_only", lambda *_: None)
+    monkeypatch.setattr(custody, "start_parent_lifeline", lambda **_: None)
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: object())
+    monkeypatch.setattr(platform_layer, "create_new_session", lambda: pytest.fail("worker escaped custody"))
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    holder = os.getpid()
+    fd = platform_layer.acquire_exclusive_file_lock(lock, owner_aware_stale=True)
+    assert fd is not None
+    try:
+        monkeypatch.setattr(os, "getpid", lambda: 111)
+        with pytest.raises(SystemExit) as stopped:
+            worker_process.worker_main(0, None, None, str(tmp_path), str(tmp_path))
+        assert stopped.value.code == worker_process.WORKER_CUSTODY_FAILED == 74
+        assert not worker_ledger.exists()
+    finally:
+        platform_layer.release_exclusive_file_lock(lock, fd)
+    log = (tmp_path / "logs/supervisor.jsonl").read_text(encoding="utf-8")
+    [crash] = [json.loads(line) for line in log.splitlines()]
+    assert (crash["type"], crash["phase"], crash["pid"]) == ("worker_crash", "process_custody", 111)
+    assert f"stamp_pid={holder}" in crash["error"]
+    waited = re.search(r"waited ([\d.]+)s", crash["error"])
+    assert waited and float(waited[1]) >= 0.125
+
+
+def test_worker_registration_unknown_write(tmp_path, worker_ledger, monkeypatch):
+    """Losing confirmation after the bytes landed must neither retry nor blame contention."""
+    append = custody.append_jsonl
+
+    def unconfirmed(*args, **kwargs):
+        assert append(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(custody, "append_jsonl", unconfirmed)
+    with pytest.raises(OSError, match="^process custody record could not be written$"):
+        _registers_itself(monkeypatch, tmp_path, 111)
+    assert len(worker_ledger.read_bytes().splitlines()) == 1
+
+
+def test_a_worker_cannot_register_while_the_ledger_is_being_replaced(tmp_path, worker_ledger, monkeypatch):
+    lock = jsonl_append_lock_path(worker_ledger)
     acquire = platform_layer.acquire_exclusive_file_lock
     monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock",
                         lambda path, **kw: None if path == lock else acquire(path, **kw))
-    monkeypatch.setattr(custody, "process_group_id", lambda pid: 0)
-    monkeypatch.setattr(custody, "process_fingerprint", lambda pid, cmd: {})
     with pytest.raises(OSError, match="process custody record could not be written"):
         _registers_itself(monkeypatch, tmp_path, 111)
-    assert not ledger.exists()
+    assert not worker_ledger.exists()
 
 
 def test_a_worker_run_inside_another_process_enters_no_ledger(tmp_path, monkeypatch):

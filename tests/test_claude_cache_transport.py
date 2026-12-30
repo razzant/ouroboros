@@ -27,6 +27,7 @@ from ouroboros import llm_claudexor as transport
 from ouroboros.context_budget import bound_host_row
 from ouroboros.context_fit import seal_task_transcript
 from ouroboros.gateways import claudexor_metadata
+from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.llm_capability_policy import model_catalog
 from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM, STABLE_PREFIX_BLOCKS_KEY
 from ouroboros.llm_routing import resolve_target
@@ -146,8 +147,8 @@ def connected(tmp_path, monkeypatch):
         monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
         return asked
 
-    for answers in ("_OFFERED", "_LISTED"):
-        monkeypatch.setattr(source, answers, {})
+    for kept in ("_OFFERED", "_ASKED"):
+        monkeypatch.setattr(source, kept, {})
     monkeypatch.delenv("OUROBOROS_PROMPT_CACHE_TTL", raising=False)
     return connect
 
@@ -760,37 +761,46 @@ def test_a_form_belongs_to_one_connection_of_claude_code(setup, connected):
         assert _placed(_wire(rows, ALL, target, model_turn_state=slot)) == placed
 
 
+def _unreachable(*_args, **_kwargs):
+    raise ClaudexorUnavailable("daemon_unreachable", "Claudexor control POST /v2/handshake failed after 30.0s: ReadTimeout")
+
+
 @pytest.mark.parametrize("answer, kept, others", [
-    pytest.param(503, ALL, (), id="no answer"),
+    pytest.param(None, ALL, (), id="no handshake"),
+    pytest.param(503, ALL, (), id="no list"),
+    pytest.param({"source": "claude", "models": []}, ALL, (), id="an empty list"),
     pytest.param({"source": "claude", "models": [APART, {"id": "sonnet"}]}, ALL, (), id="a list not whole"),
-    pytest.param({"source": "claude", "models": [ROW, {"id": "sonnet"}]}, (), (), id="a list not whole that withdrew it"),
-    pytest.param(_lists(*BOTH), BOTH, BOTH, id="a fresh list without it"),
+    pytest.param({"source": "claude", "models": [ROW, {"id": "sonnet"}]}, BOTH, (), id="a list not whole that withdrew one"),
+    pytest.param(_lists(*BOTH), BOTH, BOTH, id="a fresh list without one"),
+    pytest.param(_lists(), (), (), id="a fresh list without any"),
 ])
-def test_a_silent_catalog_leaves_its_options_only_to_a_start_already_split(setup, connected, monkeypatch, answer, kept, others):
-    """For ten minutes from the last whole list of the same build, while no row read since took ``cacheSystemMessages`` away.
-    A new start, one that went out the other way and a caller without a turn send what they send an engine that offers
-    nothing, byte for byte. No read asks for every account."""
+def test_only_an_answer_withdraws_an_option(setup, connected, monkeypatch, answer, kept, others):
+    """However long the engine stays silent, every caller goes by the last whole list of its build, less what a row read
+    since took away: a start already split, a new one, one that went out the other way and a call without a turn. With
+    nothing withdrawn a request repeated in the silence keeps every byte. Another build is lent nothing. No read asks for
+    every account."""
     now = 1_000.0
     monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
-    engine, split, (_first, rows) = _Engine([APART]), transport.ModelTurnState(), _rounds(2)
-    asked = connected(engine)
+    engine, split, unsplit, (_first, rows) = _Engine([APART]), transport.ModelTurnState(), transport.ModelTurnState(), _rounds(2)
+    asked, unsplit.layouts[""] = connected(engine), source.UNSPLIT
 
     def sent(state):
         setup[2].chat(rows, CLAUDE, tools=TOOLS, model_turn_state=state)
         request = engine.requests[-1]
-        return request["messages"][1]["role"], {*request["options"]} & {*ALL}, request
+        return request["messages"][1]["role"], {*request["options"]} & {*ALL}
 
-    assert sent(split)[:2] == ("system", {*ALL})
-    engine.selected, unsplit = answer, transport.ModelTurnState()
-    unsplit.layouts[""] = source.UNSPLIT
-    bare = _wire(rows, others, reasoning_effort="medium")
-    for now, build, lent in ((1_301.0, FIRST, kept), (1_600.0, FIRST, others),
-                             (1_301.0, SECOND, others)):  # another build is lent nothing of this one's
+    assert sent(split) == ("system", {*ALL})
+    if answer is None:
+        monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", _unreachable)
+    else:
+        engine.selected = answer
+    for now, build, lent in ((1_301.0, FIRST, kept), (90_000.0, FIRST, kept), (90_001.0, SECOND, others)):
         engine.build = build
-        assert sent(split)[:2] == ("system", {*lent})
-        for other in (transport.ModelTurnState(), unsplit, None):
-            role, options, request = sent(other)
-            assert (role, options) == ("user", {*others}) and request["messages"] == bare["messages"]
+        assert sent(split) == ("system", {*lent})
+        assert lent != ALL or engine.sent[-1] == engine.sent[0]
+        new = "system" if SHARED in lent else "user"
+        assert [sent(other) for other in (transport.ModelTurnState(), None, unsplit)] == [
+            (new, {*lent}), (new, {*lent}), ("user", {*lent} - {SHARED})]
     assert not [path for path in asked if "view=accounts" in path]
 
 
@@ -1236,8 +1246,8 @@ def test_a_wrap_up_priced_in_another_form_goes_once_in_the_form_of_now(
     assert drifts == [row["attempt_id"] for row in attempts[:-1] if not late]  # late, its engine is gone: an ordinary repeat
 
 
-def _offered(model=LISTED, slot=None):
-    return tuple(transport.prepare_processing_target({"source": "claude", "resolved_model": model}, slot)[source.CACHE_OPTIONS_KEY])
+def _offered(model=LISTED):
+    return tuple(transport.prepare_processing_target({"source": "claude", "resolved_model": model})[source.CACHE_OPTIONS_KEY])
 
 
 @pytest.mark.parametrize("rows, listed, alias", [
@@ -1264,28 +1274,27 @@ def test_an_answer_not_whole_offers_nothing_to_any_name(connected, bad):
 
 
 def test_a_list_not_whole_only_takes_options_away(connected, monkeypatch):
-    """From the last whole list a split start still goes by. A row that could be read takes an option from its own model at
-    once, one that list did not name too, and from every name without a row. None gives an option back, there or to anybody
-    else, at the next silence neither; the next whole list does."""
-    now, split = 1_000.0, transport.ModelTurnState()
+    """From the last whole list. A row that could be read takes an option from its own model at once, one that list did not
+    name too, and from every name without a row. None gives an option back, at the next silence neither; the next whole
+    list does."""
+    now = 1_000.0
     monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
     sonnet, haiku, engine = {**APART, "id": "sonnet"}, {**APART, "id": "haiku"}, _Engine([APART, {**APART, "id": "sonnet"}])
-    split.layouts[""] = source.SPLIT
     connected(engine)
 
-    def offered(slot=None):
-        return [_offered(name, slot) for name in (LISTED, "sonnet", "haiku", "opus")]
+    def offered():
+        return [_offered(name) for name in (LISTED, "sonnet", "haiku", "late", "opus")]
 
-    assert offered(split) == offered() == [ALL] * 4
-    for rows, kept in (([{**haiku, "supportedOptions": [*BOTH]}], [ALL, ALL, (), ()]),
-                       ([{**sonnet, "supportedOptions": [*BOTH]}, haiku], [ALL, (), (), ()]),
-                       ([sonnet, haiku], [ALL, (), (), ()])):
+    assert offered() == [ALL] * 5
+    for rows, kept in (([{**haiku, "supportedOptions": [*BOTH]}], [ALL, ALL, BOTH, BOTH, BOTH]),
+                       ([{**sonnet, "supportedOptions": [*BOTH]}, haiku], [ALL, BOTH, BOTH, BOTH, BOTH]),
+                       ([sonnet, haiku, {**APART, "id": "late"}], [ALL, BOTH, BOTH, BOTH, BOTH])):
         source.remember_cache_options("", engine.build, {"source": "claude", "models": [*rows, {"id": "broken"}]})
-        assert (offered(split), offered()) == (kept, [()] * 4)
+        assert offered() == kept
     now, engine.selected = 1_301.0, 503
-    assert (offered(split), offered()) == ([ALL, (), (), ()], [()] * 4)
-    engine.selected = {"source": "claude", "models": [APART, sonnet]}
-    assert offered(split) == offered() == [ALL] * 4
+    assert offered() == [ALL, BOTH, BOTH, BOTH, BOTH]
+    now, engine.selected = 1_601.0, {"source": "claude", "models": [APART, sonnet]}
+    assert offered() == [ALL] * 5
 
 
 def test_an_operation_catalog_nobody_could_read_is_asked_for_again(connected):
@@ -1382,8 +1391,41 @@ def test_a_build_is_asked_once_and_one_without_the_options_again_later(connected
     assert _offered() == (LIFETIME,)
     now += 1
     assert _offered() == BOTH and sum("model-sources" in path for path in asked) == 3
+    engine.selected = 503
+    now += 300
+    assert [_offered(), _offered()] == [BOTH] * 2 and sum("model-sources" in path for path in asked) == 4  # a silent one too
     engine.build = None  # an engine no handshake has proven
-    assert _offered() == () and sum("model-sources" in path for path in asked) == 3
+    assert _offered() == () and sum("model-sources" in path for path in asked) == 4
+
+
+@pytest.mark.parametrize("at", ["while it is out", "before the question"])
+def test_a_question_holds_up_no_other_call_and_undoes_no_answer(connected, monkeypatch, at):
+    """Two calls of one process. While one waits for a silent engine, the other goes by the kept list and asks nothing. An
+    answer another call has got meanwhile stands, also one that came while this call was looking at the old list."""
+    now, engine, beside = 1_000.0, _Engine(), []
+    monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
+    connected(engine)
+    assert _offered() == BOTH
+
+    def answered():
+        monkeypatch.setattr(claudexor_metadata, "current_engine", lambda: engine.build)
+        source.remember_cache_options("", engine.build, _lists(LIFETIME))
+        return engine.build
+
+    def silent(**_kwargs):
+        beside.append(_offered())
+        if at == "while it is out":
+            answered()
+        _unreachable()
+
+    monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", silent)
+    if at == "before the question":
+        monkeypatch.setattr(claudexor_metadata, "current_engine", answered)
+    now = 1_301.0
+    _offered()
+    assert (_offered(), beside) == ((LIFETIME,), [BOTH] if at == "while it is out" else [])
+    now = 1_601.0
+    assert (_offered(), beside[-1]) == ((LIFETIME,), (LIFETIME,))
 
 
 def test_a_result_states_its_limits_only_where_a_lost_create_could_still_be_found(setup, connected):

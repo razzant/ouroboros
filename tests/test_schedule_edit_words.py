@@ -833,6 +833,32 @@ def test_separate_earlier_instruction_still_governs_in_its_verified_audience(tmp
     assert "owner_corpus" not in task["metadata"]
 
 
+@pytest.mark.parametrize("forwarded", [True, False], ids=["forwarded", "typed"])
+def test_a_forward_among_an_edited_schedules_sources_is_kept_for_context_and_governs_nothing(tmp_path, monkeypatch, forwarded):
+    """(#6637) Another writer's rule the owner forwarded is no standing condition of theirs; typed by them, it still governs."""
+    from ouroboros.owner_words import SCHEDULE_FIELD
+    from supervisor.schedule_lifecycle import _replace_assignment_words, materialize_assignment_history
+
+    rule = "Keep draft reports in this project."
+    kind, text, said, note = (
+        "owner_forward", f'[Forwarded by my human; not my human\'s words; reported text origin: "Vera"; its text is the next line]\n{rule}',
+        "message the owner forwarded, whose first line says whose words follow",
+        "It is kept for context: it sets no request, condition or consent of the owner's.") if forwarded else (
+        "owner_mailbox", rule, "owner message", "The separate instruction still governs where applicable in its original scope, "
+        "unless superseded. It is not a new assignment or new permission for the current text.")
+    source = {"source": kind, "chat_id": "7", "client_message_id": "draft-rule", "content": text,
+              "source_install_id": _installed(monkeypatch)}
+    record = _stored({"task": {"chat_id": 7, "project_id": "orchard", "text": "Draft the April report.",
+                               "metadata": {"owner_corpus": [source]}}})
+    edited = copy.deepcopy(record)
+    edited["task"]["text"] = "Draft the May report."
+    _replace_assignment_words(record, edited, [source], None)
+    task = {"chat_id": 7, "project_id": "orchard", "metadata": {"schedule_id": "weekly"}}
+    materialize_assignment_history(edited, task, drive_root=tmp_path)
+    [earlier] = task["metadata"][SCHEDULE_FIELD]
+    assert earlier["content"].startswith(f"Earlier {said}; source: ") and earlier["content"].endswith(f". {note}\n{text}")
+
+
 def test_exact_held_reply_supplies_descriptions_without_adding_them_to_the_active_excerpt(tmp_path, monkeypatch):
     from ouroboros.owner_held_state import REPLY_RECEIPT, owner_row_identity
     from ouroboros.owner_relay import owner_row_address

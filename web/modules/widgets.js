@@ -10,6 +10,7 @@ import { getPath } from './widget_chart.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { boardFrameGeometry, mountModuleWidget, mountRouteIframeWidget, setFrameHeight } from './widget_module.js';
 import { SHELL_ICONS } from './page_icons.js';
+import { placeMount } from './place_window.js';
 import {
     planWidgetListPatch, requestWidgetCards, requestWidgetListPayload, widgetKey,
     widgetListRequests, widgetTabsSignature,
@@ -974,7 +975,7 @@ async function mountTabOnce(card, tab, key, isCurrent) {
 export function initWidgets(ctx = {}) {
     const page = document.createElement('div');
     page.innerHTML = pageTemplate();
-    document.getElementById('content').appendChild(page.firstElementChild);
+    placeMount().appendChild(page.firstElementChild);
     const disposeBar = bindPageHeader(document.querySelector('#page-widgets > .app-page-header'));  // its name on the desk's band
     const list = document.getElementById('widgets-list');
     const listError = document.getElementById('widgets-list-error');

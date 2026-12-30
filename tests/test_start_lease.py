@@ -806,12 +806,12 @@ def _merged(was, change):
 def _facts(name, text):
     """A section's facts as its reader has them: works under their ids, from the object or from the lines after it."""
     from ouroboros.live_works import WORKS_LINES_HEADING
-    from tests.test_live_works_line_form import _parse
+    from tests.test_live_works_line_form import _read
 
     facts, end = json.JSONDecoder().raw_decode(text, text.index("{", text.rindex(f"## {name}\n")))
     if isinstance((facts.get("live_works_present") or {}).get("works"), str):
         lines = text[end:].split(WORKS_LINES_HEADING, 1)[1].split("\n\n", 1)[0].split("\n")[1:]
-        facts["live_works_present"]["works"] = dict(map(_parse, lines))
+        facts["live_works_present"]["works"] = _read(lines)
 
     def by_id(value):
         if isinstance(value, dict):
@@ -837,9 +837,13 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
     from ouroboros import context, context_sections, peer_roster
     from ouroboros.live_works import WORKS_LINES_HEADING
     from ouroboros.task_tree_ledger import tree_ledger_append
+    from tests._live_works_fixture import TOGETHER, pause
     from tests.test_peer_roster_changes import _roster
 
     roster, read = _roster(45), peer_roster.independent_roots
+    held = {row["task_id"]: row for row in roster["roots"][20:23]}  # one word stops two before the sleep and one meanwhile
+    pause(held["peer-20"], 20)
+    pause(held["peer-21"], 21)
     other = [{"work_id": f"ended-{i}", "title": f"Ended {i}", "root_status": "completed", "helpers_running": 1, "tails": []}
              for i in range(3)]
     money = {"status": "available", "total_usd": 100.0, "remaining_usd": 60.0, "per_task_tree_room_usd": 4.0}
@@ -858,6 +862,9 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
     work.sleeps(shape=shape)
     far = max(roster["roots"], key=lambda row: row["title"])
     far["status"] = "pending"
+    pause(held["peer-22"], 22)
+    for key in ("stop", "waiting", "release", "refusal"):
+        del held["peer-21"][key]
     ended = roster["roots"].pop(3)["task_id"]
     roster["roots"].append({**roster["roots"][0], "task_id": "peer-new", "title": "Begun meanwhile"})
     other[1]["helpers_running"], other[2]["root_status"] = 0, "failed"
@@ -878,7 +885,8 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
             assert _merged(_facts(name, start), told.get(name, {})) == _facts(name, part.operative_view if shorter else part.full_text)
     runtime = told["Runtime context"]
     works = runtime["live_works_present"]["works"]
-    assert set(works) == {far["task_id"], ended, "peer-new"}  # of the others not a word
+    assert set(works) == {far["task_id"], ended, "peer-new", "peer-21", "peer-22"}  # of the others not a word
+    assert TOGETHER in str(works["peer-22"]) and start.count(TOGETHER) == (1 if shorter else 4)
     assert works[far["task_id"]] == {"state": "pending"} and works[ended] is None and works["peer-new"]["title"] == "Begun meanwhile"
     assert runtime["budget"] == {"total_usd": 120.0, "remaining_usd": 35.0, "per_task_tree_room_usd": None}
     assert "LATE_NOTE" in row and "EARLY_NOTE" in start and "EARLY_NOTE" not in row

@@ -12,8 +12,9 @@ import pytest
 
 from ouroboros import config, mcp_client, skill_mcp
 from ouroboros.skill_loader import load_skill
-from tests._skills_page_harness import URL, capture, no_overflow, open_skills
+from tests._skills_page_harness import URL, capture, no_overflow, open_rows, open_skills, open_view
 from tests._skills_page_harness import skills_browser as _skills_browser
+from tests.settings_section_helpers import extensions_door
 from tests.test_skill_mcp import _bound_row, _settings, _write_settings
 from tests.test_skill_mcp import manager as _manager
 from tests.test_skill_mcp import world as _world
@@ -28,7 +29,9 @@ def _status_answer(manager):
     return manager.status_payload()
 
 
-MCP_ANSWER = '[data-extensions-open="tools"] [data-extensions-answer]'
+# What the pages of Extensions know of the servers (mcp_settings.js): the client's own switch, and how many of them are on.
+SERVERS_SEEN = """async (expected) => { const seen = (await import('/static/modules/mcp_settings.js')).mcpStatusSeen();
+    return Boolean(seen) && String([seen.enabled, seen.servers.filter((server) => server.enabled).length]) === String(expected); }"""
 
 
 @pytest.fixture(params=[("chromium", 1440, "light"), ("webkit", 390, "dark")], ids=["chromium-light", "webkit-dark"])
@@ -80,6 +83,8 @@ def listing_page(request, skills_browser, world, manager, monkeypatch):
         page.goto(URL, wait_until="networkidle")
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
         card = page.locator('.skills-card[data-skill="chrome_browser"]')
+        assert "Tools not connected" in card.inner_text(), "the row says what waits on the card"
+        open_rows(page)
         card.locator('.skills-details > summary').click()
         capture(page, engine, width, "mcp-connect-offered")
         card.locator('[data-skill-action="connect_tools"]').first.click()
@@ -89,7 +94,7 @@ def listing_page(request, skills_browser, world, manager, monkeypatch):
         capture(page, engine, width, "mcp-connect-preview")
         confirm.click()
         page.wait_for_function("document.querySelector('.skills-card').textContent.includes('configured · listing its tools')")
-        page.wait_for_function("selector => document.querySelector(selector).textContent === '1 of 1 on'", arg=MCP_ANSWER)
+        page.wait_for_function(SERVERS_SEEN, arg=[True, 1])
         assert not skills.posted("/api/mcp/refresh")
         assert scheduled == ["skill_connect_mcp"]
         assert skills.answers["/api/skills/lifecycle-queue"]["events"] == [], "the lifecycle job is already done"
@@ -152,7 +157,7 @@ def test_pending_listing_stops_when_not_visible(listing_page, leave):
     page, skills = view.page, view.skills
     posts = list(skills.posts)
     if leave == "page":
-        # This document mounts only Extensions. A widget card gives it a real control that leaves
+        # This document mounts only Settings. A widget card gives it a real control that leaves
         # the section through showPage while the original skill's Connect is still listing.
         listing = skills.answers["/api/extensions"]
 
@@ -165,12 +170,13 @@ def test_pending_listing_stops_when_not_visible(listing_page, leave):
             return facts
 
         skills.answers["/api/extensions"] = with_widget
+        page.locator('.skills-card[data-skill="status_widget"]').wait_for(timeout=7000)
+        open_rows(page, "status_widget")
         button = page.get_by_role("button", name="Open widgets", exact=True)
-        button.wait_for(timeout=7000)
         assert "configured · listing its tools" in view.card.inner_text()
         button.click()
         assert page.evaluate("window.shownPage") == "widgets"
-        assert page.locator("#page-skills").is_hidden()
+        assert page.locator("#page-settings").is_hidden()
     elif leave == "document":
         page.evaluate("""() => {
             Object.defineProperty(document, 'hidden', {configurable:true, value:true});
@@ -259,18 +265,23 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
     try:
         page.goto(URL, wait_until="networkidle")
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
+        # Extensions reads the servers' status when it is shown; its count of skills leads on to the card.
+        open_view(page, "extensions")
+        page.wait_for_function(SERVERS_SEEN, arg=[False, 0])
+        extensions_door(page, "extensions/skills").click()
         page.evaluate("""() => { window.toastLog = [];
             new MutationObserver(() => document.querySelectorAll('.toast').forEach((toast) => {
                 if (!window.toastLog.includes(toast.textContent)) window.toastLog.push(toast.textContent); }))
                 .observe(document.body, { childList: true, subtree: true, characterData: true }); }""")
         card = page.locator('.skills-card[data-skill="chrome_browser"]')
+        open_rows(page)
         card.locator('.skills-details > summary').click()
         card.locator('[data-skill-action="connect_tools"]').first.click()
         page.locator('.confirm-dialog [data-confirm-ok]').click()
         page.wait_for_function("() => document.querySelector('.skills-card').textContent.includes('Connecting tools…')")
         page.wait_for_function("() => window.toastLog.some((text) => text.includes('still working'))")
         assert json.loads((world.data / "settings.json").read_text())["MCP_SERVERS"] == []  # the fixture job has not run
-        assert page.locator(MCP_ANSWER).text_content() == "Off"
+        assert page.evaluate(SERVERS_SEEN, [False, 0])
         capture(page, engine, width, f"mcp-connect-queued-then-{outcome}")
         # The job runs now, through the real Connect owner, and the queue reports how it ended.
         sent, job = confirmed[0], jobs[0]
@@ -288,9 +299,7 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
         page.wait_for_function("text => document.querySelector('.skills-card').textContent.includes(text)",
                                arg=expected, timeout=10000)
         text = card.inner_text()
-        expected_answer = "1 of 1 on" if outcome == "succeeded" else "Off"
-        page.wait_for_function("([selector, text]) => document.querySelector(selector).textContent === text",
-                               arg=[MCP_ANSWER, expected_answer])
+        page.wait_for_function(SERVERS_SEEN, arg=[True, 1] if outcome == "succeeded" else [False, 0])
         assert not skills.posted("/api/mcp/refresh")
         assert "Connecting tools…" not in text
         if outcome == "failed":
@@ -308,6 +317,7 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
             page.reload(wait_until="networkidle")
             page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
             card = page.locator('.skills-card[data-skill="chrome_browser"]')
+            open_rows(page)
             card.locator('.skills-details > summary').click()
             assert "Connect tools failed" in card.inner_text() and result["error"] in card.inner_text()
             assert card.get_attribute("data-needs-you") is not None

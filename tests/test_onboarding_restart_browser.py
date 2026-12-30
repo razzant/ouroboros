@@ -17,10 +17,11 @@ import time
 import pytest
 
 from tests import fixtures_mock_llm
-from tests._wizard_walk import step_order
+from tests._wizard_walk import press_step, sign_in_by_server, walk
 from tests.test_onboarding_attempt_browser import _start
+from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests.test_onboarding_consciousness_browser import (  # noqa: F401 - setup_server is a fixture
-    OFFLINE, STEP, _browser, _fresh_accounts_and_models, _get, _meetings, _next, _record,
+    OFFLINE, _browser, _get, _meetings, _record,
     _wait_supervisor_ready, setup_server,
 )
 
@@ -40,13 +41,10 @@ def _empty_server(srv) -> str:
 def _to_start(wizard, llm_url: str, access: str) -> None:
     """The whole wizard with ``access`` chosen, up to its last page."""
     wizard.wait_for_selector(".wizard-step", timeout=60_000)
-    _fresh_accounts_and_models(wizard, llm_url)
-    order = step_order(wizard)
-    wizard.locator("#back-btn").click()
+    sign_in_by_server(wizard, llm_url, key="ui-smoke-key")
+    press_step(wizard, "budget")
     wizard.locator(f'[data-runtime-mode="{access}"]').click()
-    _next(wizard, 1)
-    wizard.wait_for_selector(STEP)
-    _next(wizard, order.index("summary") - order.index("consciousness"))
+    walk(wizard, "budget", "summary")
 
 
 def _met(srv, page, since: float) -> float:
@@ -213,7 +211,7 @@ def test_the_linux_qualification_sees_setup_begin_and_end_in_the_one_page(setup_
                 page.route(srv.url + "/", carry)
                 page.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
                 qualify["assert_setup"](told(page, "setup_visible"), port)
-                expect(page.frame_locator(".onboarding-frame").locator("#next-btn")).to_be_in_viewport(ratio=1)
+                expect(page.frame_locator(".onboarding-frame").locator('[data-sign-in="codex"]')).to_be_in_viewport(ratio=1)
                 page.screenshot(path=str(out / f"desktop-first-start-{size[0]}.png"))
                 # The keyboard is setup's: no key reaches the app under it, and Escape does not end a setup that is due.
                 assert page.evaluate("document.activeElement.className") == "onboarding-frame"
@@ -287,3 +285,22 @@ def test_nothing_restarts_once_the_moment_has_passed(setup_server, tmp_path, mon
             released.set()
             browser.close()
     assert _running(srv) == ("advanced", True, born)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_what_is_typed_before_the_server_says_whether_setup_is_due_stays(subscription_ui, monkeypatch, engine):
+    """The room is drawn long before a loaded server answers that; the words a person types there meanwhile are his draft."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    page = subscription_ui["new_page"](viewport={"width": 1280, "height": 800})
+    held = []
+    page.route("**/api/onboarding", lambda route: held.append(route))
+    page.goto(subscription_ui["url"] + "/", wait_until="domcontentloaded")
+    field = page.locator("#page-chat textarea")
+    field.click()
+    page.keyboard.type("first words")
+    assert held and field.input_value() == "first words"
+    held[0].fulfill(status=204, body="")
+    page.keyboard.type(", and the next")
+    page.wait_for_function("() => window.__ouroLayers !== undefined")
+    assert field.input_value() == "first words, and the next"
+    assert page.evaluate("() => !document.getElementById('app').inert && !document.getElementById('onboarding-overlay')")

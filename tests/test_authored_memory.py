@@ -525,7 +525,6 @@ def _chooser_prompt(tmp_path, monkeypatch, task, sealed=None):
         return {"content": json.dumps({"promote": False, "objective": ""})}, {}
 
     monkeypatch.setattr("ouroboros.llm_observability.chat_observed", chat_observed)
-    monkeypatch.setattr(pte, "_active_campaign_objective", lambda: "")
     pte._decide_promotion(SimpleNamespace(drive_root=tmp_path), task, sealed, object())
     return captured["prompt"]
 

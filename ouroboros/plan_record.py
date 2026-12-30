@@ -1010,10 +1010,22 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     room = _paged_room(participant, facts.get("prompt_paged"))
     same_operation = bool(facts.get("operation_id")) and facts["operation_id"] == participant.get("operation_id")
     room_observation = {"prompt_paged": True, **room} if room and same_operation else {}
+    pending = facts.get("status") == "pending"
+    if "cost" in facts and (not pending or facts.get("delivery_only")):
+        from ouroboros.review_session_usage import plan_seat_cash
+
+        cash = plan_seat_cash(facts, route=str(participant.get("route") or ""),
+                              model=plan_request_model(participant), prior=participant)
+        facts = {**facts, "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"],
+                 "cost_incomplete": cash["cost_usd"] is None and facts.get("cost_incomplete") is True}
     if facts.get("delivery_only"):
         if not same_operation or participant["status"] != "pending":
             return {}
         if run := facts.get("delegated_run_id"):
+            if not observes_bound_run(participant, run):
+                return {}
+            room_observation.update({k: facts[k] for k in ("cost", "cost_kind", "cost_incomplete")
+                                     if k in facts and (k not in participant or facts[k] != participant[k])})
             if unbound_choice(participant) and not (participant.get("delegated_run_id") or participant.get("settlement_deferred")):
                 return {**room_observation, "delegated_run_id": run, "operation_state": "in_flight",
                         "late_result_pending": True, "unresolved": False, "error": "", "failure_code": ""}
@@ -1025,7 +1037,6 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         return room_observation
     if room:
         facts = {**facts, **room}
-    pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
         from ouroboros.review_seat_outcome import UNREAD_OUTCOME
 
@@ -1049,13 +1060,6 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         facts = {**facts, **{key: participant[key] for key in ("http_status", "transport_status")
                             if participant.get(key) and not facts.get(key)}}
     if not pending:
-        from ouroboros.review_session_usage import plan_seat_cash
-
-        if "cost" in facts:
-            cash = plan_seat_cash(facts, route=str(participant.get("route") or ""),
-                                  model=plan_request_model(participant), prior=participant)
-            facts = {**facts, "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"],
-                     "cost_incomplete": cash["cost_usd"] is None and facts.get("cost_incomplete") is True}
         return {**facts, "settlement_deferred": False} if participant.get("settlement_deferred") else facts
     observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
     return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
@@ -1090,7 +1094,8 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
         if (ref := updates.get("reply_ref")) and ref == participant.get("reply_ref"):
             updates = {k: v for k, v in updates.items() if k != "answered_at"}  # one acceptance date for the same source
         accepted = bool(on_reply is not None and participant["status"] == "pending" and updates.get("reply_ref"))
-        participant.update(copy.deepcopy(dict(updates)))
+        # cost_unread qualifies this observation only. The row keeps the resulting price and kind.
+        participant.update(copy.deepcopy({key: value for key, value in updates.items() if key != "cost_unread"}))
         _ask_panel_outcomes(ask)
         return record
 

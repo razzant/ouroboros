@@ -8,6 +8,7 @@ while the writer gate is closed.
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import logging
@@ -421,6 +422,44 @@ def _unsent(candidate) -> Optional[Dict[str, Any]]:
             and witness["attempt"] == candidate.get("_attempt") else None)
 
 
+def restart_holds_root(candidate: dict) -> bool:
+    """Under Q, a committed launch still owed its put is already past the new-root gate."""
+    from ouroboros.server_restart import agent_restart_root_hold
+
+    return bool(agent_restart_root_hold(candidate) and _unsent(candidate) is None)
+
+
+def pending_return_source(task: dict) -> dict | None:
+    """Under Q, freeze just the dispatch evidence for checking a queued return outside Q.
+
+    Resume can replace a hold or locator in place. A newer park supersedes any retained working source.
+    """
+    from ouroboros.work_stop import SELECTION_KEY, current_stop
+    from supervisor.restart_retention import exact_pause_row, never_started
+    from supervisor.task_admission import SEED_RETURN, governing_continuation
+
+    carrier = governing_continuation(task)
+    if exact_pause_row(task) or carrier in ("owner_wait", "exact_pause"):
+        # A first park can shed the lane owner that distinguished physical attempt 0 from 1.
+        if task.get("_attempt") != 1:
+            return None
+        keys = ("id", "_attempt", "_execution_owner", "_budget_pause", "_budget_pause_resume", "_owner_wait_resume")
+        return copy.deepcopy({key: task[key] for key in keys if key in task})
+    hold = task.get("_budget_pause_hold")
+    saved_hold = hold and current_stop(task).get("cause") in {"app_stop", "panic"}
+    paused = hold or task.get("_budget_pause") or SELECTION_KEY in task or task.get("budget_resumed_at")
+    possible = task.get("admitted_dispatch") == "possible" or task.get("_is_direct_chat") and "admitted_dispatch" not in task
+    if not (carrier or saved_hold or SEED_RETURN in task or possible and paused):
+        return None
+    keys = ("id", "_attempt", "_working_recovery", "_budget_pause_hold", "_budget_pause", SEED_RETURN,
+            "original_task_id", "timeout_retry_from", "budget_drive_root", SELECTION_KEY, "budget_resumed_at",
+            "_is_direct_chat", "_project_scope_none", "project_id", "_project_admission", "admitted_dispatch")
+    saved = copy.deepcopy({key: task[key] for key in keys if key in task})
+    saved["unstarted"] = (not carrier and SEED_RETURN not in task and never_started(task)
+                          and not task.get("_budget_pause") and not task.get("_execution_owner"))
+    return saved
+
+
 def _forget_departed_launches(pending) -> None:
     """Under Q: a witness lives only while its own row is still queued."""
     live = {id(row) for row in pending}
@@ -558,8 +597,6 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if outcome is None and deferred is not None:  # unresolved: retried here, still demand
                 deferred.add(str(candidate.get("id") or ""))
             return bool(outcome)
-    except OwnerPauseRefused:
-        return False
     except Exception as exc:
         from supervisor.schedule_occurrence import contention
 
@@ -567,7 +604,7 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if deferred is not None:
                 deferred.add(str(candidate.get("id") or ""))
             log.info("Worker start of %s deferred: a schedule, control or store lock is busy", candidate.get("id"))
-        else:
+        elif not isinstance(exc, OwnerPauseRefused):
             log.exception("Scheduled worker start refused; authority or persistence unavailable")
         return False
     if generation.launches_closed():
@@ -960,8 +997,8 @@ def _price_queue_at_limit(remaining: float) -> bool:
     return True
 
 
-def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
-                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
+def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), holders=None,
+                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True, ancestry=None) -> bool:
     """The chooser's memory gates over one queued row, cheapest first, then the few stat reads a row they admitted
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
@@ -978,12 +1015,13 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or task_id in _pool().STOP_OWED
+    if (task_id in selected or task_id in _pool().STOP_OWED
             or placement_blocked(queue.DRIVE_ROOT, candidate)
             or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
-            or claim and claim.get("token") != own_claim):
+            or claim and claim.get("token") != own_claim
+            or not own_claim and restart_holds_root(candidate)):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
@@ -1004,7 +1042,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             # One member explicitly selected against THIS fence is admitted; the latch stays up for the rest (Q9).
             and not budget_fence_selected(candidate, queue.BUDGET_ROOT_FENCES.get(root_task_id))):
         return True
-    if root_cancellation_fenced(candidate, root_task_id or task_id) or _direct_actor_still_registered(task_id):
+    if (root_cancellation_fenced(candidate, root_task_id or task_id, ancestry)
+            or _direct_actor_still_registered(task_id)):
         # A cancelled ancestor, or the direct actor that parked this id has not released its registry entry yet:
         # no second live actor for one id.
         return True
@@ -1041,32 +1080,20 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
     project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
-    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier, resumes_on_lane
+    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier
     from supervisor.dispatch_choice import choose
 
-    waiting, refused, deferred = set(), set(), set()
-    while True:
-        with _queue_lock:
-            if not any(resumes_on_lane(task) for task in _pool().PENDING):
-                break  # none queued: queued work keeps its one pass
-        chosen = choose(queue, remaining, unresolved_invalid_id_set, excluded=waiting | refused, lane=LANE_CONVERSATION)
-        if chosen is None:
-            return False
-        if not chosen:
-            break
-        [task] = chosen
-        with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
-            if not any(row is task for row in _pool().PENDING):
-                continue  # settled since the choice: the next look decides
-            carrier = ready_idle_carrier(for_owner=owner_turn(task))
-            if carrier is None:
-                waiting.add(str(task.get("id") or ""))
-                continue
-            outcome = _claim_worker_launch(queue, task, carrier, deferred=deferred, off_q=off_q)
-            if outcome is False:
-                refused.add(str(task.get("id") or ""))
-            elif outcome is True:  # the inline path put it; bind it here under the same Q hold
-                _bind_running(queue, task, carrier)
+    waiting = set()
+
+    def offer(task, off_q):
+        carrier = ready_idle_carrier(for_owner=owner_turn(task))
+        if carrier is None:
+            waiting.add(str(task.get("id") or ""))
+        elif _claim_worker_launch(queue, task, carrier, off_q=off_q) is True:
+            _bind_running(queue, task, carrier)
+
+    if choose(queue, remaining, unresolved_invalid_id_set, offer_turn=offer) is None:
+        return False
     with _queue_lock:
         note_returns_waiting(len(waiting))
     return True

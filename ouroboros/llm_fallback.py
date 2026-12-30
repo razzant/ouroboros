@@ -110,6 +110,7 @@ def _retryable_body_error(client: Any, body: Any, response: Any) -> Optional[Dic
 def _body_repair_failure_takes_precedence(error: Exception) -> bool:
     """Keep policy refusals, lost replies and a received HTTP delay for upstream pacing."""
     return (_is_provider_policy_refusal(error) or is_processing_refusal(error)
+            or bool(getattr(getattr(error, "physical_attempt_capture", None), "refused_key", ""))
             or (http_response_on_chain(error) and (extract_retry_after_sec(error) or 0.0) > 0.0)
             or (not isinstance(error, ProviderStreamError) and lost_answer_on_chain(error)))
 
@@ -126,6 +127,13 @@ def _rediscovers_on_failure(driver: Any) -> Any:
             forget_rejection(target, error)
             raise
     return driven
+
+
+def _keep_overflow_reply(retry, reply):
+    """A changed pool may offer more output on finalization. Only this allowance was proved to fit."""
+    for field in ("max_completion_tokens", "max_tokens"):
+        if type(retry.get(field)) is int and 0 < reply < retry[field]:
+            retry[field] = reply
 
 
 def _plan_returned_wire_repair(client, response, candidate, sent, target):
@@ -266,6 +274,7 @@ class _RecoveryLadderMixin:
         target: Dict[str, Any],
         payload: Dict[str, Any],
         *,
+        sent: Optional[Dict[str, Any]] = None,
         failure: Optional[BaseException] = None,
         response: Any = None,
     ) -> Optional[Dict[str, Any]]:
@@ -286,7 +295,8 @@ class _RecoveryLadderMixin:
         if str(target.get("provider") or "") != "openrouter":
             return None
         from ouroboros._usage_response import provider_answer
-        from ouroboros.route_health import provider_content_refusal
+        from ouroboros.route_health import openrouter_key_limit, provider_content_refusal
+        from ouroboros.size_refusal import chat_overflow
 
         stream = isinstance(failure, ProviderStreamError)
         if failure is not None and (_is_provider_policy_refusal(failure) or isinstance(failure, ProviderNotDispatched)
@@ -306,13 +316,17 @@ class _RecoveryLadderMixin:
             status = None if getattr(failure, "stream_rejected", False) else getattr(failure, "status_code", None)
             if raised_refusal_conflicts(failure, status, payload=verdict):
                 return None
-        if status == 403 and provider_content_refusal(provider_answer(body), status):
-            return None  # A final policy stop is not an upstream-routing differential.
+        if (status == 403 and provider_content_refusal(provider_answer(body), status)
+                or openrouter_key_limit(target["provider"], status, body.get("error"))):
+            return None  # Selecting another upstream cannot lift the router's own refusal.
         attempts = receipt.get("attempts")
         rows = [row for row in (attempts if isinstance(attempts, list) else []) if isinstance(row, dict)]
         statuses = {row.get("status") for row in rows if type(row.get("status")) is int}
         if not statuses or type(status) is not int or status in statuses:
             return None
+        overflow = status in (400, 413, 422) and chat_overflow(provider_answer(body), status, sent or payload)
+        if overflow:
+            rows = [row for row in rows if row.get("status") in (500, 502, 503, 504)]
         providers = list(dict.fromkeys(row["provider"].strip() for row in rows
                                        if isinstance(row.get("provider"), str) and row["provider"].strip()))
         extra = payload.get("extra_body", {})
@@ -320,12 +334,16 @@ class _RecoveryLadderMixin:
         if not isinstance(routing, dict) or routing.get("allow_fallbacks") is False:
             return None  # fallbacks already forbidden, or a carrier shape this rung does not rewrite
         incumbent_only = routing.get("only")
-        if isinstance(incumbent_only, list) and incumbent_only:
-            from ouroboros.openrouter_routing import intersect_provider_selectors
+        if overflow and not providers:
+            return None
+        if overflow or isinstance(incumbent_only, list) and incumbent_only:
             from ouroboros.pricing import _read_endpoint_catalog
 
             route_model = str(target.get("usage_model") or target.get("resolved_model") or "")
             cat = _read_endpoint_catalog(route_model, allow_live_fetch=False) if route_model else None
+        if isinstance(incumbent_only, list) and incumbent_only:
+            from ouroboros.openrouter_routing import intersect_provider_selectors
+
             narrowed = (
                 intersect_provider_selectors(incumbent_only, providers, catalog=cat if isinstance(cat, dict) else None)
                 if providers else list(incumbent_only)
@@ -338,6 +356,12 @@ class _RecoveryLadderMixin:
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
         retry_routing.update({"allow_fallbacks": False, **({"only": only_for_reask} if only_for_reask else {})})
+        if overflow:
+            from ouroboros.openrouter_serving_fit import reask_has_room
+
+            if not reask_has_room(target, sent or payload, cat, retry_routing, *overflow):
+                return None
+            _keep_overflow_reply(retry_payload, overflow[1])
         log.warning(
             "OpenRouter final status %s is not among its upstream attempts' statuses %s; "
             "re-asking %s once on %s without provider fallbacks",
@@ -496,8 +520,13 @@ class _RecoveryLadderMixin:
             resp_dict = resp.model_dump()
         except Exception:
             return None
+        from ouroboros._usage_response import provider_answer
+        from ouroboros.route_health import openrouter_key_limit, provider_content_refusal
+
         err = _retryable_body_error(self, resp_dict, resp)
-        if not err or not self._is_transient_body_error(err):
+        if (not err or not self._is_transient_body_error(err)
+                or openrouter_key_limit(target.get("provider"), err.get("code"), err)
+                or err.get("code") == 403 and provider_content_refusal(provider_answer(resp_dict), 403)):
             return None
         reroute = self._reroute_same_model_kwargs(
             target, kwargs, allow_portable_reasoning=True
@@ -642,7 +671,8 @@ class _RecoveryLadderMixin:
                     if current_failure is None:
                         retry_kwargs = _plan_returned_wire_repair(self, current_response, current_candidate, sent[0], target)
                         if retry_kwargs is None and shed_info is None:
-                            if shed := mind_layer_shed_kwargs(target, current_candidate, response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
+                            if shed := mind_layer_shed_kwargs(target, current_candidate, sent=sent[0],
+                                    response=current_response, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None:
                             return current_response
@@ -660,10 +690,20 @@ class _RecoveryLadderMixin:
                             retry_kwargs = role_order_retry(target, sent[0], current_candidate, current_failure)
                             role_order, role_send = (current_failure, True) if retry_kwargs is not None else (None, False)
                         if retry_kwargs is None and shed_info is None:
-                            if shed := mind_layer_shed_kwargs(target, current_candidate, failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
+                            if shed := mind_layer_shed_kwargs(target, current_candidate, sent=sent[0],
+                                    failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None:
                             raise current_failure
+                    if shed_send and shed_info[0] in (400, 422):
+                        from ouroboros._usage_response import provider_answer, typed_values
+                        from ouroboros.size_refusal import chat_overflow
+
+                        body = _plain(current_response) if current_failure is None else refusal_failure_payload(current_failure)
+                        answer = provider_answer(body)
+                        codes = typed_values(current_failure, answer)
+                        if overflow := chat_overflow(answer, shed_info[0], sent[0] or current_candidate, codes):
+                            _keep_overflow_reply(retry_kwargs, overflow[1])
                     current_candidate = retry_kwargs
                     try:
                         with standard_retry_send(standard):
@@ -719,7 +759,7 @@ class _RecoveryLadderMixin:
         except Exception as exc:
             # A router's own verdict is re-asked before any repair reads it.
             # A successful first cache repair still enters the existing router/body-error rails below.
-            retry_kwargs = (self._router_reask_kwargs(target, kwargs, failure=exc)
+            retry_kwargs = (self._router_reask_kwargs(target, kwargs, sent=sent[0], failure=exc)
                             or self._retry_without_prompt_cache_parameter(sent[0] or kwargs, target, exc))
             if retry_kwargs is not None:
                 try:
@@ -734,7 +774,7 @@ class _RecoveryLadderMixin:
             else:
                 return _recover_existing(kwargs, failure=exc)
         # The same once-only re-ask when the router's verdict is an HTTP-200 body.
-        reask_kwargs = self._router_reask_kwargs(target, kwargs, response=resp)
+        reask_kwargs = self._router_reask_kwargs(target, kwargs, sent=sent[0], response=resp)
         if reask_kwargs is not None:
             try:
                 resp = _send(reask_kwargs)

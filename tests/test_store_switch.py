@@ -12,7 +12,6 @@ import os
 import pathlib
 import shutil
 import sqlite3
-import subprocess
 
 import pytest
 
@@ -24,6 +23,7 @@ from ouroboros.utils import atomic_write_json
 from tests._legacy_store_fixture import result
 from tests._store_shared import release_store_handles
 from tests._store_switch_fixtures import Owner, REPO, git, switch_root as _switch_root, target_repo as _target_repo
+from tests._workspace_git import restart_checkout, stub_switch_target
 from tests.test_store_import import drives_of, load, meta, rows, snapshot
 
 switch_root, target_repo = _switch_root, _target_repo
@@ -58,9 +58,7 @@ def test_switch_hands_the_registry_to_the_previous_file_writer(tmp_path, monkeyp
     os.utime(partner)  # a private file may still have a fresh timestamp
 
     target = "a" * 40
-    needs = dict(facts=False, money=False, handles=False, dialogue=False, threads=deferred)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: needs)
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    stub_switch_target(monkeypatch, {"ouroboros/dialogue_store.py": b"# no shared threads"} if deferred else {})
     monkeypatch.setattr(store_switch, "rev_parse", lambda *_: target)
 
     def previous_writer(*_):
@@ -144,6 +142,90 @@ def test_needs_and_the_engine_pin_come_from_the_target_tree(target_repo):
     assert store_switch.next_engine_pin(repo, git(repo, "rev-parse", "HEAD")) is None
 
 
+@pytest.mark.parametrize(("constitution", "missing", "defer"), [
+    (None, "store", True), (b"", "dialogue_store", True),
+    (b" ", "usage_store", False), (b"text", "evidence_packs", False),
+])
+def test_replay_measures_the_constitution_and_store_readers_together(monkeypatch, tmp_path, constitution, missing, defer):
+    sha = "a" * 40
+    reads = stub_switch_target(monkeypatch, {f"ouroboros/{missing}.py": None, "BIBLE.md": constitution})
+    readers = store_switch.target_readers(tmp_path, tmp_path, sha, replace=True)
+    assert readers.constitution is bool(constitution)
+    needs = readers.needs
+    assert store_switch.defers_switch(needs) is defer
+    assert needs == store_switch.switch_needs(tmp_path, sha)
+    assert all((repo, commit) == (tmp_path, sha) for repo, commit, _ in reads)
+    combined, ordinary = [paths for _, _, paths in reads]
+    assert sorted(combined) == sorted(["BIBLE.md", "ouroboros/store_bindings.py", *ordinary]) and len(ordinary) == 4
+
+
+@pytest.mark.parametrize("constitution", [None, b""], ids=["absent", "empty"])
+def test_deferred_replace_requires_the_constitution_before_any_export(switch_root, monkeypatch, constitution):
+    sha = "a" * 40
+    reads = stub_switch_target(monkeypatch, {"BIBLE.md": constitution, "ouroboros/store.py": None})
+    before = state(switch_root)
+    intent(switch_root, sha, door="update_replace")
+    monkeypatch.setattr(store_switch, "_preflight", lambda *_: pytest.fail("reached exporter preflight"))
+    outcome = store_switch.run_switch_seam(switch_root, repo_dir=switch_root, owner=lambda _: pytest.fail("checkout"))
+    assert (outcome["status"], outcome["reason"]) == ("refused", "missing_constitution")
+    assert "BIBLE.md" in outcome["message"] and state(switch_root) == before
+    [(_, _, paths)] = reads
+    assert {"BIBLE.md", "ouroboros/store.py", "ouroboros/store_bindings.py"} <= set(paths)
+    assert not receipt(switch_root)["steps"]
+
+
+def test_only_a_new_reset_needs_another_target_read_after_the_stop(monkeypatch, tmp_path):
+    from ouroboros import launch_roots
+
+    sha = "a" * 40
+    reset = "supervisor/state_initialization.py"
+    reads = stub_switch_target(monkeypatch, {reset: None})
+    initial = store_switch.target_readers(tmp_path, tmp_path, sha)
+    assert initial.reset_refusal is None and initial.legacy_reader is None
+    [(_, _, first)] = reads
+    assert reset not in first and "ouroboros/delegate_restart_records.py" not in first
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (launch_roots.RESETTING, {}))
+    with pytest.raises(store_switch.TargetReadError):
+        store_switch.target_readers(tmp_path, tmp_path, "b" * 40, initial)
+    checked = store_switch.target_readers(tmp_path, tmp_path, sha, initial)
+    assert checked.reset_refusal and checked.needs == initial.needs
+    assert store_switch.target_readers(tmp_path, tmp_path, sha, checked) == checked
+    for state in ("unreadable", "invalid"):
+        monkeypatch.setattr(launch_roots, "read_witness", lambda *_: (state, {}))
+        with pytest.raises(store_switch.ResetRecordError, match="pending Reset"):
+            store_switch.target_readers(tmp_path, tmp_path, sha, checked)
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: ("ok", {}))
+    assert store_switch.target_readers(tmp_path, tmp_path, sha, checked) == initial
+    assert reads == [(tmp_path, sha, first), (tmp_path, sha, (reset,))]
+
+
+def test_reset_record_lost_after_qualification_refuses_before_export(switch_root, monkeypatch):
+    from ouroboros import launch_roots
+    from supervisor import message_bus
+
+    sha = "a" * 40
+    stub_switch_target(monkeypatch, {"ouroboros/store.py": None})
+    before = state(switch_root)
+    initial = store_switch.target_readers(switch_root, switch_root, sha)
+    monkeypatch.setattr(launch_roots, "read_witness", lambda *_: ("unreadable", {}))
+    refused = store_switch.switch_or_reset(switch_root, switch_root, target_sha=sha, target_ref="old",
+                                          reason="test", door="ui_rollback", readers=initial,
+                                          reset=lambda: pytest.fail("unexpected checkout"))
+    assert not refused.ok and "pending Reset" in refused.message and "switch target" not in refused.message
+    assert state(switch_root) == before
+
+    intent(switch_root, sha)
+    monkeypatch.setattr(store_switch, "_preflight", lambda *a, **kw: pytest.fail("reached exporter preflight"))
+    report = store_switch.run_switch_seam(switch_root, repo_dir=switch_root, owner=lambda _: pytest.fail("checkout"))
+    assert (report["status"], report["reason"]) == ("refused", "reset_record_unreadable")
+    assert state(switch_root) == before and not receipt(switch_root)["steps"]
+    sent = []
+    monkeypatch.setattr(message_bus, "send_with_budget", lambda chat, text, **kw: sent.append((text, kw)))
+    store_switch.report_outcomes(switch_root, 7)
+    [(text, kw)] = sent
+    assert "Reset" in text and "step" not in kw["progress_meta"]["notice"]
+
+
 def test_a_door_writes_the_wake_transitions_back_only_for_a_target_without_their_reader(target_repo, tmp_path,
                                                                                       monkeypatch):
     """A door that resets now to a tree without the reader of the wake transition chain first writes the accepted
@@ -176,6 +258,73 @@ def test_a_door_writes_the_wake_transitions_back_only_for_a_target_without_their
     assert store_switch.switch_or_reset(root, repo, target_sha=reader, target_ref="v-reader", reason="test",
                                         door="ui_rollback", reset=reset) == (True, "reset done", False)
     assert calls == [root] and resets == [True, True]
+    # The marker exists but its object cannot be read. The optional probe authorizes no write.
+    oid = git(repo, "rev-parse", f"{reader}:ouroboros/consciousness_transitions.py")
+    (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(tmp_path / "missing-wake-blob")
+    assert store_switch.lacks_wake_chain_reader(repo, reader) is None
+    assert store_switch.switch_or_reset(root, repo, target_sha=reader, target_ref="v-reader", reason="test",
+                                        door="ui_rollback", reset=reset) == (True, "reset done", False)
+    assert calls == [root] and len(resets) == 3
+
+
+def test_unreadable_bindings_refuse_even_a_deferred_target_before_any_export(switch_root, target_repo, monkeypatch):
+    repo, old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", old)
+    directory = repo / "ouroboros" / "store_bindings.py"
+    directory.mkdir()
+    (directory / "data").write_bytes(b"not a reader")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a directory at the reader path")
+    target = git(repo, "rev-parse", "HEAD")
+    before = state(switch_root)
+    qualified = store_switch.target_readers(switch_root, repo, new)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("an unqualified reader reached an export or checkout")
+
+    monkeypatch.setattr(store_switch, "export_sources_for_older_body", unexpected)
+    monkeypatch.setattr(store_switch, "_export_wake_transitions", unexpected)
+    monkeypatch.setattr(store_switch, "_preflight", unexpected)
+    for readers in (None, qualified):  # an answer about a different commit must never authorize this switch
+        result = store_switch.switch_or_reset(switch_root, repo, target_sha=target, target_ref="previous", reason="test",
+                                              door="ui_rollback", reset=unexpected, readers=readers)
+        assert isinstance(result, store_switch.UnappliedSwitch) and not result[0] and not result[2]
+        assert state(switch_root) == before
+    intent(switch_root, target)
+    refused = store_switch.run_switch_seam(switch_root, repo_dir=repo, owner=unexpected)
+    assert (refused["status"], refused["reason"]) == ("refused", "target_unreadable")
+    assert state(switch_root) == before and not receipt(switch_root)["steps"]
+
+
+def test_failed_head_lookup_uses_selected_local_git_and_keeps_restart_available(
+        target_repo, switch_root, monkeypatch, caplog):
+    from ouroboros.git_selection import SELECTED_GIT_ENV
+    from ouroboros.tools import shell_process
+
+    repo, _, _ = target_repo
+    monkeypatch.setenv(SELECTED_GIT_ENV, "selected-git")
+    calls = []
+
+    def failed(_popen, cmd, *, env, cwd, **kwargs):
+        assert cmd[0] == "selected-git" and cmd[-1] == "HEAD^{commit}"
+        assert env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_ALLOW_PROTOCOL"] == ""
+        calls.append(pathlib.Path(cwd))
+        raise OSError("cannot start Git")
+
+    monkeypatch.setattr(shell_process, "contained_popen", failed)
+    assert store_switch.rev_parse(repo, "HEAD") == ""
+    assert store_switch.restart_preflight(switch_root, repo) == ""
+    assert calls == [repo, repo]
+    assert "Could not verify readers" in caplog.text
+    assert store_switch.no_switch_intent(switch_root)
+
+
+def test_head_must_belong_to_the_requested_checkout(target_repo, monkeypatch):
+    repo, _, new = target_repo
+    assert store_switch.rev_parse(repo, "HEAD") == new
+    assert store_switch.rev_parse(repo / "ouroboros", "HEAD") == ""
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    assert store_switch.rev_parse(repo, "HEAD") == ""
 
 
 def test_every_door_calls_its_own_owner_bound_to_the_intent(target_repo, monkeypatch):
@@ -435,7 +584,8 @@ def test_a_crash_after_the_store_rename_before_the_receipt_completes_from_the_fa
     assert money["status"] == "completed" and money["store_retired_as"].startswith("usage.sqlite.exported-")
 
 
-def test_abandonment_after_a_partial_export_restores_both_authorities(switch_root, target_repo):
+@pytest.mark.parametrize("failure", ["blocked", "bindings_unreadable"])
+def test_abandonment_after_a_partial_export_restores_both_authorities(switch_root, target_repo, monkeypatch, failure):
     root, (repo, old, _new) = switch_root, target_repo
     before, journal_before = state(root), (root / LEDGER_REL).read_bytes()  # captured BEFORE the export
     (root / "state" / "state.json").write_text(json.dumps({"usage_ledger_high_water_seq": [0, 40]}), encoding="utf-8")
@@ -449,7 +599,19 @@ def test_abandonment_after_a_partial_export_restores_both_authorities(switch_roo
     assert state(root)["money_store"] is False and meta(root, "phase") == store.EXPORTING  # money exported, facts open
     assert (root / LEDGER_REL).read_bytes() != journal_before  # the export's own journal is in place
     assert json.loads((root / "state" / "state.json").read_text(encoding="utf-8"))["usage_ledger_high_water_seq"] != [0, 40]
-    report = store_switch.resume_pending_switch(root, repo_dir=repo, owner=Owner(repo), blockers=["packer:7"])
+
+    def unreadable(_repo, sha, paths):
+        assert sha == old and "ouroboros/store_bindings.py" in paths
+        raise store_switch.TargetReadError("bindings object missing on retry")
+
+    with monkeypatch.context() as retry:
+        if failure == "bindings_unreadable":
+            retry.setattr(store_switch, "read_target_files", unreadable)
+            retry.setattr(store_switch, "_preflight", lambda *_: pytest.fail("export started before qualification"))
+        report = store_switch.resume_pending_switch(root, repo_dir=repo, owner=Owner(repo),
+                                                    blockers=["packer:7"] if failure == "blocked" else [])
+    if failure == "bindings_unreadable":
+        assert report["reason"] == "target_unreadable" and "bindings object missing" in report["message"]
     assert report["status"] == "refused"
     assert report["restored"]["money"] == {"store": "restored", "journal": "restored", "state_marker": "restored",
                                            "mark": "cleared"}
@@ -830,7 +992,8 @@ def test_a_door_hands_the_bindings_over_and_withdraws_its_export_when_the_switch
 
     repo, _old, new = target_repo
     root = _bound_root(tmp_path)
-    assert store_switch.lacks_bindings_reader(repo, new) is True and "bindings" not in store_switch.switch_needs(repo, new)
+    readers = store_switch.target_readers(root, repo, new)
+    assert readers.bindings_out and "bindings" not in readers.needs
     resets = []
     with monkeypatch.context() as scoped:
         scoped.setattr(store_switch, "_hand_off_stores", lambda _root: "the store is busy")
@@ -920,13 +1083,24 @@ def test_a_failed_import_leaves_the_rollback_doors_open_with_the_older_bodys_fil
     store_bindings.forget(root)
 
 
-def test_the_seam_exports_the_bindings_before_the_store_retires_and_the_return_merges_them(switch_root, target_repo):
+@pytest.mark.parametrize("standalone_bindings", [False, True])
+def test_the_seam_exports_the_bindings_before_the_store_retires_and_the_return_merges_them(
+        switch_root, target_repo, standalone_bindings):
     """A storeless target: the seam writes the bindings file (a receipt step) before the store is retired; the older
     body extends it; the next boot of this body imports the facts and merges the file, which it then archives."""
     from ouroboros import projects_registry, store_bindings, store_import
 
     repo, old, _new = target_repo
     projects_registry.bind_task_to_project(switch_root, "t1", "alpha", origin={"absent": "system"})
+    if standalone_bindings:
+        git(repo, "checkout", "-q", "--detach", old)
+        (repo / "ouroboros" / "store_bindings.py").write_bytes(b"# file reader only\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "bindings module without a database reader")
+        old = git(repo, "rev-parse", "HEAD")
+        assert store_switch.restart_preflight(switch_root, repo) == ""
+        assert store_bindings.completed_export(switch_root)["rows"] == 1
+        store_bindings.abandon_export(switch_root)
     intent(switch_root, old)
     outcome = store_switch.run_switch_seam(switch_root, repo_dir=repo, owner=Owner(repo))
     assert outcome["status"] == "switched", outcome
@@ -977,6 +1151,18 @@ def test_a_missing_return_after_the_store_retired_stays_unavailable(switch_root,
     with pytest.raises(store.StoreMigrating):
         store_bindings.projection(switch_root)
     assert "retired store" in store_bindings.owed_notice(switch_root)
+
+
+def test_a_current_restart_checkout_keeps_bindings_writable(tmp_path, monkeypatch):
+    from ouroboros import projects_registry, store_bindings
+
+    root = _bound_root(tmp_path)
+    repo = restart_checkout(root, monkeypatch)
+    assert store_switch.restart_preflight(root, repo) == ""
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}
+    assert store_switch.switch_at_restart(root, repo, census, restart_drained=True) == {"status": "no_intent"}
+    assert not store_bindings.completed_export(root) and not store_bindings.legacy_path(root).exists()
+    assert projects_registry.bind_task_to_project(root, "t2", "alpha", origin={"absent": "system"})["task_id"] == "t2"
 
 
 def test_a_restart_request_keeps_this_body_serving_when_a_moved_checkouts_bindings_cannot_be_written(
@@ -1076,7 +1262,8 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     # A blocker still alive is logged beside the export and never turns a completed export into a failure.
     root2 = _bound_root(tmp_path / "r2")
     artifacts.store_actor_source_bytes(root2, "t-blk", category="context_checkpoints", source_id="c2", data=b'{"x":1}', extension="json")
-    exported_with_blockers = store_switch._export_for_checkout(root2, repo, new, blockers=["worker_exits_unconfirmed"])
+    exported_with_blockers = store_switch._export_for_checkout(
+        root2, repo, new, bindings_out=True, blockers=["worker_exits_unconfirmed"])
     assert exported_with_blockers["status"] == "no_intent"
     assert exported_with_blockers["source_containers"]["status"] == "restored", exported_with_blockers
     assert (root2 / "task_results" / "artifacts" / "t-blk" / "source_handles" / "context_checkpoints").is_dir()
@@ -1084,7 +1271,7 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     # A deferred need with an unconfirmed stop: the seam refuses on its blockers as it does for any store.
     root3 = _bound_root(tmp_path / "r3")
     artifacts.store_actor_source_bytes(root3, "t-t2fail", category="context_checkpoints", source_id="c3", data=b"{}", extension="json")
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
+    stub_switch_target(monkeypatch, {"ouroboros/store.py": None})
     t2_fail = store_switch.switch_at_restart(root3, repo, {"worker_exits": None, "live_children": [], "owned_stop": {"state": "completed"}})
     assert t2_fail["status"] == "refused" and t2_fail["reason"] == "quiescence_unconfirmed", t2_fail
 
@@ -1104,7 +1291,7 @@ def test_store_switch_hardening_and_preflight_abandonment(target_repo, tmp_path,
     receipt_p.write_text(json.dumps({"steps": {"source_containers": {"status": "restored"}}}), encoding="utf-8")
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     with monkeypatch.context() as scoped:
-        scoped.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
+        stub_switch_target(scoped, {"ouroboros/store.py": None, "ouroboros/task_source_store.py": None})
         scoped.setattr(tse, "export_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
         stale_out = store_switch.switch_at_restart(root_stale, repo, census, restart_drained=True)
     assert stale_out["status"] == "switched", stale_out
@@ -1167,10 +1354,7 @@ def test_managed_rollback_skips_a_task_folder_it_cannot_enter_and_exports_the_re
     at_reset = []
     try:
         with monkeypatch.context() as mp:
-            mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False,
-                                                                  "threads": False, "dialogue": False})
-            mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
-            mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+            stub_switch_target(mp, {"ouroboros/task_source_store.py": None})
             ok, message, deferred = store_switch.switch_or_reset(
                 root, repo, target_sha=old, target_ref="older", reason="t", door="ui_rollback",
                 reset=lambda: (at_reset.append(loose.read_bytes()), (True, "ok"))[1])
@@ -1206,10 +1390,7 @@ def test_a_rollback_is_never_refused_for_room_and_exports_through_a_linked_task_
     usage = namedtuple("usage", "total used free")
     with monkeypatch.context() as mp:
         mp.setattr(store_switch.shutil, "disk_usage", lambda _path: usage(400_000, 400_000, 0))
-        mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False,
-                                                              "threads": False, "dialogue": False})
-        mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
-        mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+        stub_switch_target(mp, {"ouroboros/task_source_store.py": None})
         ok, message, _deferred = store_switch.switch_or_reset(root, repo, target_sha=old, target_ref="older", reason="t",
                                                               door="ui_rollback", reset=lambda: (True, "ok"))
     assert ok, message
@@ -1232,12 +1413,10 @@ def test_a_target_whose_file_cannot_be_read_is_exported_from_the_working_tree_af
     at_reset = []
 
     def unreadable(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired(["git"], 30)
+        raise store_switch.TargetReadError("Git timed out")
 
     with monkeypatch.context() as mp:
-        mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
-        mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
-        mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+        stub_switch_target(mp)
         mp.setattr(store_switch, "target_file_bytes", unreadable)
         ok, _message, deferred = store_switch.switch_or_reset(
             root, repo, target_sha=new, target_ref="HEAD", reason="t", door="ui_rollback",
@@ -1248,7 +1427,7 @@ def test_a_target_whose_file_cannot_be_read_is_exported_from_the_working_tree_af
     (repo / ".git" / "HEAD").write_text("ref: refs/heads/missing-branch\n", encoding="utf-8")
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     out = store_switch.switch_at_restart(root, repo, census, restart_drained=True)
-    assert out["status"] == "no_intent" and out["source_containers"]["status"] == "restored", out
+    assert out["status"] == "target_unreadable" and out["source_containers"]["status"] == "restored", out
     assert loose.read_bytes() == b'{"u":1}'
 
 
@@ -1370,8 +1549,8 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
     import contextlib
     import os
     import sqlite3
-    import subprocess
     from ouroboros import artifacts, task_source_store as tss
+    from supervisor import git_ops
 
     repo, _old, new = target_repo
     git(repo, "checkout", "-q", "--detach", new)
@@ -1406,11 +1585,10 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
             wal_reader.execute("ROLLBACK")
         wal_reader.close()
 
-    # 2. A Git command that times out: rev_parse names no commit; a target file read raises (it never reads as a file
-    #    the target lacks), and the export's reading of the target is "unknown", left to the working tree after the reset.
-    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 30)))
+    # A timed-out resolution names no commit. A symbolic name cannot stand in for the missing OID.
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda *_a, **_kw: (git_ops.FETCH_TIMEOUT_RC, new, "timeout"))
     assert store_switch.rev_parse(repo, "HEAD") == ""
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(store_switch.TargetReadError):
         store_switch.target_file_bytes(repo, "HEAD", "ouroboros/store.py")
     assert store_switch._target_kind(repo, "HEAD") is None
 
@@ -1418,9 +1596,8 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
 def test_switch_at_restart_reset_interrupted_under_a_checkout_without_container_reader(target_repo, tmp_path, monkeypatch):
     """A runtime reset handed off at the restart exit returns its own status, as on any checkout: containers the
     checked-out tree cannot read add nothing to it."""
-    import subprocess
     from ouroboros import artifacts, task_source_export as tse
-    from supervisor import state_initialization
+    from supervisor import git_ops, state_initialization
 
     assert store_switch.task_source_export is tse
     repo, old, _new = target_repo
@@ -1431,7 +1608,7 @@ def test_switch_at_restart_reset_interrupted_under_a_checkout_without_container_
     empty_data = _bound_root(tmp_path / "empty_reset")
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}
     with monkeypatch.context() as mp:
-        mp.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected git call")))
+        mp.setattr(git_ops, "_run_git_process_bounded", lambda *_a, **_k: pytest.fail("unexpected git call"))
         mp.setattr(state_initialization, "hand_off_runtime_reset", lambda *_a, **_k: "reset_interrupted")
         assert store_switch.switch_at_restart(data, repo, census, restart_drained=True) == {"status": "reset_interrupted"}
         assert store_switch.switch_at_restart(empty_data, repo, census, restart_drained=True) == {"status": "reset_interrupted"}

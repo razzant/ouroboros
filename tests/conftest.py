@@ -48,6 +48,9 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # this boundary, including pytest plugins loaded from test modules.
     _PYTEST_ROOT = pathlib.Path(tempfile.mkdtemp(
         prefix="p" if _SAFE_TEMP_ROOT else "ouroboros-pytest-", dir=_SAFE_TEMP_ROOT or None))
+    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a commit gate does (ouroboros/test_scratch_custody.py)
+        (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "inode": _PYTEST_ROOT.stat().st_ino}), encoding="utf-8")
     _environment = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]
                                     / "ouroboros" / "test_environment.py"))
     _PYTEST_DEFAULTS = _environment["isolated_environment"](
@@ -80,10 +83,10 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
     for _key in _NEVER_INHERITED:
         os.environ.pop(_key, None)
-    # Start as a plain test process, without a worker's role or background UI
-    # translation. Tests may still request either explicitly in a child env.
-    os.environ.pop("OUROBOROS_IN_WORKER", None)
-    os.environ.pop("OUROBOROS_UI_LANGUAGE", None)
+    # Start as a plain test process, without a worker's role, background UI translation or a
+    # server's pin of its own work roots. Tests may still request each explicitly in a child env.
+    for _key in ("OUROBOROS_IN_WORKER", "OUROBOROS_UI_LANGUAGE", "OUROBOROS_WORK_ROOT_BASIS"):
+        os.environ.pop(_key, None)
     os.environ["OUROBOROS_TEST_LIVE_DATA_ROOT"] = _LIVE_DATA_ROOT
     _PYTEST_DATA_DIR = pathlib.Path(os.environ["OUROBOROS_DATA_DIR"])
     if _SAFE_TEMP_ROOT:
@@ -458,6 +461,17 @@ def _bind_pytest_repo_root() -> None:
     git_ops.REPO_DIR.mkdir(parents=True, exist_ok=True)
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_sweep_of_the_hosts_own_test_folders():
+    """A commit gate that a test really runs executes this tree's code, broken or not: ``test_scratch_custody.sweep`` then
+    looks at none of the shared temporary places, where other runs of this machine live."""
+    from ouroboros import test_scratch_custody
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(test_scratch_custody, "temp_parents", lambda: [])
+        yield
+
+
 def git_ops_repo_root() -> pathlib.Path:
     """The repo root this pytest session binds git_ops (and worker children) to."""
     from supervisor import git_ops
@@ -731,13 +745,13 @@ def pytest_configure(config):
     evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
         config.option.ci_evidence_dir = str(pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
-    _hold_selected_reports(config)
+    _hold_selected_reports(config, _SAFE_TEMP_ROOT or str(_PYTEST_ROOT or ""))
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
     _guard_test_tree_deletion(config)
 
 
-def _hold_selected_reports(config, root=_SAFE_TEMP_ROOT) -> None:
+def _hold_selected_reports(config, root) -> None:
     """Each explicit report keeps only what holds it, never the whole run (#5072), in the run's ROOT and in the
     outer test's folder a nested session shares it through. Only a controller holds: it writes the JUnit, and its
     xdist workers write their sidecars into its own results directory (``tests/ci_evidence.py``)."""
@@ -1024,7 +1038,7 @@ _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher firs
 @pytest.fixture(autouse=True)
 def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
-    so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
+    so do a returning stop's named queue, cancellation fences, launch/schedule memory, the WAL checkpoint
     looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
     and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
@@ -1037,7 +1051,7 @@ def _isolate_restart_generation(monkeypatch, request):
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
+    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, task_lifecycle, worker_assignment
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1061,6 +1075,9 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})
+    # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
+    monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
@@ -2101,12 +2118,13 @@ def _isolate_in_process_worker_state(monkeypatch):
     Leave no worker job, stop, turn or output queue for the next test."""
     job = sys.modules.get("ouroboros.memory_view_job")
     if job is not None:
-        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("LAST_JOB", {})):
+        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("_turn_beat", None),
+                            ("LAST_JOB", {})):
             monkeypatch.setattr(job, name, value)
     yield
     job = job or sys.modules.get("ouroboros.memory_view_job")
     if job is not None:  # imported, and perhaps made a worker, by this very test
-        job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
+        job.JOBS_SINCE, job._stopped, job._turn_owner, job._turn_beat = None, False, "", None
         job.LAST_JOB.clear()
     # worker_main binds the same output queue for chat and peer wakes. Its process normally exits
     # with it. Here a later test on this worker must never send to that abandoned queue.

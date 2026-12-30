@@ -36,7 +36,7 @@ from .authority import Authority, _over
 from .notices import Notices
 from .reports import result as _result
 from .store import (ACTIVE, EXPIRED, FAILED, PENDING_SEND, POSTING, REPLIED, STEERED, WAITING, Outbox, expired,
-                    new_corr_id, now_iso, unproved_reply)
+                    new_corr_id, now_iso, ungranted_sidecar, unproved_reply)
 
 DEFAULT_WAIT_SEC = 25
 MAX_WAIT_SEC = 90
@@ -59,7 +59,7 @@ _NO_TEXT = ("the chat's turn on this letter ended without any words; nothing sta
 _LAST_LOOKS = 8  # the looks the last one, at the watch window's end, may take in a row while the chat's record moves
 _ENDED = {  # how a watch that ran out ends, by what its last look saw (the record's ``at_expiry``)
     "unclaimed": "no turn on this letter was seen in the chat before the watch window ended; nothing was resent",
-    "started": "the chat's turn on this letter began and gave no final answer before the watch window ended",
+    "started": "the turn began, but the watcher could not confirm a complete answer before the watch ended",
     "taken": "the watch ended without a matched reply; the chat's own record confirms the letter was taken",
     "queued": "the watch window ended with the letter in Cursor's queue; nothing was resent",
     "queued_held": "the watch window ended with the letter waiting in Cursor; nothing was resent",
@@ -90,13 +90,15 @@ class Service(Notices, Authority):
                  notify: Optional[Callable[[Optional[str], str, str, str], tuple[int, dict]]] = None,
                  stop_state: Optional[Callable] = None, panic: Optional[Callable[[], bool]] = None,
                  late_result: Optional[Callable[[dict], tuple[int, dict]]] = None,
-                 origin: Optional[Callable[..., str]] = None, room: Optional[Callable[[str], dict]] = None,
+                 origin: Optional[Callable[..., str | tuple[str, datetime | None]]] = None,
+                 room: Optional[Callable[[str], dict]] = None,
                  panic_quiet: Optional[Callable[[], bool]] = None, log: Optional[Callable] = None,
                  admitted: Optional[Callable[[], bool]] = None, installation: str = "") -> None:
         self.state_dir = pathlib.Path(state_dir)
         self.installation = str(installation or "")  # this Ouroboros's data folder: a letter's return recipe names it
         self.outbox = Outbox(self.state_dir)
         self.notify = notify  # the host's keyed POST /project-notice: (http status, body)
+        self.outbox.tells_rooms = bool(notify)
         self.stop_state = stop_state  # the Stop of the tool call running here; a watcher thread reads ``unbound``
         self.panic = panic  # the installation's Panic, readable anywhere in this server
         self.late_result = late_result  # the host's POST /late_result: (http status, body)
@@ -269,8 +271,11 @@ class Service(Notices, Authority):
                 correlation["status"] = {"steered": c.DELIVERED_STEERED,
                                          "ambiguous": c.REPLY_AMBIGUOUS}.get(seen, c.DELIVERED_WAITING)
                 correlation.pop("last_error", None)
-            if correlation.get("letter_taken") or (check and program == "codex" and codex.observe_take(record)):
-                correlation["letter_taken"] = True
+            if check and not correlation.get("letter_taken") and self._late_take(record):
+                # Another fact beside how the watch ended: the record, its outcome and its timing stay as they are.
+                correlation.update(letter_taken=True, letter_fate=c.TAKEN, take_seen_after_watch=True)
+                correlation.pop("bypass_seen_before_send", None)
+            if correlation.get("letter_taken"):
                 if (program == "codex" and record.get("state") == WAITING
                         and correlation.get("status") in reports.CODEX_QUEUE_STATES):
                     correlation["status"] = c.DELIVERED_WAITING
@@ -281,6 +286,8 @@ class Service(Notices, Authority):
                 if (correlation.get("at_expiry"), correlation.get("last_error")) == ("unclaimed", _ENDED["unclaimed"]):
                     correlation["last_error"] = "the final watch look did not confirm a take; nothing was resent"
             c.show_placement(correlation, c.missed_now(record, seen if socket else "", mark))
+            if correlation["letter_fate"] in (c.UNCONFIRMED, c.WATCH_ENDED) and program == "claude_code":
+                out["correlation"] = reports.guide(correlation, program)
         return out
 
     # -- send ----------------------------------------------------------------------------------------
@@ -289,7 +296,8 @@ class Service(Notices, Authority):
              current_turn_only: Optional[bool] = False, cursor_send_now_for: Optional[str] = None,
              delivery: str = c.SEND_NOW) -> dict:
         started, notices, ref = time.monotonic(), [], _call_ref(ctx)
-        late = {"late_answer": None} if ref else {}  # every result: the host tells no inline answer from an absent one
+        # Every result says the letter's fate, and to the host that no answer is inline rather than one being absent.
+        late = {"letter_fate": c.NOT_SENT, **({"late_answer": None} if ref else {})}
         if program not in c.PROGRAMS:
             return {**_result(c.FAILED, f"unknown program {program!r}"), **late}
         wait = _whole_number(wait_sec, DEFAULT_WAIT_SEC, 0, MAX_WAIT_SEC)
@@ -318,7 +326,7 @@ class Service(Notices, Authority):
             result = {**_result(c.CURRENT_TURN_UNAVAILABLE, c.CURRENT_TURN), **late}
             if reply_to_correlation_id:
                 result["reply_to"] = {"correlation_id": reply_to_correlation_id, "basis": "declared"}
-            return result
+            return reports.guide(result, program)
         message = str(message or "")
         if not message.strip() or len(message) > c.MAX_MESSAGE_CHARS:
             return {**_result(c.FAILED, f"message must be 1..{c.MAX_MESSAGE_CHARS} characters"), **late}
@@ -327,15 +335,23 @@ class Service(Notices, Authority):
         previous = self.outbox.get(reply_to_correlation_id) if reply_to_correlation_id else None
         same = (previous or {}).get("program") == program and (previous or {}).get("session_id") == session_id
         profile = str((previous or {}).get("profile") or "") if same and program == "claude_code" else ""
+        origin = self._origin(ctx)
         # A confirmed send or exact take can bind a follow-up even when its automatic reply was ambiguous.
         confirmed = previous and (not failed(previous) or previous.get("transport_status") == c.DELIVERED_WAITING
                                   or c.letter_taken(previous))
+        where = origin["return_to"]
+        if (profile and not confirmed and previous.get("return_to") == where
+                and (where == {"chat_id": 1} or where.get("incarnation"))
+                and (c.letter_fate(previous) == c.WATCH_ENDED or previous.get("state") == WAITING
+                     and previous.get("transport_status") == c.SENT_UNCONFIRMED)):
+            # A Project id alone cannot bind a late take after the room closed and reopened.
+            confirmed = claude_code.can_follow(previous)
         unbound = same and program == "claude_code" and not (profile and confirmed)
         result = (_result(c.FAILED, "the earlier Claude letter does not prove delivery in a named profile; nothing sent")
                   if unbound else self._send(
-                      ctx, program, session_id, message, wait, previous, notices, started, ref, profile,
+                      ctx, origin, program, session_id, message, wait, previous, notices, started, ref, profile,
                       given, now_for or "", delivery))
-        result = {**late, **result}  # an answer the send itself carries stays
+        result = {**late, **result}  # a fate or an answer the send itself carries stays
         if program == "codex" and delivery == c.SEND_NOW and failed(result):
             result.update(program=program, session_id=session_id)
         if reply_to_correlation_id:
@@ -343,13 +359,12 @@ class Service(Notices, Authority):
                                   "basis": "declared" if unbound or not previous else "our_letter" if same else "other_chat"}
         if notices:  # connections this send changed (the room was told) or could not make
             result["settings_changed"] = notices
-        return result
+        return reports.guide(result, program)
 
-    def _send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int,
+    def _send(self, ctx: Any, origin: dict, program: str, session_id: str, message: str, wait_sec: int,
               previous: Optional[dict], notices: list, started: float, ref: str, profile: str,
               verification_ref: str, now_for: str, delivery: str) -> dict:
         hop = int((previous or {}).get("hop") or 0) + 1  # counted from our own records, never from message text
-        origin = self._origin(ctx)
         if origin.get("unavailable"):  # before any setting change, queue slot or send: no room could take an answer
             return _result(c.FAILED, "this work's Project is closed or its room could not be confirmed "
                                      f"({origin['unavailable']}); nothing was sent")
@@ -383,6 +398,7 @@ class Service(Notices, Authority):
             corr_id=corr_id, program=program, session_id=session_id, session_title=_masked_title(program, target),
             workspace_path=_workspace(program, target), return_to=origin["return_to"],
             origin_task_id=origin["task_id"], room=origin["room"], hop=hop, delivery=delivery,
+            **({"origin_root_task_id": origin["root"]} if origin.get("root") else {}),
             pre_send_watermark={**self._watermark(program, target), "letter_sha256": c.letter_digest(text),
                                 **({"steer_turn_id": steer_turn} if steer_turn else {})},
             expires_at=(datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat(timespec="seconds"),
@@ -396,8 +412,7 @@ class Service(Notices, Authority):
                            else codex.held_detail(held, same_room))
         if not self._may_act():
             self.outbox.transition(corr_id, states={PENDING_SEND}, state=FAILED, status=c.FAILED,
-                                   last_error="stopped before sending", **({"transport_status": c.FAILED}
-                                                                           if steer_turn else {}))
+                                   last_error="stopped before sending", transport_status=c.FAILED)
             return _result(c.FAILED, f"{self._halt()} before sending; nothing was sent", corr_id)
         deadline = started + TOOL_TIMEOUT_SEC - _TOOL_MARGIN_SEC
         if steer_turn:
@@ -425,8 +440,8 @@ class Service(Notices, Authority):
             via_hook=bool(sent.get("via_hook")), pre_send_watermark=mark,
             **receipt, **({"missed_now": True} if missed else {}),
             lease=time.time() + wait + 5 if waiting else 0)
-        if recorded is None:  # someone ended the letter meanwhile (a disable, Panic, its work's Stop): say that
-            return reports.changed_during_send(corr_id, self._get(corr_id), receipt, mark, missed=missed)
+        if recorded is None or waiting and recorded["state"] != WAITING:  # withdrawn, or a sidecar never granted
+            return reports.changed_during_send(corr_id, recorded or self._get(corr_id), receipt, mark, missed=missed)
         if not waiting:
             return {**_result(status, detail or (reports.STEERED_DETAIL if steered else ""), corr_id),
                     **receipt, **c.turn_facts(recorded)}
@@ -463,7 +478,8 @@ class Service(Notices, Authority):
         ``POST /late_result``: the call's own snapshot can be stale, and a hidden, unknown or unreadable room is
         never Main. Work without a local room keeps its letters to itself, in a bucket of its own task; a Presence or
         other conversation keeps its conversation's bucket. A Project that is not open now, or a placement that
-        cannot be read, is neither: ``unavailable`` says why, no address is given, and ``_send`` refuses."""
+        cannot be read, is neither: ``unavailable`` says why, no address is given, and ``_send`` refuses. ``root`` is
+        the work the call belongs to, only where the host's own metadata names it (never guessed from the task)."""
         task_id = str(getattr(ctx, "task_id", "") or "")
         project_id = str(getattr(ctx, "project_id", "") or "")
         chat_id = getattr(ctx, "current_chat_id", None)
@@ -489,7 +505,8 @@ class Service(Notices, Authority):
             where, room = {"local": chat_id}, f"chat {chat_id}"
         else:
             where, room = {"local": f"task:{task_id}" if task_id else ""}, f"task {task_id}" if task_id else "no room"
-        return {"return_to": where, "task_id": task_id, "room": room}
+        root = str(meta.get("root_task_id") or "") if isinstance(meta, dict) else ""
+        return {"return_to": where, "task_id": task_id, "room": room, **({"root": root} if root else {})}
 
     def _same_room(self, ctx: Any, record: dict) -> bool:
         """A reader in the room that sent the letter: that Project in the same incarnation, Main, that other
@@ -531,6 +548,26 @@ class Service(Notices, Authority):
         """Why a call may not act now, as its result says it."""
         return "the task was stopped" if not self._running() else "this skill was turned off or removed"
 
+    def _panic_stamp(self) -> tuple | None:
+        """Identify the entry and, for a link, the regular file the host reads. None cannot prove continuity."""
+        from ouroboros.installation_stop import _identity, _regular, panic_input_path
+
+        if not self.installation:  # no file behind an injected reader; the plugin's own reader vetoes a missing root
+            return ()
+        path = panic_input_path(self.installation)
+        try:
+            entry = path.lstat()
+            if not (entry.st_dev and entry.st_ino):
+                return None
+            if _regular(entry):
+                return (_identity(entry),)
+            target = path.stat()
+            if not (_regular(target) and target.st_dev and target.st_ino):
+                return None
+            return _identity(entry), _identity(target)
+        except (OSError, ValueError):
+            return None
+
     def _host_ok(self) -> bool:
         """The installation's Panic (any thread); an unreadable answer is Panic."""
         if not self.panic:
@@ -564,26 +601,34 @@ class Service(Notices, Authority):
         return row, refusal, reason
 
     def _source_state(self, record: dict) -> str:
+        return self._source_check(record)[0]
+
+    def _source_check(self, record: dict) -> tuple[str, datetime | None]:
         """A reference includes its room. Otherwise compare the recorded address inside the host's
         verified read. A task bucket is valid only while the work has no local room. A closed
         Project is never such a bucket. Busy or unreadable controls keep the letter for later."""
         if not self.origin:
-            return ""
+            return "", None
+
+        def read(**kwargs):
+            result = self.origin(record, **kwargs)
+            return (result, None) if isinstance(result, str) else result
+
         try:
             where = record.get("return_to") or {}
             if record.get("call_ref") or not where or not self.room:
-                return self.origin(record)
+                return read()
             if not record.get("origin_task_id"):
-                return self.origin(record) if "local" in where else "held"
+                return read() if "local" in where else ("held", None)
 
             def matches(place):
                 if "local" in where:
                     return not (_where(place) or place.get("unavailable"))
                 return _where(place) == where
 
-            return self.origin(record, room_matches=matches)
+            return read(room_matches=matches)
         except Exception:
-            return "held"
+            return "held", None
 
     def _watermark(self, program: str, target: dict) -> dict:
         if program == "codex":
@@ -644,9 +689,9 @@ class Service(Notices, Authority):
         if program == "codex":
             return codex.reply_progress(record, self.outbox)
         if program in ("claude_code", "antigravity"):
-            state, reply, observed = (claude_code.progress(mark, corr_id) if program == "claude_code" else
-                                      antigravity.progress(mark, corr_id, record["session_id"]))
-            if c.peer_now(record) and state in ("queued", "running") and not c.letter_taken(record, observed):
+            observe = claude_code.progress if program == "claude_code" else antigravity.progress
+            state, reply, observed = observe(mark, corr_id, record["session_id"])
+            if state in ("queued", "running") and not c.letter_taken(record, observed):
                 state = "unconfirmed"  # neither adapter observes a native queue entry for this exact letter
             return state, reply, observed
         if program == "cursor":
@@ -660,6 +705,22 @@ class Service(Notices, Authority):
                 state = "unconfirmed"
             return state, reply, observed
         return "running", None, mark
+
+    def _late_take(self, record: dict) -> bool:
+        """One more look for the take a finished watch never confirmed. Only proof counts, and nothing is written."""
+        if c.letter_fate(record) != c.WATCH_ENDED:
+            return False
+        try:
+            if record["program"] == "codex":
+                return codex.observe_take(record)
+            if record.get("via_hook"):  # its claim went when the watch ended; the exact input in the chat still tells
+                mark = dict(record.get("pre_send_watermark") or {})
+                cursor.letter_answer(record["session_id"], mark)
+            else:
+                mark = self._progress(record)[2]
+            return c.letter_taken(record, mark)
+        except Exception:  # noqa: BLE001 - a chat that cannot be read proves nothing
+            return False
 
     def _hook_progress(self, record: dict, observed: Optional[dict] = None) -> tuple[str, Optional[str]]:
         """Look for exact input and its own final words after our claim's proven follow-up boundary."""
@@ -708,6 +769,11 @@ class Service(Notices, Authority):
         def settle(**changes):
             return ended(**changes) or self._get(corr_id)
 
+        if carrier == "watcher" and (withdrawn := ungranted_sidecar(record)):
+            # Older watchers could still grant in WAITING. Close only the row that still lacks that grant.
+            closed = self.outbox.transition(corr_id, states={WAITING}, by=carrier,
+                                            where=lambda row: bool(ungranted_sidecar(row)), **withdrawn)
+            return closed or self._get(corr_id)
         if record.get("state") == POSTING:
             if unproved := unproved_reply(record):  # earlier unproved answers are kept inert
                 return self.outbox.transition(corr_id, states={POSTING}, **unproved) or self._get(corr_id)
@@ -718,6 +784,7 @@ class Service(Notices, Authority):
         # The watch window's end is decided after a look, never instead of one: an answer written while this computer
         # slept or the watcher was off is still found, and the letter ends on what that last look saw.
         socket = c.cursor_socket(record)
+        peer = record["program"] in ("claude_code", "antigravity")  # includes watches predating delivery modes
         late, mark, text, why = expired(record), record.get("pre_send_watermark") or {}, None, ""
         for _ in range(_LAST_LOOKS if late else 1):  # the last look reads on while the chat's record still moves
             before = mark
@@ -742,7 +809,7 @@ class Service(Notices, Authority):
             if record["program"] == "cursor" and mark.pop(cursor.PROMPT_LOOKED, False):
                 break
             if mark == before or (state not in ("queued", "queued_held", "running") and not (
-                    state == "unconfirmed" and c.peer_now(record))):
+                    state == "unconfirmed" and peer)):
                 break
         if state == "unread" and not late and not socket:
             return {**record, "last_error": f"check failed: {why}"}
@@ -766,8 +833,10 @@ class Service(Notices, Authority):
             return settle(state=FAILED, status=c.REPLY_AMBIGUOUS, last_error=(reason or "the chat's answer could not "
                           "be tied to this letter") + "; nothing was forwarded or resent", **moved)
         if state == "lost":
-            return step(state=EXPIRED, status=c.FAILED, at_expiry="unclaimed", last_error="the letter left the queue "
-                        "undelivered (expired or withdrawn before the chat's next turn)")
+            return step(state=EXPIRED, status=c.FAILED, at_expiry="unclaimed", last_error=(
+                "the Cursor hook got permission, but its claim is gone and no take was confirmed"
+                if record.get("granted_at") else "the letter left the queue undelivered (expired or withdrawn before "
+                                                 "the chat's next turn)"))
         if late and state != "replied":
             at = ("answer_unmasked" if state == "unmasked" else "started" if state in ("running", "held")
                   or mark.get("seen") else "unread" if state == "unread" else "unclaimed")
@@ -795,7 +864,7 @@ class Service(Notices, Authority):
                 moved["status"] = c.DELIVERED_WAITING
             return step(last_error=_UNMASKED, **moved) if moved or record.get("last_error") != _UNMASKED else record
         if record.get("last_error") == _UNMASKED or state not in ("queued", "queued_held") and not (
-                state == "unconfirmed" and c.peer_now(record)) and (
+                state == "unconfirmed" and peer) and (
                 record.get("status") == c.SENT_UNCONFIRMED or (record.get("pre_send_watermark") or {}).get("why")):
             moved = {**moved, "last_error": ""}  # masked on this look, or the chat showed where the letter is
         if state == "held" or state == "queued_held" and record.get("status") == c.QUEUED_NEXT_TURN:

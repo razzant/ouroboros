@@ -578,7 +578,11 @@ def in_process_stop_now(owner_ctx: Any) -> Optional[bool]:
     if unseen is None or task_id in unseen:
         return None
     intent = intents.get(task_id)
-    return isinstance(intent, dict) and stop_policy(intent) == STOP_POLICY_IMMEDIATE
+    if not isinstance(intent, dict) or stop_policy(intent) != STOP_POLICY_IMMEDIATE:
+        return False
+    # Keep the same observation as TaskModelWait.control_reason for a command interrupted here.
+    waiter.control_origin = {"source": intent.get("source"), "stop_policy": STOP_POLICY_IMMEDIATE}
+    return True
 
 
 def presence_stop_now(owner_ctx: Any) -> bool:

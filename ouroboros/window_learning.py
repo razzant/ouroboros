@@ -301,7 +301,8 @@ def sent_as(ctx, tools, plan, *, prepared: bool = False) -> dict:
     """The role and the account a request of ``ctx`` goes out with, the one my human chose on a card included."""
     from ouroboros.compatible_profiles import resolve_carried_wrapup_account
     from ouroboros.model_slots import prepared_model_binding, task_model_binding
-    from ouroboros.model_wait import current_model_wait
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
 
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
@@ -309,140 +310,16 @@ def sent_as(ctx, tools, plan, *, prepared: bool = False) -> dict:
     role, account = bind({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(tools._ctx, "task_metadata", {})},
         context_fit_plan=plan, overrides=overrides, send_route=(ctx.active_model, ctx.active_use_local))
     if prepared:
-        account = resolve_carried_wrapup_account(
-            getattr(tools, "_ctx", None), role, (ctx.active_model, bool(ctx.active_use_local)), account, overrides)
+        try:
+            account = resolve_carried_wrapup_account(
+                getattr(tools, "_ctx", None), role, (ctx.active_model, bool(ctx.active_use_local)), account, overrides)
+        except ModelWaitInterrupted as err:
+            if err.control_reason != ROUTE_MOVED_WAKE:
+                raise
     return {"model_role": role, "credential_profile_id": account}
 
 
-def bind_send(ctx, plan) -> tuple[str, str | None] | None:
-    """Strict send binding for ``_dispatch_round_model``. Records a pre-dispatch pin refusal as an unsent failure
-    instead of letting ``ConnectionUnavailable`` escape the round as an unhandled exception."""
-    from ouroboros.compatible_profiles import (
-        _same_route_dest, carried_excluded_pin, carried_ignored_slot, carry_excluded_pin,
-        exclusion_stands, merge_exclusions, pin_is_excluded, settings_pin, unsettled_provisional_pin,
-    )
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.llm_route_options import followed_route_moved, verified_retry_pin_stands
-    from ouroboros.model_slots import route_binding, task_model_role
-    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
-    from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
-    from ouroboros.supervisor_route import supervisor_binding
-
-    task = {"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})}
-    overrides = getattr(current_model_wait(), "overrides", None) or {}
-    checked, carried = getattr(ctx, "checked_account", None), None
-    route = (ctx.active_model, bool(ctx.active_use_local))
-    with live_route_scope():
-        try:
-            role = task_model_role(task, context_fit_plan=plan)
-            overridden = role in overrides
-            checked_prov = bool(getattr(checked, "unsettled_provisional", False))
-            if not overridden:
-                carried = carried_excluded_pin(ctx.tools._ctx, role, route)
-                if (getattr(ctx, "transport_continuation", None) is None and checked is not None
-                        and not checked_prov and not pin_is_excluded(role, route, checked)
-                        and (verified_retry_pin_stands(checked, role)
-                             or (getattr(checked, "settings_binding", None) is not None and exclusion_stands(checked, role)))):
-                    return role, checked
-                if (checked is None or checked_prov) and carried is not None and not pin_is_excluded(role, route, carried) and exclusion_stands(carried, role):
-                    ctx.checked_account = carried
-                    return role, carried
-                if (prov := unsettled_provisional_pin(ctx.tools._ctx, role, route)) is not None:
-                    ctx.checked_account = prov
-                    return role, prov
-                if checked_prov:
-                    checked = ctx.checked_account = None
-            active_ignored = merge_exclusions(
-                getattr(checked, "ignored_slot", ()),
-                () if overridden else merge_exclusions(getattr(carried, "ignored_slot", ()), carried_ignored_slot(ctx.tools._ctx, role)))
-            bound = sent_as(ctx, ctx.tools, plan)
-            role, account = bound["model_role"], bound["credential_profile_id"]
-            cognitive, sup_role = supervisor_binding(task)
-            inherited = bool(account is not None and not overridden and role == sup_role
-                             and (cognitive or {}).get("follows_role"))
-            if ((account is None or inherited) and getattr(ctx, "transport_continuation", None) is None
-                    and getattr(checked, "verified_retry", False)):
-                ctx.checked_account = None
-                if role.startswith("fallback:") or followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
-                    carry_excluded_pin(ctx.tools._ctx, role, route, checked)
-                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-                if getattr(checked, "settings_binding", None) is None:
-                    return role, str(checked)
-                pin = account if inherited else route_binding(ctx.active_model, ctx.active_use_local, role)[2]
-                if pin != str(checked) or pin_is_excluded(role, route, pin, active_ignored):
-                    if not pin_is_excluded(role, route, checked, active_ignored):
-                        carry_excluded_pin(ctx.tools._ctx, role, route, checked)
-                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-                return role, settings_pin(pin, (ctx.active_model, bool(ctx.active_use_local), pin),
-                                          restore_none=bool(getattr(checked, "restore_none", False)),
-                                          ignored_slot=active_ignored)
-            if inherited and checked is not None and str(account) != str(checked):
-                ctx.checked_account = None
-                carry_excluded_pin(ctx.tools._ctx, role, route, checked)
-                if (episode := getattr(ctx, "transport_continuation", None)) is not None:
-                    episode.continuation_granted = False
-                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-            if followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
-                episode = getattr(ctx, "transport_continuation", None)
-                if episode is not None and getattr(episode, "probe_binding", None):
-                    episode.continuation_granted = False
-                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-                if ((account is None and getattr(checked or carried, "settings_binding", None) is not None)
-                        or (inherited and (checked is not None or carried is not None))):
-                    carry_excluded_pin(ctx.tools._ctx, role, route, checked or carried)
-                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-                if account is None:
-                    route_binding(ctx.active_model, ctx.active_use_local, role)
-            if (account is None or inherited) and active_ignored:
-                keep_checked = (checked is not None and not inherited and not pin_is_excluded(role, route, checked, active_ignored)
-                                and getattr(checked, "settings_binding", None) is not None
-                                and _same_route_dest(checked.settings_binding, route))
-                pin = str(checked) if keep_checked else (account if inherited else route_binding(ctx.active_model, ctx.active_use_local, role)[2])
-                if pin_is_excluded(role, route, pin, active_ignored):
-                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
-                src = checked if getattr(checked, "ignored_slot", ()) else carried
-                wrapped = settings_pin(pin, (ctx.active_model, bool(ctx.active_use_local), pin),
-                                       restore_none=True if src is None else bool(getattr(src, "restore_none", False)),
-                                       ignored_slot=active_ignored)
-                ctx.checked_account = wrapped
-                carry_excluded_pin(ctx.tools._ctx, role, route, wrapped)
-                return role, wrapped
-            return role, account
-        except ConnectionUnavailable as error:
-            from ouroboros.loop_llm_call import _LlmErrorContext, _init_call_round_usage, _record_llm_call_error
-            from ouroboros.model_wait import ModelWaitInterrupted
-            from ouroboros.observability import new_call_id
-            from ouroboros.primary_route_observation import record_round_route_result
-            from ouroboros.subagent_bootstrap import is_configured_api_child
-
-            role = task_model_role({"model_role": getattr(ctx, "model_role", ""),
-                                    "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})}, context_fit_plan=plan)
-            episode = getattr(ctx, "transport_continuation", None)
-            if episode is not None and getattr(episode, "probe_binding", None):
-                episode.continuation_granted = False
-                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error) from error
-            active_ignored = getattr(checked, "ignored_slot", ()) or getattr(carried, "ignored_slot", ())
-            if followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
-                carry_excluded_pin(ctx.tools._ctx, role, route, checked or carried)
-                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error) from error
-            round_entry = getattr(ctx, "defer_resource_wait", None) is None
-            if round_entry:
-                ctx.accumulated_usage.pop("resource_refusal", None)
-            ctx.tools._ctx._deferred_resource_refusal = None
-            ctx.tools._ctx._usable_main_capture = None
-            execution_id, round_id = _init_call_round_usage(ctx.accumulated_usage, ctx.round_idx)
-            _record_llm_call_error(error, _LlmErrorContext(
-                task_id=ctx.task_id, task_type=ctx.task_type, execution_id=execution_id,
-                round_id=round_id, llm_call_id=new_call_id("llm"), round_idx=ctx.round_idx,
-                attempt=0, model=ctx.active_model, use_local=bool(ctx.active_use_local),
-                request_ref={}, drive_logs=ctx.drive_logs, event_queue=ctx.event_queue,
-                accumulated_usage=ctx.accumulated_usage,
-                task_attempt=ctx.accumulated_usage.get("_task_attempt"),
-                configured_api_child=is_configured_api_child(ctx.tools._ctx),
-                model_role=role, round_entry=round_entry,
-            ))
-            record_round_route_result(ctx, role, accepted=False)
-            return None
+from ouroboros.main_context_authority import bind_send as bind_send, refusal_rebind_account as refusal_rebind_account  # noqa: E402
 
 
 def last_step(limit_ctx, tools) -> bool:
@@ -519,10 +396,82 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     return ASKED
 
 
+def _chat_refusal(ctx, candidate, refusal=None):
+    """Remember each route until a usable answer. A renewal can enter a new round before it gets one."""
+    from ouroboros.context_anchor import sent_reply_tokens
+
+    physical = getattr(candidate, "physical_context", None)
+    if (not getattr(physical, "fit_scope", "") or candidate.candidate_measurement_kind != "canonical_json_v1"
+            or not candidate.candidate_context_size_bytes or not candidate.prompt_tokens_bounded_estimate
+            or candidate.prompt_tokens_exact is not None):
+        return None
+    generation = physical.round_id.partition(":round:")[0], ctx.accumulated_usage.get("rounds", 0)
+    terms = (physical.route_fp, physical.fit_scope, candidate.submitted_processing_mode,
+             physical.measurement_basis, physical.measurement_density)
+    previous, routes = getattr(ctx.tools._ctx, "_refused_chat_inputs", (None, {}))
+    if previous != generation:
+        routes = {}
+    if refusal and (size := refusal.overflow_input(sent_reply_tokens(candidate))):
+        routes[terms] = (refusal.token_window, refusal.store_kind != "input", size, physical.window_boundary_tokens,
+                         candidate.prompt_tokens_bounded_estimate, candidate.candidate_context_size_bytes)
+        ctx.tools._ctx._refused_chat_inputs = generation, routes
+    return routes.get(terms)
+
+
+def forced_refresh_predicate(usage, candidate):
+    """Carry only this final call's measured refusal to its refresh, even without a Main fit plan."""
+    from ouroboros.llm_substitution import UnrelievedOverflow
+    from ouroboros.size_refusal import for_usage
+
+    call = usage.get("_last_llm_failure") or {}
+    if (usage.get("_last_llm_error_kind") != "context_overflow" or getattr(candidate, "provider", "") != "openrouter"
+            or not candidate.attempt_id or call.get("physical_attempt_id") != candidate.attempt_id):
+        return None
+    refusal = for_usage(usage)
+    measured = refusal.overflow_input(candidate.max_completion_tokens)
+    if not measured or not refusal.token_window:
+        return None
+    prior = (refusal.token_window, refusal.store_kind != "input", measured,
+             getattr(candidate.physical_context, "window_boundary_tokens", None),
+             candidate.prompt_tokens_bounded_estimate, candidate.candidate_context_size_bytes)
+
+    def admit(request):
+        if _still_too_large(request, prior):
+            raise UnrelievedOverflow("The refreshed request still exceeds the provider's context window.")
+        return True
+
+    return admit
+
+
+def _still_too_large(request, prior):
+    """Compare the sealed input including notices, and the room beside the actual reply cap."""
+    limit, total, measured, boundary, raw, size_bytes = prior
+    if (request.candidate_context_size_bytes and size_bytes and request.candidate_context_size_bytes < size_bytes
+            or request.prompt_tokens_bounded_estimate and request.prompt_tokens_bounded_estimate < raw):
+        return None
+    size = -(-measured * (request.prompt_tokens_bounded_estimate or raw) // raw) if raw else measured
+    reply = request.max_completion_tokens
+    available = limit - (reply if total else 0)
+    if size <= available:
+        return None
+    physical = request.physical_context
+    window = getattr(physical, "window_boundary_tokens", None) or 0
+    if window > max(boundary or 0, limit):
+        # A new total must hold this send's reply too. An input limit applies to the prompt alone.
+        record = getattr(physical, "window_record", None)
+        room = replace(record, reserve=reply).usable if record else window - reply
+        if room is not None and size <= room:
+            return None
+    return size, max(raw - 1, available * raw // measured)
+
+
 def over_refused_limit(ctx, request):
-    """The forecast of a request to Claude Code more than one ordinary round's room above the number its refusal in this
-    round left out (``refused_limit``), whether or not a window is stated; None where it goes out. The few requests it
-    answered above that number were estimated within that room of it."""
+    """A forecast based on a provider's refusal, or None where the request goes out.
+
+    A fresh view can shed rows yet grow on the wire once it carries the notices about them. Compare the final
+    input including tools on both measures. Only where neither fell on the same terms does the refused count
+    still apply. Claude Code's numberless refusal allows one round's room above its limit (``refused_limit``):
+    the few requests it answered above that number were estimated within that room of it."""
     from ouroboros.context_anchor import refused_limit
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.context_measurement import reclaim_low_water_margin
@@ -530,15 +479,26 @@ def over_refused_limit(ctx, request):
 
     physical = getattr(request, "physical_context", None)
     planned = physical is not None and physical.route_fp == getattr(getattr(ctx, "context_fit_plan", None), "route_fp", None)
-    limit = refused_limit(ctx, physical.window_record) if planned else 0
-    size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
-    if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
+    if not planned:
         return None
+    retry = {}
+    if prior := _chat_refusal(ctx, request):
+        limit, total = prior[:2]
+        if not (excess := _still_too_large(request, prior)):
+            return None
+        # A renewal previews raw tokens. It can shrink the original input or fit beside this shorter reply.
+        size, retry["retry_input_limit"] = excess
+    else:
+        limit, total = refused_limit(ctx, physical.window_record), False
+        size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
+        if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
+            return None
     reserve = main_context_response_reserve(request)
+    room = limit - reserve if total else limit
     return refused_candidate_facts(
-        request, capacity_total_tokens=limit + reserve, response_reserve_tokens=reserve, free_tokens=limit - size,
-        cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=limit - size,
-        predicted_slack_tokens=reclaim_low_water_margin(None, limit))
+        request, capacity_total_tokens=room + reserve, response_reserve_tokens=reserve, free_tokens=room - size,
+        cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=room - size,
+        predicted_slack_tokens=reclaim_low_water_margin(None, limit), **retry)
 
 
 def uncounted_after_refusal(ctx, request) -> bool:
@@ -733,15 +693,19 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
     """Record the refusal's window and rebind; a mode change may change schemas without changing the system row.
 
     ``ctx`` is the round's model-call context, ``loop`` the loop facade (``_rebind_context_fit_plan``)."""
-    from ouroboros.context_window import observation_scope, observed_plan, planned_chat, record_refusal
+    from ouroboros.context_window import _current_chat_refusal, observation_scope, observed_plan, planned_chat, record_refusal
     from ouroboros.size_refusal import for_usage, stamped
 
     usage, plan = ctx.accumulated_usage, ctx.context_fit_plan
     if stamped(usage) is None and not (usage.get("_last_llm_provider_answer") or {}).get("size"):
         return False  # legacy words size the ordinary passes, not this attempt's early rebind
     refusal = for_usage(usage)
-    if (refusal is None or not refusal.token_window or refusal.store_kind == "unknown" or plan is None or ctx.active_use_local
+    if (refusal is None or not refusal.token_window or plan is None or ctx.active_use_local
             or getattr(plan, "provider", "") == "claudexor" or not getattr(plan, "window_witness_bound", True)):
+        return False
+    if _current_chat_refusal(usage, candidate, round_id) == refusal:
+        _chat_refusal(ctx, candidate, refusal)
+    if refusal.store_kind == "unknown" or getattr(getattr(candidate, "physical_context", None), "filtered_pool", False):
         return False
     record = getattr(plan, "window_record", None)
     boundary = getattr(record, "boundary", None) if record is not None else None
@@ -754,7 +718,7 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
         return False  # the current round still reads the refusal, but the planned window cannot learn from this send
     recorded = (record_refusal(usage, plan, candidate=candidate, round_id=round_id) if candidate is not None
                 else record_refusal(usage, plan))
-    if planned_chat(candidate) and not recorded:
+    if not recorded and (planned_chat(candidate) or getattr(getattr(candidate, "physical_context", None), "fit_scope", "")):
         return False
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode
     ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(

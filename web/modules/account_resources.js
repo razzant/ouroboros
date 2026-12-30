@@ -18,13 +18,13 @@ export const resourcePanelId = row => `resources-${encodeURIComponent(row.harnes
 export const resourceSettingsRow = profile => `account-resources:${encodeURIComponent(profile)}`;
 
 // The Settings navigation owner calls this on an exact, still-visible row. Open (do not toggle) its existing More.
-export function revealAccountResources(node) {
+export function revealAccountResources(node, { focus = true } = {}) {
     if (!node.hasAttribute('data-resources')) return false;
     if (node.getAttribute('aria-expanded') !== 'true') node.click();
     const panel = node.ownerDocument.getElementById(node.getAttribute('aria-controls'));
     // The panel can exceed the phone's viewport. Land on its start, not an arbitrary visible piece of its box.
     (panel?.querySelector('[data-resource-reading="resources"]') || node).scrollIntoView?.({ block: 'center' });
-    node.focus({ preventScroll: true });
+    if (focus) node.focus({ preventScroll: true });
     return true;
 }
 const knownNumber = value => typeof value === 'number' && Number.isFinite(value);

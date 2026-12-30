@@ -214,6 +214,26 @@ def owner_bridge_bot_id(root: Any, *, settings: Mapping[str, Any] | None = None,
         return ""
 
 
+def owner_account_anywhere(root: Any, provider: str, actor_id: str) -> bool | None:
+    """Whether this account is my human's anywhere on ``provider``: confirmed in a place of any bot or app, or, on
+    Telegram, the private chat paired with their own bot (a private chat's id is its person's). ``None``: that could
+    not be read. Wider than what makes words theirs (``places.counted_owner_accounts``) and granting nothing: it only
+    keeps them from being taken for a stranger."""
+    from ouroboros.places import PlaceError, place_rows
+    from ouroboros.utils import read_json_strict
+
+    actor_id = actor_id.strip()  # as the places' own match reads it
+    try:
+        if any(row.provider == provider and any(account.platform_actor_id == actor_id for account in row.owner_accounts)
+               for row in place_rows(root).values()):
+            return True
+        paired = (read_json_strict(Path(root) / "state" / "skills" / NATIVE_SKILL / "settings.json") or {}
+                  if provider == "telegram" else {})
+        return bool(actor_id) and str(paired.get("TELEGRAM_CHAT_ID") or "").strip() == actor_id
+    except (PlaceError, OSError):
+        return None
+
+
 def owner_bot_of(root: Any, connector: str) -> str:
     """The ``owner_bot`` fence a place lookup of ``connector`` passes (``places._owner_bot_eligible``): A's id for
     ``telegram-bot`` while the bridge may run here, else ``""``; other connectors read nothing."""
@@ -228,10 +248,10 @@ def accepted_private_attachment_route(root, skill_name, payload, refs, verify_sk
     delivery's token as it stands then: its loaded skill, or None once refused. An unverified message still reaches
     ordinary intake without a native original. A failed exact Project Reply cannot switch its recipient to Main.
     """
-    from ouroboros.owner_commands import read_command
+    from ouroboros.owner_commands import message_command
 
     words = str(payload.get("text") or payload.get("image_caption") or "")
-    if skill_name != NATIVE_SKILL or payload.get("ui_control") or read_command(words).name:
+    if skill_name != NATIVE_SKILL or payload.get("ui_control") or message_command(words, payload.get("transport")).name:
         return None
     from ouroboros.composer_cognition import accepted_room_attachment_route
 
@@ -474,5 +494,5 @@ __all__ = [
     "connected_owner_bot_place",
     "current_bridge", "declaring_place", "hand_settings",
     "exact_owner_bot_identity", "is_owner_bot_place", "official_connector", "owner_bot_binding", "owner_bot_offered",
-    "owner_bridge_bot_id", "register_bridge", "with_owner_bot",
+    "owner_account_anywhere", "owner_bridge_bot_id", "register_bridge", "with_owner_bot",
 ]

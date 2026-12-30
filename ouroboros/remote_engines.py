@@ -1297,15 +1297,10 @@ def target_kinds(repo_dir: Any, target_sha: str) -> Optional[frozenset]:
     if not target_sha:
         return None
     try:
-        def holds(what: str) -> bool:
-            return subprocess.run(["git", "cat-file", "-e", f"{target_sha}{what}"], cwd=str(repo_dir),
-                                  capture_output=True).returncode == 0
-
-        if not holds("^{commit}"):
-            return None  # an unresolvable target is unread, never "reads nothing"
-        if holds(f":{CAPABILITY_MARKER}"):  # its marker decides; one that cannot be read is no guarantee
-            return capability_kinds(target_file_bytes(repo_dir, target_sha, CAPABILITY_MARKER))
-        return _ROUTE_READS if holds(f":{_ROUTE_READER}") else frozenset()
+        marker = target_file_bytes(repo_dir, target_sha, CAPABILITY_MARKER)
+        if marker is not None:
+            return capability_kinds(marker)
+        return _ROUTE_READS if target_file_bytes(repo_dir, target_sha, _ROUTE_READER) is not None else frozenset()
     except Exception:
         log.warning("The capability of %s could not be read", target_sha, exc_info=True)
         return None
@@ -1483,7 +1478,7 @@ def before_next_generation(source: str, kinds: Optional[frozenset], *, door: str
     before retirement of the legacy store. No tunnel is opened. Never raises; the remote Stop wait is bounded.
     """
     key = (str(source), kinds)
-    if key in _HANDLED:
+    if kinds == frozenset(BINDING_KINDS) or key in _HANDLED:
         return None
     try:
         report = prepared_report if prepared_report is not None else downgrade_report(kinds, drive_root=drive_root,
@@ -1535,7 +1530,11 @@ def check_next_generation() -> Optional[Dict[str, Any]]:
 
         if panic_termination_requested() or store_switch.read_switch_intent(config.DATA_DIR) is not None:
             return None
-        return before_next_generation(*next_generation_kinds())
+        from ouroboros.tools.shell_process import exit_finalization
+
+        with exit_finalization():  # Only the restart's tracked Git reads pass the generation's closed admission.
+            source, kinds = next_generation_kinds()
+        return None if panic_termination_requested() else before_next_generation(source, kinds)
     except Exception:
         log.warning("The remote check before the next generation failed", exc_info=True)
         return None

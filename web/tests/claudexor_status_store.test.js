@@ -707,6 +707,9 @@ test('surface binding delegates a visible activation to its owner action', async
 
     await win.fire('ouro:settings-page-shown');
     assert.equal(activations, 1, 'only the visible surface ran its owner action');
+    elements.accounts.closest = (selector) => (selector === '[data-leaving]' ? {} : null);  // its window folds away, still drawn
+    await win.fire('ouro:page-shown');
+    assert.equal(activations, 1, 'a page that was left is no visit');
 
     releaseHidden();
     releaseVisible();

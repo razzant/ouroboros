@@ -142,7 +142,7 @@ def test_pinned_quota_wait_opens_resources_and_credit_changes_are_explicit(waiti
 
     allow = section.locator('[data-credit-allow]')
     allow.click()
-    dialog = page.get_by_role('dialog')
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text(state['credit']['payerLabel'])
     expect(dialog).to_contain_text('subagents, reviews and background work')
     budget = dialog.locator('.confirm-dialog-detail-row').filter(has=page.get_by_text('Budget', exact=True)).locator('dd')
@@ -496,7 +496,7 @@ def test_open_credits_follows_passive_depletion_and_payer_changes(subscription_u
         with page.expect_request(
             lambda req: req.url.endswith('/api/claudexor/restart') and req.method == 'POST'
         ) as restart_request:
-            page.get_by_role('dialog').locator('[data-confirm-ok]').click()
+            page.locator('[role="dialog"]:not(#place-window):visible').locator('[data-confirm-ok]').click()
         expect(label).to_have_text('Previous permission')
         assert len(state['reads']) == 2
         restart_route = held_route(page, lambda: restart_pending, restart_request.value)
@@ -789,7 +789,7 @@ def test_visible_windows_recheck_after_a_write_on_the_same_payer(subscription_ui
     old = held_route(observer, lambda: listening.get('pending_reads', ()), old_request.value, 'GET')
     expect(watch.get_by_text('Checking credit settings…', exact=True)).to_be_visible()
     edit.locator('[data-credit-allow]').click()
-    dialog = writer.get_by_role('dialog')
+    dialog = writer.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text(CREDIT['payerLabel'])
     with observer.expect_request(is_credit_read) as latest_request:
         dialog.locator('[data-confirm-ok]').click()
@@ -906,7 +906,7 @@ def test_leaving_accounts_page_with_an_unanswered_write_tells_the_open_window_on
     else:
         saving['patch_error'] = 403
     edit.locator('[data-credit-allow]').click()
-    dialog = writer.get_by_role('dialog')
+    dialog = writer.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text(CREDIT['payerLabel'])
     if answer == 'lost':
         with writer.expect_request(is_credit_write) as sent:

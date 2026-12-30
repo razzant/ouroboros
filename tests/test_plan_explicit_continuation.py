@@ -28,7 +28,7 @@ from ouroboros.task_store import read_document
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
 # Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
-from tests.test_delegate_engine_claims import ClaimEngine
+from tests._claim_engine_shared import ClaimEngine
 from tests.test_plan_task_tool import CLEAN, _call, _write
 from tests.test_plan_task_tool import harness as _harness
 from tests._owner_keep_answer import outside_store
@@ -1046,6 +1046,9 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     stopped_sources = [ref for ref in load_record(h.drive, ask["record_id"])["rows"][0]["source_refs"] if ref["role"] != "prompt"]
     assert stopped_sources
 
+    # The author has since used the same reviewer for a commit. Only the Plan notice crosses back.
+    ctx._last_review_slot_executions = {"s2": {"surface": "commit"}}
+    ctx._pending_review_context = {"commit": ""}
     text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
     assert result.status == "ok", text
     answered = _settled(h, "answered")
@@ -1084,6 +1087,8 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
         h.drive, "task-1", set(), 1, include_acknowledged=True) if str(entry.get("msg_id") or "").startswith("plan-complete:")],
         lambda found: own in found, "the continued completion frame")
     assert frames == [first, own]
+    assert ctx._pending_review_context == {"commit": "", "plan": ""}
+    assert ctx._last_review_slot_executions == {"s2": {"surface": "commit"}}
 
     _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])  # rejoin: nothing sent
     assert len(h.engine.turns) == 2
@@ -1618,9 +1623,11 @@ def _quota_continues(rows, at=None):
 
 def test_released_plan_continuation_does_not_claim_a_start_until_receipted(plan_session, monkeypatch):
     from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
     from ouroboros.task_finalization import _prior_tool_allows_quota_continue
 
     h = plan_session
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: h.drive / "last.json")
     ctx = h.make_ctx()
     rows = [_trace_row(*_write(ctx, ask=["s2"]))]
     stopped, _ = _offered(h, ctx)
@@ -1655,6 +1662,8 @@ def test_released_plan_continuation_does_not_claim_a_start_until_receipted(plan_
     # The reply arrived on its own: no repeated continue_seats, nothing posted again, and that ask's record proves it.
     assert len(h.engine.turns) == 2 and _quota_continues(rows, record) and not _quota_continues(rows)
     ask = plan_record.load_plan_record(h.drive, "task-1")["asks"][0]
+    last = reviewer_slot_last_executions()["s2"]
+    assert (last["status"], last["review_record_id"]) == ("ok", ask["record_id"])
     assert {(r["tool_result_meta"]["plan_ask_id"], r["tool_result_meta"]["plan_ask_record"]) for r in [rows[0], *rows[1::2]]} == {
         (ask["ask_id"], ask["record_id"])}  # the ask and each continuation name that ask; a read names none
     assert all("plan_ask_id" not in r["tool_result_meta"] for r in rows[2::2])
@@ -2120,6 +2129,7 @@ def test_a_plan_choice_whose_reopen_failed_after_its_start_is_not_first_sent_aft
     assert result.status == "ok" and "Continued in ask" not in text and "original review window" in text, text
     now = _participant(h)[1]  # the participant names what the ledger seat names; its stopped facts are history
     assert (now["operation_id"], now["status"], now["failure_code"]) == (decision["operation_id"], "not_dispatched", WINDOW_SPENT)
+    assert now["cost"] == seat["usd"] == 0.0 and now["cost_kind"] == "measured"
     assert now["prior_operations"][-1]["operation_id"] == stopped["operation_id"] and not now.get("pending_invocation_id")
     assert delegate_custody.invocation_record(h.drive, decision["invocation_id"])["state"] == "failed_definite"
 

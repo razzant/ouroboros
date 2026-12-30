@@ -5,6 +5,7 @@ import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll } from '../modules/chat_render_batch.js';
 import { ElementStub } from './chat_dom_fixture.js';
 import { createChatStatus } from '../modules/chat_status.js';
+import { rowsRide } from '../modules/motion.js';
 import { room } from './work_fixture.js';
 
 // The feed rests once two frames pass without a scroll, the last scroll's own frame not one of them; what the engine
@@ -44,6 +45,25 @@ function fixture(t, exact = true, restoreTo = 80, onNavigate) {
         ready: () => { ready = true; }, hide: () => { visible = false; },
         changed: () => changes, restored: () => restored, frame: () => { const work = frames.splice(0); work.forEach(callback => callback()); } };
 }
+
+test('a hand on the feed, and a landing, have its riding rows stand first', t => {
+    const f = fixture(t), row = { inFeed: true, closest: () => null };
+    t.after(f.reading.bindGestures(() => {}));
+    f.ready(); f.reading.cancel();
+    let ends = 0;
+    const by = (event) => { const before = ends; rowsRide(f.feed, () => { ends += 1; }); f.gesture(event); f.gesture(event); return ends - before; };
+    assert.equal(by({ type: 'wheel', deltaY: -40, timeStamp: 1 }), 1, 'once');
+    assert.equal(by({ type: 'pointerdown', target: row, button: 0, pointerType: 'mouse', pointerId: 1 }), 1, 'words about to be selected, or a finger');
+    f.gesture({ type: 'pointerup', pointerId: 1 });
+    assert.equal(by({ type: 'keydown', key: 'PageUp', timeStamp: 2 }), 1);
+    assert.equal(by({ type: 'keydown', key: 'a', timeStamp: 3 }), 0, 'a letter moves nothing');
+    assert.equal(by({ type: 'pointerdown', target: {}, button: 0, pointerType: 'mouse', pointerId: 2 }), 0, 'nor does a press elsewhere');
+    const token = f.reading.claim(true) && f.reading.arriving;
+    let standing = false;
+    rowsRide(f.feed, () => { standing = true; });
+    f.reading.land(() => { assert.equal(standing, true, 'an opening lands by where they stand'); return 0; }, token);
+    assert.equal(standing, true);
+});
 
 test('explicit navigation clears approximate position and immediately republishes status', t => {
     const f = fixture(t, false);
@@ -5456,6 +5476,41 @@ test('a hidden history write keeps the words on the first show after they wrap',
         assert.equal(wordTop(45), 0, 'later frames keep it there');
         assert.equal(reading.pending, false, 'the live passage is not a saved bookmark');
     }
+});
+
+test('under an open place the words read stay those through every width, though a point of the band shows the window', t => {
+    const { feed, reading, frame, heard, bubble, wordTop } = paragraphRoom(t, { bottom: 300 }), doc = feed.ownerDocument;
+    reading.remember(true); frame(); heard.resized();
+    assert.equal(wordTop(45), 0, 'the line at the band\'s top begins with the 46th word');
+    const caret = doc.caretPositionFromPoint;
+    let looked = 0;
+    feed.closest = selector => (selector === '[data-covered]' ? feed : null);  // room_retire.js `cover`
+    doc.caretPositionFromPoint = () => { looked += 1; return { offsetNode: doc.body, offset: 0 }; };  // the window's own text
+    for (const width of [300, 240, 360, 400]) {
+        const was = bubble.height;
+        feed.clientWidth = feed.offsetWidth = width; feed.scrollHeight += bubble.height - was;
+        reading.reflow(); frame(); frame();
+        assert.equal(wordTop(45), 0, `at ${width} px`);
+    }
+    assert.equal(looked, 0, 'no word is looked for through the window');
+    feed.closest = () => null; doc.caretPositionFromPoint = caret;
+    feed.scrollTop += 40; reading.observe(); frame();  // the window gone, the reader reads on two lines
+    feed.clientWidth = feed.offsetWidth = 300; feed.scrollHeight += 220;
+    reading.reflow(); frame(); frame();
+    assert.equal(wordTop(63), 0, 'a move of the reader\'s finds the words anew');
+});
+
+test('a key pressed in an open place is no reading of the room under it', t => {
+    const f = fixture(t), moved = [], body = f.feed.ownerDocument.body;
+    f.reading.bindGestures(direction => moved.push(direction));
+    f.gesture({ type: 'pointerdown', target: { inFeed: true } });  // the feed was pressed last before the place opened
+    f.reading.request();
+    f.feed.closest = selector => (selector === '[data-covered]' ? f.feed : null);
+    f.gesture({ type: 'keydown', key: 'PageDown', target: body }); f.frame();
+    assert.deepEqual([f.reading.pending, moved], [true, []], 'the saved place waits');
+    f.feed.closest = () => null;
+    f.gesture({ type: 'keydown', key: 'PageDown', target: body }); f.frame();
+    assert.deepEqual([f.reading.pending, moved], [false, [1]]);
 });
 
 test('a paragraph removed by a hidden write falls back to its live row', t => {

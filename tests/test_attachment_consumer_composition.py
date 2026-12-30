@@ -22,6 +22,7 @@ Playwright emulation, not the native PyWebView shell or a physical phone; no rea
 """
 from __future__ import annotations
 
+from tests._shell_navigation import close_place
 from tests import _dialogue as dialogue_test
 
 import asyncio
@@ -1006,7 +1007,7 @@ def _leave_chat_page(page) -> None:
     page.evaluate("() => document.querySelector('[data-nav-page=\"settings\"]').click()")
     page.locator("#page-settings.active").wait_for(state="attached")
     assert page.evaluate(SCREEN) == NOTHING_LEFT
-    page.locator('[data-nav-page="chat"]').click()
+    close_place(page)
 
 
 @pytest.mark.parametrize("engine", ENGINES)

@@ -84,13 +84,6 @@ export const noKindChecked = (place) => !place?.wakes?.length;
 export const ACTIVE_UNCHECKED_NOTE = 'Lives here: listens, speaks and acts.';
 export const safetyLevelOf = (value) => SAFETY_LEVELS.find((level) => level.value === value) || null;
 
-/** «a», «a and b», «a, b and c». */
-export function listWords(words) {
-    const list = words.filter(Boolean);
-    if (list.length < 2) return list.join('');
-    return fmt('{head} and {last}', { head: list.slice(0, -1).join(', '), last: list[list.length - 1] });
-}
-
 export const capitalized = (text) => {
     const value = String(text || '');
     return value ? value[0].toUpperCase() + value.slice(1) : value;
@@ -181,14 +174,8 @@ export function accountIdText(provider) {
     return ACCOUNT_ID_WORDS[key] || 'the account ID this service uses';
 }
 
-/** How much of the service a place covers, from its record (a connector's own scope word wins). */
-export function placeScopeText(place) {
-    if (place?.scope === 'conversation' || place?.conversationId) {
-        return place?.conversationId ? `one conversation · ${place.conversationId}` : 'one conversation';
-    }
-    if (place?.accountId) return `whole account · ${place.accountId}`;
-    return 'everything this connector serves';
-}
+/** Whether a place is every conversation of an account, from its record: no one chat, whatever its label says. */
+export const wholeAccount = (place) => place.scope !== 'conversation' && !place.conversationId && Boolean(place.accountId);
 
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;

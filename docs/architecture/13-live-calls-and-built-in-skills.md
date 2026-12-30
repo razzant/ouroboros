@@ -24,9 +24,11 @@ Code, in `skills/telegram/`: `telegram_pairing.py`, `telegram_outbox.py`, `teleg
 
 My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take, my human pauses this task's window actions on that application until they press Give for that Take or the task's run ends. If the server cannot read which Takes are in force, it treats every application as held.
 
-**Letters.** `skills/desktop_agents/` signs my letters to open Claude Code, Codex, Cursor and Antigravity chats. The watcher checks grants on its own threads so other work cannot fill their queue. Antigravity shortens long letters: only the matching full record proves receipt. A reply must answer the letter alone. To interrupt Cursor I name the running turn; another can still take its place after the last check.
+**Letters.** `skills/desktop_agents/` signs letters. Receipt (`letter_fate`), timing and reply differ. Without proof I try one room notice, even if Codex reports a miss or uncertainty inline. Holds delay it; failure or deadline drops it. I return only the letter's reply, masking Claude Code parts together. Clipped Antigravity input needs a full log match. Cursor can switch turns before interruption.
 
-Code: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `antigravity.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
+Dedicated threads check grants. If a busy loop delays a recorded Antigravity grant, the watcher rechecks work, registration and skill within the reply time. A lost reply never frees the grant. Each yes checks Panic in memory and on disk, including receipt identity across waits. Private host readers: `extension_late_result.py` (work and deadlines), `server_control.py` and `installation_stop.py` (Panic).
+
+Code: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `claude_code.py`, `claude_turns.py`, `antigravity.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
 
 ### A live call: who does what
 

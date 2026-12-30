@@ -179,6 +179,9 @@ def _automatic_predecessor_authority_projection(
     from ouroboros.contracts.task_contract import bounded_continuation_envelope
 
     authority = task_result_authority_projection(row, drive_root=drive_root)
+    opening = ((row.get("metadata") or {}).get("origin_message_snapshot") or {}).get("input") or {}
+    if opening.get("source") == "owner_forward" and authority.get("origin_message_text"):
+        authority["origin_message_text"] = opening["content"]  # the brief says whose words opened that work
     if isinstance(authority.get("plan_review_state"), dict):
         from ouroboros.task_results import plan_review_authority_core
 
@@ -931,14 +934,12 @@ def _reconcile_review_attempts_on_startup(env: Any) -> Dict[str, Any]:
 
 
 def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -> None:
-    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the
-    server to deliver.
+    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the server to deliver.
 
-    verify_restart runs in the WORKER process, where the message bus is not
-    init()'d (init happens only in server.py), so send_with_budget cannot reach
-    the owner from here. Instead we persist a ``pending_owner_report`` into the
-    campaign; the supervisor (server process, bus live) drains and delivers it
-    via enqueue_evolution_task_if_needed. Caller must persist the campaign.
+    verify_restart runs in the WORKER process, where the message bus is not init()'d (init happens only in
+    server.py), so send_with_budget cannot reach the owner from here. The supervisor (server process, bus live)
+    drains and delivers ``pending_owner_report`` via enqueue_evolution_task_if_needed. Caller must persist the
+    campaign.
     """
     outcome = str(tx.get("cycle_outcome") or "")
     if outcome not in ("absorbed", "abandoned"):
@@ -948,6 +949,7 @@ def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -
         "cycle_outcome": outcome,
         "commit_sha": str(tx.get("commit_sha") or "").strip(),
         "abandoned_reason": str(tx.get("abandoned_reason") or ""),
+        **{key: tx[key] for key in ("objective", "objective_fp") if tx.get(key)},  # the cycle's own, not a later one
     }
 
 

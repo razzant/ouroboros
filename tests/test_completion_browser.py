@@ -506,7 +506,7 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                     _presentation(page, feed, parent_id, parent_answer, "unfinished_stop", project, managed=True)
                     running_child = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
                     running_child.wait_for(state="attached", timeout=30000)
-                    pick_on_map(page, child_id, within=feed)  # the running helper is read under its root's map once picked
+                    pick_on_map(page, child_id, within=feed)  # the running helper is read on its root's map once picked
                     running_child.wait_for(timeout=30000)
                     page.screenshot(path=str(evidence / "parent-stopped-child-running.png"), full_page=True, animations="disabled")
                     child_at_release = oracle.task_result(child_id)
@@ -530,7 +530,7 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                         child_card = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
                         for card in (parent, child_card):
                             card.wait_for(state="attached", timeout=30000)
-                            if card is child_card:  # a helper is read under its root's map once picked there
+                            if card is child_card:  # a helper is read on its root's map once picked there
                                 pick_on_map(page, child_id, within=feed)
                             if card.get_attribute("data-expanded") != "1":
                                 card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()

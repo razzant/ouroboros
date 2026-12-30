@@ -406,19 +406,39 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
 
 def member_with_words(row: Mapping[str, Any], raw: Mapping[str, Any], names: Mapping[str, str],
                       works: Mapping[str, str]) -> Dict[str, Any]:
-    """``classify_member``, and for a helper what it said last (``subagent_messages.last_words``) and when its running
-    attempt began: card facts its census row already holds. A root's own census row says both, and a member this read
-    cannot confirm says neither. A row that is not running carries the time it was queued there, which starts no attempt:
-    nothing then tells whether a retry's stored words are its own or the attempt's before it, so it says none."""
+    """``classify_member``, and for a helper what its own card needs: its doors (``helper_controls``), what it said last
+    (``subagent_messages.last_words``) and when its running attempt began, facts its census row already holds. A root
+    has them on its work and its own census row, and a member this read cannot confirm has none. A row that is not
+    running carries the time it was queued there, which starts no attempt: nothing then tells whether a
+    retry's stored words are its own or the attempt's before it, so it says none."""
     state = classify_member(row, raw, names, works)
     if not state["confirmed"] or not row.get("parent_task_id"):
         return state
     started = row.get("started_at") if raw.get("running") or raw.get("owner_pause_warm") else None
     said = last_words(row, started) if started or int(row.get("task_attempt") or 1) <= 1 else {}
-    return {**state, **said, **({"started_at": started} if started else {})}
+    return {**state, **said, **({"started_at": started} if started else {}), "controls": helper_controls(state, row, raw)}
 
 
 _RUNNING_PHASES = {"working", "thinking", "preparing", "finalizing"}
+
+
+def _can_wrap_up(member: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether a live member can still be asked to finish: it works, or it sleeps warm or redials, and the asking
+    wakes it."""
+    codes = {entry.get("code") for entry in member.get("reasons") or ()}
+    return str(row.get("phase") or "") in _RUNNING_PHASES and (
+        (member["activity"] == "working" and member.get("transition") in {"none", "finalizing"})
+        or (member["activity"] == "waiting" and ("sleeping" in codes or bool(member.get("redials")))))
+
+
+def helper_controls(member: Mapping[str, Any], row: Mapping[str, Any], raw: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """What a confirmed unfinished helper's own doors take, queued, waiting and paused ones included: Stop, which ends
+    its helpers with it, and Wrap up. Hurry and Pause refuse a helper."""
+    target = member["task_id"]
+    if raw.get("nothing_to_stop"):
+        return []
+    return [*([{"action": "wrap_up", "target": target}] if _can_wrap_up(member, row) else []),
+            {"action": "stop", "target": target, "scope": "cascade"}]
 
 
 def controls_for(current: Optional[Mapping[str, Any]], current_row: Optional[Mapping[str, Any]], *,
@@ -443,9 +463,7 @@ def controls_for(current: Optional[Mapping[str, Any]], current_row: Optional[Map
         codes = {entry.get("code") for entry in current.get("reasons") or ()}
         # A live root, managed or a direct turn, and an answered root's upkeep: the hurry, stop and Pause doors
         # take them all; the Pause ends that upkeep at once. A warm sleep and a redial keep both: either control wakes them.
-        if not (presence or presence_turn) and (
-                (current["activity"] == "working" and current.get("transition") in {"none", "finalizing"})
-                or (current["activity"] == "waiting" and ("sleeping" in codes or current.get("redials")))) and phase in _RUNNING_PHASES:
+        if not (presence or presence_turn) and _can_wrap_up(current, current_row):
             controls += [{"action": "wrap_up", "target": target}, {"action": "hurry", "target": target}]
         # A Pause still settling keeps its Pause: the door coalesces a repeat, which retries an uncertain reply. A work
         # that will go on by itself with the next month's money can be told not to.
@@ -614,7 +632,7 @@ def _member_state(member: Mapping[str, Any], runs: List[Mapping[str, Any]],
             "mark": mark_of(member["activity"], member["confirmed"], live=member["live"]),
             **({"close_expired": member["close_expired"]} if member.get("close_expired") else {}),
              **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry", "last_line", "last_line_at",
-                                             "started_at") if key in member},
+                                             "started_at", "controls") if key in member},
              **{key: member[key] for key in ("last_resume", "returns_on") if member.get(key)}}
 
 

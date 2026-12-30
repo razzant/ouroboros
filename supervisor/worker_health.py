@@ -16,12 +16,15 @@ bus ends the generation (``workers.EventBusLost``). Direct chat keeps its own la
 from __future__ import annotations
 
 import functools
+import json
 import logging
+import os
 import pathlib
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
+from ouroboros import _usage_open_sets, platform_layer, server_control, usage_store
 from ouroboros.host_notice import fixed_source, notice
 from ouroboros.model_wait import execution_close
 from ouroboros.outcomes import (
@@ -29,8 +32,12 @@ from ouroboros.outcomes import (
     EXECUTION_INFRA_FAILED,
     terminal_outcome_axes,
 )
+from ouroboros.process_identity import different_birth, observe_process, same_birth
+from ouroboros.store import narrow_busy_timeout
+from ouroboros.usage_origin import payer_root
 from ouroboros.utils import utc_now_iso
 from supervisor.log_addressing import resolve_project_chat
+from supervisor.program_turn import carry_note_binding, recover_note_binding
 from supervisor.queue import _queue_lock
 from supervisor.state import control_is
 
@@ -387,12 +394,136 @@ def recover_confirmed_dead_worker(job: dict) -> None:
             _respawn_after_reap(queue, _pool(), job["worker_id"], expected_worker=w)
 
 
+def _interrupted_attempts(txn, ended):
+    """A round names its exact dispatch. A Vision child sends synchronously and owns its own answer."""
+    children = {}
+    for pid, task_id, attempt_id, tree in ended:
+        if attempt_id:
+            row = txn.attempt(attempt_id)
+            if row and row.get("task_id") == task_id and row.get("local_answer_owner_pid") == pid:
+                yield row
+        children.update({child: (task_id, birth) for child, birth in tree.items() if child != pid})
+    if not children:
+        return
+    # One indexed selection per payer, even when Restart stopped several trees. A PID alone is reusable.
+    captured = txn.attempt_rows(
+        f"{_usage_open_sets.OPEN} AND state='dispatched' AND local_answer_owner_pid IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(children)),), index="attempts_open")
+    matches = {}
+    for row in usage_store.decode_attempts(captured):
+        pid = row["local_answer_owner_pid"]
+        task_id, birth = children[pid]
+        proof = row.get("local_answer_owner_proof")
+        if (row.get("task_id") == task_id and isinstance(proof, dict) and proof.get("vision_child") is True
+                and proof.get("pid") == pid and same_birth(proof.get("kernel_birth"), birth) is True):
+            matches[pid] = row if pid not in matches else None  # ambiguous open sends prove no particular wait
+    for pid, row in matches.items():
+        if row:
+            current, alive = observe_process(pid)
+            if alive is False or different_birth(current, children[pid][1]):
+                yield row
+
+
+@contextmanager
+def observe_stopping_calls(root, running, *, process=None):
+    """Capture this stop's force signals. Only its caller can confirm the door and record a cause.
+
+    These doors can end a worker before its sender writes anything. The retained process must go from
+    live to confirmed dead across this stop. Never attribute earlier open bills, or infer a cause at boot.
+    """
+    # Panic can reach ordinary cancellation through consciousness.stop. It may also take over during a join.
+    def skip():
+        return server_control.panic_termination_requested() or _queue_lock._is_owned()
+
+    waits, roots = {}, set()
+    try:
+        entries = () if skip() else dict(running or {}).items()
+    except Exception:
+        entries = ()
+    for task_id, meta in entries:
+        try:
+            if skip():
+                break
+            proc = process
+            if proc is None:  # Restart owns the pool. A single Stop or timeout already captured its process.
+                slot = _pool().WORKERS.get(meta["worker_id"])
+                if not slot or slot.busy_task_id != task_id or slot.reaping:
+                    continue
+                proc = slot.proc
+            pid = proc.pid
+            if type(pid) is int and pid > 0 and proc.is_alive():
+                payer = pathlib.Path(payer_root(meta["task"], root))
+                active, sent = meta.get("active_llm_call"), meta.get("context_attempt")
+                attempt_id = None
+                if (active and sent and sent.get("ledger_state") == "dispatched"
+                        and active["task_attempt"] == meta["attempt"] and all(active[k] == sent[k] for k in (
+                            "task_attempt", "llm_call_id", "execution_id", "round_id", "call_attempt"))):
+                    attempt_id = sent["attempt_id"]
+                waits.setdefault(payer, []).append((pid, proc, task_id, attempt_id))
+                roots.add(pid)
+        except Exception:
+            log.debug("Could not identify a live model wait at stop", exc_info=True)
+
+    def record(cause):
+        for payer, calls in waits.items():
+            try:
+                if skip():
+                    return
+                # A crash during teardown, another caller's kill and a lost forkserver prove nothing.
+                expected = 1 if platform_layer.IS_WINDOWS else -9
+                ended = [(pid, tid, aid, tree) for pid, p, tid, aid in calls
+                         if (tree := signals.get(pid)) and pid in tree and (aid or len(tree) > 1)
+                         and p.pid == pid and p.exitcode == expected and not p.is_alive()]
+                if not ended or skip():
+                    continue
+                with usage_store.hold(payer, timeout_sec=0, migrate=False) as txn:
+                    # The normal writer grants its transaction a separate reader-drain allowance after BEGIN.
+                    narrow_busy_timeout(txn.conn, 0)
+                    for row in _interrupted_attempts(txn, ended):
+                        if skip():
+                            raise InterruptedError  # roll back the batch if Panic took over
+                        txn.record_evidence(row["attempt_id"], {"interruption_cause": cause}, expected_revision=row["revision"])
+                    if skip():
+                        raise InterruptedError
+            except InterruptedError:
+                return
+            except Exception:
+                log.debug("Could not retain interrupted model wait (%s)", cause, exc_info=True)
+
+    with platform_layer.capture_tree_signals(roots) as signals:
+        yield record
+
+
+def record_update_restart(*, planned_return=None):
+    """Apply stopped its own pool earlier. An abort gives that batch back without any restart."""
+    from supervisor import restart_retention
+
+    batch = restart_retention._update_returns
+    if not batch.get("quiesced") or batch.get("supervisor_pid") != os.getpid() or not batch.get("interrupted_calls"):
+        return
+    transaction, record = batch["interrupted_calls"]
+    if transaction != _pool()._repo_writer_return_id:
+        return
+    if planned_return is not None:
+        from ouroboros.server_restart import agent_restart_snapshot
+
+        restart = agent_restart_snapshot()
+        if (not planned_return or transaction != planned_return or restart.get("status") != "ready"
+                or not batch.get("assisted_restart") or restart.get("request_id") != batch["assisted_restart"]):
+            return
+    elif batch.get("assisted_restart"):
+        return
+    batch.pop("interrupted_calls", None)
+    record("app_restart")
+
+
 def owe_worker_exit(worker: Any, root: Any = None) -> None:
     """Every confirmed exit door: the ended member's open claims and receivers retire, task or no task.
 
     The positive evidence is the joined retained Process (exit code read, not
     alive). The write is owed in memory and applied off the queue lock
-    (``local_custody_repair.retire_exited_process``), across every task and
+    (``local_custody_repair.retire_exited_process``: never while a process that
+    can be a successor of the same number and birth runs), across every task and
     attempt the process served, so an idle retirement leaves nothing behind.
     ``root`` names a task's own budget store when it is not the pool's.
     """
@@ -521,6 +652,7 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
                 # or terminal. Preserve exact source and grant identity even if
                 # neither the result store nor the snapshot is writable.
                 held = dict(task)
+                carry_note_binding(job["meta"], attempt, held, job["meta"]["task"])
                 held.setdefault("_budget_pause", exact_pause_marker(row, default_root=task_id))
                 hold = continuation_refusal(held)
                 if not hold:
@@ -546,6 +678,8 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             if isinstance(running, dict) and isinstance(running.get("task"), dict):
                 running["task"].pop("_budget_pause_resume", None)
             source = "worker_death_before_grant_consumed"
+        # install_exact_budget_pause takes its copy from RUNNING.
+        carry_note_binding(job["meta"], attempt, job["meta"]["task"], task)
     try:
         install_exact_budget_pause(_pool(), task_id, {"pause_id": row.get("pause_id")},
                                    source=source, defer_unknown_owner_fence=True)
@@ -573,6 +707,7 @@ def _settle_later(job: dict, task: dict, task_id: str, attempt: int, pause: dict
     with _parking_lock() as revoked:
         if not _dead_job_is_current(job):
             return False
+        carry_note_binding(job["meta"], attempt, task, job["meta"]["task"])
         fence = queue.ACCEPTANCE_FENCES.get(str(pause.get("root_task_id") or task.get("root_task_id") or task_id))
         settling = settling_row(task, attempt, pause, pause_source="worker_death_during_pausing", observed_at=observed,
                                 external_runs=external_runs, crash=crash,
@@ -783,7 +918,14 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # UNREADABLE pause record, fences the ordinary retry exactly like an
     # owner-wait checkpoint: completed work is never replayed (#1196).
     from supervisor.conversation_lane import conversation_row
+    from ouroboros.terminal_time import captured_task_attempt
+
     pooled = not conversation_row(meta)
+    # The first direct launch records physical attempt 0 for queue attempt 1.
+    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
+    if not pooled and task.get("admission_author") and current and physical_attempt is not None:
+        task = dict(task)
+        recover_note_binding(task, current, attempt, physical_attempt=physical_attempt)
     parked, budget_pausing = _complete_exact_budget_pause_after_death(job, root, task, task_id, attempt)
     if parked:
         return
@@ -791,11 +933,8 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # never generated again: the dead attempt is finalized from the outbox's bytes
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
-    from ouroboros.terminal_time import captured_task_attempt
     from ouroboros.working_checkpoint import adopt_registered_answer
 
-    # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
-    physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
     registry = outbox_read(job, registry_root)
     try:
@@ -1045,6 +1184,10 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
                 placement = pending_placement(queue.DRIVE_ROOT, task)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise TerminalFileRecoveryPending("conversation crash retry placement is unreadable") from exc
+            # A carrier can die after sending its binding but before recording its start.
+            # Its frame may have reached this exact row since the reaper took its copy.
+            if not placement:
+                carry_note_binding(meta, attempt, candidate, meta["task"])
         # #1183: the dead attempt's own active fence must not refuse its retry.
         # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):

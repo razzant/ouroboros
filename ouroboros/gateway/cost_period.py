@@ -349,7 +349,7 @@ def _cost_room(rooms, root: str) -> int:
     """Project binding outranks the admitted chat. A missing root or chat is never Main."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 
-    project_chat = rooms(root)
+    project_chat = rooms(root, history=False)
     return project_chat or (WEB_UI_CHAT_ID if rooms.lineage(root).get("chat_id") == WEB_UI_CHAT_ID else 0)
 
 

@@ -14,6 +14,7 @@ import os
 import pathlib
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
@@ -476,6 +477,7 @@ async def _api_identity(request: Request) -> JSONResponse:
     name, description = await asyncio.to_thread(_identity_facts, ctx)
     from ouroboros.places import WAKE_FACTS
     from ouroboros.presence_continuation import CONTINUATION_VERSION, CONTINUATION_VERSIONS
+    from ouroboros.presence_events import STOP_AFTER
     from ouroboros.presence_history import HISTORY_IMPORT_VERSION, SOURCE_ORDER_VERSION
     from ouroboros.presence_owner_contact import MAIN_CONTACT_VERSION
     from ouroboros.presence_recovery import WORK_OUTPUT_VERSION
@@ -489,6 +491,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_delivery_version": DELIVERY_VERSION, "places_version": 1,
                          "presence_continuation_version": CONTINUATION_VERSION,
                          "presence_continuation_versions": list(CONTINUATION_VERSIONS),
+                         "presence_stop_after": list(STOP_AFTER),
                          "presence_main_contact_version": MAIN_CONTACT_VERSION,
                          "presence_work_output_version": WORK_OUTPUT_VERSION,
                          "presence_history_import_version": HISTORY_IMPORT_VERSION,
@@ -552,7 +555,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     SAME message (same id, same text, same skill) REJOINS the accepted operation
     instead of enqueueing a second one; a different message under a reused id
     is refused (409), never mistaken for a replay. Without an id the historical
-    envelope is byte-identical.
+    envelope is byte-identical, except that a forward gets a name from the host.
     """
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
@@ -596,6 +599,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     try:
         from ouroboros.chat_references import (ReplyExcerptNotAuthored, ReplyExcerptUnavailable, ingress_reply,
                                                reply_identity, same_reply)
+        from ouroboros.places import forwarded_message
         from ouroboros.task_status import SETTLED_STATUSES
         from supervisor.message_ingress import NotAccepted, dispatch_facts, ui_control_fact
 
@@ -606,6 +610,9 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         text = str(payload.get("text") or "")
         image_caption = str(payload.get("image_caption") or "")
         client_message_id = str(payload.get("client_message_id") or "").strip()[:128]
+        transport = payload["transport"] if isinstance(payload.get("transport"), dict) else {}
+        if not client_message_id and forwarded_message(transport.get("message")):
+            client_message_id = f"forward-{uuid.uuid4().hex}"  # named, its accepted row tells a running work whose words it holds
         chat_id = int(payload.get("chat_id") or 0)
         if _inline_image_too_large(payload):  # refused on its encoded length, before any decode or queue
             return _json_error(f"image_base64: at most {_INLINE_IMAGE_MAX // (1024 * 1024)} MiB per image", 413)
@@ -704,7 +711,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 image_base64=inline,
                 image_mime=image_mime,
                 image_caption=image_caption,
-                transport=payload.get("transport") if isinstance(payload.get("transport"), dict) else {},
+                transport=transport,
                 **({"task_metadata": metadata} if metadata else {}),
                 **({"client_message_id": client_message_id} if client_message_id else {}),
             )

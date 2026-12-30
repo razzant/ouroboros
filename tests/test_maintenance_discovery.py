@@ -319,7 +319,9 @@ def test_actual_exit_consumers_keep_a_blocked_dispatch_visible_then_accept_exit(
     assert body_adoption.read(root)["phase"] == "armed"
     assert pathlib_pointer(serving).exists()
     switches = []
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": False, "money": False, "facts": False})
+    from tests._workspace_git import stub_switch_target
+
+    stub_switch_target(monkeypatch)
     monkeypatch.setattr(store_switch, "rev_parse", lambda *a: "target")
     monkeypatch.setattr(store_switch, "switching_owner", lambda *_: lambda intent: (switches.append(intent) or True, "switched"))
     # A refused switch withdraws its intent; only a new addressed switch requests it again.

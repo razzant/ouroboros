@@ -15,8 +15,10 @@
  * (`keeps`, as in a hidden window): back, it draws that at once and reads only what it could not keep, what failed or
  * what it still owed (chat.js `back`). A Project room another place replaces
  * (`retire`, `putAway`) also closes the
- * reader or file dialog it opened and pauses what it plays, as when such rooms were destroyed; a room merely suspended
- * (`suspend`: Main behind another page or a Project) keeps both, its caller closing what would cover the next place. A
+ * reader or file dialog it opened and pauses what it plays, as when such rooms were destroyed. A room only covered
+ * (`suspend`: Main under a Project, either room under a phone's open place) stays where it was on screen and keeps both,
+ * its caller closing what would lie over the app; a Project covered so keeps every delivery, as Main does, and what was
+ * opened in a room stays open under a place (`'place'`). Really left while it rests so, it becomes an ordinary room away. A
  * hidden window suspends nothing: the room shown in it stays live, its socket view keeping what comes undrawn
  * (`hold`) for its return (chat.js). The
  * owner's selection in a room is kept here when it leaves (the page has one selection: the next room's would replace it)
@@ -100,12 +102,15 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         }
     };
     // A room leaving the screen: the selection in it is kept, then it leaves (chat.js), its socket view goes away but for
-    // the frames it keeps (`keeps`): Main's usual deliveries, or a Project's pending rows and their save receipts.
-    const leave = (inst) => {
-        if (!inst || inst.ws?.paused) return;
+    // the frames it keeps (`keeps`): its usual deliveries where something only covers it (`under`), or, a Project another
+    // place replaces, its pending rows and their save receipts, also when it rested covered until then (`rests`).
+    const leave = (inst, under = '') => {
+        if (!inst || (inst.ws?.paused && (under || !inst.rests))) return;
         rememberSelection(inst);
-        inst.leave?.();
-        inst.ws?.pause?.(inst.keeps?.admits, inst.keeps?.receipt);
+        inst.rests = Boolean(under);
+        inst.leave?.(under);
+        const keeps = under ? inst.keeps : inst.keeps?.pending;
+        inst.ws?.pause?.(keeps?.admits, keeps?.receipt);
     };
     // Main has the same lifetime as a retained Project, but the shell owns its visibility (also while covered).
     const show = (inst, showEvent) => {
@@ -158,7 +163,7 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         if (inst.hasPendingWork?.()) inst.page.dataset.pendingWork = '1';
     };
     const rooms = {
-        suspend: leave,
+        suspend: (inst, under = 'room') => leave(inst, under),
         restore: show,
         rememberSelection,
         restoreSelection,

@@ -120,14 +120,13 @@ _OWNER_WORDS_PARAM = (
     "a confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
     "Uncited, work from a place turn or a wake is my own; in Main it is my human's.")
 _START_TASK_DESCRIPTION = (
-    "Start separate independent work with its own task id and card. This request's work already exists: "
-    "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
-    "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
-    "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
-    "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
-    "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says the words I cite are "
-    "about that room, which keeps it as my human's choice. A room that exists keeps its own. "
-    "From a Presence conversation or work acting for a place, destination is required; elsewhere it is omitted."
+    "Start independent work, new card. This request's work already exists: move_to_project places it, same id. "
+    "Memory of past work is not evidence that an artifact still exists; one cheap probe (list_skills, list_files) shows it. "
+    "Default: this work's Project, else this room. project_id names any existing room; "
+    "project_name the active one made under that name, still so named, else a new one. "
+    "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says I cite my human "
+    "for that room, so my cited choice binds there too. A room that exists keeps its own. "
+    "From Presence or work acting for a place, destination is required; elsewhere it is omitted."
 )
 
 
@@ -360,15 +359,13 @@ def _route_inspection_tool_entries() -> List[ToolEntry]:
         ToolEntry("inspect_route", {
             "name": "inspect_route",
             "description": (
-                "Inspect a model route (acting route by default, or named route, role, or subagent_id): "
-                "serving controls/floors, connection & refusal episodes, dated OpenRouter catalog (price, cache discount, "
-                "quantization, uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
-                "effective $/M, cache %, cache-base provenance, p50/p90 latency/TTFT, accepted/failed/unresolved, "
-                "failure causes), cold/warm counterfactual cost, and passive Claudexor quota/computer facts. "
-                "No OpenRouter HTTP on non-OpenRouter lanes."
+                "Inspect a route (default: acting, with Return's target), role or subagent_id. Text: saved window evidence, reply "
+                "reserve, input room, size refusals and a past accepted input. Route alone assumes a new primary. "
+                "Controls, refusals, dated OpenRouter offers, cold/warm costs, passive Claudexor quotas/computers. "
+                "Period: usage by upstream (cost, cache, latency, outcomes, unresolved_causes, post_response_accounting_failed_calls)."
             ),
             "parameters": {"type": "object", "properties": {
-                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3); omit for acting route."},
+                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3); omit for acting."},
                 "subagent_id": {"type": "string", "description": "Actor id or handle from Available subagents."},
                 "role": {"type": "string", "description": "Role slot (main, light, safety, vision, consciousness, deep_review, websearch, fallback:N)."},
                 "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
@@ -405,9 +402,9 @@ def _switch_model_entry() -> ToolEntry:
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: this work's primary, its room's model, the default of new Main work and rooms, or Main's role. In Cyber Pro the settings writer makes your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
-                           "description": "Scope room: id, list or '*' (all active); omit for this work's room."},
+                           "description": "Room: id, list of open ids or '*' (all open). Omit for this room."},
             "match_model": {"type": "string",
-                            "description": "Batch room filter (project_id='*' or list): a pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay."},
+                            "description": "Batch filter ('*' or list): model or route prefix (openrouter@name, claudexor::codex, local). Skips Follow Main and Rules."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
                        "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; a pinned/model-named focus keeps its own."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],
@@ -465,7 +462,7 @@ def get_tools() -> List[ToolEntry]:
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
                     "claim_note": {"type": "object", "description": "Only for a room project_name creates: one active global note this work starts with, the room already in its claims for me.", "required": ["topic", "expected_revision"], "properties": {
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
-                    "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, in Main, Ouroboros's own repo.", "default": ""},
+                    "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, outside a Project, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none': the work goes without the room's folder. Otherwise empty.", "default": ""},
                     "context_requires_self_body_docs": {"type": "boolean", "description": "true for work on Ouroboros's code, UI design, mockups or host-styled widgets, a copy or another folder included: the task gets the design bible of docs/DESIGN.md in every mode while it fits. It preloads no manual; the body map names the chapters for what the work touches.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md, about 70,000 tokens, in every mode, for a task that itself needs the whole book, never for its subject; a route too small for it refuses the task. false: read it from the body map."},
@@ -475,12 +472,11 @@ def get_tools() -> List[ToolEntry]:
                         "becomes the folder of the Project and of this work, even where No folder was recorded."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "A model for this work. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    "model": {"type": "string", "description": "I choose this work's model. Citing my human's words or press in owner_words gives my choice the force of theirs. Only Cyber Pro allows an uncited choice, never over their model or routing rules where work starts. Empty uses the room's model. New rooms start on the Main chat's model for new work.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
-                        "With model, for a room this start creates. '' (default): the room begins on it, though not as my human's "
-                        "choice, even when I cite them. 'work', 'new_room': as the description says. Where I may not set a room's "
-                        "model, each keeps it to this work.")},
+                        "With model, for a new room. '' (default): copy the model without binding it, even with a citation. "
+                        "'work', 'new_room': as above. Without room-setting rights only this work takes it.")},
                     "model_as_typed": {"type": "boolean", "default": False, "description": "true: take the id as typed although the catalog has similar ones. This confirms my choice, not that the route exists."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
                     "owner_source": {"type": "string", "default": "", "description": (
@@ -517,8 +513,8 @@ def get_tools() -> List[ToolEntry]:
             "name": "tell_task",
             "description": "Send a note to another work, with optional exact owner quotes. "
                            "The note is yours; quoted words remain the owner's. "
-                           "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
-                           "resuming. No reply is owed. A refusal comes back to you. "
+                           "Queued confirms only that the note was saved. The next checkpoint can read it. "
+                           "Paused work keeps it without resuming. No reply is owed. Refusals come back. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
                            "The host signs it: your work, room, who began it. "
                            "Use forward_to_worker for messages inside your task tree.",

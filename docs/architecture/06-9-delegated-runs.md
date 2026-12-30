@@ -8,7 +8,7 @@ What the engine and a nanny are: §6.3. The host talks to an engine on this comp
 
 If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later look, answer, continuation and Stop goes there or fails.
 
-**Custody** is the host's record of the runs it answers for. The server goes through it every ten minutes (the sweep).
+The server sweeps **custody**, the host's record of its runs, every ten minutes.
 
 Code: `gateways/claudexor.py` (finding and starting the engine), `gateways/claudexor_observation.py` (reading runs), `execution_domain.py` (which engine holds a run).
 
@@ -30,7 +30,7 @@ Run changes reach `state/current.sqlite` before `logs/events.jsonl`. An unreadab
 
 **After a lost answer** the host asks the engine whether it accepted the start. A miss leaves outcome and cost unknown: a paid run may be working, beyond Stop until found. A repeat could start a second run. Only the proven receiving store may get the same ordinary request under its key (`retry_of` or sweep); on an engine naming no store, only `retry_of` may repeat it. A review may repeat its own continuation. Never repeat a claimed start, one asking for credits, one accepted at Resume despite its unknown outcome or one sent to another computer.
 
-Closing without a run takes proof none began or a final engine refusal, never age. For a first unclaimed local create, failure to connect or `WriteTimeout` proves the request incomplete: the engine needs it whole. A recorded replay bars this proof. After a same-store miss the sweep accepts only connection failures from an ended sender's receipt; rollback to pre-7.11 can hide a repeat.
+Age never closes a start. A first unclaimed local create that cannot connect or times out writing (`WriteTimeout`) cannot start a run: the engine needs the whole request. A recorded repeat or acceptance bars this proof. If only the ended sender's receipt shows the failure, the sweep also needs a temporary scope, because a registered path may now name another project; a journal without a later run or repeat, even a refused one, because a build before 7.11 could repeat a start unmarked; and a refusal from the same store, which keeps it 30 days by default. An unrecorded repeat to another engine or a since-replaced store stays unseen.
 
 An **incident** notes that a run may still work although it should not. A confirmed Stop removes it, age never does; if the run ended by itself, my `delegate_cancel` clears it. An unconfirmed Stop of a Panic on another computer is sent again when its engine answers.
 
@@ -38,23 +38,25 @@ Code: `delegate_custody_current.py` (the store), `delegate_invocation.py` (one r
 
 ### Claimed starts
 
-A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; under a Pause my human's Resume of the root may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
+A **claim** lets the engine decide one exact request. Issuing it starts nothing. One create can use it. After a lost answer even `retry_of` asks for the decision instead of sending again. The decision can bar a late create, so the host waits until the sender has finished. Panic, Pause and money limits normally prevent that decision; under a Pause my human's Resume of the root may ask because it needs to know which starts became runs. A review normally recovers its own starts (§6.10).
 
-A claimed start without a run closes only if its request provably never left, which cost nothing, or if the engine says for good that it refused, and then the cost of examining it stays unknown. The engine is asked to decide a review's lost start without a claim only when nobody is left to send it: once that review is over, or in "Reset all data".
+A claimed start without a run closes on proof its request never left (no cost) or on final refusal (cost unknown). The host can also ask for a decision after an unclaimed create: for the old starts above, or for a review once it ends or in "Reset all data".
 
 Code: `delegate_accepted.py`.
 
 ### Collecting results
 
-The server saves the answer, the cost and the changed files of an ended run without waiting for the task that started it. Reviewers' runs are collected by their review. The collector never starts a run, answers its question or applies a result, but it asks a run with wider rights than it was given to stop. It closes only results that leave nothing to decide, such as a saved investigation or an unchanged copy; changes that may be applied wait for me.
+The server collects replies, costs and changed files even while the starter sleeps. Reviews collect their own. If saving a reply fails, the host books the cost once. A recorded duty to retry keeps the registration until saved or the owning store confirms absence. A Stop receipt cannot replace a saved reply. Each attempt names the final it read.
 
-Saving is not reading: my context shows `DELEGATED RESULT AVAILABLE` until the whole answer has reached the task that judges it, or `DELEGATED RESULT NEVER READ` if only a part did or that task's attempt has ended.
+The collector asks runs exceeding their grant to stop. It starts no runs, answers no questions and applies no changes. It closes only results needing no decision. I decide on changes.
 
-Code: `delegate_collection.py`, `delegate_capture_job.py`, `delegate_capture_attempt.py` (copying files), `delegate_named_evidence.py` (`.review-evidence/`).
+My context shows `DELEGATED RESULT AVAILABLE` until the judging task gets the full answer, or `DELEGATED RESULT NEVER READ` if it got only part or its attempt ended.
+
+Code: `delegate_collection.py`, `delegate_capture_job.py`, `delegate_capture_attempt.py`, `delegate_named_evidence.py` (`.review-evidence/`).
 
 ### Ending a run
 
-A decision that ends a task asks its runs to stop too. An accident that ends the task for good spares them: healthy, paid runs must not be lost.
+A deliberate end asks the task's runs to stop. An accident that ends the task for good spares healthy, paid runs.
 
 | What happened | The task's own runs | Its reviewers' runs |
 |---|---|---|

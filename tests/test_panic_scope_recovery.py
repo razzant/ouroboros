@@ -33,6 +33,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(ps, "read_identities", lambda pids: {
         int(pid): ps._Identity(ps.IDENTITY_ALIVE, rows[pid].birth, rows[pid].pgid)
         for pid in pids if pid in rows})
+    monkeypatch.setattr(ps, "shows_marker", lambda pid, names: pid in rows and names <= rows[pid].markers)
     monkeypatch.setattr(ps, "_await_exit", lambda targets, deadline: ({}, {}))
 
     def signal(pid, *, graceful):

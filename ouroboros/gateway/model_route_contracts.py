@@ -51,6 +51,7 @@ class WebSearchRoute(TypedDict):
     source: str  # auto, or one strict source
     extension_source: NotRequired[WebSearchSource]  # under a skill Source
     model: str  # the selection as saved or drafted; empty follows each source's recommended model
+    primary: str  # full model route for Processing, even when unavailable, or "" if none
     legs: List[WebSearchLeg]  # eligible, in order
     unavailable: List[WebSearchLeg]  # each names its unavailable_reason
     note: str

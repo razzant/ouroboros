@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import spend_queue_return, unread_work_words
+from supervisor.restart_returns import pending_boot_stop, restore_prepared_stop, spend_queue_return, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -590,7 +590,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                     "The return receipt was unreadable at restore; recovery is checked when it is readable.")}
             saved_or_accepted = (never_started(task) or isinstance(task.get("_working_recovery"), dict)
                                  or isinstance(task.get(SEED_RETURN), dict) or returned and not project_hold)
-            kept = retained_pending(task, sleep_hold_reason=sleep_hold_reason)
+            kept = pending_boot_stop(task) or retained_pending(task, sleep_hold_reason=sleep_hold_reason)
             saved_refusal = ""
             if panicked and not current_stop(task) or not certified and writer_wait(task):
                 # This also covers a planned delegate return under Project custody:
@@ -1399,6 +1399,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
     from ouroboros.work_stop import continuation_refusal
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
+    from supervisor.program_turn import recover_note_binding
     from supervisor.restart_retention import conserve_unreadable_pending
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
@@ -1487,7 +1488,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                                 "result authority is unreadable", task.get("id"), exc_info=True)
                 if conserve_unreadable_pending(task, orphaned=bool(str(task.get("parent_task_id") or "")) and _descends_from(
                         task, interrupted | lineage_unknown, pending_by_id)):
-                    # A pause, Project custody or owed digest with intact lineage outlives the failed read.
+                    # A pause, Project custody, unissued Continue or owed digest with intact lineage outlives the gap.
+                    restore_prepared_stop(task, prior.get(task_id), None, _queue().BUDGET_ROOT_FENCES, read_error=exc)
                     _append_held_pending_row(task)
                     restored += 1
                     continue
@@ -1502,8 +1504,11 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 skipped_terminal += 1
                 log.debug("Snapshot restore result-authority check failed for %s", task.get("id"), exc_info=True)
                 continue
+            restore_prepared_stop(task, prior.get(task_id), existing, _queue().BUDGET_ROOT_FENCES)
             if task.get("suggested_name") and (existing or {}).get("suggested_name"):  # #2107: a lost frame left
                 task["suggested_name"] = existing["suggested_name"]  # the saved copy older than its result's name
+            if task.get("admission_author") and _exact_pause_row(task) and existing:
+                recover_note_binding(task, existing, task.get("_attempt", 1))
             if (not _exact_pause_row(task) and not task.get("_owner_wait_resume")
                     and not task.get("_project_admission_restore_hold")
                     and restored_handoff_unproven(task, existing, ancestor_unknown=_descends_from(task, lineage_unknown, pending_by_id))):
@@ -1538,15 +1543,11 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
             if not cancel_authority_unreadable and str(task.get("parent_task_id") or "") and not _exact_pause_row(task) and _descends_from(
                 task, interrupted, pending_by_id
             ):
-                # #1104: a planned shutdown already refuses to start these
-                # (`kill_workers(preserve_pending=True)`); an unplanned one
-                # left them in the snapshot, where reviving one starts a child
-                # whose parent no longer exists. Everything above has just
-                # proved this row is otherwise revivable and unowned, so it
-                # takes the SAME shutdown-custody marker the planned path
-                # writes: the boot's own kill step settles it with a
-                # ledger-reconstructed cost and publishes its task_done. Rows
-                # without a parent — roots, schedules, evolution — never match;
+                # #1104: a planned shutdown already refuses these (`kill_workers(preserve_pending=True)`).
+                # An unplanned stop left a revivable child here with no parent. The checks above proved it
+                # unowned, so use the same shutdown marker. Boot's kill step reconstructs the cost
+                # from the ledger, settles it and publishes task_done. Rows without parents
+                # (roots, schedules, evolution) never match;
                 # nor does an exact mid-run pause (#1196: saved work, not unstarted).
                 task = dict(task)
                 task["_terminalization_retry"] = {

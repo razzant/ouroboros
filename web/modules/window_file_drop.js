@@ -12,8 +12,8 @@
  * panel's scrim over Main is Main; anywhere else (the sidebar, shared chrome) the one room on screen, and with Main and
  * a docked Project both on screen the Project, whose row the sidebar shows as chosen. Beside a docked Project a Main
  * whose field cannot say where the file goes (the panel covers its words) is covered: it takes nothing and is no second
- * room, so the Project takes the file from anywhere. Nobody receives while no room is on screen or a dialog owns the
- * window: nothing lights and the drop effect is "none".
+ * room, so the Project takes the file from anywhere. Nobody receives while an open place covers the rooms or a dialog owns
+ * the window: nothing lights and the drop effect is "none".
  *
  * A file drag is never left to the browser, which would open the file in place of the app; a place with its own drop
  * (Files) cancels the event before it reaches the window and keeps it, and a drag that carries no files (words, a link,
@@ -88,9 +88,8 @@ function place(hint, main, alone, forms) {
     return false;
 }
 
-// Main keeps its box behind Settings. It stops accepting files as soon as the page changes.
-const onScreen = (room) => !room.page.matches?.('#page-chat:not(.active)')
-    && room.page.getClientRects().length > 0 && !room.page.closest('[inert]');
+// A covered room keeps its box. It takes no files from the press that covers it on: nothing falls through an open place.
+const onScreen = (room) => !room.page.closest('[data-covered], [inert]') && room.page.getClientRects().length > 0;
 
 /** The room that takes a file let go at `at`, and whether it is the only room on screen. */
 function receiver(at) {

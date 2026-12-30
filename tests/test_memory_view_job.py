@@ -336,6 +336,57 @@ def test_a_job_that_was_never_born_leaves_the_capture_to_this_process(tmp_path, 
     assert mv.snapshot_json(held) == mv.snapshot_json(local) and why in caplog.text
 
 
+def test_a_job_the_bindings_do_not_answer_leaves_a_moved_work_where_its_worker_last_knew_it(tmp_path, monkeypatch):
+    """Only the worker's second read succeeds. Even with a carried room it needs that map to place a moved reply
+    when the job cannot read the bindings, whether the worker started with an old map or none."""
+    from ouroboros import store, store_bindings
+    from ouroboros.memory_view_events import CARRIED_NAMES
+    from tests._memory_inventory_shared import append, msg
+
+    env, _memory, rooms = world(tmp_path)
+    root = env.drive_root
+    job.held_view(root, dict(_TASK), _spec(root))  # activates the chronicle
+    append(root / "logs" / "chat.jsonl",
+           msg("2026-09-04T00:00:00+00:00", "MOVED WORK", direction="out", task_id="moved"))
+    # Commit as another worker would, without refreshing this process's map when dating the room.
+    store_bindings.bind(root, {"task_id": "moved", "project_id": "beta", "project_chat_id": rooms["beta"],
+                               "origin_absent": "system"}, {})
+    assert "bound" in store_bindings.last_known(root)
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
+    monkeypatch.setattr(job, "_ENTRY", ("-c", """
+from ouroboros import memory_view_job as j, store, store_bindings
+def busy(*_args):
+    raise store.StoreBusy("fixture: another writer holds it")
+store_bindings._current = busy
+j.main()"""))
+
+    current = store_bindings._current
+
+    def contended(*args):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        if len(waits) == 2:
+            return current(*args)
+        raise store.StoreBusy("fixture: another writer holds it")
+
+    monkeypatch.setattr(store_bindings, "_current", contended)
+    for room, stands in (("1", False), (str(rooms["beta"]), True)):
+        child = {"id": "h1", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "t1", "root_task_id": "t1",
+                 "memory_view": {"room_lanes": True}, "metadata": {CARRIED_NAMES: [f"room:{room}"]}}
+        waits = []
+        assert "moved" not in store_bindings.last_known(root)
+        spec = _spec(root, child)
+        assert waits == [0, 0]
+        assert spec.room_id == room and "moved" in store_bindings.last_known(root)
+        with store_bindings.read_before(root, 0):
+            assert _spec(root, child) == spec and len(waits) == 3  # no new probe under the lock
+        view = job.held_view(root, child, spec)
+        assert "StoreBusy" in vars(view)["_job"]["captured_here"]
+        assert view.active and view.room["room_id"] == room
+        assert any("MOVED WORK" in row["line"] for row in view.room["lane1"]) is stands, room
+        store_bindings.forget(root)  # the next worker starts cold
+
+
 def test_after_emergency_stop_a_job_that_was_not_born_is_not_replaced_by_a_capture_here(tmp_path, monkeypatch):
     env, _memory, _rooms = world(tmp_path)
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
@@ -373,9 +424,10 @@ def test_a_job_that_began_its_read_and_did_not_deliver_loses_the_attempt(tmp_pat
     monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
     monkeypatch.setattr(job, "_ENTRY", ("-c", entry))
     monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("a second capture followed a failed job"))
+    job.bind_turn("handed-row", lambda: pytest.fail("a job that delivered nothing was reported as ended"))
     with pytest.raises(job.ViewJobFailed, match=said) as lost:
         job.held_view(env.drive_root, dict(_TASK), _spec(env.drive_root))
-    assert lost.value.attempt_lost and not lost.value.stopped and not job._jobs
+    assert lost.value.attempt_lost and not lost.value.stopped and not job._jobs and not job.LAST_JOB
 
 
 def test_a_nested_capture_and_a_changed_source_stay_in_this_process(tmp_path, monkeypatch, caplog):
@@ -440,6 +492,7 @@ def test_a_job_published_after_the_stop_is_asked_to_end_and_one_whose_custody_fa
     root = env.drive_root
     local = job.held_view(root, dict(_TASK), _spec(root))
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    job.bind_turn("handed-row", lambda: pytest.fail("no job read anything, and one was reported as ended"))
     with caplog.at_level(logging.WARNING, logger=job.__name__):
         job.held_view(root, {**_TASK, "handle": object()}, _spec(root))  # nothing to send a job: captured here
     assert "its task record is not plain data" in caplog.text and not job.LAST_JOB.get("peak_bytes")
@@ -450,18 +503,31 @@ def test_a_job_published_after_the_stop_is_asked_to_end_and_one_whose_custody_fa
 
 def test_a_jobs_custody_owner_is_the_row_its_worker_was_handed(tmp_path, monkeypatch):
     """A retried Presence turn builds under another, physical id; the supervisor counts the handed row as living, so
-    that row owns the job (a reaper never takes a living turn's job for an orphan). Outside a turn, the task's own."""
+    that row owns the job (a reaper never takes a living turn's job for an orphan). Outside a turn, the task's own.
+    That row's heartbeat goes out once a job, after the job has exited, and says its size (its room is free for another
+    start); while a job runs and after the turn no size is named, or a beat would free the room of a job still to end."""
     env, _memory, _rooms = world(tmp_path)
     root = env.drive_root
     job.held_view(root, dict(_TASK), _spec(root))
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
     monkeypatch.setattr(job, "LAST_JOB", {})
-    job.bind_turn("handed-row")
-    job.held_view(root, {**_TASK, "id": "physical-retry"}, _spec(root))
+    born, beats, published = [], [], job._published
+
+    def publish(proc):
+        born.append((proc, dict(job.LAST_JOB)))
+        published(proc)
+
+    monkeypatch.setattr(job, "_published", publish)
+    job.bind_turn("handed-row", lambda: beats.append((born[-1][0].returncode, job.LAST_JOB.get("peak_bytes", 0) > 0)))
+    for task_id in ("physical-retry", "a-second-build"):
+        job.held_view(root, {**_TASK, "id": task_id}, _spec(root))
+    assert beats == [(0, True)] * 2 and [named for _proc, named in born] == [{}, {}]
     job.release_turn()
+    assert not job.LAST_JOB
     job.held_view(root, {**_TASK, "id": "own-id"}, _spec(root))
+    assert len(beats) == 2, "an ended turn beats no more"
     rows = [json.loads(line) for line in (root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["owner_task"] for row in rows if row.get("purpose") == "memory_view"] == ["handed-row", "own-id"]
+    assert [row["owner_task"] for row in rows if row.get("purpose") == "memory_view"] == ["handed-row", "handed-row", "own-id"]
 
 
 def test_a_job_ends_once_its_workers_end_of_the_pipe_is_gone_and_lives_while_it_is_held():

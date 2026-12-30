@@ -37,8 +37,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, 
 from ouroboros.gateways import claudexor_metadata
 from ouroboros.gateways.claudexor_metadata import model_gateway, remembered_engine
 from ouroboros.llm_claudexor_inputs import (
-    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, request_account,
-    refused_input, require_model_inputs, with_input_requirements)
+    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, repair_admitted_account, request_account,
+    refused_input, require_model_inputs, revalidate_input_account, with_input_requirements)
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
 from ouroboros.llm_capability_policy import (
@@ -49,9 +49,9 @@ from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
     _redo_allowed as _redo_allowed, binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands,
     sought_continuation, substitution_fact)
+from ouroboros._usage_wait import awaited_control_reason
 from ouroboros.model_wait import (CALLER_BOUNDS, ModelWaitInterrupted, PreparedModelCall, accepted_operation_scope, current_model_wait,
-                                  dispatch_deadline_remaining_sec, model_wait_reason, pre_dispatch_control_reason,
-                                  prepared_call_scope, propagate_model_control)
+                                  dispatch_deadline_remaining_sec, model_wait_reason, prepared_call_scope, propagate_model_control)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
@@ -97,9 +97,9 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
         gateway.close()
 
 
-def prepare_processing_target(target: dict, slot: Any = None) -> dict:
+def prepare_processing_target(target: dict) -> dict:
     """Capture the source's advertised transport preference before building bytes, and the cache options of a Claude Code
-    call beside it (``with_cache_options``; ``slot``: the call's ``model_turn_state``).
+    call beside it (``with_cache_options``).
 
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
@@ -108,7 +108,7 @@ def prepare_processing_target(target: dict, slot: Any = None) -> dict:
     answered it (the same before and after the read); a failed read, a missing list, an unknown build or one replaced
     during the read is asked again.
     """
-    target = with_cache_options(target, slot)
+    target = with_cache_options(target)
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
     connection = str(target.get("connection") or "")
@@ -655,6 +655,7 @@ class _ModelInvocation:
         self.standard_retry = standard_retry_attempt() if standard else None
         self.model_turn_state = parameters.get("model_turn_state")
         self.role = str(parameters.get("model_role") or "")
+        self.account_override = parameters.get("model_account_override")
         self.output_reserve = int(parameters.get("max_tokens") or 0)
         self.timeout = llm_transport_timeout_sec(parameters.get("timeout"))
         self.gateway = None
@@ -688,7 +689,7 @@ class _ModelInvocation:
         """The caller supplies deadline/cancel policy; this seam transports it. Once a create may have been
         accepted, a helper's send window no longer applies: only the caller's own deadlines and controls end it."""
         if not self.create_attempted and not model_handed_off(self.invocation_id):
-            reason = pre_dispatch_control_reason(current_model_wait(), poll=self.poll_control)
+            reason = awaited_control_reason(poll=self.poll_control)
         else:
             with accepted_operation_scope():
                 reason = self.poll_control() if self.poll_control else None
@@ -834,6 +835,7 @@ class _ModelInvocation:
         self.check_control(before_upload=True)  # also on an engine opened earlier (``binds_row``)
         try:
             admit_inline_originals(self)  # a server engine's media consent, read again right before the first byte
+            revalidate_input_account(self.target, self.payload, self.role, self.account_override)
             refuse_replaced_engine(self.target, self.payload, self.gateway)
             self.request_ref = timed("daemon.upload", self.gateway.upload_model_request, canonical_bytes, sha256=sha256,
                                      size_bytes=size_bytes, idempotency_key=self.invocation_id)
@@ -850,10 +852,12 @@ class _ModelInvocation:
     def admit_role(self) -> None:
         """On a server engine, what this call carries must be consented for the recipient its gateway actually reached
         (``remote_recipients.admit_send``), refused typed before upload. A confirmed placement also binds the engine."""
-        from ouroboros.delegate_start_claims import check_computer_model_gateway
+        from ouroboros.delegate_start_claims import check_computer_gateway, check_computer_model_gateway
         from ouroboros.remote_recipients import admit_send
 
         check_computer_model_gateway(self.gateway, self.role, current_model_wait())
+        if "_processing_recipient" in self.target:
+            check_computer_gateway(self.gateway, {"recipient_digest": self.target["_processing_recipient"]})
         admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
 
     def bind_engine_identity(self) -> None:
@@ -889,7 +893,6 @@ class _ModelInvocation:
         binding = self.engine_binding().get("engine_ref")
         if binding:
             from ouroboros.remote_engines import bound_gateway
-
             return bound_gateway(binding)
         return read_owned_gateway()
 
@@ -1156,7 +1159,6 @@ class _ModelInvocation:
             usage["claudexor"] = {"served_other_model": True}
         elif result_rejection(result, self.detail.get("state")) is None and isinstance(result.get("route"), dict):
             from ouroboros.density_identity import engine_reply_facts
-
             usage.update(engine_reply_facts(result, self.target, getattr(self.gateway, "engine_ref", None)))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
@@ -1268,7 +1270,6 @@ class _ModelInvocation:
 
 def _reset_native(payload: dict, error: ClaudexorModelNotDispatched, invocation: _ModelInvocation) -> dict | None:
     from ouroboros.llm_messages import reset_native_payload
-
     capture = getattr(error, "physical_attempt_capture", None)
     if error.code != "invalid_continuation" or getattr(capture, "state", None) != "released":
         return None
@@ -1295,7 +1296,6 @@ def _accounted_request(invocation: _ModelInvocation):
         invocation.payload = stamp_clock_note(invocation.payload)
     # The engine relays to the vendor: its loopback address is not where the model runs (a not-started receipt is a remote-hop fact).
     from ouroboros.physical_attempt_context import with_dispatch_account
-
     account = invocation.payload.get("account") or {}
     request = timed("candidate.measure", _attempt_request, invocation.target, invocation.payload)
     pin = account.get("profileId") if account.get("mode") == "pin" else ""
@@ -1422,7 +1422,7 @@ def _processing_repair(target: dict, payload: dict, parameters: dict, invocation
         return None
     repaired.add("processing")
     updated = {**payload, "options": {**options, "processingPreference": "standard"}}
-    parameters = {**parameters, "_processing_submission": "standard"}
+    parameters = repair_admitted_account(target, {**parameters, "_processing_submission": "standard"})
     prepared = _retry_preparation(target, updated, parameters, error)
     return (updated, parameters, prepared) if prepared is not None else None
 
@@ -1466,7 +1466,7 @@ def _note_reissued(invocation: _ModelInvocation, cause: str) -> None:
 
 def chat_claudexor(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
     """Released repairs and received tier refusals keep separate accounting."""
-    given, began, target = target, time.monotonic(), prepare_processing_target(target, parameters.get("model_turn_state"))
+    given, began, target = target, time.monotonic(), prepare_processing_target(target)
     payload = _request(target, messages, tools, parameters)
     retry_preparation, repaired = None, set()
     if ((replacement := PROCESSING_REPLACEMENT.get()) is not None
@@ -1491,10 +1491,15 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     messages, invocation.target = bind_rebuilt(invocation, prepared)
                     target = invocation.target
-                    if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
-                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]}, prepared.get("model_turn_state") or parameters.get("model_turn_state"))
+                    if "processing_preference" in prepared:
+                        from ouroboros.model_slots import processing_on_target
+                        tier = processing_on_target(target, prepared["processing_preference"],
+                                                    prepared.get("processing_connection"), host_target=target)
+                        if tier != target.get("processing_preference"):
+                            invocation.target = target = prepare_processing_target(
+                                {**target, "processing_preference": tier})
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
-                    invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
+                    invocation.output_reserve, invocation.account_override = int(prepared.get("max_tokens") or invocation.output_reserve), prepared.get("model_account_override")
                 request, before = _accounted_request(invocation)
                 with defer_api_review_paid_stamp(invocation.native_credit_boundary) as invocation.create_stamp:
                     result = execute_physical_attempt(request, invocation.receive, extractor=invocation.extract_usage,
@@ -1569,7 +1574,13 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     and capture.submitted_processing_mode == "standard"):
                 error.processing_replacement = processing_replacement_key(target, invocation.payload, invocation.role)
             cause = error.__cause__
+            if isinstance(cause, ModelWaitInterrupted):
+                if capture is not None and getattr(cause, "physical_attempt_capture", None) is None:
+                    cause.physical_attempt_capture = capture
+                raise cause from None
             if isinstance(cause, ClaudexorModelError):
+                if capture is not None and getattr(cause, "physical_attempt_capture", None) is None:
+                    cause.physical_attempt_capture = capture
                 quota_attempt_ids = record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
                 substitution.stands_over(_reached_no_engine(cause))
                 asks_again, (target, payload, parameters) = cause, build_again(given, messages, tools, parameters, invocation.payload,

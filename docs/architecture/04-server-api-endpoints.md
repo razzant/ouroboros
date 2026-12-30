@@ -20,7 +20,7 @@ At its start the server chooses its interface until the next start: the built-in
 
 A page keeps each room's newest messages and drafts in the browser. If it was closed when my human's sign-in ended, the messages stay on that device.
 
-`GET /api/state` says in `works_complete` whether it read all works; if not, one missing there may still be running (§3.1).
+`GET /api/state` can omit running work when `works_complete` is false (§3.1). Reuse checks the dialogue file, stream ends and revisions without starting import.
 
 Code: `server_web.py`, `gateway/state_publication.py`.
 
@@ -28,7 +28,7 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 
 The files under a table are in `gateway/` or beside it.
 
-200 or 202 often says only that the request was taken; the answer or a status route tells the rest. After a lost reply read the state before repeating: the first request may have acted. "Paid" means model requests.
+200 or 202 can mean acceptance alone. Check the answer or status, especially before retrying a lost reply: the request may have acted. "Paid" means model requests.
 
 ### Routes: the page, first setup and language
 
@@ -75,7 +75,7 @@ Code: `server_web.py`, `state.py`, `onboarding.py`, `onboarding_host.py`, `onboa
 
 ### Routes: settings and my human's choices
 
-One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, without it Main's; for Main, the two `chat-` routes also want `scope: "main_chat"`.
+Settings share one writer (§7.1). Stale conditions usually get 409. Without conditions the last save wins. Room batches list conflicts at 200. `saved: null` may still land. Omit optional `project_id` for Main. Its chat needs `scope:"main_chat"`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -96,6 +96,7 @@ One writer saves settings (§7.1). Where a page names what it showed, a change s
 | POST | `/api/owner/subagents-mode` | Helpers: `off`, `auto` or `swarm` |
 | POST | `/api/owner/chat-model` | Model for new work in a room |
 | POST | `/api/owner/chat-processing` | Its speed class |
+| POST | `/api/owner/chat-processing/batch` | Read, set, bind or restore Project tiers (§7.1) |
 | POST | `/api/owner/safety-mode` | Safety level, for my human's work or my own |
 | POST | `/api/owner/safety-model` | Its model |
 | POST | `/api/owner/safety-rules` | My human's rules for it |
@@ -250,7 +251,7 @@ Code: `places_api.py`, `peer_letters_api.py`, `win_hosting.py`, `win_hosting_pas
 
 ### Routes: works, decisions, cards and schedules
 
-Most presses carry an id; sent again with it, a press joins the first. Resume, Keep, a new schedule and a command have none.
+Most presses have a retry id. Resume, file retention, new schedules and commands have none.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -267,7 +268,7 @@ Most presses carry an id; sent again with it, a press joins the first. Resume, K
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | One of its files |
 | POST | `/api/tasks/{task_id}/cancel` | Stops it, on 202 not yet; `cascade: true`: helpers too |
 | POST | `/api/tasks/{task_id}/hurry` | Asks it to finish soon |
-| POST | `/api/tasks/{task_id}/model` | Its main model or speed class |
+| POST | `/api/tasks/{task_id}/model` | Change model or tier. Fallback exits, binds and restores: CLIENT_CONTRACT §5 |
 | POST | `/api/tasks/{task_id}/pause` | Asks it and its helpers to pause |
 | POST | `/api/tasks/{task_id}/continue` | A successor to unfinished work |
 | POST | `/api/tasks/{task_id}/resume` | Lets a paused work go on |
@@ -291,11 +292,13 @@ Code: `tasks.py`, `task_events.py`, `task_reviews.py`, `task_archive.py`, `task_
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/projects` | Projects; only `complete: true` proves one missing |
-| POST | `/api/projects` | Creates one or returns the one of that name |
-| POST | `/api/projects/from-task` | Turns a work into one; can be paid |
-| POST | `/api/projects/{project_id}/update` | Its name, pin, open or closed |
-| POST | `/api/projects/{project_id}/delete` | Stops its work, then deletes it for good; chat, folder, memory stay |
+| GET | `/api/projects` | Only `complete: true` proves absence |
+| POST | `/api/projects/page` | Browse or search rooms by page (§6.15, CLIENT_CONTRACT §6) |
+| POST | `/api/projects` | Creates or finds one by name |
+| POST | `/api/projects/resolve-folder` | Local room lookup by folder (§6.15) |
+| POST | `/api/projects/from-task` | Converts a work, possibly paid |
+| POST | `/api/projects/{project_id}/update` | Name, pin, close or reopen |
+| POST | `/api/projects/{project_id}/delete` | Stops work and deletes permanently, keeping chat, folder and memory |
 | GET | `/api/projects/{project_id}/folder` | Inspects its folder |
 | POST | `/api/projects/{project_id}/folder` | Gives it one if none is usable |
 | GET | `/api/fs/dirs` | The server's folders |
@@ -368,7 +371,7 @@ Code: `files.py`.
 | POST | `/api/mcp/import/preview` | Pasted configuration into drafts |
 | GET | `/auth/mcp-client.json` | My public client document, if set up (§7) |
 
-Code: `control.py`, `cost_breakdown.py`, `storage.py`, `kept_services.py`, `logs.py`, `models.py`, `mcp.py`.
+Code: `control.py`, `cost_breakdown.py`, `cost_month.py`, `storage.py`, `kept_services.py`, `logs.py`, `models.py`, `mcp.py`.
 
 ### Routes for skills: the Host Service
 

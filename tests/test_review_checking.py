@@ -8,7 +8,9 @@ work survives as evidence before the copy is released.
 """
 from __future__ import annotations
 
+import errno
 import json
+import multiprocessing
 import os
 import pathlib
 import shutil
@@ -26,6 +28,7 @@ from ouroboros.git_selection import SELECTED_GIT_ENV
 from tests._slow_git import posix_git, slow_git  # noqa: F401 — a Git whose write of a copy runs long or fails
 from tests._task_controls import copies_recorded
 from tests._writable_review_shared import author as _author
+from tests._writable_review_shared import released_files_go
 from tests.test_review_checkout_lifecycle import directory_source
 
 # Re-bound through a module attribute: a fixture imported by name that reappears
@@ -190,6 +193,152 @@ def test_a_replaced_git_pointer_is_never_read_and_the_copy_still_leaves_its_regi
     assert evidence["status"] == "retained" and "A\tprobe.txt" in evidence["changed"]
     assert not area.exists() and elsewhere.is_dir()
     assert len(_git(author, "worktree", "list", "--porcelain").split("\nworktree ")) == 1
+
+
+def _aside(data):
+    folder = data / "state" / "custody_staging"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def _of_a_copy(path):
+    return not {"custody_staging", "review_checkouts"}.isdisjoint(pathlib.Path(path).parts)  # a capture has its own folders
+
+
+@pytest.fixture
+def removal_behind(monkeypatch):
+    """A released copy's files go once the test lets them, never in the caller's own thread, and Git is asked to forget
+    a copy only once its place is empty."""
+    from ouroboros import subagent_worktrees
+
+    git, remove, caller, go = rc._worktree, subagent_worktrees._force_rmtree, threading.current_thread(), threading.Event()
+
+    def worktree(common, *args):
+        assert args[0] != "remove" or not os.path.lexists(args[-1]), "Git was left a whole copy to remove"
+        return git(common, *args)
+
+    def files(path):
+        if not _of_a_copy(path):
+            return remove(path)
+        assert threading.current_thread() is not caller, f"the caller waited for the files of {path}"
+        go.wait(30)
+        remove(path)
+    monkeypatch.setattr(rc, "_worktree", worktree)
+    monkeypatch.setattr(subagent_worktrees, "_force_rmtree", files)
+    yield go
+    go.set()
+    released_files_go()
+
+
+@pytest.mark.parametrize("pointer", ["kept", "overwritten"])
+def test_an_answer_does_not_wait_for_the_files_of_its_released_copy(author, tmp_path, removal_behind, request, pointer):
+    """Once its evidence is in, a copy has left its place and Git's list, whatever its own pointer says; its files go
+    behind the answer, read-only ones in read-only folders too."""
+    data, before = tmp_path / "data", _author_state(author)
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+    if pointer == "overwritten":
+        (area / ".git").unlink()  # Git hides it on Windows, where a hidden file is not opened to be written over
+        (area / ".git").write_text(f"gitdir: {author / '.git'}\n")
+    (area / "out").mkdir()
+    (area / "out" / "note.txt").write_bytes(b"the reviewer's\n")
+    (area / "out" / "note.txt").chmod(0o400)
+    (area / "out").chmod(0o500)
+    request.addfinalizer(lambda: [left.chmod(0o700) for left in data.rglob("out")])  # a red run leaves a folder that can go
+    receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
+    assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists()
+    assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 1 and _author_state(author) == before
+    [entry] = _aside(data)
+    assert (entry / "area.noindex" / "out" / "note.txt").read_bytes() == b"the reviewer's\n"
+    removal_behind.set()
+    released_files_go()
+    assert _aside(data) == [] and _author_state(author) == before
+
+
+@pytest.mark.parametrize("parent", [object(), None], ids=["a pool worker", "a script it started"])
+def test_only_a_pool_worker_may_end_before_the_files_of_a_released_copy(author, tmp_path, monkeypatch, removal_behind, parent):
+    """What a worker leaves the server sweeps; a review script's own data root has no server, and a script started from a
+    worker's shell has that worker's environment."""
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    rc.prepare_seat_area(data, "task", "op-1", source)
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: parent)
+    assert rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})["status"] == "retained"
+    [behind] = [thread for thread in threading.enumerate() if thread.name == "released-review-copy"]
+    assert behind.daemon is (parent is not None)
+
+
+@pytest.mark.parametrize("fault", ["no thread", "no process"])
+def test_a_full_machine_costs_a_released_copys_answer_nothing_but_time(author, tmp_path, monkeypatch, fault):
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+    git, start = rc._git, threading.Thread.start
+
+    def full(thread):
+        if thread.name == "released-review-copy":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    def spawn(cwd, *args, **options):
+        if "remove" in args:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return git(cwd, *args, **options)
+    if fault == "no thread":
+        monkeypatch.setattr(threading.Thread, "start", full)
+    else:
+        monkeypatch.setattr(rc, "_git", spawn)
+    receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
+    released_files_go()
+    assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists() and _aside(data) == []
+
+
+@pytest.mark.parametrize("seat", ["thread", "thread without its marker", "operation"])
+def test_a_new_copy_waits_for_no_removal_of_the_one_before(author, tmp_path, removal_behind, seat):
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+
+    def prepare(turn):
+        if seat == "operation":
+            return pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+        return pathlib.Path(rc.thread_seat_area(data, "task", "plan_review:t1", source, operation_id=turn))
+    area = prepare("turn-1")
+    (area / "left.txt").write_bytes(b"of the turn before\n")
+    if seat == "operation":
+        assert rc.capture_seat_evidence(data, "task", "op-1", hold=True)["status"] == "retained"  # its copy still stands
+    elif seat != "thread":
+        (area.parent / "checking.json").unlink()
+    assert prepare("turn-2") == area and _git(area, "write-tree") == source["tree"] and not (area / "left.txt").exists()
+    [entry] = _aside(data)
+    assert (entry / "area.noindex" / "left.txt").is_file()
+    assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 2, "the author's and the new copy"
+
+
+@pytest.mark.parametrize("why", ["another volume", "a junction", "a scanner on Windows"])
+def test_a_copy_that_cannot_be_moved_is_removed_in_its_place(author, tmp_path, monkeypatch, why):
+    from ouroboros import subagent_worktrees
+
+    data, rename, remove, refusals, removed = tmp_path / "data", pathlib.Path.rename, subagent_worktrees._force_rmtree, [], []
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+
+    def refused(path, target):
+        if "custody_staging" not in pathlib.Path(target).parts or why == "a scanner on Windows" and refusals:
+            return rename(path, target)
+        assert why != "a junction", "a junction is never moved"
+        refusals.append(path)
+        raise OSError(errno.EXDEV, "Cross-device link", str(path))
+    monkeypatch.setattr(pathlib.Path, "rename", refused)
+    monkeypatch.setattr(subagent_worktrees, "_force_rmtree",
+                        lambda path: (removed.extend([path] if _of_a_copy(path) else []), remove(path)))
+    monkeypatch.setattr(rc, "IS_WINDOWS", why == "a scanner on Windows")  # there a refusal can pass in a moment
+    if why == "a junction":  # what ``Path.is_symlink`` does not see on Windows
+        monkeypatch.setattr(rc.delegate_named_evidence, "linked", lambda path: pathlib.Path(path) == area)
+    receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
+    released_files_go()
+    assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists()
+    assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 1 and _aside(data) == []
+    assert (removed == [area]) is (why != "a scanner on Windows")
 
 
 def test_a_worktree_subject_freezes_the_live_tree_once(author, tmp_path):
@@ -724,7 +873,8 @@ def test_a_written_copy_git_does_not_register_in_its_place_is_not_a_copy(author,
 @pytest.mark.skipif(sys.platform != "darwin", reason="only macOS keeps a folder's letters decomposed and lets Git compose them")
 @pytest.mark.parametrize("seat", ["run", "thread"])
 def test_a_copy_reaches_its_place_under_a_folder_whose_letters_are_spelled_in_two_signs(author, tmp_path, seat):
-    """Finder creates such names; Git writes the same folder's name composed, so the two links differ as text."""
+    """Finder creates such names; Git writes the same folder's name composed, so the two links differ as text. The copy is
+    still the one Git's entry names, so its reviewer's work is saved."""
     data = tmp_path / unicodedata.normalize("NFD", "Мой café") / "data"
     assert unicodedata.normalize("NFC", str(data)) != str(data)
     data.mkdir(parents=True)
@@ -737,6 +887,23 @@ def test_a_copy_reaches_its_place_under_a_folder_whose_letters_are_spelled_in_tw
     area = prepare()
     assert _git(area, "write-tree") == source["tree"] and (area / "f.txt").read_bytes() == b"A staged\n"
     assert not list(area.parent.parent.glob(".next-*")) and prepare() == area  # and the same seat finds it again
+    (area / "f.txt").write_bytes(b"edited\n")
+    receipt = rc._capture_locked(data, "task", "op-1", release=False)
+    assert (receipt["status"], receipt.get("changed")) == ("retained", ["M\tf.txt"])
+
+
+def test_the_marker_tells_of_rules_the_copys_own_file_no_longer_says(author, tmp_path):
+    """The marker says ``unconverted`` only of a copy no rule converted. A tree can have ``.gitattributes`` itself written
+    in another encoding: the checkout went by its rules, but Git cannot read them in the copy's file."""
+    data, told = tmp_path / "data", []
+    (tmp_path / "rules").write_bytes(b".gitattributes working-tree-encoding=UTF-16LE\nf.txt ident\n")
+    rules = _git(author, "hash-object", "-w", "--no-filters", str(tmp_path / "rules"))
+    for operation in ("op-1", "op-2"):
+        source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+        area = pathlib.Path(rc.prepare_seat_area(data, "task", operation, source))
+        told.append(json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"].get("unconverted"))
+        _git(author, "update-index", "--add", "--cacheinfo", f"100644,{rules},.gitattributes")
+    assert (area / ".gitattributes").read_bytes().startswith(".git".encode("utf-16-le")) and told[0] and told[1] is None
 
 
 @pytest.mark.parametrize("kind", ["git", "directory"])

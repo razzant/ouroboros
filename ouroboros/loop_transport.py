@@ -48,40 +48,39 @@ from ouroboros.config import (
     NETWORK_WAIT_NOTE_INTERVAL_SEC,
     get_finalization_grace_sec,
 )
-from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.deadline_utils import dispatch_window_remaining_sec, parse_deadline_ts
 from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
 from ouroboros.llm_claudexor import (
     CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, DIAGNOSTIC_VENDOR_TYPES, codex_content_policy_denial, daemon_not_delivered,
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
-from ouroboros import loop_routes  # its round's route rules: ``refusal_intro``
+from ouroboros import loop_routes, model_wait  # its round's route rules: ``refusal_intro``
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
-from ouroboros.reply_wait import CONNECTION, ENGINE, Waits, outage_facts, say
-from ouroboros.model_slots import local_lane_label
+from ouroboros.reply_wait import CONNECTION, ENGINE, Waits, model_request_facts, outage_facts, say
+from ouroboros.model_slots import local_lane_label, task_model_role
 from ouroboros.net_transport import through_proxy
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.provider_models import claudexor_engine
 from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, legacy_transport_round,
-                                         lost_answer_words, mixed_call, received_terminal_failure, round_lost_answers,
-                                         round_provider_outcome_unknown, sent_in_round)
+                                         lost_answer_words, mixed_call, received_terminal_failure,
+                                         round_lost_answers, round_provider_outcome_unknown, sent_in_round)
+from ouroboros.helper_recovery import NO_READER
 from ouroboros.utils import append_jsonl, utc_now_iso
+from supervisor.ended_work_helpers import WORK_FINISHED, answer_has_no_taker
 
 log = logging.getLogger(__name__)
 
-# Reserve for the final free redial near the owner deadline (Q14): round-top
-# overhead (message drain, checkpoints, transcript seal, token measurement)
-# routinely eats about a second on long transcripts, and a granted redial that
-# the admission gate then refuses is a wasted grant.
+# Leave the final free redial time for the round-top drain, checkpoints and transcript measurement before admission.
 _FINAL_REDIAL_MARGIN_SEC = 3.0
 _LOST_ANSWER_BACKOFF_SEC = (4, 8, 16, 32, 60, 120, 240, 480, 960, 1800)
 MODEL_WAIT_MARK = "model:"  # the in-slot mark of a wait for the work's own model (``model_sleep.declare_in_slot_wait``)
 _WAIT_CLOCKS = ("redial_at", "vendor_retry_after_until")  # monotonic here, wall time in a saved copy
 # Facts of the running wait alone: a wait resumed from its saved copy starts them anew.
 _LIVE_WAIT_FACTS = frozenset({"started_monotonic", "note_due", "continuation_granted", "probe_binding",
-                              "mailbox_peek", "ended_detail", "saved"})
+                              "mailbox_peek", "ended_detail", "saved", "published_loss"})
 
 
 @dataclass
@@ -111,6 +110,7 @@ class TransportWaitEpisode:
     after_call: str = ""  # the round's latest call when the timer started: a later call has spent this lap
     last_redial: bool = False  # this timer was shortened to fit the window: none is armed after it
     noted_losses: int = 0  # the lost answers a note already told; a missed probe adds none
+    published_loss: str = ""  # only a confirmed ledger entry, checked again after restoration
     inline: bool = False  # only the rest of an inline Retry-After a letter cut: the ordinary round follows it
     vendor_binding: tuple = ()
     ended_detail: str = ""  # closed: its one durable ``ended`` row names this
@@ -135,8 +135,7 @@ class TransportWaitEpisode:
     @classmethod
     def resumed(cls, saved: Dict[str, Any], now: float, wall: float, window: Optional[float] = None) -> "TransportWaitEpisode":
         """The same wait after that Pause: the paused time counts toward its timers. ``window``: ``dispatch_window`` now."""
-        from ouroboros.model_wait import current_model_wait
-        if saved.get("reply_wait_told") and (waiter := current_model_wait()) is not None:
+        if saved.get("reply_wait_told") and (waiter := model_wait.current_model_wait()) is not None:
             waiter.reply_wait.told = Waits(CONNECTION)  # a copy saved before the work's own row kept what its chat was told
         facts = {key: saved[key] for key in cls.__dataclass_fields__ if key in saved and key not in _LIVE_WAIT_FACTS}
         facts.update({key: now + max(0.0, facts[key] - wall) for key in _WAIT_CLOCKS if facts.get(key) is not None})
@@ -256,27 +255,25 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
                                messages: list, accumulated_usage: dict, drive_logs: Any,
                                task_id: str, model: str, emit_progress: Callable, use_local: Optional[bool] = None) -> bool:
     """Grant one NEW attempt only after upstream recovery, retaining old custody."""
-    from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.failure_classification import attempt_retry_binding, same_retry_binding
     from ouroboros.llm import LLMClient
     from ouroboros.llm_route_options import continuation_probe_binding
     previous = dict(accumulated_usage.get("_pending_transport_outcome") or episode.outcome_custody)
-    if previous.get("retain_partial_reply"):
-        return False
-    remaining = dispatch_window_remaining_sec(deadline_ts=task_deadline_epoch(tools), reserve_sec=get_finalization_grace_sec())
-    if remaining is not None and remaining <= 0:
+    ctx, waiter, remaining = tools._ctx, model_wait.current_model_wait(), None
+    if use_local is None: use_local = bool(getattr(ctx, "active_use_local", False))
+
+    def refused() -> bool:  # before and after the free probe; paid sends have their own wire admission
+        nonlocal remaining
+        remaining = dispatch_window_remaining_sec(deadline_ts=task_deadline_epoch(tools), reserve_sec=get_finalization_grace_sec())
+        return bool(remaining == 0.0 or transport_repeat_stop_requested(ctx)
+                    or (waiter is not None and waiter.control_reason()))
+
+    if (previous.get("retain_partial_reply") or refused()
+            or not (live := continuation_probe_binding(ctx, model, use_local, llm))):  # moved or foreign pin
         return False
     # Metadata carries no cognitive in-flight lease and may stand in front of the configured routes:
     # the ordinary connection allowance on every route, never the LLM read window.
-    timeout = float(LLMClient._no_proxy_timeout().connect)
-    if remaining is not None:
-        timeout = min(timeout, remaining)
-    from ouroboros.model_slots import task_model_role
-    from ouroboros.model_wait import current_model_wait
-    ctx, waiter = tools._ctx, current_model_wait()
-    if use_local is None: use_local = bool(getattr(ctx, "active_use_local", False))
-    if transport_repeat_stop_requested(ctx) or (waiter is not None and waiter.control_reason()): return False
-    if not (live := continuation_probe_binding(ctx, model, use_local, llm)): return False  # moved or foreign pin
+    timeout = min(float(LLMClient._no_proxy_timeout().connect), float("inf") if remaining is None else remaining)
     role, account = task_model_role({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None)), live[2]
     expected = previous.get("route") or {}
     matches = (previous.get("model", model) == model and previous.get("model_role", role) in ("", role)
@@ -284,13 +281,10 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
                     else not (account and expected.get("credentialProfileId") not in (None, account))))
     observed = upstream_transport_reachable(llm, model, use_local=use_local, timeout=timeout, model_role=role,
         account_override=account, observed_after=episode.started_at, expected_route=expected if matches else None)
-    remaining = dispatch_window_remaining_sec(deadline_ts=task_deadline_epoch(tools), reserve_sec=get_finalization_grace_sec())
     if not observed:  # the row that says why this round went on to its configured routes or kept waiting
         emit_network_wait_event(drive_logs, task_id=task_id, phase="continued", elapsed_sec=episode.waited_sec,
                                 redials=episode.redials, model=model, detail="upstream_not_observed")
-    if (not observed or remaining == 0.0 or transport_repeat_stop_requested(ctx)
-            or live != continuation_probe_binding(ctx, model, use_local, llm)
-            or (waiter is not None and waiter.control_reason())):
+    if not observed or refused() or live != continuation_probe_binding(ctx, model, use_local, llm):
         return False
     # The latest loss may be a configured route's, not the one that opened this episode.
     append_unknown_recovery_input(messages, accumulated_usage, previous, connectivity=observed,
@@ -422,7 +416,6 @@ def reconcile_transport_wait(
 ) -> Optional[TransportWaitEpisode]:
     """Reconcile an open wait before and after the configured walk; only a usable answer closes the round's losses."""
     from ouroboros.failure_classification import acting_vendor_delay, format_wait_duration, live_retry_binding, sync_vendor_timer
-    from ouroboros.model_wait import current_model_wait
     usage = getattr(ctx, "_accumulated_usage", None)
     usage = usage if isinstance(usage, dict) else {}
     now = time.monotonic()
@@ -435,7 +428,7 @@ def reconcile_transport_wait(
         elif own:
             emit_network_wait_event(drive_logs, task_id=task_id, phase="recovered", elapsed_sec=elapsed,
                                     redials=episode.redials, model=model)
-        waiter, minutes = current_model_wait(), f"{elapsed / 60.0:.1f} min — resuming."
+        waiter, minutes = model_wait.current_model_wait(), f"{elapsed / 60.0:.1f} min — resuming."
         words, back = waiter.reply_wait.answered(outage=episode is not None, lost=count > 0) if waiter is not None else ("", None)
         if count:
             words = f"{lost_answer_words(count)} Model answered. Resuming."
@@ -545,12 +538,7 @@ def settle_wait_mark(ctx: Any, episode: Optional[TransportWaitEpisode], *, leavi
 
 
 def interruptible_wait_sleep(seconds: float, wake_check: Callable[[], bool]) -> bool:
-    """Sleep up to ``seconds`` in <=1s slices.
-
-    Returns True the moment ``wake_check`` reports a pending owner signal — the
-    caller re-enters the round top, whose ordinary drain delivers the message or
-    control (finalize_now/hurry/dialogue) — and False after the full sleep.
-    """
+    """Sleep in at most 1s slices. True sends a pending signal to the round-top drain, False means the full sleep."""
     deadline = time.monotonic() + max(0.0, float(seconds))
     while True:
         try:
@@ -645,24 +633,24 @@ def _last_recorded_round(usage: dict) -> Optional[int]:
     return rows[-1].get("round") if rows else None
 
 
-def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None) -> tuple:
-    from ouroboros.compatible_profiles import standing_carried_pin
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import kept_route_binding, task_model_binding, task_model_role
-    from ouroboros.model_wait import current_model_wait
-    from ouroboros.route_choice import live_route_scope
-
+def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None, reconcile: bool = True) -> tuple:
+    from ouroboros.compatible_profiles import live_slot_unusable, standing_carried_pin
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, task_model_binding, task_model_role
+    from ouroboros.model_wait import current_model_wait; from ouroboros.route_choice import live_route_scope
     overrides = getattr(current_model_wait(), "overrides", None)
     local = bool(getattr(ctx, "active_use_local", False)) if use_local is None else use_local
     task, plan = {"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, getattr(ctx, "context_fit_plan", None)
     with live_route_scope():
+        carried = None
         try: role, pin = task_model_binding(task, context_fit_plan=plan, overrides=overrides, send_route=(model, local))
         except ConnectionUnavailable:
             role = task_model_role(task, context_fit_plan=plan)
-            if role in (overrides or {}) or (pin := standing_carried_pin(ctx, role, (model, local))) is None: return ()
+            if role in (overrides or {}) or (carried := standing_carried_pin(ctx, role, (model, local), reconcile=reconcile)) is None: return ()
+            pin = carried
         else:
-            if role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (model, local))) is not None: pin = carried
-        return kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
+            if role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (model, local), reconcile=reconcile)) is not None: pin = carried
+        binding = kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
+        return () if (role not in (overrides or {}) and carried is None and live_slot_unusable(ctx, role, binding, reconcile=False)) else binding
 
 
 def _arm_redial(episode: TransportWaitEpisode, usage: dict, round_idx: Optional[int], route: tuple,
@@ -709,13 +697,14 @@ def transport_wait_step(
     from ouroboros.failure_classification import (binding_retry_after, displaced_timer, format_wait_duration, live_retry_binding,
                                                   sync_vendor_timer, wait_until_vendor_retry_after)
     from ouroboros.model_sleep import declare_in_slot_wait
-    from ouroboros.model_wait import current_model_wait
     from ouroboros.route_choice import following_moved, following_route, follows
+    from ouroboros.task_tree_ledger import record_model_reply_lost
 
     ctx = tools._ctx
     usage = getattr(ctx, "_accumulated_usage", None) or {}
     round_idx = round_idx if round_idx is not None else _last_recorded_round(usage)
-    lost = len(round_lost_answers(usage, round_idx))
+    losses = round_lost_answers(usage, round_idx)
+    lost = len(losses)
     capacity = capacity_refusal(usage)
     unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
     waiting_for = ("the model queue" if capacity else ENGINE if episode.engine_unanswered
@@ -735,24 +724,24 @@ def transport_wait_step(
 
     def _ended(detail: str) -> bool:
         end_episode_budget(episode, drive_logs, task_id, model, detail=detail)
+        usage["_transport_wait_closed"] = why = " " + NO_READER if detail == WORK_FINISHED else ""
         if lost:
             waited = f" after {format_wait_duration(episode.waited_sec)} of waiting" if episode.waited_sec >= 1 else ""
-            emit_progress(f"{lost_answer_words(lost)} Model retries stopped{waited}.{_condition()}", incident=None)
+            emit_progress(f"{lost_answer_words(lost)} Model retries stopped{waited}.{why or _condition()}", incident=None)
         return False
 
-    if error_kind == "deadline_exhausted":
-        # The redial was refused before dispatch: the owner window is spent. The
-        # refusal stays visible in the llm_not_dispatched row.
-        return _ended("deadline_refused_dispatch")
-    if episode.final_redial_done:  # a Pause during the final walk may have parked a timer, never another grant
-        return _ended("deadline_after_final_redial")
-    if remaining is not None and remaining <= 0:
-        return _ended("deadline_exhausted")
+    # A refused dispatch means the owner window is spent (its ``llm_not_dispatched`` row stays); a Pause during the final
+    # walk may have parked a timer, never another grant.
+    if closed := ("deadline_refused_dispatch" if error_kind == "deadline_exhausted" else
+                  "deadline_after_final_redial" if episode.final_redial_done else
+                  "deadline_exhausted" if remaining is not None and remaining <= 0 else
+                  WORK_FINISHED if lost and answer_has_no_taker(ctx) else ""):
+        return _ended(closed)
     if lost or episode.vendor_retry_after_until is not None:
         live = live_retry_binding(_acting_binding(ctx, model))
         sync_vendor_timer(episode, live, binding_retry_after(usage, round_idx, live), time.monotonic())
     beat = float(NETWORK_WAIT_NOTE_INTERVAL_SEC)  # the longest slice between two durable rows and lease renewals
-    waiter, now = current_model_wait(), time.monotonic()
+    waiter, now = model_wait.current_model_wait(), time.monotonic()
     followed = follows(getattr(ctx, "route_choice", None)) if lost or episode.vendor_binding else ""
 
     def wake_fn() -> bool:  # a route or account moved in Settings ends the old binding's wait: read as the round top adopts it
@@ -765,17 +754,19 @@ def transport_wait_step(
 
     def _emit_wait_slice(sec: float, rem: Optional[float]) -> None:
         now_el = time.monotonic() - episode.started_monotonic
-        # The lease says that this work only waits for its model: no typing cue, no silence attention, and still its
-        # own place among the acting. It outlives its slice by one redial's allowance and nothing by itself.
+        ends = rem is not None and sec >= rem  # the window closes this wait before its next request
+        request = model_request_facts(usage, round_idx, losses, waiting_for, waited_sec=now_el, left_sec=sec, ends=ends)
+        # The lease outlives its slice by one redial's allowance.
         declare_in_slot_wait(ctx, MODEL_WAIT_MARK, time.time() + min(sec, beat) + _TRANSIENT_BACKOFF_CAP_SEC,
-                             kind="consent_wait" if episode.consent_unconfirmed else "connection_wait")
+                             kind="consent_wait" if episode.consent_unconfirmed else "connection_wait", model_request=request)
+        if lost and episode.published_loss != request["loss_id"] and record_model_reply_lost(ctx, model, request):
+            episode.published_loss = request["loss_id"]
         told = outage_facts(now_el, sec, waiting_for, confirm=episode.consent_unconfirmed)
         first = told is not None  # the first note its reader sees of this wait: it says how to confirm, or when the next try is
         if episode.note_due or first:
             episode.note_due = False
             if lost:
-                wait_end = (f"Wait ends in {format_wait_duration(sec)}." if rem is not None and sec >= rem else
-                            f"Next retry in {format_wait_duration(sec)}.")
+                wait_end = f"{'Wait ends' if ends else 'Next retry'} in {format_wait_duration(sec)}."
                 note, more = f"{lost_answer_words(lost)} {wait_end}{_condition()}", "Still waiting for the model."
             else:
                 note, more = (f"🌐 Still waiting for {waiting_for} — {now_el / 60.0:.0f} min elapsed, {episode.redials} " + (
@@ -789,11 +780,15 @@ def transport_wait_step(
                                 redials=episode.redials, model=model, next_sleep_sec=min(sec, beat), window_remaining_sec=rem)
     if episode.redial_at is None:
         _arm_redial(episode, usage, round_idx, (model, bool(getattr(ctx, "active_use_local", False))), remaining, now=now)
+    if lost and max(episode.redial_at, episode.vendor_retry_after_until or now) <= now:
+        _emit_wait_slice(0.0, remaining)  # a due retry takes no sleep slice, including the last short-window grant
     continued = wait_until_vendor_retry_after(
         episode, note_interval=beat, remaining_fn=lambda: dispatch_window(deadline_ts),
         sleep_fn=lambda s: interruptible_wait_sleep(s, wake_fn), on_slice=_emit_wait_slice, on_end=_ended,
         redial_at=episode.redial_at, monotonic=time.monotonic, now=now)
     if continued and episode.redial_at is None:
+        if lost and answer_has_no_taker(ctx):  # an unsent latest request meets no probe and no grant before the next one
+            return _ended(WORK_FINISHED)
         left = dispatch_window(deadline_ts)
         episode.final_redial_done = episode.last_redial or (left is not None and left <= _FINAL_REDIAL_MARGIN_SEC)
         if episode.inline:
@@ -912,7 +907,8 @@ def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_
     frame = stream_403_display_kind(failure)
     unknown = display_outcome_unknown(accumulated_usage, failure)
     count = len(round_lost_answers(accumulated_usage, round_idx))
-    lost = lost_answer_words(count) + running_delay_words(accumulated_usage, round_idx) if count else ""
+    lost = lost_answer_words(count) + (accumulated_usage.get("_transport_wait_closed")
+                                       or running_delay_words(accumulated_usage, round_idx)) if count else ""
     tail = f"\n{lost}" if lost else ""
     if not facts.get("control_reason") and not unknown and frame:
         return "⚠️ " + reported_failure_words(frame) + tail

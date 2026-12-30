@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageChops
 
-from tests._skills_page_harness import URL, fixture, open_skills, skills_browser as _skills_browser
+from tests._skills_page_harness import URL, fixture, open_rows, open_skills, skills_browser as _skills_browser
 
 pytestmark = [pytest.mark.ui_browser]
 skills_browser = _skills_browser
@@ -62,6 +62,7 @@ def test_official_explanation_wears_the_same_material_as_a_menu(skills_browser, 
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
         card = page.locator('.skills-card[data-skill="weather"]')
         card.wait_for()
+        open_rows(page)
         # The Official explanation: a dialog-role popup, opened beside its mark.
         card.locator('[data-official-mark]').click()
         explanation = page.locator('.skills-mark-popup:not([data-leaving])')
@@ -169,6 +170,7 @@ def test_official_explanation_on_a_short_screen_scrolls_its_words_to_close(skill
         listing = fixture("extensions_v4.json")["skills"]
         skills = open_skills(page, extensions=listing, sources=CONFIRMED_SOURCES, catalog=fixture("skill_catalog.json"))
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         mark = page.locator('.skills-card[data-skill="weather"] [data-official-mark]')
         mark.wait_for()
         # The mark in the middle of its list: the explanation has the half of the window it opens into.

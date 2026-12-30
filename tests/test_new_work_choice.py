@@ -29,7 +29,7 @@ CHOSEN = {"kind": "model", "model": BETA, "use_local": False}
 OTHER = {"kind": "model", "model": GAMMA, "use_local": False}
 ROLE = {"OUROBOROS_MODEL": MAIN, "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "acc-main"}),
         "OUROBOROS_MODEL_CONTEXT_WINDOWS": json.dumps({"main": 123456}),
-        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "fast"})}
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "standard"})}
 
 
 @pytest.fixture
@@ -44,15 +44,19 @@ def _choose(root, project_id, choice, tier=""):
     if project_id:
         update_project_model_choice(root, project_id, choice)
         if tier:
-            from ouroboros.composer_cognition import update_project_processing_choice
+            from ouroboros.composer_cognition import project_processing_fields, update_project_processing_choice
 
-            update_project_processing_choice(root, project_id, tier)
+            shown = project_processing_fields(projects.get_project(root, project_id))
+            update_project_processing_choice(root, project_id, tier, if_target=shown["processing_target"])
     else:
-        from ouroboros.composer_cognition import main_chat_route_setting
+        from ouroboros.composer_cognition import main_chat_choice, main_chat_route_setting
+        from ouroboros.gateway.owner_effort import write_main_chat_processing
 
         save_owner({**json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8")),
                     "OUROBOROS_MAIN_CHAT_MODEL": main_chat_route_setting(choice),
-                    "OUROBOROS_MAIN_CHAT_PROCESSING": tier})
+                    "OUROBOROS_MAIN_CHAT_PROCESSING": ""})
+        if tier:
+            write_main_chat_processing(None, tier, if_target=main_chat_choice(withheld=True)["processing_target"])
     return model_choice_token(project_id, choice)
 
 
@@ -88,8 +92,14 @@ def test_the_acceptance_assigns_the_saved_choice_and_refuses_one_that_changed(ro
         with pytest.raises(ModelChoiceChanged):
             new_work_choice(root, chat_id, "Compare the two drafts", None, forged)
     # A tier that moved alone is no change of the choice: the acceptance takes the tier saved now.
+    from ouroboros.provider_connections import live_connection_account
+
+    save_owner({**json.loads(config.SETTINGS_PATH.read_text()), "OPENROUTER_API_KEY": "synthetic-router"})
     current = _choose(root, project_id, OTHER, tier="fast")
-    assert new_work_choice(root, chat_id, "Again", None, current) == {"model_choice": OTHER, "processing_choice": "fast"}
+    assert new_work_choice(root, chat_id, "Again", None, current) == {
+        "model_choice": OTHER, "processing_choice": "",
+        "processing": {"source": "room", "bound_tier": "fast", "chosen_on": [GAMMA, False],
+                       "connection": live_connection_account(GAMMA)}}
 
 
 @pytest.mark.parametrize("detached", [False, True], ids=["finished-room-turn", "live-work"])
@@ -354,7 +364,8 @@ def test_a_rooms_acceptance_reads_the_registry_once(rooms, monkeypatch):
     monkeypatch.setattr(project_admission, "_registry_snapshot",
                         lambda *args, **kwargs: reads.append(1) or snapshot(*args, **kwargs))
     assert new_work_choice(root, room["chat_id"], "Compare the two drafts", None, token) == {
-        "model_choice": CHOSEN, "processing_choice": "fast"}
+        "model_choice": CHOSEN, "processing_choice": "",
+        "processing": {"source": "room", "bound_tier": "fast", "chosen_on": [BETA, False]}}
     assert len(reads) == 1, reads
 
 
@@ -373,6 +384,7 @@ def test_the_accepted_row_keeps_the_first_answer_whatever_a_repeat_or_another_wi
     assert "new_work_token" not in update["message"]["task_metadata"]
     # Window 2 changes the room afterwards; the same id sent again (Send again, a reload's kept copy, a forged
     # answer of its own) rejoins the accepted row and takes what that first acceptance assigned.
+    save_owner({**json.loads(config.SETTINGS_PATH.read_text()), "OPENROUTER_API_KEY": "synthetic-router"})
     stale = _choose(root, room["id"], OTHER, tier="fast")
     for repeat in ({"new_work_token": token}, {"new_work_token": stale}, {},
                    {"new_work": {"model_choice": OTHER, "processing_choice": "ultrafast"}}):
@@ -386,6 +398,53 @@ def test_the_accepted_row_keeps_the_first_answer_whatever_a_repeat_or_another_wi
     replayed = {row.get("client_message_id"): row for row in _history(root, room["chat_id"])}
     assert replayed["msg-1"]["new_work"] is True and replayed["msg-1"]["ingress_accepted"] is True
     assert "new_work" not in replayed["msg-9"] and "new_work" not in echoes[-1]
+
+
+@pytest.mark.parametrize("scope,tier", [("room", "fast"), ("main", "ultrafast")])
+def test_pending_send_keeps_acceleration_on_its_payer_through_recovery(rooms, monkeypatch, scope, tier):
+    from ouroboros import dialogue_store
+    from ouroboros.gateway.owner_effort import write_main_chat_processing
+    from ouroboros.model_slots import send_processing_preference
+    from supervisor import message_bus, worker_chat_lane
+
+    root, room = rooms
+    save_owner({**ROLE, "OPENROUTER_API_KEY": "synthetic-router", "OUROBOROS_MODEL_FALLBACKS": GAMMA,
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"fallback": ["economy"]})})
+    if scope == "room":
+        project_id, chat_id = room["id"], room["chat_id"]
+        token = _choose(root, project_id, CHOSEN, tier=tier)
+        carrier = {"source": "room", "bound_tier": tier, "chosen_on": [BETA, False]}
+    else:
+        project_id, chat_id = "", 1
+        token = _choose(root, project_id, CHOSEN)
+        write_main_chat_processing(None, tier, confirmed=[BETA, False, "", ""])
+        carrier = {"source": "room", "tier": tier, "route": [BETA, False, ""]}
+
+    bridge, echoes = _web_bridge(root, monkeypatch)
+    sent = dict(text="Compare drafts", client_message_id="pending", chat_id=chat_id, project_id=project_id)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(message_ingress, "hand_over", lambda *_: False)  # after commit, before dispatch
+        bridge.ui_send(**sent, task_metadata={"new_work_token": token})
+    [(stored, pending)] = dialogue_store.pending_dispatches(root)
+    # 7.14.8 reads only the flat tier on either path. It must see Default.
+    assigned = {"model_choice": CHOSEN, "processing_choice": "", "processing": carrier}
+    assert stored.row["new_work"] == pending["message"]["task_metadata"]["new_work"] == assigned
+    assert echoes[-1]["new_work"] is True and bridge.get_updates(0, timeout=0) == []
+
+    later = _choose(root, project_id, OTHER, tier="economy")
+    recovered = message_bus.LocalChatBridge()
+    assert message_bus.recover_pending_dispatches(recovered, root) == 1
+    recovered.ui_send(**sent, task_metadata={"new_work_token": later})  # same id only rejoins
+    turns = []
+    ctx = _ctx(root, direct=lambda *args, **kwargs: turns.append(worker_chat_lane._seed_task(*args, **kwargs)))
+    server._process_bridge_updates(recovered, 0, ctx, timeout=0)
+    [task] = turns
+    worker_chat_lane._stamp_admitted_choice(task, root)
+    meta = task["metadata"]
+    assert meta["routing_contract"]["new_work"] == {"rule": routing.NEW_WORK_RULE}
+    assert "new_work" not in meta and meta["lead"]["model"] == BETA and meta["processing"] == carrier
+    assert send_processing_preference(meta, BETA, False, "lead") == tier
+    assert send_processing_preference(meta, GAMMA, False, "fallback:0") == "economy"
 
 
 def test_a_refused_message_saves_no_row_and_reaches_nobody(rooms, monkeypatch):
@@ -518,13 +577,16 @@ def test_the_turn_starts_on_what_was_assigned_and_is_told_it_is_new_work(rooms, 
     assert "lead" not in plain["metadata"] and "processing" not in plain["metadata"]
 
 
-def test_a_send_on_the_model_a_room_started_with_is_never_told_as_its_owners_choice(rooms, monkeypatch):
+def test_a_send_on_the_model_a_room_started_with_is_never_told_as_its_owners_choice(isolated_runtime, monkeypatch):  # noqa: F811
     """The accepted row, the bus and the turn's carrier all keep that its owner did not choose the model there; the
     token names the model alone, so their pick of that very model answers the same token and drops the mark."""
     from ouroboros import lead_fact
     from supervisor import worker_chat_lane
 
-    root, room = rooms
+    root = isolated_runtime
+    save_owner(ROLE)
+    _choose(root, "", {"kind": "main"}, tier="fast")
+    room = projects.create_project(root, "fable-room", origin="owner_ui")
     started = {"kind": "model", "model": MAIN, "use_local": False}
     token = saved_choice(root, room["id"])["choice_token"]
     assert room["model_choice"] == started and token == model_choice_token(room["id"], started)
@@ -533,7 +595,8 @@ def test_a_send_on_the_model_a_room_started_with_is_never_told_as_its_owners_cho
     lead = {"source": "room", "model": MAIN, "use_local": False}
     for message_id, mark in (("msg-1", {"model_choice_copied": True}), ("msg-2", {})):
         bridge.ui_send("Compare the two drafts", client_message_id=message_id, task_metadata={"new_work_token": token}, **sent)
-        assigned = {"model_choice": started, "processing_choice": "fast", **mark}
+        assigned = {"model_choice": started, "processing_choice": "", **mark,
+                    "processing": {"source": "room", "bound_tier": "fast", "chosen_on": [MAIN, False]}}
         assert message_ingress.accepted_chat_message(root, room["chat_id"], message_id)["new_work"] == assigned
         [update] = bridge.get_updates(0, timeout=0)
         assert update["message"]["task_metadata"]["new_work"] == assigned
@@ -559,7 +622,8 @@ def test_only_the_web_acceptances_answer_rides_the_bus(rooms, monkeypatch):
 
 def test_the_carriers_are_built_only_from_a_whole_answer():
     assert route_choice.new_work_carriers({"model_choice": CHOSEN, "processing_choice": "fast"}) == {
-        "lead": {"source": "room", "model": BETA, "use_local": False}, "processing": {"source": "room", "tier": "fast"}}
+        "lead": {"source": "room", "model": BETA, "use_local": False},
+        "processing": {"source": "room", "bound_tier": "fast", "chosen_on": []}}
     assert route_choice.new_work_carriers({"model_choice": {"kind": "main"}}) == {
         "lead": {"source": "main"}, "processing": {"source": "default"}}
     assert route_choice.new_work_carriers({"model_choice": CHOSEN, "model_choice_copied": True})["lead"] == {
@@ -567,3 +631,15 @@ def test_the_carriers_are_built_only_from_a_whole_answer():
     for broken in (None, "beta", {}, {"model_choice": "beta"}, {"model_choice": {"kind": "model", "model": ""}},
                    {"model_choice": {"kind": "model", "model": BETA}}):
         assert route_choice.new_work_carriers(broken) == {}
+
+
+def test_only_a_room_can_supply_the_pending_sends_acceleration():
+    assigned = {"model_choice": CHOSEN, "processing_choice": ""}
+    fast = {"source": "room", "bound_tier": "fast", "chosen_on": [BETA, False]}
+    for invalid in (None, {"source": "room", "tier": "fast"}, {**fast, "source": "owner"},
+                    {"source": "room", "tier": "ultrafast", "route": [BETA, False]}):
+        assert route_choice.new_work_carriers({**assigned, "processing": invalid})["processing"] == {"source": "default"}
+    assert route_choice.new_work_carriers({**ASSIGNED, "processing": fast})["processing"] == {
+        "source": "room", "tier": "economy"}
+    legacy = {"model_choice": CHOSEN, "processing_choice": "fast", "processing_chosen_on": [BETA, False]}
+    assert route_choice.new_work_carriers(legacy)["processing"] == fast

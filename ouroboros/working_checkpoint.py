@@ -144,7 +144,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
-        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice
+        from ouroboros.lead_fact import fallback_cause, fallback_trial_choice, primary_snapshot
 
         state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
         state["tool_schemas"] = list(model_call.tool_schemas or [])
@@ -156,7 +156,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         if (primary := getattr(model_call, "fallback_is_primary", None)) is not None:
             state["route"].update(route_choice=fallback_trial_choice(ctx, model_call), _route_facts_pending="",
                                   _lead_role=role, _lead_cause=fallback_cause(model_call.fallback_entry_failure or {}),
-                                  _lead_return_from=None, _lead_episode=None)
+                                  _lead_return_from=None, _lead_episode=None if primary else {"primary": primary_snapshot(ctx)})
             if not primary:
                 state["route"]["route_wait_on_primary"] = False
     if resumed_from is not None:  # before rebind on either Resume boundary; the plan is still the new worker's

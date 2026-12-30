@@ -670,17 +670,19 @@ def _run_retrieving_review(
     the caller's goal and questions, in the request's goal and the task text."""
     from dataclasses import asdict
 
-    from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.config import get_finalization_grace_sec, review_model_uses_local
     from ouroboros.deadline_utils import review_operation_timeout_sec
     from ouroboros.observability import persist_call
-    from ouroboros.review_execution import ReviewAssignment, _review_route_executor
+    from ouroboros.review_execution import ReviewAssignment, ReviewRouteKind, _review_route_executor
     from ouroboros.review_native_episode import review_native_transcript_bound
+    from ouroboros.review_records import ReviewRequest, ReviewSlot, review_processing
     from ouroboros.review_session_preparation import first_start_closes_at, review_first_start_window
-    from ouroboros.review_substrate import ReviewRequest
     from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
     sendable = str(model or row.target_id)
+    local = not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable))
+    processing = review_processing(row, sendable, local)
     # Governance tiers use a layout hint derived from the route's window and
     # output reserve, converted to the tier builder's 4-chars/token scale.
     # Unknown windows use sizing fallback only; the hint never admits or stops
@@ -716,19 +718,15 @@ def _run_retrieving_review(
     opened_at, calendar = time.monotonic(), {"deadline_at": deadline_at, "reserve_sec": get_finalization_grace_sec()}
     closes_at = first_start_closes_at(calendar)
     window = review_operation_timeout_sec(retrieves=True, **calendar)
-    from ouroboros.config import review_model_uses_local
-    from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.review_substrate import ReviewSlot
-
     slot = ReviewSlot(
         slot_id=row.slot_id, model=sendable, effort=row_effort(row),
         timeout_sec=window, max_tokens=_DEEP_MAX_OUTPUT_TOKENS,
         role_hint="deep self-reviewer",
-        use_local=not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable)),
+        use_local=local,
         route=ReviewRouteKind.AGENT_SESSION if row.is_session else ReviewRouteKind.API_CHAT,
         session_target=row.session_target, session_profile=row.profile_id,
         session_access=row.access if row.is_session else "", engine=row.engine if row.is_session else "",
-        subagent_id=row.subagent_id, processing_preference=row.processing_preference,
+        subagent_id=row.subagent_id, **processing,
     )
     from ouroboros.review_checking import wave_checking_source
     from ouroboros.observability import new_call_id

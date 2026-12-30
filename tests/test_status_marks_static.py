@@ -24,7 +24,8 @@ from typing import Iterator
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 SHEETS = ("web/ui.css", "web/style.css", "web/settings.css", "web/model_roles.css", "web/model_wait.css",
-          "web/room_work.css", "web/onboarding.css", "web/cards.css", "web/consciousness.css", "web/peer_links.css",
+          "web/room_work.css", "web/onboarding.css", "web/onboarding_sheet.css", "web/onboarding_signin.css",
+          "web/onboarding_steps.css", "web/cards.css", "web/consciousness.css", "web/peer_links.css",
           "web/provider-return.css")
 CATEGORIES = ("owner", "warning", "system", "data", "palette")
 
@@ -41,6 +42,8 @@ owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-f
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
 owner | web/style.css | .chat-capsule[data-attention="true"] .chat-capsule-value | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
+warning | web/style.css | .costs-day:is([data-kind="ends"], [data-kind="out"]) | background, color
+warning | web/style.css | .costs-key > :is([data-key="ends"], [data-key="out"])::before | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
 owner | web/style.css | .task-map-bud[data-hue="owner"] | background
 owner | web/style.css | .chat-question-nav | background, color
@@ -54,13 +57,18 @@ owner | web/style.css | .chat-question-nav:hover | background
 owner | web/style.css | @media (hover: hover) » .chat-budget-pill[data-attention="1"]:hover | background
 owner | web/settings.css | .accounts-bar[data-state="need"] > b | background
 owner | web/settings.css | .agent-family-accounts .harness-account-row[data-tone="warn"] | background
+owner | web/settings.css | .connection-fact[data-owner] | color
+owner | web/settings.css | .connection-lead-words > [data-owner] | color
+owner | web/settings.css | .connection-line | background
+owner | web/settings.css | .connection-line .connection-glyph | color
+owner | web/settings.css | .connection-line-said | color
 owner | web/model_wait.css | .model-wait-row[data-owner="1"] | background, border-color
 owner | web/room_work.css | .rw-row .rw-pill-question | background, color
 owner | web/room_work.css | .rw-row[data-tone="wait"] .rw-state | color
 owner | web/room_work.css | .rw-trigger[data-tone="wait"] | color
 owner | web/room_work.css | .rw-question | color
 owner | web/room_work.css | .rw-row .rw-pill-question:not(:disabled):hover | background
-owner | web/onboarding.css | .skills-starter-recheck | color
+owner | web/onboarding_steps.css | .skills-starter-recheck | color
 # A warning worth reading: warn sentences and chips, toasts, notes, warnings inside timelines, reviews, delegated
 # work, Logs events, widget tones, account quota and spent windows, unsaved settings and file drafts, and a work that
 # went to a fallback route by itself (`.model-fallback`: its card's model fact and its word in the Main sheet).
@@ -94,8 +102,8 @@ warning | web/style.css | .widget-callout[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-metric[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-table-status[data-tone="warn"] | color
 warning | web/settings.css | #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] | color
-warning | web/settings.css | #page-skills :is(.ui-row-meta, [data-setting-meta])[data-tone="warn"] | color
 warning | web/settings.css | .agents-reviewers-said[data-tone="warn"] | color
+warning | web/settings.css | .connections-note[data-tone="warn"] > span | color
 warning | web/settings.css | .local-toggle[data-warning="1"] | color
 warning | web/settings.css | .mcp-server-status-warn | background, color
 warning | web/settings.css | .resource-message[data-tone="warn"] | background, color
@@ -103,12 +111,12 @@ warning | web/settings.css | .resource-window[data-spent="true"] .resource-fill 
 warning | web/settings.css | .settings-choice[aria-checked="true"] .settings-choice-mark | background, color
 warning | web/settings.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/settings.css | .settings-row-value[data-tone="warn"] | color
-warning | web/onboarding.css | .agent-family-status[data-tone="warn"] | color
 warning | web/onboarding.css | .agent-service-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-status[data-tone="warn"] | color
 warning | web/onboarding.css | .wizard-inline-note[data-tone="warn"] | color
-warning | web/onboarding.css | .wizard-test-result[data-tone="warn"] | border-color, color
+warning | web/onboarding_signin.css | [data-models-said][data-tone="warn"] | color
+warning | web/onboarding_signin.css | .signin-words > small[data-tone="warn"] | color
 # The System voice: its bubble, sender and text (chat and the Place reader), quotes of a System message, the skill review it shows.
 system | web/style.css | .chat-bubble.system | background
 system | web/style.css | .chat-bubble.system .message | color
@@ -305,7 +313,7 @@ def test_the_sheets_scanned_are_every_first_party_sheet() -> None:
 
 
 def test_scripts_paint_no_amber_beyond_their_listed_counts() -> None:
-    scripts = [WEB / "app.js", WEB / "theme.js", *sorted((WEB / "modules").rglob("*.js"))]
+    scripts = [WEB / "app.js", WEB / "theme.js", WEB / "early_looks.js", *sorted((WEB / "modules").rglob("*.js"))]
     counts = {}
     for path in scripts:
         text = path.read_text(encoding="utf-8")

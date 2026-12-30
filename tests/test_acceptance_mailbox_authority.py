@@ -76,6 +76,22 @@ def test_unread_owner_or_control_keeps_finalization_open(case, kind):
     assert tool_ctx._loop_mailbox_seen_ids == set()
 
 
+@pytest.mark.parametrize("prefix,interrupts", [("owner_processing", False), ("bulk_model", False), ("owner_model", True)])
+def test_unread_route_mail_at_retry_and_author_stop(case, prefix, interrupts):
+    tool_ctx, *_ = case
+    calls = _fence(tool_ctx)
+    msg_id = f"{prefix}:press"
+    carried = {"host_carried": {"context_only": True}} if prefix == "bulk_model" else {}  # the fact, never its id
+    assert write_owner_message(tool_ctx.drive_root, "owner_model", "root", msg_id=msg_id, kind="owner_model", **carried)
+    # Retry uses ids. A voluntary stop checks kinds when the supervisor is silent and seals when it answers.
+    assert _pending_owner_input_kinds(tool_ctx, ids=True) == ([msg_id] if interrupts else [])
+    assert _pending_owner_input_kinds(tool_ctx) == (["owner_model"] if interrupts else [])
+    assert _end_task_acceptance_fence(tool_ctx, outcome="author_stop")
+    assert calls[-1]["outcome"] == ("revision" if interrupts else "author_stop")
+    assert not tool_ctx._loop_mailbox_seen_ids
+    assert [row["msg_id"] for row in drain_owner_entries(tool_ctx.drive_root, "root", set(), 1)] == [msg_id]
+
+
 def test_direct_incoming_owner_input_still_prevents_final_seal(case):
     tool_ctx, _tools, ctx, _trace, _candidate = case
     calls = _fence(tool_ctx)

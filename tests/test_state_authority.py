@@ -616,6 +616,7 @@ def _set_aside(root, outcome):
 ])
 def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, phase, target, can_switch):
     from ouroboros import projects_registry as projects, store_switch
+    from tests._workspace_git import stub_switch_target
 
     assert state.init_state().quality == "current"
     projects.create_project(root, "previous")
@@ -627,9 +628,8 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         assert [entry.name for entry in (root / "projects").iterdir()] == [container.name]
     else:
         state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
-    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *_: target)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    initializer = "supervisor/state_initialization.py"
+    reads = stub_switch_target(monkeypatch, {initializer: target})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: "")
     owners = []
 
@@ -641,7 +641,10 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         root, None, target_sha="synthetic", target_ref="test", door="ui_rollback", reason="test",
         reset=handoff_owner)
     assert (ok, deferred, owners) == (can_switch, False, ["called"] if can_switch else [])
-    assert can_switch or message == "The target version cannot preserve the unfinished Reset."
+    [required] = [paths for _, _, paths in reads if "ouroboros/store.py" in paths]
+    assert sum(initializer in paths for _, _, paths in reads) == (phase == "resetting")
+    assert (initializer in required) == (phase == "resetting")
+    assert can_switch or ("cannot finish" in message and "Reset" in message and "Choose" in message)
     if phase == "complete":
         # Neither this body nor the store readers of a rollback target see a room in the dot folder.
         assert projects.reconcile_projects(root) == 0 and projects.list_projects(root) == []
@@ -1258,6 +1261,66 @@ def test_a_delegated_start_its_own_custody_has_not_settled_holds_the_reset(root,
     # replay admitted.
     assert sweeps == [(set(), attach_only, True, False,
                        ["attach_remote", "gateway_factory", "observe_pending"])]
+
+
+@pytest.mark.parametrize("meets", ["nothing", "a journal that cannot be read", "Panic", "Quit", "Quit in the last look"])
+def test_a_resets_long_read_of_the_history_holds_up_no_stop_and_an_exit_during_it_asks_no_engine(root, monkeypatch, meets):
+    from ouroboros import delegate_custody_reconcile as runs, delegate_pending, server_control, server_process
+
+    # Passive doubles: a start that may be decided only once the retained journal is read back to it, a run already
+    # open, whose engine is slow to end it, and a run that the look after that read binds. The review starts are read
+    # and the open run gets its one Stop before the long read, also when that read fails. A Panic or Quit that comes
+    # while it runs, or later, leaves the start to hold the Reset. No engine, journal or signal is real.
+    _write(root / "state/current.sqlite", b"")
+    known, bound = (SimpleNamespace(task_id=f"{name}-task", root_task_id=f"{name}-root", run_id=f"{name}-run")
+                    for name in ("known", "bound"))
+    pending, open_now, steps, exiting = [{"invocation_id": "invented-start"}], [known], [], threading.Event()
+
+    def look(_root, _live, *, gateway_factory, observe_pending, attach_remote, recoverable_handles=()):
+        steps.append(("look", observe_pending(), sorted(recoverable_handles)))
+        if "read" not in steps:
+            return [{"invocation_id": "invented-start", "action": "invocation_retained", "reason": "start_history_unread"}]
+        if meets == "Quit in the last look":
+            exiting.set()
+            steps.append(("before its decision", observe_pending()))
+        else:
+            pending.clear()
+            open_now.append(bound)
+        return []
+
+    def read(_root, should_stop):
+        steps.append("read")
+        assert should_stop() is False
+        if meets == "a journal that cannot be read":
+            raise OSError("the invented journal cannot be read")
+        if meets == "Panic":
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        elif meets == "Quit":
+            exiting.set()
+        assert should_stop() is (meets in ("Panic", "Quit"))
+        return {"state": "done"}  # its last segment was read before it could ask again
+
+    def stop_tree(_root, tree, *, gateway_factory):
+        steps.append(("stop", tree))
+        if tree == "bound-root":
+            open_now.remove(bound)
+        return []
+
+    monkeypatch.setattr(server_process, "_exit_signalled", exiting)
+    monkeypatch.setattr(delegate_pending, "backfill", read)
+    monkeypatch.setattr(runs, "pending_invocations", lambda _root: list(pending))
+    monkeypatch.setattr(runs, "open_runs", lambda _root: list(open_now))
+    monkeypatch.setattr(runs, "reconcile_orphaned_runs", look)
+    monkeypatch.setattr(runs, "observe_review_pending_starts", lambda _root: steps.append("review starts"))
+    monkeypatch.setattr(runs, "stop_tree_runs", stop_tree)
+    blockers = state_initialization._delegated_run_blockers(root, cleared=False)
+    last_look = ("look", True, [("known-task", "known-run", "")])  # the run that has its Stop is not judged again
+    after = {"nothing": [last_look, ("stop", "bound-root")],
+             "Quit in the last look": [last_look, ("before its decision", False)]}.get(meets, [])
+    assert steps == [("look", True, []), "review starts", ("stop", "known-root"), "read", *after]
+    assert blockers == {"nothing": ["delegated_runs_unconfirmed:1"],
+                        "a journal that cannot be read": ["delegated_runs_unknown:OSError"]}.get(
+                            meets, ["delegated_runs_unconfirmed:1", "delegated_starts_unknown:1"])
 
 
 def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, monkeypatch):

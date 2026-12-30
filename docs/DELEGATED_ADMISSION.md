@@ -541,8 +541,10 @@ A fresh remote START or Continue rechecks linked sources after its last transfer
 before the posting mark. If it cannot confirm them, no run request or linked words
 leave (`linked_inputs_withdrawn`), though the folder may have transferred. Unsent
 cleanup retires the copy and closes the permission; without confirmed closure the
-start stays pending. The sweep never resends linked words. Each prompt-bearing
-claim request rechecks its sources and recipient; [settlement](architecture/06-9-delegated-runs.md#claimed-starts)
+start stays pending. The sweep never resends linked words as work. A claimed start's own
+prompt-bearing requests recheck its sources and recipient. A local start's lookup, and the
+claim that decides an old one at its recorded store, carry the original body and key without
+that recheck: neither creates work. [Settlement](architecture/06-9-delegated-runs.md#claimed-starts)
 sends only the recorded claim identity, never creates work and never rereads the selection.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native
@@ -778,16 +780,22 @@ or the decision changed, the START and its resources can stay held for good: no 
 finds a command that never left. A fresh unclaimed local run or thread turn create,
 credit-bearing too, closes itself if our client could not connect or gave up still writing,
 unless its replay is on record first; any other failure, and any of a replay or review
-Continue, proves nothing. A run START still open closes in the periodic pass only by its
-ended sender's answer that it never connected (`delegate_unsent_start.py`): a miss only
-opens that reading; any gap stays unknown.
+Continue, proves nothing. For an old unclaimed run the sweep also needs `scope.ephemeral`,
+the ended sender's receipt of that failure, no later run or repeat, even a refused one, in the
+journal (read whole, once per server process, by `pending_invocations` or "Reset all data", and
+only once the engine could refuse) and, after a miss, a refusal from the same store, kept 30 days
+unless configured (`delegate_unsent_start.py`). An engine release that cannot decide or refuses
+the request itself is asked once; after a passing refusal or a lost reply, again. Its word of
+acceptance, even with an unreadable handle, bars this for good; a run found later is bound as
+asked for. Gaps stay unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;
 a cap that no longer fits is refused unsent, not shortened on the wire.
 Legacy replay still needs its own admission, a plain miss and the admitting-store
-receipt; explicit retry keeps that store rule. An unconfirmed credit-bearing START
-stays lookup-only. Claimed starts use observation or settlement; neither resends the prompt.
+receipt; explicit retry keeps that store rule. An unconfirmed credit-bearing START is never
+sent again. It is looked up or, an old local one, claimed as above, its approval in the body.
+Claimed starts use observation or settlement; neither resends the prompt.
 Review continuation and copy retention use original request time and cap,
 not STARTED publication or late collection.
 Orphan protection and registration retention name exact handles, not every run of a

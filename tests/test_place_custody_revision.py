@@ -280,8 +280,8 @@ def held(event, step):
 
 
 def post(h, number, text="hello", *, facts=("mention",), version=2, room="r", actor="person", order=None,
-         conversation=None, message=None, staged=None):
-    body = {"event": {
+         conversation=None, message=None, staged=None, extra=None):
+    body = {**(extra or {}), "event": {
         "source_event_id": f"chat:a:{number}", "provider": "chat", "account_id": "a", "conversation_id": room,
         "thread_id": "", "conversation_key": "ignored", "actor": {"platform_actor_id": actor, "username": actor},
         "conversation": conversation or {},
@@ -592,6 +592,156 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, c
     h.script = [finish_call("Second.")]
     assert post(h, 2).json()["status"] == "continuing"  # the same event, retried once a slot is free
     assert settled(h, turn_ref(h, 2))["text"] == "Second."
+
+
+NO_ROOM = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", "field": "capacity", "retry_after": 5,
+           "attachment_manifest": []}
+
+
+@pytest.mark.parametrize("setting,door", [("1", 5), ("8", 8)])
+def test_one_connector_may_run_as_many_turns_as_the_owner_set_and_a_full_door_says_what_is_full(
+        v2, monkeypatch, setting, door):
+    """The door stopped at five whatever the owner had set. Below that it still takes five in: an older connector's
+    request waits in the gate, which alone gives the slots."""
+    monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", setting)
+    h = v2
+    assert all([h.host._enter_inflight("bridge:presence", door) for _ in range(door)])
+    try:
+        full = post(h, 1)
+        assert full.status_code == 429 and full.json() == {**NO_ROOM, "error": "too many in-flight presence requests"}
+        h.host._leave_inflight("bridge:presence")
+        h.script = [finish_call("Answer.")]
+        assert post(h, 1).json()["status"] == "continuing"  # the same event, once one of them has ended
+        assert settled(h, turn_ref(h, 1))["text"] == "Answer."
+    finally:
+        for _ in range(door - 1):
+            h.host._leave_inflight("bridge:presence")
+
+
+def test_a_store_held_by_another_writer_is_no_room_this_moment_and_the_same_event_starts_one_turn(v2, monkeypatch):
+    """It answered 500: a connector takes that for a failure and lets the person wait longer each time."""
+    from ouroboros.gateway import host_service_places
+    from ouroboros.store import StoreBusy
+
+    h, hearing, causes = v2, host_service_places.presence_hearing, ["contention", "uninspectable"]
+
+    def held_first(*args, **kwargs):
+        if causes:
+            raise StoreBusy("dialogue store busy: database is locked", reason=causes.pop(0))
+        return hearing(*args, **kwargs)
+
+    monkeypatch.setattr(host_service_places, "presence_hearing", held_first)
+    held_up = post(h, 1)
+    assert held_up.status_code == 429 and held_up.json() == {**NO_ROOM, "error": "dialogue store busy: database is locked"}
+    unreadable = post(h, 1)  # a store nobody can read is a failure, not a lack of room
+    assert (unreadable.status_code, unreadable.json()["code"]) == (500, "presence_turn_unavailable")
+    assert h.host.presence_turns.live() == [] and inflight(h) == 0
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing"
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1
+
+
+@pytest.mark.parametrize("where", ["recording", "reading-the-turn", "answering", "in-its-carrier"])
+def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its_one_turn(v2, monkeypatch, where):
+    """The two hottest reads of the door typed the held store as a refusal of the event (409), and an answer already
+    earned was lost behind a 500."""
+    from ouroboros import dialogue_store, presence_continuation, task_results
+    from ouroboros.store import StoreBusy
+
+    h, held_once = v2, []
+
+    def holding(module, name, only=lambda *_a: True):
+        real = getattr(module, name)
+
+        def call(*args, **kwargs):
+            if not held_once and only(*args):
+                held_once.append(name)
+                raise StoreBusy("database is locked", reason="contention")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(module, name, call)
+
+    if where == "recording":
+        holding(dialogue_store, "append", lambda _root, stream, *_a: stream == "chat")
+    elif where == "reading-the-turn":
+        holding(task_results, "load_task_result")
+        monkeypatch.setattr("ouroboros.presence_runner.load_task_result", task_results.load_task_result)
+    elif where == "answering":
+        holding(presence_continuation, "turn_response")
+    else:  # the turn's own process reads its record once more before it starts; its error travels as a frame
+        from ouroboros import presence_carrier, presence_runner
+
+        run, read = presence_carrier._runner(h.root), presence_runner.load_task_result
+
+        def held_read(*args, **kwargs):
+            if not held_once:
+                held_once.append("load_task_result")
+                raise StoreBusy("database is locked", reason="contention")
+            return read(*args, **kwargs)
+
+        def carried(**kwargs):
+            with monkeypatch.context() as inside:
+                inside.setattr(presence_runner, "load_task_result", held_read)
+                return run(**kwargs)
+        presence_carrier.set_presence_runner(h.root, carried)
+    h.script = [finish_call("Answer.")]
+    body = {"attention_version": 1} if where == "answering" else {}
+    held_up = post(h, 1, extra=body)
+    assert held_once and held_up.status_code == 429 and {**held_up.json(), "error": ""} == {**NO_ROOM, "error": ""}
+    assert post(h, 1, extra=body).status_code == 200
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1 and len(h.calls) == 1
+
+
+def test_a_store_held_as_a_turn_begins_leaves_its_event_to_come_again(v2, monkeypatch):
+    """Nothing gets past a turn's running record: written before the refusal, it left the person without an answer for good."""
+    from contextlib import closing
+
+    from ouroboros import dialogue_store, place_arrivals
+    from ouroboros.task_results import load_task_result
+    from tests._store_journal_shared import write_hold
+
+    h, turn, keep = v2, turn_ref(v2, 1), place_arrivals.retain_focus_source
+
+    def held(root, task_id, **kwargs):
+        monkeypatch.setattr(place_arrivals, "retain_focus_source", keep)
+        with closing(write_hold(dialogue_store.path(root))) as writer:
+            try:
+                return keep(root, task_id, **kwargs)
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(place_arrivals, "retain_focus_source", held)
+    refused = post(h, 1)
+    assert (refused.status_code, refused.json()["field"], refused.json()["disposition"]) == (429, "capacity", "retry")
+    assert load_task_result(h.root, turn, strict=True) is None
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
+
+
+def test_a_store_held_between_a_turns_record_and_its_reading_back_does_not_end_the_turn(v2, monkeypatch):
+    """Off WAL another writer keeps readers out. The record is committed by then and keeps every other attempt away."""
+    from contextlib import closing
+
+    from ouroboros import presence_runner, store
+    from tests._store_journal_shared import exclusive_hold
+
+    h, turn, read, refused = v2, turn_ref(v2, 1), presence_runner.load_task_result, []
+
+    def held_once(root, task_id, *args, **kwargs):
+        if refused or task_id != turn or (read(root, turn, strict=True) or {}).get("status") != "running":
+            return read(root, task_id, *args, **kwargs)
+        with closing(exclusive_hold(store.store_path(root))) as writer:
+            try:
+                return read(root, task_id, *args, **kwargs)
+            except store.StoreBusy as busy:
+                refused.append(busy.reason)
+                raise
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(presence_runner, "load_task_result", held_once)
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and refused == ["contention"]
+    assert settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
 
 
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):

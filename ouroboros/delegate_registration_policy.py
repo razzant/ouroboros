@@ -1323,7 +1323,7 @@ STARTED_STR_FIELDS: Tuple[Tuple[str, str], ...] = tuple(
 # None means no optional fact; '' is a captured default choice, or an unknown recovered
 # window origin. ``row_effort`` is the configured pin ('' = Auto), ``effort`` the leaf's level; ``row_processing``
 # the row's own tier, ``processing_preference`` the run's.
-STARTED_MAPPING_FIELDS = ("authority_ceiling", "promotion", "project_resolution")
+STARTED_MAPPING_FIELDS = ("authority_ceiling", "promotion", "project_resolution", "processing_source")
 STARTED_OPTION_FIELDS = ("effort", "processing_preference", "row_effort", "row_processing", "window_started_at",
                          "resume_start_state")
 # Progress carried forward from a previous row: an idempotent re-start writes a
@@ -1333,7 +1333,7 @@ STARTED_PROGRESS_FLAGS: Tuple[str, ...] = (
     "ledger_recorded", "settled", "containment_disclosed", "unread_disclosed",
     "output_artifact", "output_complete", "output_sha", "output_consumed", "output_source", "output_run_dir",
     "patch_captured", "patch_manifest_sha", "patch_disposed", "patch_disposed_by", "patch_result_lost", "patch_apply_pending",
-    "superseded_by")
+    "superseded_by", "output_reader_receipts", "patch_apply_key", "patch_apply_by", "registration_outcome")
 # The closing facts SETTLED wrote (and the fault CONTAINMENT_FAULT recorded): a later
 # STARTED row never carries them, so replacing wholesale would forget a run's cost,
 # its spend disclosure, the engine's model/profile/locators and an unresolved fault,
@@ -1341,7 +1341,7 @@ STARTED_PROGRESS_FLAGS: Tuple[str, ...] = (
 STARTED_SETTLEMENT_FACTS: Tuple[str, ...] = (
     "terminal_state", "terminal_reason", "engine_model", "access_profile", "closed_absent_store_id", "review_successor",
     "spend_disclosed", "spend_estimated", "cost_usd", "cost_partial",
-    "settled_at", "engine_locator", "terminal_ack_attempt")
+    "settled_at", "engine_locator", "terminal_ack_attempt", "terminal_read_owed")
 # Binding/authority facts are FIRST-WINS (R1-2): a later idempotent STARTED row
 # may be minted by a context that no longer knows the original binding; the
 # first recorded fact is authoritative and is never erased or retargeted.

@@ -424,22 +424,38 @@ async def api_skill_uninstall(request: Request) -> JSONResponse:
     from ouroboros.skill_source_install import uninstall_installed
 
     name = str(request.path_params.get("skill") or "").strip()
+    body = await request_json_or(request, {})
+    shown = str(body.get("expected_content_hash") or "") if isinstance(body, dict) else ""
     drive_root = request_drive_root(request)
+
+    def remove() -> Dict[str, Any]:
+        try:
+            return uninstall_installed(drive_root, name, explicit=True, expected_content_hash=shown)
+        except SkillInstallError as exc:
+            if exc.code != "not_installed":
+                raise
+            return exc.payload()  # somebody else was first: it is gone, as asked, so the job has not failed
+
     try:
         result = await run_lifecycle_job(
             kind="uninstall", target=name, source="skills", message=f"Uninstalling {name}",
-            runner=lambda: run_blocking_preserving_cancellation(uninstall_installed, drive_root, name, explicit=True))
+            runner=lambda: run_blocking_preserving_cancellation(remove))
     except SkillInstallError as exc:
         return _refusal(exc)
-    return JSONResponse(result)
+    return JSONResponse(result, status_code=200 if result["ok"] else 404)
 
 
 async def api_onboarding_starter_skills(request: Request) -> JSONResponse:
+    from ouroboros.onboarding_connections import MINIAPP_HEADER
     from ouroboros.skill_starter import starter_groups
 
     try:
-        return JSONResponse(await asyncio.to_thread(starter_groups, request_drive_root(request),
-                                                    repo_dir=request_repo_dir(request)))
+        offer = await asyncio.to_thread(starter_groups, request_drive_root(request), repo_dir=request_repo_dir(request))
+        if request.headers.get(MINIAPP_HEADER, "").strip():  # Finish refuses a card's values from there: none is offered
+            for group in offer["groups"]:
+                for item in group["items"]:
+                    item.pop("connection", None)
+        return JSONResponse(offer)
     except Exception as exc:
         return json_exception(exc, context="starter skills read failed")
 

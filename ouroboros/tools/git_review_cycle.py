@@ -642,6 +642,9 @@ def _record_binding_refusal(ctx, commit_message, commit_start, words, pre_finger
 def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
     """One per-call reset for committing and review-only entry points; ``frames`` is this call's author frames
     exhibit, frozen at its intake (``review_frames.freeze_frames_manifest``); ``stage_working_files``: this call's choice."""
+    from ouroboros.review_waiting import begin_review_wait
+
+    begin_review_wait(ctx)
     ctx.last_push_succeeded = False
     ctx._review_advisory = []
     ctx._last_triad_models = []
@@ -675,7 +678,6 @@ def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
     ctx._preflight_execution, ctx._review_since, ctx._commit_attribution, ctx._tests_gate_outcome = None, "", None, None  # #5180: no gate ran yet
     ctx._commit_review_frames = dict(frames or {})  # THIS call's author frames, never a previous call's
     ctx._review_dispute_input = None  # this call's own prepared input (``review_history.prepare_history``)
-    ctx._review_detached_operations = []  # what THIS call's author left (``review_pause.watch_left_review``)
     ctx._staged_selection = None  # what this call staged (``_stage_candidate_for_review``)
     ctx._staging_left = ""  # what an exit did not undo of it (``_settle_own_staging``)
     ctx._stage_working_files, ctx._index_drift = stage_working_files is True, []  # #5180, this call's

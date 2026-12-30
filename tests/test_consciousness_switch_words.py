@@ -148,7 +148,7 @@ def test_the_mind_gets_the_switch_as_a_fact_only_while_its_places_only_hear():
 
 
 def test_the_first_run_offer_carries_the_switch_words():
-    from ouroboros.settings_setup_contract import consciousness_offer
+    from ouroboros.setup_bootstrap import consciousness_offer
 
     words = consciousness_offer({}, enabled=False)["words"]
     assert words == V.FIRST_RUN and words["choice"] == V.position_words(True)
@@ -425,10 +425,11 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
     monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held,
                                                                              polled_allowance=lambda _root: {}))
     # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
-    for name in ("_queue_revision", "_dialogue_revision", "_bindings_revision",
+    for name in ("_queue_revision", "_bindings_revision",
                  "_file_stamps", "_post_task_owners", "_presence_authors"):
         monkeypatch.setattr(P, name, lambda *_args: None)
-    # None for either ledger means a failed probe, not an unchanged revision.
+    # None for any store means a failed probe.
+    monkeypatch.setattr(P, "_dialogue_revision", lambda *_args: ())
     monkeypatch.setattr(P, "_store_revision", lambda *_args: 0)
     monkeypatch.setattr(P, "_usage_revision", lambda *_args: (0, 0))
     monkeypatch.setattr(P, "_direct_turns_source", lambda: ([], True))

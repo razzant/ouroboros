@@ -104,6 +104,109 @@ def test_a_main_direct_task_with_a_project_id_stays_main(tmp_path, monkeypatch):
     assert _membership(tmp_path, rooms["native"])(1, {"task_id": "direct-1"}) is False
 
 
+def test_requested_lineage_and_its_ancestors_are_local_to_the_read(tmp_path, monkeypatch):
+    from ouroboros import store, store_bindings
+
+    rooms = _world(tmp_path)
+    write_task_result(tmp_path, "early", "requested", create_only=True)
+    write_task_result(tmp_path, "leaf", "running", parent_task_id="early", root_task_id="root-1")
+    resolver = pr.RoomResolver(tmp_path)
+    assert resolver.warm(["early", "leaf"])
+    assert resolver.lineage("early")["chat_id"] is None
+    with resolver.defer_answers():
+        assert resolver("early") == 0 and resolver("leaf") == rooms["a"]
+    write_task_result(tmp_path, "new", "requested", create_only=True)
+
+    def busy(*args):
+        raise store.StoreBusy("bindings busy", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        assert pr.RoomResolver(tmp_path)("new") == 0
+        with pytest.raises(store.StoreBusy):
+            pr.RoomResolver(tmp_path, current=True)("new")
+    write_task_result(tmp_path, "new", "running", chat_id=rooms["native"])
+    assert pr.RoomResolver(tmp_path, current=True)("new") == rooms["native"]
+    write_task_result(tmp_path, "early", "running", delegation_role="subagent", parent_task_id="mid-1",
+                      root_task_id="root-1", chat_id=rooms["native"])
+    current = pr.RoomResolver(tmp_path, current=True)
+    assert current.lineage("early") == {"parent_task_id": "mid-1", "root_task_id": "root-1",
+                                        "delegation_role": "subagent", "chat_id": rooms["native"]}
+    assert current("early") == current("leaf") == rooms["b"]
+    assert pr.RoomResolver(tmp_path, strict=True)("leaf") == rooms["b"]
+    assert pr.RoomResolver(tmp_path)("leaf") == rooms["b"]
+
+
+@pytest.mark.parametrize("stamp", [{"parent_task_id": "root-1"}, {"root_task_id": "root-1"}])
+def test_historical_stamp_yields_to_requested_then_admitted_lineage(tmp_path, stamp):
+    rooms = _world(tmp_path)
+    display = pr.RoomResolver(tmp_path)
+    with display.defer_answers():
+        assert display("orphan", **stamp) == display("orphan") == rooms["a"]
+        assert pr.RoomResolver(tmp_path)("orphan") == 0
+    assert pr.RoomResolver(tmp_path)("orphan") == rooms["a"]
+    assert pr.RoomResolver(tmp_path, current=True)("orphan") == 0
+    assert pr.RoomResolver(tmp_path, strict=True)("orphan") == 0
+    assert pr.project_chat_for_task_tree(tmp_path, "orphan") == 0, "a live frame never takes history's hint"
+    write_task_result(tmp_path, "orphan", "requested", create_only=True)
+    assert pr.RoomResolver(tmp_path)("orphan") == 0
+    write_task_result(tmp_path, "orphan", "running", parent_task_id="mid-1", chat_id=1)
+    assert pr.RoomResolver(tmp_path)("orphan") == rooms["b"]
+    assert pr.RoomResolver(tmp_path, current=True)("orphan") == rooms["b"]
+
+
+@pytest.mark.parametrize("failure", ["torn", "lost", "importing"])
+def test_unbound_main_and_internal_work_keep_their_own_chat_during_registry_repair(tmp_path, failure):
+    from ouroboros.dialogue_evidence import own_room_chat
+    from ouroboros.dialogue_history_evidence import ProjectHistoryImportPending
+    from ouroboros.store import StoreError
+    from tests._bindings import break_bindings
+
+    for task, chat in (("main", 1), ("internal", -7), ("possible", 2)):
+        write_task_result(tmp_path, task, "running", chat_id=chat)
+    path = pr._registry_path(tmp_path)
+    if failure == "importing":
+        dialogue_test.seed(tmp_path, live={"chat": [{"chat_id": 1, "text": "pending"}]})
+        error = ProjectHistoryImportPending
+    elif failure == "lost":
+        pr._registry_witness_path(tmp_path).touch()
+        error = FileNotFoundError
+    else:
+        path.write_bytes(b"{torn")
+        error = ValueError
+
+    rooms = pr.RoomResolver(tmp_path, strict=True)
+    for task, chat in (("main", 1), ("internal", -7)):
+        assert rooms(task) == 0
+        assert own_room_chat(SimpleNamespace(task_id=task), tmp_path, strict=True) == chat
+    with pytest.raises(error):
+        rooms("possible")  # the same reader still needs to verify every other positive address
+    assert (path.read_bytes() if path.exists() else None) == (b"{torn" if failure == "torn" else None)
+    break_bindings(tmp_path)
+    with pytest.raises(StoreError):
+        pr.RoomResolver(tmp_path, strict=True)("main")
+
+
+def test_a_live_display_rechecks_missing_registry_and_honours_legacy_reservations(tmp_path):
+    from tests._bindings import save_bindings
+
+    for task, chat in (("main", 1), ("small", 2)):
+        write_task_result(tmp_path, task, "running", chat_id=chat)
+    assert pr.project_chat_for_task_tree(tmp_path, "main") == 0
+    pr._registry_witness_path(tmp_path).touch()
+    with pytest.raises(FileNotFoundError):
+        pr.project_of_room(tmp_path, 1)
+    pr._registry_path(tmp_path).write_text(json.dumps({"projects": [
+        {"id": "legacy", "chat_id": 1}, {"id": "small", "chat_id": 2}]}))
+    for strict in (False, True):
+        rooms = pr.RoomResolver(tmp_path, strict=strict)
+        assert (rooms("main"), rooms("small")) == (1, 2)
+    save_bindings(tmp_path, {"bindings": {"parent": {"project_id": "small", "project_chat_id": 2}}})
+    pr._registry_path(tmp_path).write_bytes(b"{torn")
+    with pytest.raises(ValueError):  # even a Main task's binding through its parent still needs the registry
+        pr.RoomResolver(tmp_path, strict=True)("main", "parent")
+
+
 def _direct_activity(task, kind, seq):
     exact = kind == "run_events"
     return {"v": 1, "task_id": task, "run_id": "run-1", "after_seq": seq - 1, "through_seq": seq,
@@ -372,6 +475,59 @@ def test_every_task_addressed_send_takes_its_room_now_or_is_held_never_the_produ
     assert bus.send_with_budget(1, "Answer", task_id="free-1", role="system", system_type="host_notice",
                                 require_write=True)["chat_id"] == 1, "a proved unbound task keeps its own chat"
     assert [args[0] for args, _kwargs in sent] == [rooms["a"], 1]
+
+
+@pytest.mark.parametrize("stamped_first, parent", [(True, "root-1"), (False, "root-1"), (True, "middle")])
+def test_an_indexed_room_follows_only_the_sent_rows_own_stamp(tmp_path, monkeypatch, stamped_first, parent):
+    from ouroboros import chat_chain, dialogue_store
+    from tests._history_navigation import _found, _read
+
+    chat = pr.bind_task_to_project(tmp_path, "root-1", "garden", origin={"absent": "system"})["project_chat_id"]
+    if parent == "middle":
+        write_task_result(tmp_path, parent, "running", chat_id=1, parent_task_id="root-1")
+    bus, sent = _bus(monkeypatch, tmp_path)
+    stamped = {"chat_id": 1, "ts": "2026-10-01T00:00:00Z", "direction": "out", "task_id": "unseen",
+               "text": "With parent", "parent_task_id": parent}
+    if stamped_first:
+        dialogue_store.append(tmp_path, "chat", stamped)
+    # A grouping that already has both rows can use the stamp. It must not change a send or an indexed read.
+    history = pr.RoomResolver(tmp_path)
+    assert history("unseen", parent) == history("unseen") == chat
+    assert bus.send_with_budget(1, "New words", task_id="unseen", require_write=True)["chat_id"] == 1
+    assert [args[0] for args, _kwargs in sent] == [1]
+    bare = dialogue_test.chat_rows(tmp_path)[-1]
+    assert not bare.get("parent_task_id") and not bare.get("root_task_id")
+    if not stamped_first:
+        dialogue_store.append(tmp_path, "chat", stamped)
+    if parent == "middle":
+        # A stamp that names a descendant still addresses the row while the parent runs and after it ends.
+        address = chat_chain.format_address(chat_chain.row_address(stamped))
+        active = _found(tmp_path, address, chat)
+        (evidence,) = [row for row in active["messages"]
+                       if row["system_type"] == "task_evidence" and row["task_id"] == parent]
+        assert evidence["task_phase"] == "unfinished"
+        assert evidence["continuation_offer"] == {"eligible": False, "cause": "", "refusal": "predecessor_live"}
+        write_task_result(tmp_path, parent, "completed", chat_id=1, parent_task_id="root-1")
+
+    for room, expected in ((1, bare), (chat, stamped), (1, bare)):
+        address = chat_chain.format_address(chat_chain.row_address(expected))
+        status, page = _read(tmp_path, chat_id=room)
+        assert status == 200
+        assert [row["text"] for row in page["messages"] if row.get("task_id") == "unseen"] == [expected["text"]]
+        _found(tmp_path, address, room)
+        for only in (None, ["unseen"]):
+            rows = chat_chain.room_rows(tmp_path, room, only_tasks=only)
+            assert [e.row["text"] for e in rows if e.row.get("task_id") == "unseen"] == [expected["text"]]
+
+
+def test_cost_never_borrows_a_missing_tasks_room(tmp_path):
+    from ouroboros.gateway.cost_period import _cost_room
+
+    room = pr.bind_task_to_project(tmp_path, "parent", "garden", origin={"absent": "system"})["project_chat_id"]
+    assert pr.RoomResolver(tmp_path)("child", "parent") == room
+    rooms = pr.RoomResolver(tmp_path)
+    assert _cost_room(rooms, "child") == 0
+    assert _cost_room(rooms, "parent") == room
 
 
 def test_a_task_addressed_send_reads_its_room_within_one_slice_and_names_contention_typed(tmp_path, monkeypatch):

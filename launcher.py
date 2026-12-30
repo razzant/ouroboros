@@ -106,6 +106,7 @@ from ouroboros.launcher_background import (Background, DesktopApi, activate_runn
                                            restore_tray_after_handoff, stop_tray_before_exit,
                                            yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
+                                              stop_linux_server, stop_recorded_linux_server,
                                               reap_same_install_strays as _reap_same_install_strays_impl, watch_saved_panic)
 from ouroboros.launcher_startup_failure import (CrashFuse, ElsewhereApi, FailurePageApi, StartOutput, StartupFailure,
                                                 log_hint, show_git_required)
@@ -125,7 +126,7 @@ from ouroboros.launcher_windows_runtime import (  # noqa: F401  (re-exported: sa
 from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV, IS_LINUX, IS_MACOS, IS_WINDOWS, assign_pid_to_job, close_job, common_tool_directories,
     create_kill_on_close_job, current_process_group_id, direct_python_command, embedded_python_candidates, force_kill_pid,
-    install_shutdown_signal_handlers, kill_pid_tree, kill_process_group_id, kill_process_tree, merge_hidden_kwargs,
+    LinuxChild, install_shutdown_signal_handlers, kill_pid_tree, kill_process_group_id, kill_process_tree, merge_hidden_kwargs,
     pid_provably_gone, process_command, process_group_id, resume_process,
     subprocess_new_group_kwargs, terminate_job, terminate_process_group_id,
 )
@@ -196,10 +197,11 @@ def _hidden_run(command, **kwargs):
 
 
 def _hidden_popen(command, **kwargs):
-    """subprocess.Popen() with platform-appropriate hidden-window flags."""
+    """Launch the server before publishing it to the ordinary and emergency stop paths."""
     if IS_LINUX:
         kwargs.setdefault("env", host_environment())
-    return subprocess.Popen(command, **merge_hidden_kwargs(kwargs))
+    proc = subprocess.Popen(command, **merge_hidden_kwargs(kwargs))
+    return LinuxChild(proc) if IS_LINUX and not IS_WINDOWS else proc
 
 
 def _bundle_dir() -> pathlib.Path:
@@ -262,7 +264,7 @@ def bootstrap_repo() -> bool:
     return _bootstrap_repo(_bootstrap_context())
 
 
-_agent_proc: Optional[subprocess.Popen] = None
+_agent_proc: subprocess.Popen | LinuxChild | None = None
 _agent_job: Optional[object] = None
 _agent_lock = threading.Condition()  # also tells a waiting stop that a start was published
 _SPAWNING = object()
@@ -328,7 +330,7 @@ def _recorded_server_identity(record: dict) -> str:
     return "ours" if expected_server in command or ("server.py" in command and expected_repo in command) else "foreign"
 
 
-def _write_server_process_record(proc: subprocess.Popen, *, port: int, server_py: pathlib.Path,
+def _write_server_process_record(proc: subprocess.Popen | LinuxChild, *, port: int, server_py: pathlib.Path,
                                  server_host_source: str) -> None:
     try:
         record = {
@@ -346,6 +348,9 @@ def _write_server_process_record(proc: subprocess.Popen, *, port: int, server_py
         from ouroboros.process_custody import process_fingerprint
 
         record["fingerprint"] = process_fingerprint(proc.pid, record["argv"])  # the identity cleanup proves
+        if isinstance(proc, LinuxChild) and not proc.owns_pid():
+            log.warning("Server pid=%s no longer proven at registration", proc.pid)
+            return
         atomic_write_json(_server_process_record_path(), record, trailing_newline=True)
     except Exception:
         log.warning("Failed to write server process record", exc_info=True)
@@ -417,14 +422,19 @@ def _cleanup_recorded_server_process(reason: str = "preflight", bounded: bool = 
     log.info("Stopping recorded server process pid=%d pgid=%d (%s)", pid, pgid, reason)
     try:
         retained = _retained_shared_daemon_pids(bounded)  # capped only for the limited close (#5015)
+    except Exception:
+        log.warning("Shared daemon custody unavailable; stopping only the recorded server (%s)", reason, exc_info=True)
+        retained = None
+    if IS_LINUX and not IS_WINDOWS:
+        stop_recorded_linux_server(pid, retained, lambda: _recorded_server_identity(record) == "ours")
+    elif retained is None:
+        force_kill_pid(pid)
+    else:
         if not IS_WINDOWS and pgid > 0 and pgid != current_process_group_id():
             terminate_process_group_id(pgid, exclude_pids=retained)
             time.sleep(0.5)
             kill_process_group_id(pgid, exclude_pids=retained)
         kill_pid_tree(pid, exclude_pids=retained)
-    except Exception:
-        log.warning("Shared daemon custody unavailable; stopping only the recorded server (%s)", reason, exc_info=True)
-        force_kill_pid(pid)
     if not _confirm_gone(pid):
         log.error("Recorded server pid=%d survived its stop (%s); record retained", pid, reason)
         return [pid]
@@ -458,7 +468,7 @@ def _cleanup_recorded_server_group_for_pid(pid: int, reason: str = "agent_exit")
     return True
 
 
-def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
+def start_agent(port: int = AGENT_SERVER_PORT) -> subprocess.Popen | LinuxChild | None:
     """Start server.py as the managed agent subprocess; None once the shutdown latch refused the start."""
     global _agent_proc, _agent_job, _agent_start, _start_output, _told_host
     # Stdlib-only; import before spawning so broken server imports cannot leave its pipe undrained.
@@ -609,10 +619,16 @@ def stop_agent() -> bool:
                 _quit.force(job if _agent_proc is proc else None, terminate=terminate_job)
         else:
             try:
-                kill_process_tree(proc, exclude_pids=_retained_shared_daemon_pids())
+                spared = _retained_shared_daemon_pids()
             except Exception:
                 log.warning("Shared daemon custody unavailable; stopping only the captured server", exc_info=True)
+                spared = None
+            if IS_LINUX and not IS_WINDOWS:
+                stop_linux_server(proc, spared)
+            elif spared is None:
                 proc.kill()
+            else:
+                kill_process_tree(proc, exclude_pids=spared)
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
             confirmed = True
@@ -753,6 +769,11 @@ def _panic_exit(sweep: bool = True) -> None:
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] = None) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes. ``carried``: a handed Panic mark (#5015)."""
     global _external_host_result, _generation_at, _generation_binding, _start_output
+    # The first server may change the checkout and leave the first ledger or server record to inspect.
+    from ouroboros import process_census, server_entrypoint  # noqa: F401 — conditional cleanup reads below
+    from ouroboros.delegate_recovery import acknowledge_observed_restart_exit as legacy_ack
+
+    choose_ack = getattr(sys.modules["ouroboros.delegate_recovery"], "launcher_acknowledger", None)
     crash_times: list[float] = []
     served = unresolved = False  # served: a generation of this launcher proved healthy (#5185)
     renderer = getattr(_background, "renderer", None)
@@ -820,10 +841,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             _agent_exit_before_ready.set()  # a child that died before serving: the UI wait fails now, not at a deadline
         if exit_code == RESTART_EXIT_CODE and not stopping():
             try:
-                from ouroboros.delegate_recovery import acknowledge_observed_restart_exit as acknowledge
-
-                if choose_ack := getattr(sys.modules["ouroboros.delegate_recovery"], "launcher_acknowledger", None):
-                    acknowledge = choose_ack(REPO_DIR)
+                acknowledge = choose_ack(REPO_DIR) if choose_ack else legacy_ack
                 if not acknowledge(DATA_DIR, supervisor_pid=proc.pid, exit_code=exit_code):
                     log.info("No prepared delegated-restart transaction required acknowledgement.")
             except Exception:
@@ -881,12 +899,12 @@ def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None) -> t
     )
 
 
-def _ready_setup_endpoint() -> tuple[int, subprocess.Popen] | None:
+def _ready_setup_endpoint() -> tuple[int, subprocess.Popen | LinuxChild] | None:
     """The serving generation, only where the desktop's own address opens it."""
     return (at[0][1], at[1]) if (at := _ready_endpoint()) is not None and at[0][0] == DESKTOP_HOST else None
 
 
-def _ready_endpoint() -> tuple[tuple[str, int], subprocess.Popen] | None:
+def _ready_endpoint() -> tuple[tuple[str, int], subprocess.Popen | LinuxChild] | None:
     """Read the serving generation, ((host, port), process), without taking the agent lock on GTK's thread."""
     at, process = _generation_at, _agent_proc
     if (at is not None and process is not None and process.poll() is None and process is _agent_proc and at == _generation_at

@@ -10,7 +10,7 @@ import pathlib
 
 import pytest
 
-from ouroboros import cli, dialogue_store, project_facts
+from ouroboros import cli, dialogue_store, project_facts, project_folders
 from ouroboros.gateway import agent_note
 from ouroboros.projects_registry import create_project, update_project
 from supervisor import message_bus
@@ -71,6 +71,188 @@ def test_workspace_resolves_to_the_deepest_project_on_whole_components(tmp_path)
     assert find(work / "repo" / "sub" / "deep")["project"]["id"] == "repo"  # a closed room is no landing place
     with pytest.raises(ValueError):
         find("relative")
+
+
+def test_note_and_terminal_use_one_registry_read_each_without_room_activity_or_bindings(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros import project_admission, store_bindings
+
+    drive, work, rooms = _projects(tmp_path)
+    closed = {"at": "2026-12-11T00:00:00Z", "by": "owner", "note": "done"}
+    update_project(drive, "sub", closed=closed)
+    rooms["two"] = update_project(drive, "two", working_dir=str(work / "other"), closed=closed)
+    read = Mock(wraps=project_admission.read_document)
+    monkeypatch.setattr(project_admission, "read_document", read)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("an intact Project registry alone answers a folder query")
+
+    monkeypatch.setattr(dialogue_store, "transaction", unexpected)
+    monkeypatch.setattr(store_bindings, "projection", unexpected)
+    monkeypatch.setattr(store_bindings, "evidence", unexpected)
+    path = str(work / "shared")
+    assert agent_note._resolve_target(drive, {"workspace_path": path}) == (1, None, {
+        "resolved": "main_ambiguous", "candidates": [
+            {"project_id": pid, "name": pid, "chat_id": rooms[pid]["chat_id"], "working_dir": path}
+            for pid in ("shared-a", "shared-b")]})
+    read.assert_called_once()
+
+    def lookup(folder):
+        read.reset_mock()
+        result = project_folders.resolve_folder(drive, str(folder))
+        read.assert_called_once()
+        return result
+
+    def match(status, *ids):
+        return {"status": status, "candidates": [
+            {key: rooms[pid][key] for key in ("id", "name", "chat_id", "working_dir", "routing_generation")}
+            for pid in ids]}
+
+    assert lookup(path) == {"found": match("ambiguous", "shared-a", "shared-b"), "closed_match": None,
+                            "complete": True}
+    assert lookup(work / "repo" / "sub") == {"found": match("ancestor", "repo"), "closed_match": None,
+                                             "complete": True}
+    assert lookup(work / "other") == {"found": match("no_match"), "closed_match": match("exact", "two"),
+                                      "complete": True}
+    assert lookup(work / "repo-two") == {"found": match("no_match"), "closed_match": match("no_match"),
+                                         "complete": True}
+
+
+def test_redirected_folder_joins_the_nearest_tie_in_both_readers(tmp_path):
+    drive, work, _ = _projects(tmp_path)
+    path, other = work / "repo" / "sub", work / "repo-two"
+    assert project_folders.resolve_folder(drive, str(path))["found"]["status"] == "exact"
+    other.rmdir()
+    try:
+        other.symlink_to(path, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    note = project_facts.open_project_for_folder(drive, str(path))
+    terminal = project_folders.resolve_folder(drive, str(path))["found"]
+    assert note["status"] == terminal["status"] == "ambiguous"
+    assert [row["project_id"] for row in note["candidates"]] == ["sub", "two"]
+    assert [row["id"] for row in terminal["candidates"]] == ["sub", "two"]
+
+
+def test_ascent_through_unsearchable_directory_is_not_a_match(tmp_path, monkeypatch):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX parent traversal")
+    drive, work, _ = _projects(tmp_path.resolve())
+    denied = work / "closed"
+    denied.mkdir()
+    read = pathlib.Path.lstat
+
+    def inspect(path):
+        if path == denied / "..":
+            raise PermissionError("cannot ascend")
+        return read(path)
+
+    monkeypatch.setattr(pathlib.Path, "lstat", inspect)
+    path = denied / ".." / "repo"
+    with pytest.raises(agent_note.NoteTargetError) as error:
+        agent_note._resolve_target(drive, {"workspace_path": str(path)})
+    assert error.value.status == 503
+
+
+def test_missing_ascent_joins_a_tie_but_a_file_cannot_be_traversed(tmp_path):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX resolves parent components during traversal")
+    drive, work, _ = _projects(tmp_path)
+    gap, repo = work / "gone", work / "repo"
+    indirect = gap / ".." / "repo"
+    update_project(drive, "two", working_dir=str(indirect))
+
+    for path in (repo, indirect):
+        note = project_facts.open_project_for_folder(drive, str(path))
+        terminal = project_folders.resolve_folder(drive, str(path))["found"]
+        assert note["status"] == terminal["status"] == "ambiguous"
+        assert [row["id"] for row in terminal["candidates"]] == ["repo", "two"]
+
+    gap.touch()
+    assert agent_note._resolve_target(drive, {"workspace_path": str(repo)})[1] == "repo"
+    assert project_folders.resolve_folder(drive, str(repo))["found"]["status"] == "exact"
+    for path in (gap, gap / "child", indirect):
+        for lookup in (project_folders.resolve_folder, project_facts.open_project_for_folder):
+            with pytest.raises(project_folders.NotAFolder):
+                lookup(drive, str(path))
+        with pytest.raises(agent_note.NoteTargetError) as refused:
+            agent_note._resolve_target(drive, {"workspace_path": str(path)})
+        assert (refused.value.status, refused.value.reason_code) == (400, "workspace_unusable")
+
+    gap.unlink()
+    loop = work / "loop"
+    update_project(drive, "two", working_dir=str(gap / ".." / "loop" / ".." / "repo"))
+    loop.symlink_to(loop)
+    with pytest.raises(agent_note.NoteTargetError) as unknown:
+        agent_note._resolve_target(drive, {"workspace_path": str(repo)})
+    assert unknown.value.status == 503
+
+
+def test_stale_registration_below_a_file_does_not_block_other_rooms(tmp_path):
+    drive, work, _ = _projects(tmp_path)
+    parent = work / "repo"
+    parent.rename(work / "moved")
+    parent.touch()  # the registered repo/sub now fails with ENOTDIR
+    path = str(work / "repo-two")
+    assert agent_note._resolve_target(drive, {"workspace_path": path})[1] == "two"
+    assert [row["id"] for row in project_folders.resolve_folder(drive, path)["found"]["candidates"]] == ["two"]
+
+    closed = {"at": "2026-12-11T00:00:00Z", "by": "owner", "note": "done"}
+    for pid in ("sub", "two"):
+        update_project(drive, pid, closed=closed)
+    result = project_folders.resolve_folder(drive, path)
+    assert result["found"]["status"] == "no_match"
+    assert [row["id"] for row in result["closed_match"]["candidates"]] == ["two"]
+
+
+@pytest.mark.parametrize("gap", ["parent", "neighbour", "link-loop"])
+def test_unknown_folder_identity_cannot_redirect_or_save_a_note(tmp_path, monkeypatch, gap):
+    """An unreadable parent can hide the nearest room. A neighbouring registration can be an alias."""
+    import os
+
+    drive, work, _ = _projects(tmp_path.resolve())
+    bridge = _bridge(tmp_path, monkeypatch, drive)
+    target = work / "repo" / "sub" / "deep" / "child"
+    target.mkdir()
+    neighbour = work / "repo-two"
+    if gap == "link-loop":
+        neighbour.rmdir()
+        try:
+            neighbour.symlink_to(neighbour, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+    else:
+        blocked = target.parent if gap == "parent" else neighbour
+        stat = os.stat
+
+        def denied(path, *args, **kwargs):
+            if str(path) == str(blocked):
+                raise PermissionError("identity unavailable")
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", denied)
+    paths = (target,) if gap == "parent" else (target, work / "other")
+    for path in paths:
+        body = {**NOTE, "workspace_path": str(path), "idempotency_key": "note-gap"}
+        with pytest.raises(agent_note.NoteTargetError) as unread:
+            agent_note._accept_routed(bridge, drive, *agent_note.note_request(body), body)
+        assert (unread.value.status, unread.value.reason_code) == (503, "projects_unreadable")
+    assert _rooms_holding(drive, "agent-note:note-gap") == []
+
+
+def test_folder_candidates_distinguish_first_use_from_a_registry_without_active_folders(tmp_path):
+    query = project_folders.FolderQuery(str(tmp_path), include_closed=True)
+    assert project_folders.folder_candidates(tmp_path, query) == ([], False)
+    registry = tmp_path / "state" / "projects.json"
+    registry.parent.mkdir(exist_ok=True)
+    retired = [{"id": state, "lifecycle": state, "working_dir": query.path} for state in ("deleting", "tombstoned")]
+    registry.write_text(json.dumps({"projects": [*retired, {"id": "loose"}]}), encoding="utf-8")
+    assert project_folders.folder_candidates(tmp_path, query) == ([], True)
 
 
 def test_one_folder_spelled_two_ways_is_one_place_and_a_folder_that_is_gone_is_read_by_its_name(tmp_path):
@@ -138,6 +320,8 @@ def test_projects_that_cannot_be_read_refuse_a_note_and_never_send_it_to_main(tm
         next(row for row in saved["projects"] if row["id"] == "loose")["working_dir"] = 7
         registry.write_text(json.dumps(saved), encoding="utf-8")
         assert agent_note._resolve_target(drive, {"project_id": "two"})[1] == "two"  # a healthy named room answers
+    with pytest.raises(FileNotFoundError if damage == "registry_lost" else ValueError):
+        project_folders.resolve_folder(drive, str(work / "repo"))
     for target in targets:
         body = {**NOTE, **target, "idempotency_key": "note-unread"}
         text, author = agent_note.note_request(body)
@@ -419,6 +603,19 @@ def test_cli_note_carries_room_key_and_return_address(monkeypatch, tmp_path):
                     "workspace_path": str(tmp_path), "idempotency_key": "k-1",
                     "origin": {"program": "codex", "session_id": "0a1b", "correlation_id": "dag-1", "hop": "2"}}
     assert _send(monkeypatch, ["hello", "--from-agent", "Bot", "--project", "repo"])["project_id"] == "repo"
+
+
+def test_cli_note_keeps_parent_traversal_for_the_server(tmp_path, monkeypatch):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX parent traversal")
+    drive, work, _ = _projects(tmp_path)
+    (work / "door").symlink_to(work / "repo" / "sub")
+    path = work / "door" / ".."
+    body = _send(monkeypatch, ["--from-agent", "Bot", "--workspace", str(path), "--", "ready"])
+    assert body["workspace_path"] == str(path)
+    assert agent_note._resolve_target(drive, body)[1] == "repo"
 
 
 def test_cli_room_flags_without_an_agent_never_send_owner_words(monkeypatch):

@@ -6,25 +6,29 @@ Projects (`start_task`, `move_to_project`), my notes (`knowledge_write`), agenda
 
 ### Project registry and lease
 
-A Project is one room with its own chat, journal, workpad and knowledge, and usually one folder. The registry keeps its name, room, folder and state (`active`, `deleting` or `tombstoned`). I can close a Project and open it again, and new work there opens it too; a late result of a skill addressed before a closing is not delivered after it. None of my tools deletes a Project; the app starts a deletion (`POST /api/projects/{project_id}/delete`). How names are matched: CLIENT_CONTRACT §6.
+A Project has one room with its own chat, journal, workpad, knowledge and usually a folder. The registry keeps its name, room, folder and lifecycle (`active`, `deleting` or `tombstoned`). I can close and reopen it. New work reopens it too. Closing stops delivery of late skill results addressed before the close.
 
-**Folders.** If nobody has chosen a folder, the first `start_task` there that names neither a folder nor `workspace="none"` creates one with an empty Git repository, and it becomes the folder of the Project. If the choice No folder is recorded, each task gets a temporary area of its own, unless it works on my own repository. A single work can name a folder (`workspace_root`) or do without one (`workspace="none"`); a `source` becomes the Project's folder and ends No folder. Where nothing was chosen yet, a named folder becomes the Project's too, unless it is a temporary copy. `manage_project_folder` shows what is wrong with a folder and can attach another existing one or record No folder. It creates and moves nothing, and it refuses to replace a usable folder. A new clone never takes a folder that any Project has on record, even a deleted one.
+Strict batches and addressed summaries need valid, unique ids and chats throughout but check only matched routes. Display skips bad rows. Read marks need the registry and unique pairs for the rooms in question, not launch routes. For stable pages, `project_pages.py` reads dates and revisions together, reports registry completeness in `complete`, and rejects keys after registry, order or history-coverage changes (CLIENT_CONTRACT §6).
 
-**Background trees take turns in a folder.** Two trees that work in the same real folder run one after the other, whichever rooms they belong to. The later root waits in the queue, and `lane_wait` names what it waits for. Everything else runs side by side, even if one tree depends on another. A helper that only reads waits for no folder; one that writes may wait in the queue, and nothing names what for.
+**Choosing a folder.** A work can specify `workspace_root` or opt out with `workspace="none"`. Until the Project has a choice, it adopts a named folder unless temporary, or the first `start_task` with neither option creates one with an empty Git repository. A recorded No folder gives each task its own temporary area unless it works on my repository. A `source` sets the Project folder even after No folder. `manage_project_folder` diagnoses problems, attaches an existing folder or records No folder. It creates and moves nothing and never replaces a usable folder. Clones avoid all registered folders, even those of deleted Projects.
 
-This orders the start of background work and locks no files, so writers can still meet:
+**By folder.** `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; a first folder note lands in Main on ties or misses. A saved key or explicit room bypasses lookup. Expand service links up to a mapping, then use pinned reads. Unknown identity stops lookup. `project_admission.py` checks ordered exact claims, closed too, at preparation and enqueue.
 
-- A turn of a conversation neither waits for the folder nor holds it. Once I took it to the background, trees that start later wait while it works.
-- A folder inside another one counts as a different folder.
-- A root is not counted if it turns to the checkout I run from after it has started (`in_place` in Cyber Pro).
+**Background trees take turns in the same real folder** across rooms. The later root queues with its reason in `lane_wait`. Read-only helpers never wait for a folder. A helper that writes can queue without a stated reason. Other trees run together even across dependencies. This orders starts without locking files.
 
-**Sleep and Pause.** A root that sleeps warm keeps its process and its folder, but a sleeping turn that I took to the background holds none. A cold sleep, or a Pause or money limit that ended the process, gives the folder up: another tree may write there before I am back, so I commit first or sleep warm. Through a cold sleep only two things keep it: a run of the engine for a root of a Project, and a helper that may write and already runs or was chosen to start. A sleep is refused if the task it waits for is itself queued for the folder that the sleeper would keep. The check misses a folder kept only by a helper, so two sleeping trees can wait for each other until one wakes or stops. If a task is stopped while it sleeps, its last text and the changes in its folder, some of which another work may have made, are as a rule saved with its result, or the result says why not.
+- A conversation turn neither waits for nor holds the folder. Once it goes to the background, later trees wait for it.
+- Nested folders count separately.
+- A root switching to my serving checkout after it starts is exempt (`in_place` in Cyber Pro).
 
-**Deleting** closes the Project to new work, ends the work there, also what waits or sleeps, and leaves a tombstone. If some work cannot be ended, the Project stays `deleting` with the reason in `delete_error`, and the host tries again. The history, the folder and the memory stay, but a new Project of the same name does not get the old notes.
+**Sleep and Pause.** A root sleeping warm keeps its process and folder. A sleeping background turn holds no folder. Cold sleep releases the folder, as does a Pause or money limit that ends the process. Another tree may write before I return, so I commit first or sleep warm. Only an engine run for a Project root or a write-capable helper running or selected to start keeps it through cold sleep. Sleep is refused when the awaited task queues for the folder the sleeper would keep. This misses a folder held only by a helper, so two trees can wait for each other until one wakes or stops. A Stop during sleep usually saves the task's last text and folder changes (possibly another work's) with its result or says why it couldn't.
 
-**Bindings** in `state/current.sqlite` say which Project a task was placed in; a task without one follows its parents. If they cannot be read, an owed answer stays owed, a deletion waits and a fresh start is refused. The host reads a binding with `strict=True`, so that an unreadable one never counts as "no Project": the task would then answer in Main. Each task also carries a copy of its Project's row from admission through every retry, because the Project may have another folder by then.
+**Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
-Code: `projects_registry.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `project_admission.py`.
+**Bindings** in `state/current.sqlite` place a task by its own entry, then ancestors, then its admitted Project chat. Grouping can borrow a missing child's parent from another row. Indexed reads use each row's own links, with one map for selection and membership. With `strict=True`, failed reads keep answers owed rather than routing to Main, delay deletion, refuse starts and implicit chronicle writes, and leave a gap in plans. Retries keep the admitted row because folders can change.
+
+One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text. `select_in` shares the caller's snapshot; finish after closing it. Neither supplies a whole map. A historical room number can be a string; placement needs an integer. The dialogue reader alone resolves partial addresses. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
+
+Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `binding_keys.py`, `store_binding_index.py`.
 
 ### Work of a Project after a restart
 
@@ -34,7 +38,7 @@ A saved task that had not begun starts only if its record proves this, and prove
 - `project_dispatch_unconfirmed`: an earlier start cannot be ruled out. Neither a move nor the deadline ends this wait, but a Stop does.
 - If the registry, the bindings or the folder cannot be read, the host checks again on its own. If the Project on the task's record is deleted, gone or not the same one, the task ends as failed, and its result says what differs.
 
-A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later, often by new work that the same task starts, neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later is new work and is admitted to the Project.
+A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later, or a work that it starts without naming a Project, is new work and is admitted to the Project.
 
 Work that a Quit or a crash left in the queue starts only after Resume, except what slept cold (§9). Resume lifts none of these holds, and its answer names the one that stands.
 
@@ -52,15 +56,17 @@ Code: `project_placement.py`.
 
 ### Memory of a Project
 
-The **journal** is a list of dated milestones, and the **workpad** is one free text. My identity, my world map and my scratchpad stay common to all Projects.
+The **journal** holds dated milestones, the **workpad** one text. Identity, world map and scratchpad span all Projects.
 
-Any top-level focus of mine may read the journal and the workpad of every Project, and so may an outside chat whose place (§12.1) is confirmed. A helper as a rule reads only those of its own Project. With these tools a focus writes only in its own Project; a top-level focus outside all Projects, such as a turn in Main, may write in any it names, but work for an outside chat may not. Helpers normally cannot write there; in Cyber Pro (§6.1) an acting helper may, in its own Project. In that mode my general file tools can also change the memory files of any Project, which leaves no row in their history.
+Top-level foci and confirmed outside chats (§12.1) may read every Project's journal and workpad. These tools write only in the focus's Project. A top-level focus outside Projects may name any, except when working for an outside chat. Helpers normally read only their own and cannot write. In Cyber Pro (§6.1) an acting helper may write in its Project and general file tools can change any Project's memory without a history entry.
 
-In a Project each request that integrates carries the workpad whole and the newest milestones, as of the start of the focus. The workpad has no shorter form, so one too large for the window stops every fresh start of a turn or a top-level task there. A focus outside the Projects can still make it shorter (`workpad_write` with `project_id`).
+Each integrating request carries the Project's newest milestones and whole workpad as of the focus's start. A workpad too large for the window prevents new turns and top-level tasks there. I can shorten it from outside Projects (`workpad_write` with `project_id`).
 
-When a top-level task ends normally, the host writes its outcome into the journal and copies the blockers, questions and contracts of its tree, if it can, because the tree's own notes are pruned later. Facts and decisions are not copied, and a turn in the Project's chat leaves nothing, so I write down myself what has to last. Main usually hears of a new Project, of its own work that moved to one and of a finished top-level task (`project_started`, `project_handoff`, `project_completion_summary`). The outcome itself is read from the result of the task (§10.1).
+Before a root starts on a separate drive the host saves its id so it can find the result even if an older version copies it back and closes the card. At a normal root finish the installation's binding places the result in the room its Project has now. Without a binding the admitted Project is used and the result keeps its chat. An older root with neither takes the Project of its folder, unless it chose none or came from Presence. If placement fails, the card (§3) and Main's copy wait for a retry. The answer has its own delivery check (§5.1). Once placed, a result can reach both rooms even if the journal or last-result pointer still needs a retry (`project_letters`, PERSISTENCE). A retry adds only missing journal rows and never replaces a newer result's pointer. Chat turns advance only the pointer. Other roots record the outcome in the journal and try to copy blockers, questions and contracts before tree notes expire. I save lasting facts and decisions myself.
 
-Code: `tools/project_journal.py`, `memory_texts.py`.
+Main usually hears of a new Project, a move from Main and a finished root (`project_started`, `project_handoff`, `project_completion_summary`). Read the outcome from the result (§10.1).
+
+Code: `post_task_checkpoint.py`, `obligations.py`, `tools/project_journal.py`, `memory_texts.py`.
 
 ### Knowledge notes, identity and the world map
 

@@ -5,6 +5,7 @@
 import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the drawer's own rule
 import { batch, trackScrollRebase } from './layout_batch.js';  // deferred reads run before the place is restored
 import { isCoarsePointer, isStackLayout } from './layout.js';
+import { rowsStand } from './motion.js';  // a hand on the feed, or a landing, ends what its rows ride on
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize). What then holds
 // HELD_FRAMES frames (about 200ms at 60Hz) has stopped: a width, laid out once even by a drag paused that long, and a feed
@@ -250,6 +251,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         return line;
     };
     const readArea = () => band() || feed.getBoundingClientRect();
+    const veiled = () => Boolean(feed.closest?.('[data-covered]'));  // an open place lies over the room (room_retire.js)
     const placeOf = (node) => {
         let line = null;
         for (let box = node; box && box !== feed; box = box.parentElement) if (scroller(box)) line = box;
@@ -473,11 +475,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         const held = heldByLimit(anchor) ? flowTop(anchor.node) - anchor.offset : 0;
         // The words read stay those while they lie where they were read (a reflow or a take-back put them back): a line
         // wrapped anew begins with other words than they, and found again each time the place would walk off a line at a
-        // time (a handle dragged). A move of the reader's finds them anew at the band's top.
+        // time (a handle dragged). A move of the reader's finds them anew at the band's top; under an open place nobody
+        // reads on, and a point of the band shows the window over it: they stay the words read before.
         const dy = line && was?.node === line && was.word ? wordTop(line, was.word) : NaN;
         const word = !line ? null
             : Number.isFinite(dy) && Math.abs(topIn(line) + dy - held - was.word.y) < 1 ? { ...was.word, dy }
-                : wordAt(line, readArea().top, held);
+                : veiled() ? (Number.isFinite(dy) ? { ...was.word, dy, y: topIn(line) + dy - held } : null)
+                    : wordAt(line, readArea().top, held);
         // The same line keeps the part of a pixel its take-backs left (settle); `held`: how far the feed's end keeps the
         // bookmark's rows below their place (heldByLimit); `flow`: where the line lies, `next` and `gap`: what follows it
         // in its row and how far below (survivor); `word`: the words read in it.
@@ -1137,6 +1141,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // starts where the reader is, with what that place reports (a read receipt) said. From rest only a size not
             // heard yet is settled: a change no size explains (a margin) is no debt of the reader's gesture, which keeps
             // the passage where it finds it.
+            rowsStand(feed);
             if (!keepOwed && scrollQueued) readFrame();
             catchUp();
             const busy = state.returning;
@@ -1218,6 +1223,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'pointerdown') {
                     pressed = feed.contains(event.target) ? event.target : null;
                     held = pressed !== feed ? pressed : null;
+                    if (pressed) rowsStand(feed);
                     // A primary mouse or pen button held on what the feed shows (text being selected, a box's own
                     // scrollbar) holds the rest as a still finger does, until that same pointer lets go.
                     if (held && event.button === 0 && event.pointerType !== 'touch') { presses.add(event.pointerId); grasp(); }
@@ -1254,7 +1260,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'keydown' && (event.defaultPrevented
                         || event.target?.closest?.('input, textarea, select, [contenteditable="true"]')
                         || !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
-                        || !origin || !visible())) return;  // a key pressed elsewhere is no reading of a room left
+                        || !origin || !visible() || veiled())) return;  // a key pressed elsewhere is no reading of a room left
                 const y = event.touches?.[0]?.clientY;
                 const direction = event.type === 'wheel' ? Math.sign(event.deltaY)
                     : event.type === 'keydown' ? (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey) ? -1 : 1)
@@ -1488,6 +1494,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (!visible()) return;
             if (scrollQueued) readFrame();  // the reader's last scroll is read where it was, not at the landing
             put(feed.scrollHeight);
+            rowsStand(feed);
             const offset = measure();
             if (!offset) return;
             state.cancel();

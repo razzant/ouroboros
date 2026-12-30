@@ -9,6 +9,7 @@ import { currentLanguage, dictionaryRevision, fmt, tr, tx } from './i18n.js';
 import { formatMsgTime, selectionInside } from './chat_activity.js';
 import { attachmentViews } from './chat_attachments.js';
 import { validExcerpt } from './chat_reply_excerpt.js';
+import { forwardedWords } from './host_notice_text.js';
 import { ellipsize, fitText } from './text_fit.js';
 import { bindScrollFade, replaceScrollFade } from './scroll_fade.js';
 import { AWAY_ICON, fluentIcon } from './page_icons.js';
@@ -153,7 +154,8 @@ function normalizeRelayQuote(raw) {
         ...(values ? { submitted_values: values } : {}),
         ...(Array.isArray(raw.entered_fields) ? { entered_fields: raw.entered_fields.filter((name) => typeof name === 'string' && name) } : {}),
         ...(typeof raw.form === 'boolean' ? { form: raw.form } : {}),
-        ...(inputSource ? { input_source: inputSource } : {}) };
+        ...(inputSource ? { input_source: inputSource } : {}),
+        ...(typeof raw.forwarded_from === 'string' ? { forwarded_from: raw.forwarded_from } : {}) };
 }
 
 /** The host's typed `relay` (the owner's words passed into a work): every quote it carries, or null. */
@@ -391,7 +393,8 @@ function createRelayPanel(quote, relayId, { onDomWrite, formatTime, card }) {
     const entered = new Set(source === 'owner_card_input' ? [] : (quote.entered_fields || []).filter((name) =>
         Object.hasOwn(values || {}, name) && typeof values[name] === 'string' && values[name].trim()));
     const words = !act || (source === 'owner_mailbox' && entered.size > 0 && Boolean(quote.text.trim()));
-    const author = act && words ? tr('chat.quote.your_words', 'Your words') : authorOf(words ? 'user' : 'system');
+    const theirs = typeof quote.forwarded_from === 'string' ? ` ${forwardedWords(quote.forwarded_from)}` : '';
+    const author = (act && words ? tr('chat.quote.your_words', 'Your words') : authorOf(words ? 'user' : 'system')) + theirs;
     const label = !act ? tr('chat.quote.label', 'Quoted message') : form
         ? tr('chat.quote.form_submitted', 'Form submitted by you') : tr('chat.quote.card_action', 'Card action by you');
     const place = [quote.where, formatTime(quote.ts)?.short || ''].filter(Boolean);

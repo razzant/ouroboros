@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place, open_nav
 from tests.settings_browser_helpers import open_settings
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 
@@ -169,8 +170,7 @@ def test_empty_main_greeting_contract(direct_server_with_data, engine):
             page.click("#project-panel-close")
 
             # (b) The preference is hidden: Settings › Appearance has no greeting control, and the home no row for one.
-            page.locator('[data-nav-page="settings"]').click()
-            page.wait_for_selector("#page-settings.active")
+            open_nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]").inner_text().lower()
             assert "appearance" in home and "greeting" not in home and "welcome" not in home
             level = open_settings(page, "appearance")
@@ -181,10 +181,9 @@ def test_empty_main_greeting_contract(direct_server_with_data, engine):
             assert "theme" in appearance
             assert "greeting" not in appearance and "welcome" not in appearance
             _shoot_both_widths(page, evidence, "settings-appearance")
-            # Returning to Main reads the preferences once. That read lands before (c) writes: served after the
-            # write it brings the new sentence to this open page, which is a read, not a push (a slow runner did it).
-            with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/api/ui/preferences")):
-                page.locator('[data-nav-page="chat"]').click()
+            # Main went on living under the window: closing it is no return and reads no preferences, so what (c) writes
+            # below reaches this open page neither by a push nor by a read.
+            close_place(page)
 
             # (c) The existing API validates and merges a custom sentence. Nothing pushes
             # it to an open page; Main reads it when it next connects, as text, not markup.

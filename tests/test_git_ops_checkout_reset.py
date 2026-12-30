@@ -18,7 +18,7 @@ import pytest
 import supervisor.git_ops as git_ops
 
 from tests._git_ops_recovery_shared import _git
-from tests._workspace_git import git_repository
+from tests._workspace_git import commit, git_repository
 
 _REAL_RUN = subprocess.run
 
@@ -563,33 +563,29 @@ def test_checkout_and_reset_blocks_on_merge_in_progress(monkeypatch, tmp_path):
     assert events and events[-1]["type"] == "reset_blocked_unsynced_state"
     assert events[-1]["dirty_count"] == 0
 
+
+def _arm_apply(monkeypatch, repo, target, *, phase="applying_replace"):
+    from supervisor import update_merge
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", repo.parent / "data")
+    monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_local_branch": "ouroboros"})
+    update_merge.write_update_tx({"phase": phase, "pre_update_branch": "ouroboros", "target_sha": target})
+    git_ops._write_update_intent({"branch": "ouroboros", "target_sha": target})
+
+
+def _apply_target(monkeypatch, tmp_path):
+    repo = git_repository(tmp_path / "repo")
+    (repo / "BIBLE.md").write_bytes(b"constitution\n")
+    target = commit(repo)
+    _git(repo, "checkout", "-qb", "ouroboros", "HEAD^")  # only the target has a constitution
+    _arm_apply(monkeypatch, repo, target)
+    return _git(repo, "rev-parse", "HEAD"), target
+
+
 def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path):
-    import supervisor.update_merge as update_merge
-
-    tmp_path = git_repository(tmp_path / "repo")
-
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
-    monkeypatch.setattr(
-        git_ops,
-        "_read_managed_repo_meta",
-        lambda: {
-            "managed_remote_name": "managed",
-            "managed_remote_branch": "ouroboros",
-            "managed_remote_stable_branch": "ouroboros-stable",
-        },
-    )
-    monkeypatch.setattr(
-        git_ops,
-        "_read_update_intent",
-        lambda: {"branch": "ouroboros", "target_sha": "remote-sha"},
-    )
-    monkeypatch.setattr(
-        update_merge,
-        "read_update_tx_strict",
-        lambda: ("valid", {"phase": "applying_replace", "target_sha": "remote-sha"}),
-    )
-    monkeypatch.setattr(git_ops._update_source, "official_ref_has_constitution", lambda *_a, **_k: True)
+    before, target = _apply_target(monkeypatch, tmp_path)
     monkeypatch.setattr(git_ops, "load_state", lambda: {})
 
     saved_state = {}
@@ -598,10 +594,8 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
 
     def fake_git_capture(cmd, **_kwargs):
         if cmd == ["git", "rev-parse", "HEAD"]:
-            return 0, "before-head", ""
-        if cmd == ["git", "rev-parse", "--verify", "remote-sha^{commit}"]:  # the checkout's source, verified once
-            return 0, "remote-sha", ""
-        if cmd == ["git", "rev-list", "--left-right", "--count", "ouroboros...remote-sha"]:
+            return 0, before, ""
+        if cmd == ["git", "rev-list", "--left-right", "--count", f"ouroboros...{target}"]:
             return 0, "0 1", ""
         raise AssertionError(cmd)
 
@@ -618,7 +612,7 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
         if cmd[:2] == ["git", "clean"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "rev-parse"] and cmd[-1] == "HEAD":
-            return subprocess.CompletedProcess(cmd, 0, stdout="remote-sha\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=target + "\n", stderr="")
         raise AssertionError(cmd)
 
     monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
@@ -631,49 +625,25 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
 
     assert ok
     assert message == "ok"
-    assert ["git", "checkout", "-B", "ouroboros", "remote-sha"] in calls
+    assert ["git", "checkout", "-B", "ouroboros", target] in calls
     assert saved_state["current_branch"] == "ouroboros"
-    assert saved_state["current_sha"] == "remote-sha"
+    assert saved_state["current_sha"] == target
+    assert git_ops._read_update_intent()["target_sha"] == target
+
 
 def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatch, tmp_path):
-    import supervisor.update_merge as update_merge
-
-    tmp_path = git_repository(tmp_path / "repo")
-
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
-    monkeypatch.setattr(
-        git_ops,
-        "_read_managed_repo_meta",
-        lambda: {
-            "managed_remote_name": "managed",
-            "managed_remote_branch": "ouroboros",
-        },
-    )
-    monkeypatch.setattr(
-        git_ops,
-        "_read_update_intent",
-        lambda: {"branch": "ouroboros", "target_sha": "remote-sha"},
-    )
-    monkeypatch.setattr(
-        update_merge,
-        "read_update_tx_strict",
-        lambda: ("valid", {"phase": "applying_replace", "target_sha": "remote-sha"}),
-    )
-    monkeypatch.setattr(git_ops._update_source, "official_ref_has_constitution", lambda *_a, **_k: True)
+    before, target = _apply_target(monkeypatch, tmp_path)
     monkeypatch.setattr(git_ops, "load_state", lambda: {})
-    monkeypatch.setattr(git_ops, "save_state", lambda _state: None)
+    monkeypatch.setattr(git_ops, "update_state", lambda mutator, **_kw: mutator({}))
     monkeypatch.setattr(git_ops, "append_jsonl", lambda _path, _payload: None)
 
     capture_calls = []
 
     def fake_git_capture(cmd, **_kwargs):
         if cmd == ["git", "rev-parse", "HEAD"]:
-            return 0, "before-head", ""
+            return 0, before, ""
         capture_calls.append(cmd)
-        if cmd == ["git", "rev-parse", "--verify", "remote-sha^{commit}"]:
-            return 0, "remote-sha", ""
-        if cmd == ["git", "rev-list", "--left-right", "--count", "ouroboros...remote-sha"]:
+        if cmd == ["git", "rev-list", "--left-right", "--count", f"ouroboros...{target}"]:
             return 0, "2 1", ""
         if cmd[:2] == ["git", "branch"] and cmd[-1] == "ouroboros":
             return 0, "", ""
@@ -685,7 +655,7 @@ def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatc
         if cmd[:2] in (["git", "reset"], ["git", "clean"], ["git", "checkout"]):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "rev-parse"] and cmd[-1] == "HEAD":
-            return subprocess.CompletedProcess(cmd, 0, stdout="remote-sha\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=target + "\n", stderr="")
         raise AssertionError(cmd)
 
     monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
@@ -700,36 +670,14 @@ def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatc
     assert message == "ok"
     assert any(cmd[:2] == ["git", "branch"] and cmd[-1] == "ouroboros" for cmd in capture_calls)
 
+
 def test_checkout_and_reset_blocks_when_update_ahead_check_fails(monkeypatch, tmp_path):
-    import supervisor.update_merge as update_merge
-
-    tmp_path = git_repository(tmp_path / "repo")
-
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
-    monkeypatch.setattr(
-        git_ops,
-        "_read_managed_repo_meta",
-        lambda: {"managed_remote_name": "managed", "managed_remote_branch": "ouroboros"},
-    )
-    monkeypatch.setattr(
-        git_ops,
-        "_read_update_intent",
-        lambda: {"branch": "ouroboros", "target_sha": "remote-sha"},
-    )
-    monkeypatch.setattr(
-        update_merge,
-        "read_update_tx_strict",
-        lambda: ("valid", {"phase": "applying_replace", "target_sha": "remote-sha"}),
-    )
-    monkeypatch.setattr(git_ops._update_source, "official_ref_has_constitution", lambda *_a, **_k: True)
+    before, target = _apply_target(monkeypatch, tmp_path)
 
     def fake_git_capture(cmd, **_kwargs):
         if cmd == ["git", "rev-parse", "HEAD"]:
-            return 0, "before-head", ""
-        if cmd == ["git", "rev-parse", "--verify", "remote-sha^{commit}"]:
-            return 0, "remote-sha", ""
-        if cmd == ["git", "rev-list", "--left-right", "--count", "ouroboros...remote-sha"]:
+            return 0, before, ""
+        if cmd == ["git", "rev-list", "--left-right", "--count", f"ouroboros...{target}"]:
             return 128, "", "bad revision"
         raise AssertionError(cmd)
 
@@ -752,61 +700,48 @@ def test_checkout_and_reset_blocks_when_update_ahead_check_fails(monkeypatch, tm
 
     assert ok is False
     assert "Could not preserve local branch before official update" in message
-    assert ["git", "checkout", "-B", "ouroboros", "remote-sha"] not in checkout_calls
+    assert ["git", "checkout", "-B", "ouroboros", target] not in checkout_calls
     # A refusal that proves no tree step ran: no rollback may then restore over the local work.
     assert getattr(outcome, "before_tree_effects", False) is True
 
-def test_checkout_and_reset_invalid_update_intent_never_falls_back_to_branch_tip(
-    monkeypatch, tmp_path
-):
-    import supervisor.update_merge as update_merge
 
-    tmp_path = git_repository(tmp_path / "repo")
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
-    monkeypatch.setattr(
-        git_ops,
-        "_read_managed_repo_meta",
-        lambda: {"managed_remote_name": "managed", "managed_remote_branch": "ouroboros"},
-    )
-    monkeypatch.setattr(
-        git_ops,
-        "_read_update_intent",
-        lambda: {"branch": "ouroboros", "target_sha": "missing-sha"},
-    )
-    monkeypatch.setattr(
-        update_merge,
-        "read_update_tx_strict",
-        lambda: ("valid", {"phase": "applying_replace", "target_sha": "missing-sha"}),
-    )
-    cleared = []
-    monkeypatch.setattr(git_ops, "_clear_update_intent", lambda: cleared.append(True) or True)
-    monkeypatch.setattr(git_ops, "append_jsonl", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        git_ops,
-        "git_capture",
-        lambda cmd: (1, "", "unknown revision")
-        if cmd == ["git", "rev-parse", "--verify", "missing-sha^{commit}"]
-        else (0, "before-head", "") if cmd == ["git", "rev-parse", "HEAD"]
-        else (_ for _ in ()).throw(AssertionError(cmd)),
-    )
-    monkeypatch.setattr(
-        git_ops.subprocess,
-        "run",
-        _git_only(lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("invalid intent must not touch the checkout")
-        )),
-    )
+@pytest.mark.parametrize("fault", ["missing-commit", "short-id", "missing-blob", "non-regular"])
+def test_checkout_and_reset_invalid_update_intent_never_falls_back_to_branch_tip(monkeypatch, tmp_path, fault):
+    from ouroboros import store_switch
+    from supervisor import update_merge
+    from tests.test_git_ops_rescue_snapshot import _fail_first_tree_command
 
-    ok, message = git_ops.checkout_and_reset(
-        "ouroboros",
-        reason="ui_update_apply",
-        unsynced_policy="ignore",
-    )
+    repo = git_repository(tmp_path / "repo", identity=True)
+    (repo / "BIBLE.md").write_bytes(b"constitution\n")
+    target = commit(repo)
+    if fault == "short-id":
+        target = target[:12]  # resolves to the real commit, but is not the pinned full ID
+    elif fault == "missing-commit":
+        target = "a" * len(target)
+    elif fault == "missing-blob":
+        oid = _git(repo, "rev-parse", f"{target}:BIBLE.md")
+        (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(repo / ".git" / "missing-blob")
+    else:
+        # A tree entry with a symlink's mode, even on hosts without symlink support.
+        oid = _git(repo, "rev-parse", f"{target}:BIBLE.md")
+        _git(repo, "update-index", "--cacheinfo", f"120000,{oid},BIBLE.md")
+        _git(repo, "commit", "-qm", "link")
+        target = _git(repo, "rev-parse", "HEAD")
 
-    assert ok is False
-    assert "checkout was left unchanged" in message
-    assert cleared == [True]
+    deferred = fault == "missing-blob"
+    _arm_apply(monkeypatch, repo, target, phase="pending_boot_smoke" if deferred else "applying_replace")
+    intent, tx = git_ops._read_update_intent(), update_merge.read_update_tx_strict()
+    _fail_first_tree_command(monkeypatch)
+    if deferred:
+        outcome = store_switch.switching_owner("update_replace")(intent)
+    else:
+        outcome = git_ops.checkout_and_reset("ouroboros", reason="ui_update_apply")
+
+    assert not outcome.ok and outcome.before_tree_effects
+    assert "BIBLE.md" in outcome.message and target[:12] in outcome.message
+    assert git_ops._read_update_intent() == intent
+    assert update_merge.read_update_tx_strict() == tx
+
 
 def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
     monkeypatch, tmp_path
@@ -829,15 +764,8 @@ def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
     monkeypatch.setattr(
         git_ops,
         "git_capture",
-        lambda cmd: (0, "intent-sha", "")
-        if cmd == ["git", "rev-parse", "--verify", "intent-sha^{commit}"]
-        else (0, "before-head", "") if cmd == ["git", "rev-parse", "HEAD"]
+        lambda cmd: (0, "before-head", "") if cmd == ["git", "rev-parse", "HEAD"]
         else (_ for _ in ()).throw(AssertionError(cmd)),
-    )
-    monkeypatch.setattr(
-        git_ops._update_source,
-        "official_ref_has_constitution",
-        lambda *_a, **_k: True,
     )
     monkeypatch.setattr(git_ops, "append_jsonl", lambda *_a, **_k: None)
     monkeypatch.setattr(git_ops, "_clear_update_intent", lambda: True)
@@ -860,45 +788,29 @@ def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
         assert ok is False
         assert "checkout was left unchanged" in message
 
-def test_checkout_and_reset_rejects_target_without_constitution(monkeypatch, tmp_path):
-    import supervisor.update_merge as update_merge
 
-    tmp_path = git_repository(tmp_path / "repo")
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
-    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed": True})
-    monkeypatch.setattr(
-        git_ops,
-        "_read_update_intent",
-        lambda: {"branch": "ouroboros", "target_sha": "target-sha"},
-    )
-    monkeypatch.setattr(
-        update_merge,
-        "read_update_tx_strict",
-        lambda: ("valid", {"phase": "applying_replace", "target_sha": "target-sha"}),
-    )
-    monkeypatch.setattr(
-        git_ops,
-        "git_capture",
-        lambda cmd: (0, "target-sha", "")
-        if cmd == ["git", "rev-parse", "--verify", "target-sha^{commit}"]
-        else (0, "before-head", "") if cmd == ["git", "rev-parse", "HEAD"]
-        else (_ for _ in ()).throw(AssertionError(cmd)),
-    )
-    monkeypatch.setattr(
-        git_ops._update_source,
-        "official_ref_has_constitution",
-        lambda *_a, **_k: False,
-    )
-    monkeypatch.setattr(git_ops, "append_jsonl", lambda *_a, **_k: None)
-    monkeypatch.setattr(git_ops, "_clear_update_intent", lambda: True)
+@pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
+def test_checkout_and_reset_rejects_target_without_constitution(monkeypatch, tmp_path, empty):
+    from tests.test_git_ops_rescue_snapshot import _fail_first_tree_command
 
-    ok, message = git_ops.checkout_and_reset(
-        "ouroboros", reason="ui_update_apply", unsynced_policy="ignore"
-    )
+    repo = git_repository(tmp_path / "repo")
+    target = _git(repo, "rev-parse", "HEAD")
+    if empty:
+        (repo / "BIBLE.md").write_bytes(b"")
+        target = commit(repo)
+    (repo / "BIBLE.md").write_bytes(b"working tree only\n")
+    _arm_apply(monkeypatch, repo, target)
+    _fail_first_tree_command(monkeypatch)
+    events = []
+    monkeypatch.setattr(git_ops, "append_jsonl", lambda path, payload: events.append(payload))
 
-    assert ok is False
-    assert "checkout was left unchanged" in message
+    outcome = git_ops.checkout_and_reset("ouroboros", reason="ui_update_apply")
+
+    assert not outcome.ok and outcome.before_tree_effects
+    assert "checkout was left unchanged" in outcome.message
+    assert not git_ops._read_update_intent()
+    assert events[-1]["type"] == "managed_update_intent_invalid" and events[-1]["cleared"]
+    assert (repo / "BIBLE.md").read_bytes() == b"working tree only\n"
 
 
 # --- #5610: the commit examined is the one Git checks out, found once -------------------------

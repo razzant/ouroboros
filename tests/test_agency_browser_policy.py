@@ -14,12 +14,14 @@ from ouroboros import browser_policy, config
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.server_process import clear_service_binding, record_service_binding
 from ouroboros.tools import browser
-from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
 
 @pytest.fixture
 def control_page(tmp_path, monkeypatch):
     """A dedicated test service publishes its real process/socket identity."""
+    monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "full")
     hits = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -90,75 +92,95 @@ def test_local_file_reads_follow_parent_reach_without_a_workspace_fence(mode):
             "file:///outside/workspace/report.html", restricted=restricted, runtime_mode=mode) == ""
 
 
-def _evaluated(ctx, value):
+def _evaluated(tools, value):
     """The evaluated value. A successful evaluate carries its generation's browser
     conditions as a host note AFTER the clean data (#1606), never instead of it."""
-    text = browser._browser_action(ctx, "evaluate", value=value)
-    data, note, conditions = text.rpartition("\n\nBrowser conditions: ")
-    assert note and "Browser conditions: " + conditions == ctx.browser_state.browser_conditions, text
-    return data
+    result = tools.execute_result("browser_action", {"action": "evaluate", "value": value})
+    assert result.code == "OK" and result.producer_text is not None, result
+    conditions = tools._ctx.browser_state.browser_conditions
+    assert conditions.startswith("Browser conditions: ") and result.host_annotations == (conditions,), result
+    assert result.text == f"{result.producer_text}\n\n{conditions}", result
+    return result.producer_text
 
 
 @pytest.mark.browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_live_evaluate_reads_policy_words_and_cyber_posts_once(control_page, tmp_path, monkeypatch, engine):
-    from tests._safety_fixtures import disable_safety
-
-    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
+def test_live_evaluate_reads_policy_words_and_cyber_posts_once(control_page, tmp_path, monkeypatch, engine,
+                                                              safety_model_reply):
     url, hits = control_page
     monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "pro")
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    tools = ToolRegistry(tmp_path, tmp_path)
+    ctx = tools._ctx
     try:
         assert browser_policy.runtime_service_kind(url, ctx) == "main"
-        assert "Agency browser ready" in browser._browse_page(ctx, url, engine=engine)
+        opened = tools.execute_result("browse_page", {"url": url, "engine": engine})
+        assert opened.status == "ok" and "Agency browser ready" in opened.text, opened
         # These are literal strings, not HTTP operations or changes to settings.
         literal = "/api/owner/context-mode low /api/owner/safety-mode /api/owner/skills/x/attest-review "
         literal += "settings.json OUROBOROS_SUBAGENT_HARNESS OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS "
         literal += "OUROBOROS_POST_TASK_EVOLUTION OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE"
-        assert _evaluated(ctx, json.dumps(literal)) == literal
+        assert _evaluated(tools, json.dumps(literal)) == literal
+        safety_model_reply.assert_called_once()
         expression = "() => fetch('/api/settings', {method:'POST', body:JSON.stringify({"
         expression += "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS:'true'})}).then(r => r.json()).then(r => {"
         expression += "document.querySelector('#result').textContent='Completed '+r.received; return r.received;})"
-        assert "BROWSER_OWNER_CONTROL_BLOCKED" in browser._browser_action(ctx, "evaluate", value=expression)
+        blocked = tools.execute_result("browser_action", {"action": "evaluate", "value": expression})
+        assert blocked.status == "blocked" and "BROWSER_OWNER_CONTROL_BLOCKED" in blocked.text, blocked
         assert hits == []
         # The next operation reuses the browser and reads the effective mode.
         monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "cyber_pro")
-        assert _evaluated(ctx, expression) == "1"
+        assert _evaluated(tools, expression) == "1"
+        assert safety_model_reply.call_count == 3
         assert hits == [("/api/settings", {"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "true"})]
-        assert _evaluated(ctx, "document.querySelector('#result').textContent") == "Completed 1"
-        assert "Screenshot captured" in browser._browser_action(ctx, "screenshot")
+        assert _evaluated(tools, "document.querySelector('#result').textContent") == "Completed 1"
+        captured = tools.execute_result("browser_action", {"action": "screenshot"})
+        assert captured.status == "ok" and "Screenshot captured" in captured.text, captured
         screenshot = base64.b64decode(ctx.browser_state.last_screenshot_b64)
         assert screenshot.startswith(b"\x89PNG")
         screenshot_path = tmp_path / f"agency-{engine}.png"
         screenshot_path.write_bytes(screenshot)
         print(f"Browser evidence: {screenshot_path}")
-        with pytest.raises(Exception, match="SyntaxError"):
-            browser._browser_action(ctx, "evaluate", value="const = ;")
+        invalid = tools.execute_result("browser_action", {"action": "evaluate", "value": "const = ;"})
+        assert invalid.code == "TOOL_ERROR" and "SyntaxError" in invalid.text, invalid
         assert len(hits) == 1
-        assert _evaluated(ctx, "return 2 + 3;") == "5"
-        with pytest.raises(Exception, match="SyntaxError"):
-            browser._browser_action(ctx, "evaluate", value="window.effectCount = (window.effectCount || 0) + 1; JSON.parse('invalid')")
-        assert _evaluated(ctx, "window.effectCount") == "1"
+        assert _evaluated(tools, "return 2 + 3;") == "5"
+        failed = tools.execute_result("browser_action", {"action": "evaluate",
+            "value": "window.effectCount = (window.effectCount || 0) + 1; JSON.parse('invalid')"})
+        assert failed.code == "TOOL_ERROR" and "SyntaxError" in failed.text, failed
+        assert _evaluated(tools, "window.effectCount") == "1"
     finally:
         browser.cleanup_browser(ctx)
 
 
 @pytest.mark.browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_live_cyber_acting_access_preserves_explicit_readonly(control_page, tmp_path, monkeypatch, engine):
+def test_live_cyber_acting_access_preserves_explicit_readonly(control_page, tmp_path, monkeypatch, engine,
+                                                              safety_model_reply):
     url, hits = control_page
     monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "cyber_pro")
     readonly = ToolContext(repo_dir=tmp_path, drive_root=tmp_path,
         task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False))
-    assert "BROWSER_LOCAL_READONLY_BLOCKED" in browser._browse_page(readonly, url, engine=engine)
-    assert "BROWSER_LOCAL_READONLY_BLOCKED" in browser._browser_action(readonly, "evaluate", value="1+1")
+    tools = ToolRegistry(tmp_path, tmp_path)
+    tools.set_context(readonly)
+    try:
+        blocked = tools.execute_result("browse_page", {"url": url, "engine": engine})
+        assert blocked.status == "blocked" and "BROWSER_LOCAL_READONLY_BLOCKED" in blocked.text, blocked
+        # Dispatch refuses a read-only script before Safety would need an open document.
+        refused = tools.execute_result("browser_action", {"action": "evaluate", "value": "1+1"})
+        assert refused.code == "ACCESS_BLOCKED" and "BROWSER_LOCAL_READONLY_BLOCKED" in refused.text, refused
+        safety_model_reply.assert_not_called()
+    finally:
+        browser.cleanup_browser(readonly)
     acting = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, workspace_root=str(tmp_path),
         task_constraint=TaskConstraint(mode="acting_subagent", surface="self_worktree"))
+    tools.set_context(acting)
     try:
-        assert "Agency browser ready" in browser._browse_page(acting, url, engine=engine)
+        opened = tools.execute_result("browse_page", {"url": url, "engine": engine})
+        assert opened.status == "ok" and "Agency browser ready" in opened.text, opened
         code = "() => fetch('/api/owner/context-mode', {method:'POST', body:'{\"mode\":\"low\"}'})"
         code += ".then(r => r.json()).then(r => r.received)"
-        assert _evaluated(acting, code) == "1"
+        assert _evaluated(tools, code) == "1"
+        safety_model_reply.assert_called_once()
         assert hits == [("/api/owner/context-mode", {"mode": "low"})]
     finally:
         browser.cleanup_browser(acting)

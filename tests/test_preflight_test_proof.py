@@ -335,11 +335,12 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
             web.mkdir(parents=True)
             (web / "test.test.js").write_text("// test\n")
             monkeypatch.setattr(pr, "run_node_tests", lambda *a: None)
-    from tests._shared import retire_synthetic_gate_hold
+    from tests._shared import _retain_gate_source, retire_synthetic_gate_hold
     from tests.test_preflight_runner import _pin_preflight_root
+    from ouroboros.test_environment import owned_process_temp
 
-    temp_root = (ctx.drive_root.parent / "preflight-root").resolve()
-    temp_root.mkdir()
+    temp_root = (owned_process_temp() or ctx.drive_root.parent / "preflight-root").resolve()
+    temp_root.mkdir(exist_ok=True)
     _pin_preflight_root(monkeypatch, temp_root)
     try:
         result = pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx)
@@ -350,7 +351,11 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
         elif outcome != "node_missing":
             assert result
     finally:
-        retire_synthetic_gate_hold(candidate.repo_dir, temp_root, "live descendant")  # the stubbed lane proved no process
+        try:
+            if outcome == "containment":
+                retire_synthetic_gate_hold(candidate.repo_dir, temp_root, "live descendant")
+        finally:
+            _retain_gate_source(ctx.drive_root.parent, temp_root)
 
 
 @pytest.mark.parametrize("change", ["tree", "index", "head", "args", "env", "python", "workers", "serial", "timeout"])

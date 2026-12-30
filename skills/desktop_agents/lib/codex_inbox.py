@@ -111,15 +111,11 @@ def send(service: Any, corr_id: str, text: str, wait_sec: int, tool_deadline: fl
     detail = record.get("last_error") or {_PENDING: _OFFER_DETAIL, _ACK: _TAKEN_DETAIL}.get(status, _UNKNOWN_DETAIL)
     out = c.show_placement({"status": status, "detail": detail, "correlation_id": corr_id,
                             **c.turn_facts({**record, "status": status})}, c.missed_now(record))
-    if status == _PENDING:
-        out["guidance"] = "The original turn can still take this letter. Follow this reference; do not send it again."
-    elif status != _ACK:
-        out["guidance"] = ("Report the unconfirmed or missed correction now. Check this correlation_id in the sending "
-                           "room; never resend or switch transports.")
     if record.get("state") in (PENDING_SEND, WAITING):
         out["watched_until"] = record.get("expires_at")
-    elif record.get("carrier") == "inline":
-        # Only this worker observed the settled fact before returning. A lost worker leaves it due at lease end.
+    elif record.get("carrier") == "inline" and record.get("state") in (STEERED, FAILED):
+        # A take or a setup refusal ends here. An armed miss or lost ACK still owes the room its
+        # placement line after the lease, even if this worker loses its result on the way back.
         outbox.end_notice(f"peer-placement:{corr_id}")
     return out
 

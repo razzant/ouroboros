@@ -1152,6 +1152,29 @@ def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word
         assert [row.mode for row in sent[-2:]] == ["nano", "nano"] and _whole(sent[-1], 4) == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("status", [402, 403])
+def test_key_limit_at_a_full_window_asks_before_any_smaller_send(long_work, cards, monkeypatch, status):
+    from ouroboros import loop
+
+    work, refused = long_work.begin(300_000), []
+    capture = loop.last_physical_attempt_capture
+
+    def receipt():
+        current = capture()
+        return replace(current, refused_key="stamp") if current and refused and not cards else current
+
+    def turn(size, _kwargs):
+        if len(work.sent) > 4 and not cards:
+            refused.append(work.sent[-1].mode)
+            error = RuntimeError("Key spending limit reached")
+            error.status_code, error.task_resource_wait_reason = status, "api_key_billing"
+            raise error
+
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", receipt)
+    work.live(turn, *work.readings(4, size=199_000), loop_world.DONE)
+    assert len(refused) == 1 and refused[0] != "nano" and cards == ["primary"]
+
+
 @pytest.mark.parametrize("covered", [True, False], ids=["it-covers-the-smaller-one", "it-covers-neither"])
 def test_the_price_of_the_whole_request_opens_no_card_while_a_smaller_one_follows(long_work, cards, covered):
     """The same word about the price, in a work that can ask my human. The money left covers the round's request in Nano: it
@@ -1244,7 +1267,8 @@ def test_a_card_answered_inside_a_fallbacks_request_keeps_the_work_alive_on_what
     key without money: a card opens in it, and my human pays and presses Retry, or chooses another model there. The request
     is prepared anew inside the same call, from the view the work had, in the form that holds this length on the model they
     chose: Nano again for the same one or one as narrow, Max for a wide one."""
-    from ouroboros import loop, loop_model_call
+    from contextlib import nullcontext
+    from ouroboros import loop, loop_model_call, model_wait
 
     monkeypatch.setitem(loop_world.WINDOWS, "narrow", 280_000)
     calls, dispatch = [], loop._call_round_model
@@ -1257,7 +1281,13 @@ def test_a_card_answered_inside_a_fallbacks_request_keeps_the_work_alive_on_what
         if kwargs["model"] == "small" and not answered:
             step = calls[-1]
             answered.append((step.active_model, work.sent[-1].mode))
-            loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
+            waiter = model_wait.current_model_wait()
+            scope = (nullcontext() if (chosen == "small" or waiter is not None)
+                     else model_wait.operation_wait_scope(SimpleNamespace(overrides={}, tool_context=step.tools._ctx)))
+            with scope:
+                if chosen != "small":
+                    model_wait.current_model_wait().overrides[step.model_role] = {"model": chosen, "use_local": False}
+                loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
             answered.append((step.active_model, step.active_context_mode))
         elif size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
             _too_long()

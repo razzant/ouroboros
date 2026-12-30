@@ -67,7 +67,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h0"
+         },
+         {
+          "action": "stop",
+          "target": "h0",
+          "scope": "cascade"
+         }
+        ]
        },
        "h1": {
         "activity": "working",
@@ -79,7 +90,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h1"
+         },
+         {
+          "action": "stop",
+          "target": "h1",
+          "scope": "cascade"
+         }
+        ]
        },
        "h2": {
         "activity": "working",
@@ -91,7 +113,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h2"
+         },
+         {
+          "action": "stop",
+          "target": "h2",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -1549,7 +1582,14 @@
         ],
         "tails": [],
         "mark": "moving",
-        "started_at": 100.0
+        "started_at": 100.0,
+        "controls": [
+         {
+          "action": "stop",
+          "target": "pc-run",
+          "scope": "cascade"
+         }
+        ]
        },
        "pc-new": {
         "activity": "paused",
@@ -1572,7 +1612,14 @@
          }
         ],
         "tails": [],
-        "mark": "pause"
+        "mark": "pause",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "pc-new",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -2442,7 +2489,14 @@
          }
         ],
         "tails": [],
-        "mark": "pause"
+        "mark": "pause",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "sw-c",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -2583,7 +2637,28 @@
         "because": [],
         "tails": [],
         "mark": "moving",
-        "started_at": 100.0
+        "started_at": 100.0,
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "sn-c"
+         },
+         {
+          "action": "stop",
+          "target": "sn-c",
+          "scope": "cascade"
+         }
+        ],
+        "usage": {
+         "cost_presentation": {
+          "scope": "own",
+          "tracked_final": true,
+          "has_rows": true,
+          "tracked_amount": 0.04,
+          "has_unpriced": true,
+          "accounting_open": true
+         }
+        }
        }
       }
      },
@@ -3314,7 +3389,14 @@
          }
         ],
         "tails": [],
-        "mark": "still"
+        "mark": "still",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "qk",
+          "scope": "cascade"
+         }
+        ]
        },
        "qh-r2": {
         "activity": "working",
@@ -3945,7 +4027,29 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h"
+         },
+         {
+          "action": "stop",
+          "target": "h",
+          "scope": "cascade"
+         }
+        ],
+        "usage": {
+         "total_tokens": 1200000,
+         "cost_presentation": {
+          "scope": "own",
+          "tracked_final": true,
+          "has_rows": true,
+          "tracked_amount": 4.1,
+          "has_unpriced": false,
+          "accounting_open": false
+         }
+        }
        }
       }
      },

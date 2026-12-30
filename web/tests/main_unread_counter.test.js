@@ -9,6 +9,7 @@ import vm from 'node:vm';
 
 import * as readAhead from '../modules/read_ahead.js';
 import { IDLE_SUMMARY, pictureOwner } from '../modules/project_activity.js';
+import { isDoorId, settingsAddress } from '../modules/settings_pages.js';
 import { markView, paintStatusMark } from '../modules/status_mark.js';
 
 const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
@@ -308,6 +309,18 @@ test('the shared cursor only moves forward, and a write keeps what the server an
     assert.equal(h.api.mainUnreadCount(), 2);
 });
 
+test('the start\'s landing on an unread Main waits under an open place, and is spent once Main is seen or read', () => {
+    const landed = (h) => h.landings.length;
+    const covered = harness({ revision: 9, seen: 6, page: 'files' });
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 0, 'nothing lands off screen');
+    covered.context.state.activePage = 'chat';
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 1, 'and it was not spent there');
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 1, 'the start opens Main once');
+});
+
 test('a failed write changes nothing', async () => {
     const h = harness({ revision: 10, seen: 6, answer: () => { throw new Error('offline'); } });
     assert.equal(await h.api.markMainViewed(10), false);
@@ -340,7 +353,7 @@ function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90], updat
     });
     vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
         'renderProjectsNav', 'mergeMainSeenRevision', 'mergeProjectSeenRevisions',
-        'paintProjectsNav', 'paintNavToggles', 'applySharedSeen'].map(lift).join('\n') + '\n'
+        'paintProjectsNav', 'paintNavToggles', 'applySharedSeen'].map(lift).join('\n') + '\n' + liftLine('const awayMainUnread = ')
         + liftLine('const refreshSharedProjectSeen = ') + `
 let knownProjectsJson = null, lastProjectRows = [];
 const projectRooms = new Map(), projectActivityIndex = { aggregate: { owner: false } }, navToggleNames = new WeakMap();
@@ -379,6 +392,17 @@ test('the Main-only unread count reconciles on every visible Project snapshot ev
     assert.equal(h.api.mainUnreadCount(), 0);
     h.api.observeMainRevision(4);
     assert.equal(h.answers.length, 0, 'visible snapshots with neither missing nor unread cursors do not poll');
+});
+
+test("Main's new messages wait in the ☰ while a Project is the room chosen; a place over Main changes nothing there", () => {
+    const h = listHarness({ main: [4, 2] }), name = () => h.toggle.attrs['aria-label'];
+    for (const [page, project, said] of [['chat', null, 'Open navigation'], ['files', null, 'Open navigation'],
+        ['chat', 'p1', 'Open navigation · new messages'], ['files', 'p1', 'Open navigation · new messages']]) {
+        h.context.state.activePage = page;
+        h.context.navState.activeProjectId = project;
+        h.api.projectsWait(false);
+        assert.equal(name(), said, `${page} over ${project || 'Main'}`);
+    }
 });
 
 test("a Project row is unread by the same count as Main's number: its revision, its cursor, what was read ahead", () => {
@@ -520,15 +544,20 @@ test("a room beyond the feed counts and asks after another client's read though 
 // chat.js `resume` puts it as it was left (following: lands on what came; in older history: stays, ↓ marked, unread).
 // Pressed again while it is the page shown, it is an opening that lands an unread Main. A Project opening over Main
 // lands its own room.
-function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
+// `sheet`: the place opened as a phone's sheet, under which the rooms rest; under a window they go on living.
+function pageHarness({ unread = 0, page = 'files', project = null, sheet = false } = {}) {
     const claims = [];
+    let placeOpen = page !== 'chat';
     const context = vm.createContext({
         state: { activePage: page },
         navState: { activeProjectId: project, mobileDrawerOpen: false },
         beforePageLeaveHandlers: [],
         // chat.js: `showLatest` goes to the present (with `arrive`, onto what came); `resume` is a return, as left.
         mainChat: { showLatest(options) { claims.push(options?.arrive === true ? 'land' : 'latest'); },
-            resume(arrive) { claims.push(['resume', arrive]); }, closeTransient() {}, ws: { paused: page !== 'chat' } },
+            resume(arrive) { claims.push(['resume', arrive]); }, closeOver() {}, ws: { paused: sheet && page !== 'chat' } },
+        // The window over the rooms (place_window.js).
+        placeWindow: { show(next) { placeOpen = next !== 'chat'; }, takeFocus() {}, letGo() {}, covers: () => placeOpen, asSheet: () => sheet },
+        supersedeLandings() {},
         rooms: { suspend(room) { room.ws.paused = true; }, restore(room) { room.ws.paused = false; }, cover() {},
             forgetShownSelections(others, options) { context.forgottenSelections += 1; context.forgetOptions = options; } },
         // page_places.js: the page going reads its scrolls still waiting for their frame (commitPage).
@@ -537,7 +566,8 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         forgottenSelections: 0,
         roomCoversMain: () => true,
         document: { hidden: false, querySelectorAll: () => [], getElementById: () => ({ classList: { add() {} } }) },
-        pageNavigation: { go: async (_key, commit) => { commit(); return true; } },
+        pageNavigation: { go: async (_key, commit) => { commit(() => context.turned()); return true; } }, turned() {},
+        isDoorId, settingsAddress,
         window: { dispatchEvent() {} },
         CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
         updateUnreadBadge() {}, acknowledgeMainAfterPaint() {},
@@ -549,42 +579,62 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         },
         mainUnreadCount: () => unread,
     });
-    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'covered', 'mayLive', 'coverRooms', 'syncMainLifetime'].map(lift).join('\n')}
+    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'roomsOnScreen', 'underProject', 'covered', 'mayLive', 'coverRooms',
+        'syncMainLifetime'].map(lift).join('\n')}
         Object.assign(globalThis, { show: showPage, syncMainLifetime, enterMain });`, context);
     return { context, claims };
 }
 
-test('Main shown from another page is a return: chat.js `resume` puts it as left, unread on what came', async () => {
-    const unread = pageHarness({ unread: 2 });
+test('Main shown from under a sheet is a return: chat.js `resume` puts it as left, unread on what came', async () => {
+    const unread = pageHarness({ unread: 2, sheet: true });
     await unread.context.show('chat');
     assert.deepEqual(unread.claims, [['resume', true]], 'one claim, the return: no landing over a place left in older history');
     assert.equal(unread.context.mainChat.ws.paused, false, 'and Main is back from away');
-    const read = pageHarness();
+    const read = pageHarness({ sheet: true });
     await read.context.show('chat');
     assert.deepEqual(read.claims, [['resume', false]], 'a read Main returns as left');
-    const opening = pageHarness({ unread: 2 });
+    const opening = pageHarness({ unread: 2, sheet: true });
     await opening.context.show('chat', { closeProject: false, sync: false });  // as openProjectPanel shows the page
     assert.deepEqual(opening.claims, [], 'a Project opening over Main: Main returns when it is shown again');
-    const leaving = pageHarness({ unread: 2, page: 'chat' });
+    const leaving = pageHarness({ unread: 2, page: 'chat', sheet: true });
     await leaving.context.show('settings');
-    assert.deepEqual(leaving.claims, [], 'another page shown while Main has news claims nothing for Main');
-    assert.equal(leaving.context.mainChat.ws.paused, true, 'Main behind another page is away');
+    assert.deepEqual(leaving.claims, [], 'a place opened while Main has news claims nothing for Main');
+    assert.equal(leaving.context.mainChat.ws.paused, true, 'Main under a sheet is away');
 });
 
-test('the rooms hear of the page that comes over them, or leaves them, before it is shown and takes the focus', async () => {
-    // room_retire.js `cover` keeps a room's selection then, which ends in WebKit as the focus goes; told twice, it does nothing.
-    const { context } = pageHarness({ page: 'chat', project: 'nova' }), order = [];
-    context.projectInstances.set('nova', { id: 'nova' });
-    context.rooms.cover = (room, covered) => { if (room) order.push([room.id || 'main', covered]); };
-    context.rooms.suspend = () => { if (context.state.activePage === 'chat') order.push(['main rests']); };
+test('under a window Main goes on living: it closes with no return and no landing, news or none', async () => {
+    for (const unread of [0, 2]) {
+        const { context, claims } = pageHarness({ unread, page: 'chat' });
+        await context.show('settings');
+        assert.equal(context.mainChat.ws.paused, false, 'it hears and draws what comes');
+        await context.show('files');
+        await context.show('chat', { closeProject: false });  // as every way of closing the window commits it (leavePlace)
+        assert.deepEqual([claims, context.mainChat.ws.paused], [[], false], 'the feed stands as if the window had never been');
+    }
+});
+
+test('a place opens in one order: what lies over the app closes, the rooms are covered, the window, the returns, the place hears, the focus', async () => {
+    // room_retire.js `cover` keeps a room's selection, which ends in WebKit as the focus goes; told twice, it does nothing.
+    const { context, claims } = pageHarness({ page: 'chat', project: 'nova' }), order = [], room = (id) => ({ closeOver: () => order.push([id, 'closes']) });
+    context.projectInstances.set('nova', Object.assign(room('nova'), { id: 'nova' }));
+    Object.assign(context.mainChat, room('main'));
+    context.rooms.cover = (each, covered) => order.push([each.id || 'main', covered]);
     context.window.dispatchEvent = (event) => order.push(['shown', event.detail?.page]);
+    context.turned = () => order.push(['returns']);
+    const { show } = context.placeWindow;
+    Object.assign(context.placeWindow, { show: (page) => { order.push(['window', page]); show(page); }, takeFocus: () => order.push(['focus']), letGo: () => order.push(['the place left lets go']) });
+    context.supersedeLandings = () => order.push(['landings end']);
+    context.updateUnreadBadge = () => order.push(['a count of the list']);  // the navigation sync paints it, once
     await context.show('settings');
-    assert.deepEqual(order.splice(0), [['main rests'], ['main', true], ['nova', true], ['shown', 'settings']],
-        'Main rests while it still has the box its place is measured in');
+    assert.deepEqual(order.splice(0), [['main', 'closes'], ['nova', 'closes'], ['main', true], ['nova', true], ['window', 'settings'], ['returns'],
+        ['shown', 'settings'], ['landings end'], ['focus']]);
+    assert.deepEqual([context.navState.activeProjectId, claims], ['nova', []], 'the open Project stays under it');
     await context.show('files');
-    assert.deepEqual(order.splice(0), [['main', true], ['shown', 'files']], 'the Project closed as the first page came');
-    await context.show('chat');
-    assert.deepEqual(order, [['main', false], ['shown', 'chat']]);
+    assert.deepEqual(order.splice(0), [['the place left lets go'], ['main', true], ['nova', true], ['window', 'files'], ['returns'], ['shown', 'files'],
+        ['landings end'], ['focus']], 'another place takes its room in the same window');
+    await context.show('chat', { closeProject: false });
+    assert.deepEqual(order, [['the place left lets go'], ['window', 'chat'], ['returns'], ['shown', 'chat']],
+        'closed, the rooms hear nothing before the window has gone, and nothing of theirs takes the focus here');
 });
 
 test("Main pressed again while shown (its row) lands what came; read, under a Project, or for a task's place it does not", async () => {
@@ -597,7 +647,7 @@ test("Main pressed again while shown (its row) lands what came; read, under a Pr
     const covered = pageHarness({ unread: 2, page: 'chat', project: 'p1' });
     await covered.context.show('chat');
     assert.deepEqual(covered.claims, ['closed'], 'the Project closes and Main returns from under it, not an opening');
-    const task = pageHarness({ unread: 2 });
+    const task = pageHarness({ unread: 2, sheet: true });
     await task.context.show('chat', { reveal: true });
     assert.deepEqual(task.claims, [['resume', true]],
         "a task's place (ouro:open-task) lands nothing: Main comes back as left, and the reveal's own claim follows");
@@ -653,7 +703,7 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
         h.context.shown();
         h.context.syncNavigationState();  // a projects-list repaint while still hidden
         assert.equal(h.context.mainChat.ws.paused, covered, 'hidden, Main stays as it was');
-        assert.equal(suspended.filter(args => args.length).length, 0, 'no window suspension exists any more');
+        assert.equal(suspended.filter(([under]) => under !== 'room').length, 0, 'no window suspension exists any more');
         assert.equal(stateReads, 0, 'hidden, the page reads no state');
         if (covered) h.context.navState.activeProjectId = null;  // the Project went away while the window was hidden
         h.context.document.hidden = false;
@@ -666,10 +716,10 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
     }
 });
 
-test('a window shown again brings the open Project back, over Main or beside it, but not under an open place', () => {
-    for (const [page, covers, back, mainAway] of [['chat', false, ['nova'], false], ['chat', true, ['nova'], true],
-        ['settings', false, [], true]]) {
-        const h = pageHarness({ page, project: 'nova' }), restored = [];
+test('a window shown again brings the open Project back, over Main or beside it, but not from its rest under a sheet', () => {
+    for (const [page, covers, back, mainAway, sheet] of [['chat', false, ['nova'], false], ['chat', true, ['nova'], true],
+        ['settings', false, ['nova'], false], ['settings', false, [], true, true]]) {
+        const h = pageHarness({ page, project: 'nova', sheet }), restored = [];
         h.context.projectInstances.set('nova', { id: 'nova' });
         h.context.roomCoversMain = () => covers;
         h.context.mainChat.ws.paused = false;
@@ -679,7 +729,7 @@ test('a window shown again brings the open Project back, over Main or beside it,
             refreshProjectsNav() {},
         }));
         for (const hidden of [true, false]) { h.context.document.hidden = hidden; h.context.shown(); }
-        assert.deepEqual([restored, h.context.mainChat.ws.paused], [back, mainAway], `${page}, ${covers ? 'covering' : 'beside'} Main`);
+        assert.deepEqual([restored, h.context.mainChat.ws.paused], [back, mainAway], `${page}${sheet ? ' as a sheet' : ''}, ${covers ? 'covering' : 'beside'} Main`);
     }
 });
 
@@ -694,23 +744,32 @@ test('a notification opens Main on what came and a Project at its latest, outran
         showPage: async (...args) => { shown.push(args); return true; },
         enterMain: (how) => entered.push(how),
         openProjectPanel: (project, options) => opened.push([project.id, options]),
-        closeNotificationReaders() {},
+        closeNotificationReaders() {}, pageNavigation: { capture: () => 'the place left' },
     });
-    vm.runInContext(liftBlock('getNotifier().configure('), context);
+    vm.runInContext('let projectNavigationGeneration = 4; globalThis.goOn = () => { projectNavigationGeneration += 1; };\n' + liftBlock('getNotifier().configure('), context);
     await activation.openMain();
     assert.deepEqual([shown, entered], [[['chat']], ['notification']]);
     await activation.openProject({ id: 'p1' }, { taskId: 't1' });
     assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['p1', { taskId: 't1', latest: true }]]);
+    const left = activation.capture();
+    assert.deepEqual([left.origin, left.current()], ['the place left', true]);
+    context.goOn();
+    assert.equal(left.current(), false, 'any navigation since the press outranks its answer');
 });
 
 test("a task opened in Main (ouro:open-task) shows Main as a reveal, never as an opening", async () => {
     const listeners = {}, shown = [];
+    const revealed = [];
     const context = vm.createContext({
         window: { addEventListener: (type, listener) => { listeners[type] = listener; } },
         showPage: async (...args) => { shown.push(args); return false; },  // stop there: the reveal is another test's
-        state: { activePage: 'chat' }, revealQuotedSource: async () => ({ state: 'found' }), showToast() {}, tr: (_k, s) => s,
+        pageNavigation: { capture: (door) => `left at ${door}` },
+        state: { activePage: 'chat' }, revealQuotedSource: async (...args) => { revealed.push(args); return { state: 'found' }; }, showToast() {}, tr: (_k, s) => s,
     });
     vm.runInContext(liftBlock("window.addEventListener('ouro:open-task'"), context);
-    await listeners['ouro:open-task']({ detail: { task_id: 't1', chat_id: 1 } });
-    assert.deepEqual(JSON.parse(JSON.stringify(shown)), [['chat', { reveal: true }]]);
+    await listeners['ouro:open-task']({ detail: { task_id: 't1', chat_id: 1, opener: 'its row' } });
+    assert.deepEqual(JSON.parse(JSON.stringify(shown)), [['chat', { reveal: true, origin: 'left at its row' }]], 'its return is held at the press, by the pressed door');
+    await listeners['ouro:open-task']({ detail: { task_id: 't2', chat_id: 7, opener: 'its row' } });
+    assert.deepEqual([shown.length, revealed.map(([address, chat, , , , origin]) => [address, chat, origin])], [1, [['task:t2', 7, 'left at its row']]],
+        'a Project shows only after two reads: the same return waits for it');
 });

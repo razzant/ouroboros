@@ -654,11 +654,12 @@ def test_a_pre_commit_run_masks_only_its_known_roots(tmp_path):
                 f"{scratch}-old and {scratch}b are different folders\n"
                 f"FAILED {failed} - assert (3 + 4) == 8")
 
-    lanes = [{"lane": "pytest", "pass": "parallel", "returncode": 1, "containment_error": f"retained {scratch}\\repo"}]
+    lanes = [{"lane": "pytest", "pass": "parallel", "returncode": 1, "containment_error": f"retained {scratch}\\repo",
+              "overload_stop": f"stopped {scratch}\\repo"}]
     run, section = _attempt(tmp_path, scratch=scratch, lanes=lanes,
                             verdict=lambda evidence, repo: diagnoses(scratch, evidence, repo))
     expected = diagnoses("<test scratch>", "<test evidence>", "<repository>")
-    assert run["diagnosis"] == expected and "retained <test scratch>" in section
+    assert run["diagnosis"] == expected and "retained <test scratch>" in section and "stopped <test scratch>" in section
     assert section.count("<test scratch>") >= 4 and "<test evidence>" in section and "<repository>" in section
     assert not any(run[key] in section for key in ("evidence", "repository"))
 
@@ -701,10 +702,15 @@ def test_an_absent_terminal_claims_nothing_and_a_post_commit_run_is_not_masked(t
     assert not {"diagnosis", "failed_tests"} & missing.keys()
     assert "result.json is unavailable" in section and missing["evidence"] not in section
 
-    scratch = tmp_path / "gate scratch"
+    scratch, secret = tmp_path / "gate scratch", "ghp_" + "a1B2" * 9
+    said = f"pid 7 of {scratch} was started with GITHUB_TOKEN={secret}"
     post, section = _attempt(tmp_path / "post", scratch=str(scratch), phase="post_commit",
+                             lanes=[{"lane": "node", "returncode": 0, "containment_error": said, "overload_stop": said}],
                              verdict=lambda _e, _r: f"⚠️ red under {scratch}")
     assert post["diagnosis"] == f"⚠️ red under {scratch}"
+    # What a lane said of its processes keeps their pids and places after the commit, never a credential.
+    assert all(post["lanes"][0][key].startswith(f"pid 7 of {scratch} ") for key in ("containment_error", "overload_stop"))
+    assert secret not in json.dumps(post) + section
     assert "masked_locations" not in post
     assert post["diagnosis"] in section and "credentials redacted" in section and "locations" not in section
 
@@ -792,6 +798,45 @@ def test_a_lane_start_is_claimed_only_from_the_runners_record_of_an_acquired_pro
     assert attempt_outcome({"execution": "attempted", "lanes": [node_green]}) == "interrupted"
     assert attempt_outcome({"execution": "executed", "lanes": [timed_out]}) == "interrupted"
     assert attempt_outcome({"execution": "executed", "lanes": [{**timed_out, "returncode": 1}]}) == "failed"
+
+
+def test_a_memory_stop_keeps_prior_test_failures_but_the_warm_never_decides():
+    from ouroboros.preflight_inventory import attempt_outcome
+
+    warm = {"lane": "warm", "returncode": 1}
+    stopped = {"lane": "pytest", "returncode": -9, "overload_stop": "memory"}
+    run = {"execution": "executed", "lanes": [warm, stopped]}
+    assert attempt_outcome(run) == "interrupted"
+    # Exit 5 means no tests only to pytest.
+    assert attempt_outcome({**run, "lanes": [warm, {"lane": "pytest", "returncode": 5}, stopped]}) == "interrupted"
+    assert attempt_outcome({**run, "lanes": [{"lane": "node", "returncode": 5}, warm, stopped]}) == "failed"
+    assert attempt_outcome({**run, "lanes": [warm, {"lane": "pytest", "returncode": 1}, stopped]}) == "failed"
+
+
+@pytest.mark.parametrize("source", ["attempt", "terminal"])
+def test_a_lane_that_raised_keeps_both_masked_facts_even_with_one_record_lost(tmp_path, source):
+    from ouroboros.preflight_inventory import record_failed_attempt
+
+    scratch, secret = tmp_path / "scratch", "ghp_" + "a1B2" * 9
+    stop = f"largest pid=7 name={scratch / 'worker'} GITHUB_TOKEN={secret}"
+    left = f"unconfirmed pid=8 in {scratch} GITHUB_TOKEN={secret}"
+    ctx = SimpleNamespace(repo_dir=tmp_path / "repo", _preflight_test_evidence=str(tmp_path))
+    if source == "attempt":
+        record_failed_attempt(ctx, None, None, None, {
+            "path": tmp_path, "execution": "executed", "overload_stop": stop,
+            "cleanup": (ctx.repo_dir, scratch, scratch / "repo", True, left)})
+    else:
+        (tmp_path / "result.json").write_text(json.dumps({
+            "phase": pr.PRE_COMMIT_PHASE, "execution": "executed", "verdict": "interrupted",
+            "scratch": str(scratch), "overload_stop": stop, "containment_error": left}), encoding="utf-8")
+
+    exhibit = receipts.execution_exhibit(ctx)
+    [run] = exhibit["observed"]
+    assert (exhibit["status"], run["outcome"], run["lanes"]) == ("not_run", "interrupted", [])
+    section = receipts.execution_section(exhibit)
+    for key, fact in (("overload_stop", "pid=7"), ("lane_teardown", "pid=8")):
+        assert fact in run[key] and "<test scratch>" in run[key] and fact in section
+    assert str(scratch) not in section and secret not in json.dumps(run) + section
 
 
 def _tier_run(repo, ctx, monkeypatch, tier, **kwargs):

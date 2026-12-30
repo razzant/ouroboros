@@ -424,7 +424,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
-| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. Charts, diagrams and app cards on screen repaint when it comes and when it goes. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -462,6 +462,11 @@ the skill's next revision starts as usual. A page opened with `?hold=all` holds
 every module (and every widget and app frame) for that load. Declarative
 contributions stay available in both cases. A hang that begins later than that
 second is not held; the Skills switch turns the skill's code off live.
+
+Await `ctx.style` in `mount`. On ordinary exit, mounted modules pass their loaded
+sheets to one reload. Before paint `web/early_looks.js` skips held modules and waits
+up to a second. `ctx.style` reuses loaded sheets. Unclaimed sheets leave when the
+start ends or the initial contributions read fails.
 
 ## Lifecycle: install → review → enable → execute
 
@@ -814,6 +819,60 @@ starts in its own process group ends with it when the skill is turned off, and s
 does a server it put elsewhere on a declared port; on Windows that is everything it
 starts, so do not open a program for the person from a companion there.
 
+The host gives a companion its Host Service token as a plain environment string, so the
+companion can wrap it itself. An extension using PluginAPI instead uses
+`api.get_skill_token()` and reveals the value with `SkillToken.use_in_request()` only
+when building the request. The same rule applies to a wrapper or an opaque client:
+never print, log, serialize or persist the credential. For the HTTP call below, declare
+`net` alongside `companion_process` in the manifest. Here's a companion making a
+direct call to the origin the host supplies on `127.0.0.1`:
+
+```python
+import http.client
+import json
+import os
+from urllib.parse import urlsplit
+
+
+class HostToken:
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        self._value = value
+
+    def use_in_request(self):
+        return self._value
+
+    def __repr__(self):
+        return "<HostToken redacted>"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Host Service tokens are not serializable")
+
+
+def read_identity():
+    origin = urlsplit(os.environ["HOST_SERVICE_URL"])
+    port = origin.port
+    if (origin.scheme != "http" or not port or origin.netloc != f"127.0.0.1:{port}"
+            or origin.path not in ("", "/") or origin.query or origin.fragment):
+        raise ValueError("Expected the local Host Service origin")
+    token = HostToken(os.environ["HOST_SERVICE_TOKEN"])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/identity", headers={"x-skill-token": token.use_in_request()})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Host Service returned HTTP {response.status}")
+            return json.load(response)
+    finally:
+        connection.close()
+```
+
+`http.client` here reads no proxy settings and follows no redirects. With another
+client, disable proxy use for Host Service calls and follow a redirect only after
+verifying that it stays on loopback (item 12 of the
+[Skill Review Checklist](CHECKLISTS.md#skill-review-checklist)).
+
 ### Declaring MCP servers (Connect tools)
 
 A `script` or `extension` skill can ship stdio servers. Keep existing Node servers in
@@ -1031,7 +1090,7 @@ The manifest's `permissions` list governs PluginAPI calls and runtime behaviour:
 | `supervised_task` | Register an async task on the shared extension loop. |
 | `companion_process` | The skill may register a manifest-declared companion subprocess supervised by the host. |
 | `subscribe_event` | Subscribe to manifest-declared topics. Chat topics require owner grants; `skill.lifecycle` does not. Ordinary async handlers use the extension loop; sync handlers run on the publisher's thread. |
-| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) for a late answer's reply address and proof of the owner's chat for a file (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `code: "not_accepted"` (`503` before the chat opens or while the store is busy, `429` past a rate or in-flight limit) wrote and started nothing: the same delivery may be sent again; after no answer, or an unknown one, only a delivery with a `client_message_id` may be; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved`, `cancel_unsupported` or `refused` (the request to stop could not be recorded, so this call stopped nothing) — never a cancellation that did not happen. |
+| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5); a chat that reports the passage and not its place sends `start_utf16: null`, and then no row, authored or not, refuses the message. `transport.message` may carry the connector's facts of an owner message in the fields of a place message ("Places and focus transport ingress"): `forward_origin`, `external_reply`, `quote`, `text_link` entities; the host names a forward that comes without a `client_message_id`. Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?, reply_excerpt?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) for a late answer's reply address and proof of the owner's chat for a file (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with a position and no readable authored source with 400, named or not); `code: "not_accepted"` (`503` before the chat opens or while the store is busy, `429` past a rate or in-flight limit) wrote and started nothing: the same delivery may be sent again; after no answer, or an unknown one, only a delivery with a `client_message_id` may be; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved`, `cancel_unsupported` or `refused` (the request to stop could not be recorded, so this call stopped nothing) — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
 | `project_notice` | With the owner's grant, the skill may leave one signed line in an open Project it names through `POST /project-notice` (see "Leaving a note in a Project" below). It wakes no model and is not mirrored. |
@@ -1354,6 +1413,8 @@ contributes:
 - `provides: place` requires `type: extension` and the `presence` permission. The Browse "Connectors" filter and
   "Connects <Service>" are derived from it; no tag or suffix is needed.
 - The connector carries the service name in its place `label`; the technical skill id stays in details.
+  A skill without a place names the service it belongs to with a top-level `destination` (`vendor:<Name>`, or `host`):
+  Settings › Extensions shows the skills and MCP servers of one service as one row. Nothing else reads the word.
   Skills cards prefer the optional top-level, one-line `title`, then the place contribution's `label`, then the title
   of the skill's entry in its own source, then `name`. Catalog entries may carry `title`; it is display text, never a
   new skill identity. Search finds the skill by each of these, by its `ui_tab.title` and by the headers its live
@@ -1494,6 +1555,13 @@ confirmed owner account, so neither the owner Safety occasion nor promotion to o
 Absent retains the existing authenticated-platform behavior. A bad shape returns 400 `presence_actor_invalid`.
 Send identity and this actor fact only after the host advertises `presence_identity: 1`.
 
+A connector's tool that could cut a person off (a block, a mute) must never do it to the owner. In the turn that a message
+woke, and only there (`ctx.task_metadata["wake_cause"] == "focus"`; later work keeps `focus` without it), the tool reads two
+facts of the sender as the turn began. `ctx.task_metadata["focus"]["actor"]["owner_confirmed"]`: the account counts as the
+owner's here. `ctx.task_metadata["speaker_owner_account"]`: it is the owner's anywhere on the provider, confirmed for
+another bot or app or, on Telegram, paired with the owner's own bot; `null` means it could not be read, and an older host has
+no such key. Neither true nor `null` is a stranger. The second fact gives no authority.
+
 ### Places and focus transport ingress
 
 A reviewed connector declares `permissions: [presence]` and `provides: place`.
@@ -1595,12 +1663,15 @@ Use the connector's ordinary content-hash-bound skill token for:
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
   `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded) with `quote.position`
-  (its UTF-16 offset there), `media_group_id` with integer `media_group_position`, and
+  (its UTF-16 offset there), `external_reply` (`origin` as `forward_origin`, `chat`, `message_id`: a message of another
+  chat; its words are only the `quote`'s), `media_group_id` with integer `media_group_position`, and
   `entities`/`caption_entities` `text_link` entries (UTF-16 `offset`/`length` into `event.text`, `url`),
   rendered without changing `event.text`.
 - Optional `event.message.forward_origin` (any non-empty value; a string as given, or a mapping naming `sender_user`,
   `sender_user_name`, `sender_chat`/`chat`, `author_signature`, epoch `date`): another author's words (a forward, or
-  another person's text the event copies under the sender), never recorded as the sender's own;
+  another person's text the event copies under the sender), never recorded as the sender's own, in the owner's private
+  bridge chat neither (there the forward still wakes, is owed a reply and reaches running work, as `owner_forward`;
+  one whose `sender_user` is the owner is told as their own earlier words, which permit nothing);
   `is_automatic_forward: true` marks a channel post opening its comment thread. A confirmed owner account's message
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
@@ -1824,12 +1895,15 @@ including those of owner work an answer began (`manage_schedules`
 already started. `notify=true` and the owner-wide schedule table are separate
 capabilities.
 
-A turn's source identity uses its first legacy binding id (otherwise its place id), source event ID, provider/account,
-conversation/thread, actor ID and text. Keep those facts stable on retry;
-`staged_files` paths and delivery-reporting negotiation may change. A collision
-returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
-not another room's answer. Admitted attempts with an unknown outcome, lost local
-stack or cancellation return `disposition: retained`, `turn_ref` for the original,
+Keep the turn's identity fixed on retry. It uses the first legacy binding ID (else place ID),
+source event ID, provider/account, conversation/thread, actor ID and text. `staged_files` paths and
+delivery-reporting negotiation may change. A mismatch is `presence_event_identity_conflict`.
+`presence_event_identity_unproven` means a readable `completed` or `failed` result cannot
+identify its event. Both return HTTP 409 with `disposition: rejected` and no reply.
+Advance the FIFO without retrying.
+
+Admitted attempts with an unknown outcome, lost local stack or cancellation return
+`disposition: retained`, `turn_ref` for the original,
 optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
@@ -1909,8 +1983,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
     refusal, as at version 1, so a FIFO-conforming v2 consumer hands no follower to that author.
     This does not guarantee consumption after a later loop failure or crash.
   - Persist the reference, release the conversation's input FIFO and poll the reference.
-  - Send the conversation's next event only after this answer: it then meets an author that
-    takes it as context.
+  - Ask for the conversation's next event only after this answer: it then meets an author that
+    takes it as context. Recording it ahead (below) may come before.
   - The answer lends nothing. The author keeps its conversation, its active slot and this
     request's in-flight reservation until a real park or its terminal.
 - **No gate wait.** When no live author takes the event and its conversation or every active
@@ -1922,12 +1996,36 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   its FIFO, retry it unchanged after `retry_after` seconds (1 for `conversation`, 5 for
   `capacity`; back off as you see fit), and serve other conversations meanwhile. Versions 0 and 1
   keep waiting in the gate.
-- **Interrupted turn.** A turn whose carrier ended before it answered (a Stop's kill, a crash, a
-  pool stop) answers HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition:
-  "retry"}`; one that could not start at all (a server whose worker pool has not started yet, at
-  boot or after a whole-table stop, included) answers 503 `presence_turn_not_started`, also
-  `retry`. Resend the same event unchanged: the Host answers it from the turn's durable record (a
-  replay, or the retained refusal), never by regenerating an ended attempt.
+  - The same `capacity` answer, at every version, means that this connector already runs as many
+    turns as the Host's door lets in (`OUROBOROS_PRESENCE_MAX_ACTIVE`, at least five), or that
+    another writer holds the Host's store at this moment. It is a lack of room, not a failure of
+    the event: do not count it as an attempt or lengthen that conversation's pause. A held store
+    can also hide the answer of a turn that has started, so conclude nothing about the turn: the
+    same event sent again joins it or gets its saved outcome.
+- **Recording before a turn.** `GET /identity` lists `presence_stop_after: ["record", "hearing"]`. While
+  your events wait for room, send each one once with `stop_after` beside `event`, files included, in its
+  conversation's order: what people wrote is then in the room at once, for the owner and for all other work.
+  - `"record"` writes the event into its room and stops. Use it for an event that stands behind an
+    unfinished one of its conversation.
+  - `"hearing"` also lets the conversation's running author or sole reader take the event, and settles one
+    that needs no turn. Use it for the first unfinished event of a conversation.
+  - Neither starts a turn, reads money, takes room or counts in the request limit. An event settled this way
+    gets its usual answer. Any other gets HTTP 200 `{ok: true, status: "recorded", turn_ref}`: keep it and its
+    files, and send its ordinary request, without `stop_after`, when its place in your queue comes. The room
+    says that it was recorded ahead of its own turn.
+  - Only a 200 says that the event is in the room. After a refusal send it ahead again later, and what stands
+    behind it only after its 200: the room keeps the order in which it recorded them. A refused early request
+    never ends the event; its ordinary request decides.
+- **Followers.** That ordinary request may name `followers`: up to 20 `source_event_id`s of the
+  conversation's next events, in their order. The new author takes those the room already has, up to the first
+  it cannot take, as its first mail, before its first model call, so its first answer can cover them. Send each
+  of them on after the early answer all the same: one that was taken is answered as handed over, any other is
+  offered as usual.
+- **Interrupted turn.** If a carrier ends before answering (Stop, crash or pool stop), expect
+  HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition: "retry"}`.
+  If the turn cannot start (including before pool startup or after a whole-table stop), expect
+  503 `presence_turn_not_started`, also `retry`. Resend unchanged. The Host checks the record
+  for replay or refusal and never reruns an ended attempt.
 - **Polls.** A version-2 turn's poll echoes `continuation_version: 2`; turns admitted at other
   versions keep `1`. Its terminal adds `reply_anchor: {source_event_id, message}`, where `message`
   is the exact captured `event.message` of the last input the selected answer covers. An event may name the
@@ -1939,8 +2037,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   send exactly to that anchor's envelope and hold, never fall back to another message, when they differ. Covered
   inputs are the turn's own event and arrivals delivered to the model before the answered send
   that selected the answer. After a review park they include the incoming messages its reentry
-  facts carry whole, never those named only by address. "Last" is the greatest
-  `message.source_order`, or delivery order when one lacks it.
+  facts carry whole, never those named only by address or recorded ahead of a turn of their own.
+  "Last" is the greatest `message.source_order`, or delivery order when one lacks it.
   - Arrivals drained after that send, such as at the author's final closure, never move the
     anchor. Nor does a typed reaction (`event.message.reaction`), whenever it arrives.
   - A send refused before dispatch, or answered by nothing, covers nothing.
@@ -2004,6 +2102,30 @@ snapshot in its exact source and dates the observation: it is not proof that the
 still has those contents. No received snapshot means unknown, never an empty inbox. Posting facts
 neither dequeues nor executes the events; the transport retains its ordinary admission and outbox
 custody. A later arrival can still race the author's decision and delivery.
+
+#### Answering only the event that opened a turn
+
+Message B can join a turn that message A opened, even before the first tool call. In
+[Version 2](#version-2-early-answer-and-reply-anchor), `reply_anchor` can then point to B
+for an automatic reply. `ctx.task_metadata["presence"]["event"]` stays A for the whole turn.
+A tool that must answer only A reads it there through its handler's first `ctx` argument,
+in process or out of process.
+For this purpose alone, v7.14.8 and later compatible versions support five keys of that event,
+all strings: `source_event_id`, `provider`, `account_id`, `conversation_id` and `thread_id`
+(empty when A has no thread). The other keys are private and can change.
+
+For a tool dedicated to opening replies, require those keys to match a request your connector
+saved and still holds open, and require the call's
+[declared destination](#declaring-a-place-tool-effects-and-an-icon) to match it. Refuse this
+kind of reply on missing or mismatched context. A delegated child does not inherit the event.
+A Continue can lack it too; work handed off or scheduled by a turn can carry an earlier one.
+For a connector with a conversation-scoped `effect: message` tool as described under
+[ingress](#places-and-focus-transport-ingress), the ordinary final stays on the work card.
+
+The event identifies the request. Host checks still govern whether the connector may send
+now; a successful check does not attest uninterrupted permission since ingress. Record the
+attempt before delivery, and reconcile an unclear result with the provider instead of sending
+again ([receipts](#reporting-actual-presence-delivery)).
 
 #### Reporting actual Presence delivery
 

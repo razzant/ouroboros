@@ -294,9 +294,8 @@ test('async actions expose the same busy and status semantics', () => {
     assert.match(controlsJs, /export function setButtonBusy\(button, busy\)/);
     assert.match(controlsJs, /setAttribute\('aria-busy', 'true'\)/);
     assert.match(connectionsJs, /setButtonBusy\(button, true\)/);
-    assert.match(connectionsJs, /setInlineStatus\(status, 'Testing…', 'muted'\)/);
-    assert.match(connectionsJs, /providerTestStatusText\(data\), providerTestTone\(data\)/);
-    assert.match(connectionsJs, /setInlineStatus\(row\.querySelector\('\[data-connection-test-status\]'\), '', 'muted'\)/);
+    assert.match(connectionsJs, /say\(\{ text: 'Testing…', tone: 'muted' \}, true\)/);
+    assert.match(connectionsJs, /testVerdict\(answered\)/);
     assert.match(primitivesJs, /if \(el\.textContent !== next\) el\.textContent = next/);
     // The catalog's result is the shared result line: its count ends by itself, a read gap stays.
     assert.match(catalogJs, /import \{ setResult \} from '\.\/ui_primitives\.js'/);

@@ -13,9 +13,15 @@ class _Started(BaseException):
     def __init__(self, ctx):
         super().__init__("started")
         self.ctx = ctx
+        self.waiter = ctx.model_wait_context
+        self.progress = self.waiter.reply_wait.emit_progress
 
 
 def agent_start(row, root, monkeypatch):
+    return capture_start(row, root, monkeypatch).waiter
+
+
+def capture_start(row, root, monkeypatch):
     """The REAL worker seam: ``OuroborosAgent.handle_task`` builds the task's wait owner,
     ``_handle_task_scoped`` takes the origin decision and ``_prepare_task_context`` restores the
     saved clocks (``_restore_saved_clocks``). Only side-effect sinks are stubbed."""
@@ -52,4 +58,4 @@ def agent_start(row, root, monkeypatch):
     agent._persist_running_record = lambda _task: None
     with pytest.raises(_Started) as started:
         agent.handle_task(row)
-    return started.value.ctx.model_wait_context
+    return started.value

@@ -209,15 +209,7 @@ def collect_routes(
         api_update_preflight,
         api_update_status,
     )
-    from ouroboros.gateway.projects import (
-        api_fs_dirs,
-        api_project_delete,
-        api_project_folder,
-        api_project_from_task,
-        api_project_update,
-        api_projects_create,
-        api_projects_list,
-    )
+    from ouroboros.gateway import projects
     from ouroboros.gateway.state import api_consciousness, api_contract, api_health, api_state
     from ouroboros.gateway.skill_publish import skill_publish_routes
     from ouroboros.gateway.task_reviews import task_review_routes
@@ -320,13 +312,15 @@ def collect_routes(
         Route("/api/owner/safety-model", endpoint=api_owner_safety_model, methods=["POST"]),
         Route("/api/owner/capability-ack", endpoint=api_acknowledge_capability, methods=["POST"]),
         Route("/api/model-catalog", endpoint=api_model_catalog),
-        Route("/api/projects", endpoint=api_projects_list, methods=["GET"]),
-        Route("/api/projects", endpoint=api_projects_create, methods=["POST"]),
-        Route("/api/projects/from-task", endpoint=api_project_from_task, methods=["POST"]),
-        Route("/api/projects/{project_id}/update", endpoint=api_project_update, methods=["POST"]),
-        Route("/api/projects/{project_id}/delete", endpoint=api_project_delete, methods=["POST"]),
-        Route("/api/projects/{project_id}/folder", endpoint=api_project_folder, methods=["GET", "POST"]),
-        Route("/api/fs/dirs", endpoint=api_fs_dirs, methods=["GET"]),
+        Route("/api/projects", endpoint=projects.api_projects_list, methods=["GET"]),
+        Route("/api/projects", endpoint=projects.api_projects_create, methods=["POST"]),
+        Route("/api/projects/page", endpoint=projects.api_projects_page, methods=["POST"]),
+        Route("/api/projects/resolve-folder", endpoint=projects.api_projects_resolve_folder, methods=["POST"]),
+        Route("/api/projects/from-task", endpoint=projects.api_project_from_task, methods=["POST"]),
+        Route("/api/projects/{project_id}/update", endpoint=projects.api_project_update, methods=["POST"]),
+        Route("/api/projects/{project_id}/delete", endpoint=projects.api_project_delete, methods=["POST"]),
+        Route("/api/projects/{project_id}/folder", endpoint=projects.api_project_folder, methods=["GET", "POST"]),
+        Route("/api/fs/dirs", endpoint=projects.api_fs_dirs, methods=["GET"]),
         Route("/api/tasks", endpoint=api_tasks_create, methods=["POST"]),
         Route("/api/tasks", endpoint=api_tasks_list, methods=["GET"]),
         Route("/api/tasks/{task_id}/artifacts/{name}", endpoint=api_task_artifact, methods=["GET"]),

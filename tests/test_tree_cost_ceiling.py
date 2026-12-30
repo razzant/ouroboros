@@ -934,8 +934,10 @@ class TestWrapupAffordabilityRail:
     def test_text_last_fit_prices_the_acting_route_from_a_cold_catalog(
         self, monkeypatch, tmp_path, tier, resumed, large_text, last_call,
     ):
-        from ouroboros import loop, loop_budget, pricing
+        from ouroboros import config, loop, loop_budget, pricing, route_choice
         from ouroboros.model_wait import task_model_wait_scope
+        from ouroboros.provider_connections import live_connection_account
+        from tests._task_settings_helpers import save_owner
 
         slug = "vendor/last-fit"
         reads = []
@@ -949,10 +951,17 @@ class TestWrapupAffordabilityRail:
         monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
         monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
         monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "{}")
-        metadata = {"processing": {"source": "owner", "tier": tier}} if tier else {}
+        monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        monkeypatch.delenv("OUROBOROS_CONNECTIONS", raising=False)
+        save_owner({"OPENROUTER_API_KEY": "fixture"})
+        revision = live_connection_account(slug)
+        assert revision
+        metadata = {"processing": route_choice.processing_carrier("owner", tier, [slug, False], connection=revision)} if tier else {}
         owner = SimpleNamespace(task_metadata=metadata, _budget_resume_last_fit_relaxed=resumed)
         task_pacing._remember_cost_stop_policy(owner, {"authority": task_pacing.COST_STOP_EXPLICIT})
-        ctx = _ctx(active_model=slug, llm=LLMClient(api_key="fixture"), tools=SimpleNamespace(_ctx=owner),
+        ctx = _ctx(active_model=slug, llm=LLMClient(), tools=SimpleNamespace(_ctx=owner),
                    messages=[{"role": "user", "content": "x" * 40_000 if large_text else "Answer in text."}], drive_root=tmp_path,
                    drive_logs=tmp_path / "logs", accumulated_usage={"cost": 0., "_context_prompt_estimate": 100})
         ctx.model_role = "fallback:0"

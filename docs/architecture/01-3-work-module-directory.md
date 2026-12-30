@@ -38,7 +38,7 @@ tools/view_media.py, video_window.py, media.py, ouroboros/archive_reader.py — 
 tools/review_change.py, review_change_binding.py, review_change_custody.py, review_collection.py — review without a commit, read again later (§6.4)
 tools/parallel_review.py, review.py, review_multi_model.py, review_admission.py, review_response.py, review_helpers.py — one round: money, reviewers, findings (§6.10)
 ouroboros/tools/review_subject.py — freeze the exact change that reviewers are shown (§6.4 "Subject operation")
-tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
+tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py, review_checking_skill.py — review copies (§6.10)
 tools/review_checklist.py, governance_context.py, book_matches.py, ouroboros/review_body_fact.py — which checklist and rule books a review gets (§6.10)
 tools/review_prompt_text.py, review_brief_coupling.py, scope_required_sources.py, scope_review_contract.py, scope_window.py, review_synthesis.py — the two-part brief of a reviewer that reads files (§6.10)
 tools/review_context_atlas.py, review_file_pack.py, review_binary_context.py, ouroboros/review_words.py, review_source_closure.py, review_frames.py — the map, files and pictures given to reviewers (§6.10)
@@ -60,7 +60,7 @@ plan_record.py, plan_intention_ledger.py, ouroboros/tools/plan_spec.py, plan_rev
 deep_self_review.py — `/review` of my whole self by one reviewer (§6.5)
 commit_admission.py, preflight_runner.py, preflight_lanes.py, preflight_whose.py, preflight_case_facts.py, preflight_diagnosis.py — tests before a commit, and whose a red one is (§6.4)
 preflight_inventory.py, preflight_node.py, preflight_packages.py, preflight_probe.py, preflight_qualification.py, preflight_receipts.py — web tests, packages and proof of what a gate ran (§6.4)
-test_selection.py, test_environment.py, test_bytecode.py, test_evidence.py, safe_test_supervisor.py — choose tests, run them isolated and time-limited (§9)
+test_selection.py, test_environment.py, test_bytecode.py, test_evidence.py, safe_test_supervisor.py, test_scratch_custody.py — choose tests, run them isolated and time-limited (§9)
 review.py — size limits of my code and the summary of a change (§6.4)
 ```
 
@@ -70,7 +70,7 @@ review.py — size limits of my code and the summary of a change (§6.4)
 tools/control_scheduling.py, control_subagent_spec.py, control_delegation.py, ouroboros/configured_subagents.py, subagent_runtime.py, subagents.py, supervisor_route.py — start a helper: catalog row, model, rights
 tools/control_route_options.py — OpenRouter serving options of a route (§6.2)
 persistent_reasoning.py — run a delegated task in Persistent reasoning mode
-subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, engine_facts.py, subagent_inspection.py — whether a route or account can take a run (PASSIVE_QUOTA_READ)
+subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py, subscription_census.py, route_inspection.py, route_window.py, engine_facts.py, subagent_inspection.py — routes, quotas and input room (PASSIVE_QUOTA_READ, §6.12)
 tools/control_task_results.py, task_result_views.py, join_ledger.py, ouroboros/child_result_handoff.py — wait for, read and settle helpers' results (§6.3)
 tools/task_tree.py, ouroboros/task_tree_ledger.py, depth_evidence.py — a task tree's shared notes, depth and limits
 tools/delegate.py, ouroboros/delegate_shared.py, subagent_bootstrap.py, subagent_work_order.py, delegate_start_instructions.py, delegated_owner_projection.py — the delegate tools, a run's first start and its work order (§6.9)
@@ -88,7 +88,7 @@ delegate_activity.py, delegate_feed.py, delegate_progress.py — show what a run
 delegate_supervision.py, delegate_supervision_state.py, delegate_cut_mail.py, delegate_hold.py, nanny_pacing.py — a helper supervising its run: sleep, wake, pace (§6.9)
 delegate_recovery.py, delegate_recovery_holders.py, delegate_restart_records.py — take over runs after a crash or a restart (PERSISTENCE)
 tools/delegate_integration.py, subagent_integration.py, subagent_integration_delegated.py, delegate_payload_patch.py, patch_verdict.py — what a run may change; apply or reject its patch (§6.3)
-subagent_worktrees.py, worktree_removal.py, workspace_copies.py, workspace_residual.py, private_copy_read.py, copy_environments.py, body_candidate.py, genesis_project.py — private Git copies and new projects for tasks (§6.4)
+subagent_worktrees.py, ready_copy.py, worktree_removal.py, workspace_copies.py, workspace_residual.py, private_copy_read.py, copy_environments.py, body_candidate.py, genesis_project.py — private Git copies and new projects for tasks (§6.4)
 owner_keep.py, ouroboros/tools/task_retention.py — my human's Keep on a task's files (PERSISTENCE)
 owner_stop_receipt.py — record what Wrap up saved of a work (§5.1)
 subagent_messages.py, helper_receipt.py, subagent_history.py, subagent_metrics.py, subagent_metric_events.py — receipts and measurements of helpers
@@ -133,9 +133,10 @@ deployment_extensions.py — an administrator's required and trusted extensions 
 **Projects, chats, task records and work folders.** `ouroboros/projects_registry.py` is the way in for Projects. Task facts lie in `state/current.sqlite` (`ouroboros/store.py`, written by `task_results.py`), chats in `state/dialog.sqlite` (`dialogue_store.py`).
 
 ```
-projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py — the saved list of Projects and their rooms (§6.15)
-project_admission.py, project_lease.py, project_placement.py, project_naming.py — start or move work in a Project; one writer; names (§6.15)
-project_folder.py, project_sources.py, project_volume.py — a Project's working folder: attach, clone, change (§3.1)
+projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py, project_pages.py — saved Projects and rooms, paged reads (§6.15)
+project_admission.py, project_lease.py, project_placement.py, project_naming.py — starts, writer order, moves and names (§6.15)
+project_folder.py, project_sources.py, project_volume.py — attach, clone or change a working folder (§3.1)
+project_folders.py — find rooms by folder (§6.15)
 project_handoff.py, project_dialogue.py, project_completion_facts.py, terminal_projection.py — what Main and a Project show of each other's work (§3.1)
 tools/project_journal.py, project_journal_reader.py — a Project's journal, workpad and focus (§6.15)
 dialogue_store.py, dialogue_retry.py, dialogue_read_budget.py, dialogue_positions.py, dialogue_import.py, dialogue_history_evidence.py, dialogue_unpack.py — the chat store: writing, reading, older formats (PERSISTENCE)
@@ -144,7 +145,8 @@ chat_annotations.py, routing_wait.py, promotion_intent.py — receipts of where 
 owner_words.py, owner_citation.py, unanswered_owner_mail.py — my human's words: carried on, proved, or left unanswered (§10 invariant 26)
 work_sources.py — what of a work a model router may read (§13)
 store.py, store_access.py, store_connections.py, store_capture.py, store_journal.py, store_checkpoint.py, store_timing.py — SQLite connections, journals and locks (USAGE_STORE)
-store_import.py, store_empty.py, store_hot_facts.py, store_task_cards.py, store_bindings.py, maintenance_jobs.py — import and tables of the current store (PERSISTENCE)
+store_import.py, store_empty.py, store_hot_facts.py, store_task_cards.py, maintenance_jobs.py — current store (PERSISTENCE)
+store_bindings.py, store_binding_rows.py, binding_keys.py, store_binding_index.py — Project placement and opening lookup (§6.15, PERSISTENCE)
 install_identity.py — name the installation; who may change stored folders (PERSISTENCE)
 task_results.py, task_store.py, task_reads.py, task_result_schema.py, task_status.py — task records and a task's real status (§6.1)
 outcome_ending.py, tool_error_words.py, terminal_time.py, pause_notices.py — how and when a work ended or paused, in plain words (§3.1, §5.1)

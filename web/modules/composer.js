@@ -53,7 +53,7 @@ export function composerMarkup() {
     return `
                 <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
                 <div class="chat-toolbar-row">
-                    ${renderMobileNavToggle({ inComposer: true })}
+                    ${renderMobileNavToggle()}
                     <div class="chat-model-mode" id="chat-model-mode"></div>
                     <div class="chat-subagents-mode" id="chat-subagents-mode"></div>
                     <div class="chat-context-mode" id="chat-context-mode" data-context-mode="max"></div>
@@ -328,7 +328,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     });
 
     const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input,
-        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
+        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage,
+        paste: { onPasting: holdForPaste, onFailure: sendFailed, insertText: (...args) => composer.insertAtCursor(...args) } });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
     let inputHistoryIndex = inputHistory.length;
@@ -520,12 +521,27 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     // Send mode lives on DOM so CSS and click/Enter share one source.
     const sendGroup = page.querySelector('.chat-send-group');
 
+    // Send waits while this draft is on its way, or while an image pasted into it is still being read; the send's own
+    // word is said first. A conversation feature reads the same `data-busy`, so its Talk waits with Send.
+    let sendingWord = '', pasting = false;
     function setSendBusy(busy, label = '') {
-        sendGroup.dataset.busy = busy ? '1' : '0';
-        sendBtn.disabled = busy;
-        if (busy) {
-            sendBtn.textContent = label || 'Sending';
-            sendBtn.title = label || 'Sending';
+        sendingWord = busy ? label || 'Sending' : '';
+        paintSendBusy();
+    }
+    /** A paste is read in a moment: its word stands in the button's present width, so nothing beside it moves (style.css). */
+    function holdForPaste(active) {
+        if (active) sendBtn.style.setProperty('--chat-send-held', `${sendBtn.getBoundingClientRect().width}px`);
+        pasting = active;
+        paintSendBusy();
+    }
+    function paintSendBusy() {
+        const word = sendingWord || (pasting ? 'Pasting' : '');
+        sendGroup.dataset.busy = word ? '1' : '0';
+        sendGroup.dataset.pasting = word === 'Pasting' ? '1' : '0';  // a send under way keeps its own look
+        sendBtn.disabled = Boolean(word);
+        if (word) {
+            sendBtn.textContent = word;
+            sendBtn.title = word;
         } else syncSendWord(true);  // the busy word was this composer's own
     }
 
@@ -716,8 +732,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         /** Stage files as Attach file does: shown as the draft's badges, uploaded on Send (a window's crop,
          *  window_preview.js). */
         stageFiles: (files) => attachments.stage(Array.from(files || [])),
-        // Unsendable client-side state: staged File objects or an upload in flight.
-        hasPendingWork: () => attachments.count > 0 || attachments.busy,
+        // Unsendable client-side state: a pasted image still read, staged File objects or an upload in flight.
+        hasPendingWork: () => pasting || attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
             clearFailure();

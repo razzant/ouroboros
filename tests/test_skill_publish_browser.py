@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place
+from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
 from tests.test_ui_smoke_playwright import (
     direct_server_with_data as _direct_server_with_data,
@@ -59,9 +61,10 @@ def test_ui_publish_stale_card_reaches_selected_preflight_and_task(
                 page.route("**/api/skill-sources", lambda route: route.fulfill(json=SOURCES))
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 # Installed cards are usable before any source is read.
-                open_extensions(page)
+                open_extensions(page, "extensions/skills")
                 card = page.locator(f'.skills-card[data-skill="{skill_name}"]').first
                 card.wait_for(state="visible", timeout=30_000)
+                open_rows(page, skill_name)
                 assert card.locator(".skills-submit-hub").get_attribute("data-submit-disabled") == "false"
 
                 # The passive catalogue no longer contains this row, but the selected
@@ -115,7 +118,7 @@ def test_ui_publish_stale_card_reaches_selected_preflight_and_task(
                 # Admission, live Main projection and history must agree on the
                 # real identity. A fake HTTP success cannot prove this boundary.
                 assert page.request.get(f"{url}/api/tasks/{task_id}").status == 200
-                page.click('[data-nav-page="chat"]')
+                close_place(page)
                 # The mock model answers without a tool, and a turn that ran no tool and finished Done leaves no
                 # activity block (DESIGN "Conversation activity block"): Main shows the task as its reply, which
                 # carries the task's id, live and from history after a reload.

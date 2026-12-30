@@ -30,7 +30,7 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.card_store import is_card_press
-from ouroboros.owner_commands import DIALOGUE, read_command
+from ouroboros.owner_commands import DIALOGUE, message_command, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
@@ -329,10 +329,10 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
         # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
-        # recorded author), a card's label its author wrote, a late answer to a question. Panic typed as one here stops;
+        # recorded author), a card's label its author wrote, a forward, a late answer to a question. Panic typed as one here stops;
         # a skill's answer names no phone, so it could only register one that is not there.
         is_external_transport = source != "web"
-        command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
+        command = DIALOGUE if declared or is_card_press(client_message_id) else message_command(text, msg.get("transport"))
         panic = command.name == "/panic"
         if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
             command, panic = DIALOGUE, False
@@ -635,9 +635,11 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         _consciousness = None
     prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
-    def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
-        return (stop.is_set() or (body_stop is not None and body_stop.is_set())
-                or _boot_stopping(include_restart=include_restart))
+    def server_stopping(*, include_restart=True) -> bool:
+        return (body_stop is not None and body_stop.is_set()) or _boot_stopping(include_restart=include_restart)
+
+    def stop_requested(*, include_restart=True) -> bool:
+        return _watchdog_stop.is_set() or server_stopping(include_restart=include_restart)
     bootstrap_ok = None
     try:
         _apply_settings_to_env(settings)
@@ -692,7 +694,8 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             terminalized=interrupted_running, waiting=saved_queue, stop_requested=stop_requested))
         if restored_pending is None or stop_requested():  # the restore may already own the saved rows
             return server_boot.stopped_before_init(_watchdog_stop, BOOT)
-        _start_preparation_generation(stop=stop_requested)
+        # A failed pool start ends the watchdog, but the Host still serves Presence on the restored queue.
+        _start_preparation_generation(stop=stop_requested, host_stop=server_stopping)
         run_startup_phase(_loop_liveness, "startup:old_workers_stop", lambda: kill_workers(preserve_pending=True, startup=True))
         run_startup_phase(_loop_liveness, "startup:worker_spawn", lambda: None if stop_requested() else spawn_workers())
         if stop_requested():
@@ -1078,10 +1081,12 @@ async def lifespan(app):
     display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
     _dialogue_bridge = None
     lifespan_drive_root = pathlib.Path(getattr(getattr(app, "state", None), "drive_root", DATA_DIR))
+    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     pytest_default_real_data_dir = unisolated_test_root(lifespan_drive_root)
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
+        server_boot.begin_settings_tier_boot(lifespan_drive_root, body_stop)
         server_boot.prepare_process_scope(lifespan_drive_root)
     _event_loop = asyncio.get_running_loop()
     ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
@@ -1115,7 +1120,6 @@ async def lifespan(app):
     if not _exit_signalled.is_set():
         _supervisor_stop.clear()  # symmetric with teardown
     from ouroboros.gateway.update_progress import finalizer_retired, finalizer_started
-    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     def stopping() -> bool:
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
@@ -1387,11 +1391,10 @@ def _emergency_process_cleanup() -> dict:
                          exc_info=True)
     owned_stop = stop_owned_work(DATA_DIR)  # the same one stop: joined until it completes or its deadline
     import multiprocessing
-    from ouroboros.platform_layer import force_kill_pid
     for child in multiprocessing.active_children():
         try:
-            force_kill_pid(child.pid)
-        except (ProcessLookupError, PermissionError):
+            child.kill()  # by its own Process: a number alone may be another program's by now
+        except OSError:
             pass
         try:  # reap it: a zombie would keep active_children non-empty past this exit
             child.join(timeout=2)

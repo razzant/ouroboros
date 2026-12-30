@@ -347,6 +347,9 @@ def test_each_owner_decision_moves_only_what_it_decides(environment_routed_insta
 
     monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])  # a language choice queues no catalog generation
     before = _in_force()
+    if handler == "api_owner_chat_processing":
+        from ouroboros.composer_cognition import main_chat_choice
+        body = {**body, "if_target": main_chat_choice(before, withheld=True)["processing_target"]}
     response = TestClient(_decision_app(module, handler, route, environment_routed_install)).post(route, json=body)
     assert response.status_code == 200, response.text
     saved = json.loads(environment_routed_install.read_text(encoding="utf-8"))
@@ -2084,7 +2087,8 @@ def test_main_ultrafast_checks_the_connection_the_generic_save_would_install(row
     confirmed = client.post(url, json={**enable, "if_unchanged": renewed})
     assert confirmed.status_code == 200, confirmed.text
     saved = json.loads(path.read_text(encoding="utf-8"))
-    assert json.loads(saved[roles]) == {"main": "ultrafast"}
+    assert json.loads(saved[roles]) == {"main": None} and saved["_role_acceleration"] == {"main": "ultrafast"}
+    assert json.loads(client.get(url).json()[roles]) == {"main": "ultrafast"}
     assert saved["OPENROUTER_API_KEY"] == rotation["OPENROUTER_API_KEY"]
     assert saved["ANTHROPIC_API_KEY"] == "other-fixture-key" and saved["TOTAL_BUDGET"] == 200
 
@@ -2139,7 +2143,9 @@ def test_main_remote_ultrafast_rechecks_the_selected_store_profile_and_tier(monk
     model = "claudexor@build::codex=sample"
     model_key = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
     account_key = "OUROBOROS_MODEL_ACCOUNTS"
-    base = {"OUROBOROS_MODEL": model, account_key: {"main": "fixture"}, model_key: {"main": "standard"}}
+    base = {"OUROBOROS_MODEL": model, account_key: {"main": "fixture"}, model_key: {"main": "standard"},
+            remote_engines.ENGINE_CONNECTIONS_KEY: [{"name": "build", "ssh_host": "build.invalid", "trusted": True}],
+            remote_engines.TRUST_KEY: {"build": {"store": "remote-store", "principal": "test-principal"}}}
     edited = {**base, model_key: {"main": "ultrafast"}}
     monkeypatch.setattr(owner_settings, "settings_in_place_of", lambda settings: settings)
     monkeypatch.setattr(owner_effort, "_effective_main_route", lambda settings: {
@@ -2359,6 +2365,44 @@ def test_get_tokens_and_values_come_from_one_source_and_absence_has_an_inverse(r
     before = path.read_bytes()
     refused = client.post("/api/settings", json={"unset": ["OUROBOROS_SAFETY_MODE"]})
     assert refused.status_code == 400 and refused.json()["saved"] is False and path.read_bytes() == before
+
+
+def test_settings_stamp_survives_only_a_successful_read_including_a_writer_retry(isolated_settings, monkeypatch):
+    from hashlib import sha256
+    from ouroboros import config, provider_connections, settings_integrity
+    from ouroboros.gateway.owner_settings import settings_read_view
+
+    path, snapshot = isolated_settings, {}
+    path.write_bytes(b"{")
+    acquire = config._acquire_settings_lock
+
+    def finish_write():
+        path.write_bytes(b'{"TOTAL_BUDGET":42}')
+        return acquire()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "_acquire_settings_lock", finish_write)
+        assert settings_read_view(snapshot_out=snapshot)[0]["TOTAL_BUDGET"] == 42
+    assert snapshot["stamp"] == provider_connections.settings_snapshot() is not None
+    with monkeypatch.context() as patch:
+        patch.setenv(config.SETTINGS_INTEGRITY_ENV, sha256(path.read_bytes()).hexdigest())
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] == provider_connections.settings_snapshot()
+        path.write_bytes(b"{}")
+        with pytest.raises(settings_integrity.SettingsIntegrityError, match="changed"):
+            settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] is None
+    for invalid in (b"null", None):
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["stamp"] is not None
+        if invalid is None:
+            path.unlink()
+        else:
+            path.write_bytes(invalid)
+        settings_read_view(snapshot_out=snapshot)
+        assert snapshot["unreadable"] == (invalid is not None)
+        assert snapshot["raw"] is snapshot["stamp"] is None
+        path.write_bytes(b"{}")
 
 
 def test_undo_of_a_following_slot_does_not_read_back_its_environment_mirror(row_client, monkeypatch):

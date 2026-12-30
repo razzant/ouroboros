@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { builtinTestRequest, providerTestResultIsCurrent, reachesAnotherPair } from '../modules/settings_connections.js';
+import { builtinTestRequest } from '../modules/settings_connections.js';
 import { providerTestNetworkErrorStatus, providerTestStatusText, providerTestTone, testVerdict } from '../modules/connection_server_check.js';
-import { PROVIDER_CARDS, providerSettingsCard } from '../modules/settings_provider_cards.js';
-
-// Setup retains the shared provider cards, each with its keys and forms.
-const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 
 test('provider test status uses only the controlled compact vocabulary', () => {
     assert.equal(providerTestStatusText({ ok: true }), 'Works');
@@ -43,27 +39,6 @@ test('provider test status uses only the controlled compact vocabulary', () => {
     assert.equal(testVerdict({ ok: true, model: 'k3.1-pro' }).text, 'Works');
 });
 
-test('provider test responses apply only to the exact draft generation', () => {
-    assert.equal(providerTestResultIsCurrent({
-        sentGeneration: 3,
-        currentGeneration: 3,
-        sentFingerprint: '{"OPENAI_API_KEY":"draft"}',
-        currentFingerprint: '{"OPENAI_API_KEY":"draft"}',
-    }), true);
-    assert.equal(providerTestResultIsCurrent({
-        sentGeneration: 3,
-        currentGeneration: 4,
-        sentFingerprint: '{}',
-        currentFingerprint: '{}',
-    }), false);
-    assert.equal(providerTestResultIsCurrent({
-        sentGeneration: 3,
-        currentGeneration: 3,
-        sentFingerprint: '{"OPENAI_API_KEY":"old"}',
-        currentFingerprint: '{"OPENAI_API_KEY":"new"}',
-    }), false);
-});
-
 test('the built-in compatible key names the pair its draft reaches; other keys send their own edits', () => {
     assert.deepEqual(builtinTestRequest('openai', { OPENAI_API_KEY: 'typed' }, { OPENAI_BASE_URL: 'http://l/v1' }),
         { provider_id: 'openai', overrides: { OPENAI_API_KEY: 'typed' } });
@@ -80,49 +55,4 @@ test('the built-in compatible key names the pair its draft reaches; other keys s
     assert.deepEqual(builtinTestRequest('openai-compatible', { OPENAI_COMPATIBLE_BASE_URL: 'http://d/v1' },
         { ...legacy, OPENAI_COMPATIBLE_BASE_URL: 'http://d/v1' }), { provider_id: 'openai-compatible',
         api_key_setting: 'OPENAI_COMPATIBLE_API_KEY', overrides: { OPENAI_COMPATIBLE_BASE_URL: 'http://d/v1' } });
-});
-
-test('the built-in compatible row keeps its facts only while its draft reaches their pair, as Test reads it', () => {
-    const saved = { OPENAI_BASE_URL: 'http://l/v1', OPENAI_API_KEY: 'sk-legac...' };
-    // Read as Test reads it: trimmed, and a kept key compared as the mask the page holds.
-    assert.equal(reachesAnotherPair(saved, { ...saved, OPENAI_BASE_URL: ' http://l/v1 ' }), false);
-    // Edited beside the row (the address, the key it travels with) or in it (a dedicated address): another pair.
-    for (const edit of [{ OPENAI_BASE_URL: 'http://b/v1' }, { OPENAI_API_KEY: '' }, { OPENAI_API_KEY: 'sk-typed' },
-        { OPENAI_COMPATIBLE_BASE_URL: 'http://d/v1' }]) {
-        assert.equal(reachesAnotherPair(saved, { ...saved, ...edit }), true, JSON.stringify(edit));
-    }
-    // A saved dedicated pair is the endpoint: the legacy pair is beside the point until its address is cleared.
-    const both = { ...saved, OPENAI_COMPATIBLE_BASE_URL: 'http://d/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-dedic...' };
-    assert.equal(reachesAnotherPair(both, { ...both, OPENAI_BASE_URL: 'http://b/v1', OPENAI_API_KEY: '' }), false);
-    assert.equal(reachesAnotherPair(both, { ...both, OPENAI_COMPATIBLE_BASE_URL: '' }), true);
-});
-
-test('every provider test button warns that a short, bounded and charged test runs', () => {
-    const html = renderSettingsPage();
-    const buttons = [...html.matchAll(/data-provider-test="[^"]+"[^>]*>/g)];
-    assert.equal(buttons.length, 10);
-    for (const [button] of buttons) {
-        assert.match(
-            button,
-            /title="Runs a short, bounded test\. Provider charges may apply\."/,
-        );
-    }
-});
-
-test('each key row docks Test beside its other actions and reports in its own live status line', () => {
-    const html = renderSettingsPage();
-    const rows = [...html.matchAll(/<div class="harness-account-row connection-row"[\s\S]*?data-connection-cache hidden><\/div>/g)]
-        .map(([row]) => row);
-    assert.equal(rows.length, 10, 'one built-in key row per provider card');
-    for (const row of rows) {
-        const actions = row.slice(row.indexOf('harness-account-actions'), row.indexOf('connection-fields'));
-        for (const action of ['data-connection-test', 'data-connection-toggle', 'data-connection-remove']) {
-            assert.match(actions, new RegExp(action), `${action} sits in the row's action slot`);
-        }
-        assert.match(row, /data-connection-test-status[^>]*role="status" aria-live="polite"/);
-    }
-    // The model catalogue action now belongs to Models, verified by settings_models.test.js.
-    assert.doesNotMatch(html, /settings-action-row/);
-    assert.doesNotMatch(html, /settings-claude-code/);
-    assert.doesNotMatch(html, /settings-ghost-btn/);
 });

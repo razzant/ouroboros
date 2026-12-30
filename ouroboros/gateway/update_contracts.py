@@ -80,6 +80,14 @@ class UpdateApplySuccessResponse(TypedDict):
     keep_branch: NotRequired[str]
 
 
+class ActiveWriter(TypedDict):
+    """A turn still registered at the drain deadline. The dictionary key is its activity id."""
+
+    kind: Literal["direct_chat", "presence", "unknown"]
+    chat_id: NotRequired[int]
+    executor: NotRequired[Literal["inline_call", "inline_degraded"]]
+
+
 class UpdateApplyErrorResponse(TypedDict):
     error: str
     outcome: NotRequired[Literal["not_applied", "rolled_back"]]
@@ -92,6 +100,7 @@ class UpdateApplyErrorResponse(TypedDict):
     rescue_path: NotRequired[str]  # Local snapshot location; its copy may be incomplete if the update was refused.
     keep_branch: NotRequired[str]
     blockers: NotRequired[List[str]]
+    active_writers: NotRequired[Dict[str, ActiveWriter]]
     rolled_back: NotRequired[bool]
     rollback: NotRequired[str]
     restart_required: NotRequired[bool]

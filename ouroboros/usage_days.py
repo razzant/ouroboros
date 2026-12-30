@@ -43,18 +43,20 @@ DAYS_META = "days"  # ``meta.key``; its value is ``DayReads.days_meta``
 # names it. SQLite does this work while the interpreter is free for the rest of the server; LIMIT -1 keeps it from
 # flattening the subquery and carrying every whole receipt through the sorter.
 _FLAGS = ("cost_final", "pricing_known", "cost_partial", "cost_estimated")
-_CALL_COLUMNS = ("kind", "state", "provider", "final", "known", "flags", "calls", "costs", "bounds",
+_CALL_COLUMNS = ("work", "kind", "state", "provider", "final", "known", "flags", "calls", "costs", "bounds",
                  "reserved", "dispatched", "recorded")
-_CALLS_SQL = """SELECT kind, state, provider, final, known, flags, COUNT(*) AS calls, group_concat(cost) AS costs,
+_CALLS_SQL = """SELECT work, kind, state, provider, final, known, flags, COUNT(*) AS calls, group_concat(cost) AS costs,
         group_concat(bound) AS bounds, MIN(ts_reserved) AS reserved, MIN(ts_dispatched) AS dispatched, MIN(ts_last) AS recorded
-    FROM (SELECT kind, state, provider, cost_final AS final, pricing_known AS known, ts_reserved, ts_dispatched, ts_last,
+    FROM (SELECT {work} AS work, kind, state, provider, cost_final AS final, pricing_known AS known, ts_reserved, ts_dispatched, ts_last,
             '' || json_extract(extra, '$.cost_final', '$.pricing_known', '$.cost_partial', '$.cost_estimated') AS flags,
             COALESCE(cost_usd, json_extract(extra, '$.cost_usd')) AS cost,
             COALESCE(reservation_upper_bound_usd, json_extract(extra, '$.reservation_upper_bound_usd')) AS bound
         FROM attempts WHERE rowid>=? AND rowid<? LIMIT -1)
-    GROUP BY kind, state, provider, final, known, flags, cost IS NULL, bound IS NULL, """ + ", ".join(
+    GROUP BY work, kind, state, provider, final, known, flags, cost IS NULL, bound IS NULL, """ + ", ".join(
     f"substr({stamp}, 1, 14) || (substr({stamp}, 15, 2) / 15) || substr({stamp}, -6)"
     for stamp in ("ts_reserved", "ts_dispatched", "ts_last"))
+_WORK = ("COALESCE(NULLIF(billing_group_id, ''), NULLIF(root_task_id, ''), task_id, '') || '|' || "
+         "COALESCE(NULLIF(root_task_id, ''), '')")  # ``DayReads.work_calls``; a count of days takes all works as one
 # What a ``day`` row holds beside its cash and its calls by state: the ``Bucket`` field and its column in ``summaries``.
 _DAY_COUNTS = {"rows": "rows", "unknown": "unknown_unmetered", "priced": "priced_rows",
                "tracked_nonfinal": "tracked_nonfinal_rows", "accounting_open": "accounting_open_rows",
@@ -80,6 +82,13 @@ def zone_in_force(days: Optional[Mapping[str, Any]]) -> str:
     return monthly.zone if monthly else str((days or {}).get("zone") or "") or machine_zone()
 
 
+def started_at(kind: Any, reserved: Any, dispatched: Any, recorded: Any) -> Optional[float]:
+    """The instant that decides a ledger row's day, or None for a row outside the days (``day_of``)."""
+    kind = str(kind or "attempt")
+    stamps = (recorded,) if kind in ONE_SHOT_KINDS else (reserved, dispatched) if kind == "attempt" else ()
+    return next((at for at in (row_ts_epoch({"ts": stamp}) for stamp in stamps) if at is not None), None)
+
+
 def day_of(days: Mapping[str, Any], kind: Any, reserved: Any, dispatched: Any, recorded: Any) -> str:
     """The key of the ``day`` row one ledger row moves, ``"2026-12|26"``, or ``""`` for the money outside the days.
 
@@ -87,9 +96,7 @@ def day_of(days: Mapping[str, Any], kind: Any, reserved: Any, dispatched: Any, r
     missing; a one-time record (``ONE_SHOT_KINDS``) has only its recording. Folded and pre-ledger history has no start
     of its own, and a call from before ``days["since"]`` was never counted by day.
     """
-    kind = str(kind or "attempt")
-    stamps = (recorded,) if kind in ONE_SHOT_KINDS else (reserved, dispatched) if kind == "attempt" else ()
-    started = next((at for at in (row_ts_epoch({"ts": stamp}) for stamp in stamps) if at is not None), None)
+    started = started_at(kind, reserved, dispatched, recorded)
     key = "" if started is None else day_key(started, days["zone"])
     return key if key[:7] >= days["since"] else ""
 
@@ -144,6 +151,10 @@ class DayReads:
         """One month's money and counts (``"2026-12"``)."""
         return _summed(self.month_days(month))
 
+    def work_calls(self, first: int, end: int) -> Captured:
+        """The calls of rowids ``[first, end)`` for ``calls_by_work``: as a count of days takes them, apart by work."""
+        return capture(self.conn, _CALLS_SQL.format(work=_WORK), (first, end), _CALL_COLUMNS)
+
     def limit_money(self) -> Tuple[Bucket, Dict[str, str]]:
         """``limit_bucket`` and what a held projection of it says of its month: ``{"period": "2026-12"}``, so that
         December's answer is never taken for January's; nothing while no month rules."""
@@ -168,21 +179,23 @@ def _summed(days: Mapping[str, Bucket]) -> Bucket:
 def _capture_calls(txn: Any, zone: str, since: str) -> List[Captured]:
     """The calls ``fold`` counts, taken inside the caller's one read for ``_count_calls`` after it closed."""
     first, end = txn.period_bounds(month_bounds(since, zone)[0])
-    return [capture(txn.conn, _CALLS_SQL, (start, start + _PAGE_ROWS), _CALL_COLUMNS)
+    return [capture(txn.conn, _CALLS_SQL.format(work="''"), (start, start + _PAGE_ROWS), _CALL_COLUMNS)
             for start in range(first, end, _PAGE_ROWS)]
 
 
-def _count_calls(pages: List[Captured], zone: str, since: str) -> Dict[str, Bucket]:
-    """The captured calls by day. Those of one day that differ only in their amounts are reduced as one: the money
+def _count_calls(pages: List[Captured], zone: str, since: str, work_day: str = "") -> Dict[str, Bucket]:
+    """The captured calls by day, or those of ``work_day`` alone by work. Those of one day that differ only in their amounts are reduced as one: the money
     rules ask which amounts a call has, and its cash is the amount itself, so the sum of them gives the sum."""
     from ouroboros.usage_store import _BOOL, _apply_columns
 
     days, sums, alike = {"zone": zone, "since": since}, {}, {}
     with exact_money():
         for page in pages:
-            for *facts, calls, costs, bounds, reserved, dispatched, recorded in page.tuples():
-                group = alike.setdefault((day_of(days, facts[0], reserved, dispatched, recorded), costs is None,
-                                          bounds is None, *facts), [0, Decimal(0), Decimal(0)])
+            for work, *facts, calls, costs, bounds, reserved, dispatched, recorded in page.tuples():
+                key = day_of(days, facts[0], reserved, dispatched, recorded)
+                if work_day:
+                    key = work if key == work_day else ""
+                group = alike.setdefault((key, costs is None, bounds is None, *facts), [0, Decimal(0), Decimal(0)])
                 group[0] += calls
                 for part, amounts in ((1, costs), (2, bounds)):
                     if amounts is not None:
@@ -200,6 +213,16 @@ def _count_calls(pages: List[Captured], zone: str, since: str) -> Dict[str, Buck
 def fold(txn: Any, zone: str, since: str) -> Dict[str, Bucket]:
     """``{day key: Bucket}`` of every call from the first of month ``since`` on, summed from the calls themselves."""
     return _count_calls(_capture_calls(txn, zone, since), zone, since)
+
+
+def calls_by_work(page: Captured, days: Mapping[str, Any], day: str) -> Dict[Tuple[str, str], Bucket]:
+    """One ``DayReads.work_calls`` page's calls of a local ``day`` (``day_of``'s key) as ``{(work, root): Bucket}``.
+
+    ``work`` is the whole work a call is billed to: its helpers' calls, and those of the runs that continued it, carry
+    the first root's id (``billing_group_key``). ``root`` is the call's own root, whose origin is its own
+    (``usage_origin.root_causes``). Both are "" for a call of no task."""
+    works = _count_calls([page], days["zone"], days["since"], day)
+    return {(key.rpartition("|")[0], key.rpartition("|")[2]): bucket for key, bucket in works.items()}
 
 
 def agree(txn: Any) -> bool:
@@ -248,8 +271,8 @@ def recount(drive_root: Any, zone: str = "") -> bool:
     nothing (False) when ``days_meta`` is no longer what was opened: another count owns the rows.
 
     The window starts at the first of the previous month, or at the month of the newest stored day where an older
-    version, which moves no days, wrote for longer than that; a first count that never landed is owed whole. ``since``
-    never moves forward: older days stay as they are.
+    version, which moves no days, wrote for longer than that; ``since`` never moves forward, and older days stay as they
+    are. A first count that never landed is owed whole, and so are days cut in another zone: every midnight of theirs moved.
 
     The caller holds no settings lock. The store's own errors leave through here and change nothing that was counted.
     """
@@ -263,7 +286,7 @@ def recount(drive_root: Any, zone: str = "") -> bool:
         if counted and days == wanted and agree(txn):
             return False
         newest = max(txn.keys(DAY_SCOPE), default="")[:7]
-        window = min(previous, newest or previous) if counted else wanted["since"]
+        window = min(previous, newest or previous) if counted and days["zone"] == zone else wanted["since"]
         if days != wanted:
             days = {**wanted, "counted": None}
             txn.set_meta(DAYS_META, days)

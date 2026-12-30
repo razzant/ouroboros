@@ -11,6 +11,7 @@ from pathlib import Path
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ouroboros.dialogue_store import HistoryGap
 from ouroboros.gateway._helpers import coerce_int, request_profile_scope
 from ouroboros.gateway.history_paging import DECODED_CURSOR, HistoryCursorError, RegistryUnavailable, failed_read_facts
 from ouroboros.store import StoreError, StoreMigrating
@@ -36,7 +37,7 @@ def assemble(build, data_dir, thread_id, n_human, n_progress, cursor, around, pr
         except (HistoryCursorError, OSError, StoreError) as exc:
             reason = (exc.reason if isinstance(exc, HistoryCursorError) else
                       "migrating" if isinstance(exc, StoreMigrating) else "history_source_unavailable")
-            detail = {"detail": str(exc)} if type(exc) in (StoreError, RegistryUnavailable) else {}
+            detail = {"detail": str(exc)} if type(exc) in (StoreError, HistoryGap, RegistryUnavailable) else {}
             detail.update(failed_read_facts(exc, data_dir, thread_id, not (cursor or around), profile_scope))
             return (exc.status if isinstance(exc, HistoryCursorError) else 503,
                     refusal(reason, cursor, detail), decoded.get("kind"))

@@ -21,6 +21,9 @@ from tests.candidate_checkout import (
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests._project_list_requests import is_full, is_page
+from tests._shell_navigation import rest
+from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
 from tests._task_map_shared import pick_on_map
@@ -181,11 +184,17 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
     data_dir = direct_server_with_data["data_dir"]
     create_project(data_dir, "alpha", name="Alpha project")
     advance_room_revision(data_dir, project_id="alpha")
+    reads = []
+
+    def record_list(request):
+        if is_page(request) or is_full(request):
+            reads.append((request.method, request.url))
 
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.on("request", record_list)
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 row = page.locator('.nav-project-row[data-project-id="alpha"]')
@@ -224,7 +233,11 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 assert page.locator(':focus').get_attribute("aria-label") == "Actions for Alpha project"
 
                 find = page.locator('.nav-find-input')
-                find.fill('no such project')
+                with page.expect_response("**/api/projects/page") as found:
+                    find.fill('no such project')
+                assert found.value.status == 200
+                body = found.value.request.post_data_json
+                assert (body["mode"], body["query"], body["after"]) == ("find", "no such project", None)
                 page.wait_for_function("() => !document.querySelector('.nav-project-row[data-project-id=\"alpha\"]')")
                 page.locator('#nav-projects-list').get_by_role('button', name='Clear search', exact=True).wait_for(state='visible')
                 find.press('Escape')
@@ -234,6 +247,7 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 find.press('ArrowDown')
                 assert row.evaluate('el => el === document.activeElement')
                 assert add.is_visible()
+                assert reads == [("POST", found.value.url)]
             finally:
                 browser.close()
     except PlaywrightError as exc:
@@ -940,10 +954,10 @@ def test_ui_smoke_phase3_declarative_widgets_and_settings(direct_server_with_dat
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.wait_for_timeout(100)
 
-                # The skill's form stands on its own page in Extensions, titled by its one section.
+                # The skill's form stands on its own page of Settings, titled by its one section.
                 page.wait_for_function("() => Boolean(window.__ouroSettings)")
                 assert page.evaluate("() => window.__ouroSettings.open('skill/phase3_widget_smoke')") is not False
-                page.locator('#page-skills [data-extensions-lead-name]').filter(has_text="Phase 3 settings").wait_for(
+                page.locator('#page-settings [data-settings-lead-name]').filter(has_text="Phase 3 settings").wait_for(
                     state="visible", timeout=30_000)
                 section = page.locator('.settings-extension-section')
                 section.wait_for(state="visible", timeout=30_000)
@@ -1733,14 +1747,14 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 child_ts = int(child.get_attribute("data-ts"))
                 grandchild_ts = int(grandchild.get_attribute("data-ts"))
                 assert parent_ts < child_ts < grandchild_ts
-                # The helpers stand on the parent's subagent map; the child is read under it once picked there.
-                pick_on_map(page, "child1")
+                # The helpers stand on the parent's subagent map; the child, once picked there, is read in place of the
+                # parent's words.
                 parent_count = parent.locator(':scope > [data-live-summary-button] [data-live-count]').first
-                child_count = child.locator(':scope > [data-live-summary-button] [data-live-count]').first
-                parent_text = parent.inner_text()
-                child_text = child.inner_text()
-                assert "Parent task started" in parent_text
+                assert "Parent task started" in parent.inner_text()
                 assert "2 children" in parent_count.inner_text()
+                pick_on_map(page, "child1")
+                child_count = child.locator(':scope > [data-live-summary-button] [data-live-count]').first
+                child_text = child.inner_text()
                 assert "researcher" in child_text and "(child1)" not in child_text
                 assert "1 child" in child_count.inner_text()
                 assert "child=child1" not in child_text
@@ -2476,7 +2490,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         "is_progress": True,
     }
     _store_rows(data_dir, "progress", rows)
-    # A helper is read one at a time under its root's map, so the tree no longer fills a wide feed by itself. The room
+    # A helper is read one at a time on its root's map, so the tree no longer fills a wide feed by itself. The room
     # holds what a room holds besides it, ordinary messages before the root, so the feed overflows at any width and the
     # jump control's hover, focus, reduced-motion and attachment-preview checks below have a feed to leave.
     _store_rows(data_dir, "chat", [{
@@ -2517,6 +2531,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 titleLines: lineHeight > 0 ? titleRect.height / lineHeight : 99,
                 titleTop: titleRect.top,
                 mainTop: cardMain.top,
+                mainBottom: cardMain.bottom,
                 summaryBottom: Math.max(cardMain.bottom, cardSide.bottom),
                 activityLines: activityLineHeight > 0 ? activityRect.height / activityLineHeight : 99,
                 activityTitle: activity.getAttribute('title'),
@@ -2551,7 +2566,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert len(rendered_ids) == 11, rendered_ids
         facts = page.evaluate(mobile_geometry)
         compact = [facts["cardFacts"][0]]
-        # A helper is read under its root's map (DESIGN §5 "The subagent map"). Walk all ten depths, picking each one
+        # A helper is read on its root's map (DESIGN §5 "The subagent map"). Walk all ten depths, picking each one
         # there and measuring its compact identity BEFORE its own Details opens; no depth is omitted.
         for depth in range(1, 11):
             cid = f"layout-child-{depth:02}"
@@ -2561,8 +2576,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
             page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
             if depth == 1:
                 # Measure its compact identity before Details also names the role among its facts: its own card names
-                # the role once (the map's token names it too, outside the card).
-                assert child.get_by_text(long_role, exact=True).count() == 1
+                # the role once, and so does its row on the map that stands in that card.
+                assert child.get_by_text(long_role, exact=True).count() == 2
             current = page.evaluate(mobile_geometry)
             compact.append(next(card for card in current["cardFacts"] if card["id"] == cid))
         facts["cardFacts"] = compact
@@ -2584,17 +2599,12 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert max(card["titleLines"] for card in facts["cardFacts"]) <= 2.2, facts
         assert max(card["activityLines"] for card in facts["cardFacts"]
                    if not card["collapsedChild"]) <= 3.2, facts
-        assert max(card["activityLines"] for card in facts["cardFacts"]
-                   if card["collapsedChild"]) <= 1.2, facts
-        # #623: a collapsed child keeps its identity row: title beside chip and controls, whole if short, wrapped
-        # if long (child-01). The summary is reading content, no button (#1998): the title holds the whole role
-        # as its text, however much shows.
+        # A helper read in its root's place has the root's form: its name whole on a line of its own under its status row.
+        # The summary is reading content, no button (#1998).
         for card in facts["cardFacts"]:
             if card["collapsedChild"]:
-                assert 0 < card["titleClient"] and card["titleScroll"] <= card["titleClient"] + 1 and (
-                    card["titleLines"] > 1.5) == (card["id"] == "layout-child-01"), card
-                assert abs(card["titleTop"] - card["mainTop"]) <= 4, card
-                assert card["summaryBottom"] - card["mainTop"] <= 2.2 * card["titleHeight"] + 8, card
+                assert 0 < card["titleClient"] and card["titleScroll"] <= card["titleClient"] + 1, card
+                assert card["titleTop"] >= card["mainBottom"] - 1, card
         assert all(card["activityTitle"] is None for card in facts["cardFacts"]), facts
         deepest = page.locator('.chat-live-card[data-task-id="layout-child-10"]')
         assert deepest.locator(':scope > .chat-live-summary-button [data-live-title]').inner_text() == "pty-tests"
@@ -2604,6 +2614,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         line_toggle = deepest.locator(":scope > [data-live-timeline] .chat-live-line-toggle").last
         line_toggle.wait_for(state="visible", timeout=5_000)
         line_toggle.click()
+        rest(page)  # its chevron reaches past the line while it turns
         expanded = deepest.evaluate(
             """card => {
                 const line = card.querySelector(':scope > [data-live-timeline] .chat-live-line');
@@ -2728,7 +2739,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 for cid, parent in [('layout-root', None), ('layout-child-01', 'layout-root'),
                                     ('layout-child-02', 'layout-child-01')]:
                     card = wide.locator(f'.chat-live-card[data-task-id="{cid}"]')
-                    if parent:  # a helper is read under its root's map once the reader picks it there
+                    if parent:  # a helper is read on its root's map once the reader picks it there
                         pick_on_map(wide, cid)
                     card.wait_for(state="visible")
                     wide.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
@@ -2740,9 +2751,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                             const card = document.querySelector(`#page-chat .chat-live-card[data-task-id="${id}"]`);
                             const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                             const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
-                            const side = slot(summary.querySelector('.chat-live-summary-side'));
+                            const side = slot(card.querySelector(':scope > .chat-live-summary-button .chat-live-summary-side'));
                             const rect = card.getBoundingClientRect();
-                            // A root's name stands on its own line under its status row, a child's in its identity row.
                             const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                             return {
                                 id,
@@ -2754,26 +2764,27 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                                 sideTop: side.top,
                                 sideBottom: side.bottom,
                                 titleTop: title.top,
+                                titleBottom: title.bottom,
                                 client: card.clientWidth,
                                 scroll: card.scrollWidth,
                             };
                         });
                     }""", cid
                     ))
-                # A helper stands inside its root, under the map, at one place whatever its depth: its ancestry is the
-                # map's trunk, no longer an indentation, so a deeper generation takes no step in and no width from it.
-                assert wide_facts[1]["left"] > wide_facts[0]["left"], wide_facts
+                # A helper read stands in its root's place whatever its depth: a deeper generation takes no step in and no
+                # width from it.
+                assert wide_facts[1]["left"] >= wide_facts[0]["left"], wide_facts
                 assert wide_facts[1]["left"] + wide_facts[1]["width"] <= wide_facts[0]["left"] + wide_facts[0]["width"] + 1, wide_facts
                 assert abs(wide_facts[2]["left"] - wide_facts[1]["left"]) <= 1, wide_facts
                 assert abs(wide_facts[2]["width"] - wide_facts[1]["width"]) <= 1, wide_facts
                 assert all(card["scroll"] <= card["client"] + 1 for card in wide_facts), wide_facts
-                for card in wide_facts[:2]:
-                    assert abs(card["mainTop"] - card["sideTop"]) <= 2, wide_facts
-                # #623: the depth-2 collapsed child is in the 560px container regime
-                # yet keeps ONE identity row: chip, title, side controls.
-                deep = wide_facts[2]
-                assert abs(deep["titleTop"] - deep["mainTop"]) <= 4, wide_facts
-                assert abs(deep["mainTop"] - deep["sideTop"]) <= 1, wide_facts
+                root, *helpers = wide_facts
+                assert abs(root["mainTop"] - root["sideTop"]) <= 2, wide_facts
+                # A helper at either depth: its state in a row with the way home and its facts, its name under that row
+                # with its Details at the end of the name's line.
+                for card in helpers:
+                    assert min(card["titleTop"], card["sideTop"]) >= card["mainBottom"] - 1, wide_facts
+                    assert card["sideTop"] < card["titleBottom"] and card["sideBottom"] > card["titleTop"], wide_facts
 
                 # The 620-700px column (laptop with the project panel open): the root
                 # card takes up to 620px there. The window is that column plus the sidebar with its outside rail.
@@ -2966,7 +2977,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                open_extensions(page, timeout=30_000)
+                open_extensions(page, "extensions/skills", timeout=30_000)
                 page.wait_for_selector('.skills-card[data-skill="owntool"]', timeout=30_000)
                 listing = {row["name"]: row for row in page.request.get(f"{url}/api/extensions").json()["skills"]}
                 own = page.locator('.skills-card[data-skill="owntool"]').first
@@ -2979,6 +2990,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
                 assert market.locator(skip).count() == (1 if attestable else 0), listing["markettool"].get("owner_attestable")
                 # An attested skill: the review sentence and chip say so, and no second Skip.
                 page.wait_for_selector('.skills-card[data-skill="attestedtool"]', timeout=30_000)
+                open_rows(page, "attestedtool")
                 att_card = page.locator('.skills-card[data-skill="attestedtool"]').first
                 att_card.locator(".skills-details > summary").click()
                 assert "You skipped the review; it runs unreviewed." in att_card.inner_text()

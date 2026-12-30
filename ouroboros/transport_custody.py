@@ -431,29 +431,29 @@ def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
                 and not (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)))
 
 
-def _requests_protocol_death(exc: BaseException) -> Any:
-    """The innermost typed death inside a requests body-disconnect wrapper, or None.
+def _requests_transport_cause(exc: BaseException) -> Any:
+    """The innermost typed transport failure inside a requests wrapper, or None.
 
-    Both of requests' wrappers for a socket that died mid-request count, because
-    the Anthropic-native lane's non-streaming ``requests.post`` reads the body
-    inside the call: the ``ConnectionError`` raised while the request is in
-    flight, and the ``ChunkedEncodingError`` ``Response.iter_content`` raises
-    when urllib3 signals a ``ProtocolError`` while the BODY is being read.
+    The Anthropic-native lane reads its body through requests, plain or streamed.
+    The wrapper is ``ConnectionError`` while the request is in flight and when the
+    body falls silent (``ReadTimeoutError``), and ``ChunkedEncodingError`` when
+    urllib3 signals a ``ProtocolError`` while the BODY is being read.
     ``ChunkedEncodingError`` does NOT subclass ``ConnectionError`` (its MRO goes
     straight to ``RequestException``), so it has to be named here; it can only
     carry a body-read failure, so include it in diagnostic cause reporting.
 
-    requests wraps the urllib3 ``ProtocolError`` (whose own args carry the
-    ``RemoteDisconnected``) as the wrapper's first argument, and urllib3 keeps a
-    wrapped failure as ``reason`` on ``MaxRetryError`` — none of it is on
-    ``__cause__``. The deepest match wins so the durable cause type is the most
-    specific fact (``RemoteDisconnected`` over ``ProtocolError``). A
+    requests keeps the urllib3 error as the wrapper's first argument, urllib3
+    keeps the socket's own error in the args of its ``ProtocolError`` and a
+    wrapped failure as ``reason`` on ``MaxRetryError``; none of it is on the
+    wrapper's ``__cause__``, and ``__context__`` may be an earlier failure
+    already recovered from, so it is never read. The deepest match wins, so the
+    durable cause type is the most specific fact (``ConnectionResetError`` over
+    ``ProtocolError``, which alone may also mean malformed framing). A
     proxy-tunnel failure (a requests or urllib3 ``ProxyError`` anywhere on the
     walk) is not diagnosed as a lost provider response: the tunnel failed.
     The returned cause is evidence for reporting, not a decision to send again.
     """
     try:
-        import http.client
         import requests
         import urllib3
     except Exception:  # pragma: no cover - optional transport dependency
@@ -464,13 +464,16 @@ def _requests_protocol_death(exc: BaseException) -> Any:
         exc, (requests.exceptions.Timeout, requests.exceptions.ProxyError),
     ):
         return None
+    # ``http.client.RemoteDisconnected`` is a ``ConnectionResetError``.
+    typed = (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError,
+             ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
     found = None
     pending = list(getattr(exc, "args", ()))
     while pending:
         value = pending.pop(0)
         if isinstance(value, (urllib3.exceptions.ProxyError, requests.exceptions.ProxyError)):
             return None
-        if isinstance(value, (urllib3.exceptions.ProtocolError, http.client.RemoteDisconnected)):
+        if isinstance(value, typed):
             found = value
         if isinstance(value, BaseException):
             pending.extend((*getattr(value, "args", ()), getattr(value, "reason", None)))
@@ -741,7 +744,7 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
     """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
     the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
     spent and saved before the seam releases its reservation, and the refusal hands the round over
-    (``changed_repeat_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
+    (``helper_recovery.retry_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
     may not show now (``held_note_relay.revalidate_acting``); any granted repeat is refused so. ``then``, the
     caller's own admission, follows it; with no such grant it is returned as the whole admission, unchanged."""
     if not isinstance(record, dict) or not (record.get("max_ask") or withheld):
@@ -768,15 +771,6 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
             then(request, candidate, reservation)
 
     return admit
-
-
-def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
-    """Where a send rail ends its call: re-raised (a money or ledger rail is no provider failure), except the refusal
-    of ``exact_repeat_admission``. Nothing more is sent for it: once ``blocked()``, the record owner's terminal facts,
-    holds, the call returns no answer, ``(None, None)``, and its round hands its parent the timeout."""
-    if getattr(error, "timeout_repeat_changed", False) and blocked():
-        return None, None
-    raise error
 
 
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None,
@@ -854,10 +848,10 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
     current: Any = error
     while isinstance(current, BaseException) and id(current) not in seen:
         seen.add(id(current))
-        death = _requests_protocol_death(current)
+        cause = _requests_transport_cause(current)
         module = type(current).__module__ or ""
-        if death is not None:
-            fields["transport_cause_type"] = type(death).__name__
+        if cause is not None:
+            fields["transport_cause_type"] = type(cause).__name__
             break
         if current is not error and (module.split(".")[0] in (
             "httpx", "httpcore", "requests", "urllib3", "ssl", "socket", "anyio",

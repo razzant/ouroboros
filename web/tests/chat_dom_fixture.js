@@ -228,6 +228,7 @@ export class ElementStub {
     }
     getClientRects() { return [this.getBoundingClientRect()]; }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+    select() {}
     // Like a browser, a disabled button dispatches no click.
     click() { if (!this.disabled) for (const fn of this.listeners.get('click') || []) fn({ target: this }); }
 }

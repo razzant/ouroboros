@@ -46,7 +46,7 @@ from ouroboros import delegate_custody as custody
 from ouroboros.delegate_shared import _fail, delegate_result, refusal_host_code, task_id_read_hint
 from ouroboros.delegate_feed import _TICK_SEC
 from ouroboros.owner_mailbox import (
-    KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL, KIND_TASK_MESSAGE, drain_owner_entries,
+    KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL, KIND_TASK_MESSAGE, drain_owner_entries, passive_mail, tier_only,
 )
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import utc_now_iso
@@ -377,7 +377,7 @@ def _child_marker(child: dict[str, Any]) -> dict[str, str]:
 
 
 def _coordination_wakes(
-    ctx: Any, state: dict[str, Any], readiness: bool = False,
+    ctx: Any, state: dict[str, Any], readiness: bool = False, shown: Any = None,
 ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
     """Collect direct-child beacons and terminal transitions on one cursor (pure: the next cursor is returned; its
     number is saved with the wake that shows them, the rest by its acknowledgement or a hold that names it read).
@@ -386,9 +386,11 @@ def _coordination_wakes(
     cursor. Its first read skips each child whose end the cursor already holds (``find_child_tasks(settled=...)``):
     such a child shows no transition, and its id still stands in the beacon filter. That read only answers that
     nothing is new: when it sees an event, every child is read again and the events are those of that read, the one
-    the wake's acknowledging read repeats."""
-    from ouroboros.task_tree_ledger import tree_ledger_row_id
+    the wake's acknowledging read repeats. ``shown``: what the waits had shown when a cold sleep was armed."""
+    from ouroboros.native_task_wait import unshown_beacons
+    from ouroboros.task_tree_ledger import model_reply_loss_id, tree_ledger_attention_after, tree_ledger_row_id
     from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.tools.task_tree import tree_root_id
 
     cursor = _coordination_cursor(state)
     prior_children = cursor.get("children") if isinstance(cursor.get("children"), dict) else {}
@@ -398,17 +400,12 @@ def _coordination_wakes(
         return isinstance(previous, dict) and str(previous.get("status") or "") in SETTLED_STATUSES
 
     held = {child_id for child_id in prior_children if shown_settled(child_id)} if readiness else set()
-    metadata = getattr(ctx, "task_metadata", {})
-    root_id = str(metadata.get("root_task_id") or "").strip() if isinstance(metadata, dict) else ""
-    root_id = root_id or str(getattr(ctx, "task_id", "") or "").strip()
     seen = {str(item) for item in cursor.get("attention_seen", []) if str(item)}
 
     def observe(children: dict[str, dict[str, Any]]) -> tuple[list, dict, list]:
         try:
-            from ouroboros.task_tree_ledger import tree_ledger_attention_after
-
             attention = tree_ledger_attention_after(
-                root_id,
+                tree_root_id(ctx),
                 str(cursor.get("attention_after_ts") or ""),
                 task_ids=set(children),
                 seen_ids=seen,
@@ -416,7 +413,7 @@ def _coordination_wakes(
             )
         except Exception:
             attention = []
-        new_attention = [row for row in attention if tree_ledger_row_id(row) not in seen]
+        new_attention = [row for row in unshown_beacons(ctx, attention, shown) if tree_ledger_row_id(row) not in seen]
         markers = {child_id: _child_marker(child) for child_id, child in children.items() if child_id not in held}
         terminal_events: list[dict[str, Any]] = []
         for child_id, marker in markers.items():
@@ -442,7 +439,8 @@ def _coordination_wakes(
         return events, None  # a held child's marker is not read: nothing here may become a cursor
     publication = cursor["publication"] + 1  # orders this read of a child against another wake's (``merge_cursor``)
     next_cursor = {
-        "attention_after_ts": max([cursor["attention_after_ts"], *(str(row.get("ts") or "") for row in new_attention)]),
+        "attention_after_ts": max([cursor["attention_after_ts"], *(
+            str(row.get("ts") or "") for row in new_attention if not model_reply_loss_id(row))]),
         "attention_seen": list(dict.fromkeys([
             *cursor["attention_seen"], *map(tree_ledger_row_id, new_attention)]))[-_MAX_COORDINATION_SEEN:],
         "publication": publication,
@@ -482,7 +480,7 @@ def _addressed_wakes(ctx: Any, state: dict[str, Any]) -> list[dict[str, Any]]:
             "text": str(entry.get("text") or ""),
             "ts": str(entry.get("ts") or ""),
         }
-        for entry in entries
+        for entry in entries if not (tier_only(entry) or passive_mail(entry))
     ]
 
 
@@ -800,12 +798,14 @@ def stage_pending_wake_exposure(ctx: Any, delivered: Any, *, mail: bool = True) 
 
 
 def _record_exposure(ctx: Any, wake: dict, pending: dict[str, Any], run_id: str, *, mail: bool = True) -> None:
-    """What one run's delivered wake showed: any run's question it lists, its text mail, its run's interactions; and
-    that it is the run's last wake shown whole, for a hold after a lost answer (``delegate_hold``)."""
+    """What one run's delivered wake showed: any run's question it lists, a child's lost answer, its text mail, its run's
+    interactions; and that it is the run's last wake shown whole, for a hold after a lost answer (``delegate_hold``)."""
+    from ouroboros.native_task_wait import show_losses
     from ouroboros.sleep_custody import record_question_notice
 
     ctx._shown_wakes = {**(getattr(ctx, "_shown_wakes", None) or {}), run_id: pending["wake_id"]}  # one per run
     record_question_notice(ctx, wake.get("questions") or [])
+    show_losses(ctx, wake.get("wake_events"))
     if mail and isinstance(wake.get("wake_events"), list):
         seen_mail = getattr(ctx, "_loop_mailbox_seen_ids", None)
         if seen_mail is None:
@@ -1094,7 +1094,7 @@ def _publish_wake_facts(ctx: Any, descriptor: dict[str, Any], woke_by: str, payl
     payload["leaf_live_input"] = live_input
 
 
-def run_wait_reason(ctx: Any, runs: Any = None) -> str:
+def run_wait_reason(ctx: Any, runs: Any = None, shown: Any = None) -> str:
     """What else ends a sleep on runs, beside ``model_sleep.wake_reason``'s own sources (mail, owner
     input and controls, a question of any run this task owns, the selected runs' terminals, the chosen
     time): the task's own cancel intent or spent deadline, a selected peer run's lost observation (once
@@ -1109,7 +1109,7 @@ def run_wait_reason(ctx: Any, runs: Any = None) -> str:
         return "control:" + ("cancelled" if controls[0]["type"] == "cancellation_intent" else "deadline")
     if lost := peer_observation_lost_wake(ctx, runs):
         return lost
-    events, _cursor = _coordination_wakes(ctx, _load_state(ctx, ""), readiness=True)
+    events, _cursor = _coordination_wakes(ctx, _load_state(ctx, ""), readiness=True, shown=shown)
     for event in events:
         beacon = event.get("beacon") if isinstance(event.get("beacon"), dict) else {}
         return "coordination:" + str(event.get("child_task_id") or beacon.get("task_id") or "unknown")

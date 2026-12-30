@@ -21,10 +21,17 @@ from ouroboros.composer_cognition import (
 from ouroboros.gateway.owner_effort import _write_main_route, api_owner_chat_model
 from ouroboros.model_slots import (
     MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option, task_model_binding,
-    task_processing_preference,
+    send_processing_preference, task_processing_preference,
 )
 from ouroboros import route_choice
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
+from tests import test_processing_tier_choice as tier_choices
+from tests.test_processing_tier_choice import (
+    CHAT_MODEL, CHAT_PROCESSING, MAIN_CHAT_TIER, ROLES, _binding, _confirmed, _main_model, _main_tier, _registry, _room_pick,
+    _room_tier, _shown,
+)
+
+tier_room = tier_choices.room  # the same isolated app with tier and state routes
 
 ASTRA = "claudexor::codex=gpt-6-astra"
 SOL = "claudexor::codex=gpt-6.1-sol"
@@ -34,7 +41,7 @@ OWNER = {
     "OUROBOROS_MODEL": SOL, "OUROBOROS_MODEL_LIGHT": "openai::light-model", "OUROBOROS_MODEL_FALLBACKS": LUNA,
     # Main's own pins, processing and window: none of them may reach a route the room chose for itself.
     "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "acc-main", "fallback": ["acc-fallback"]}),
-    "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "fast", "fallback": ["economy"]}),
+    "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "standard", "fallback": ["economy"]}),
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": json.dumps({"main": 123456, "fallback": [654321]}),
 }
 CHOSEN = {"kind": "model", "model": ASTRA, "use_local": False}
@@ -64,6 +71,14 @@ def room(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixture, 
 
 def _saved() -> dict:
     return json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def fast_room(tier_room):
+    root, client = tier_room
+    chosen = _main_tier(client, "fast", _binding())
+    assert chosen.is_success, chosen.text
+    return root, client
 
 
 def _registry_row(root, pid: str) -> dict:
@@ -102,7 +117,9 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
     assert reply.status_code == 200, reply.text
     said = reply.json()
     assert list(said.pop("media_recipients")) == [f"{ASTRA}|0|model"], "an original's recipient, by this choice's kind"
+    assert said.pop("processing_target")
     assert said == {"ok": True, "project_id": "", "model_choice": CHOSEN,
+                    "processing_choice": "", "processing_choice_copied": False,
                     "previous_model_choice": {"kind": "main"}, "choice_token": model_choice_token("", CHOSEN)}
     saved = _saved()
     # The Main chat's own key: Main the role keeps its model, pin, tier and window, and so does every other role.
@@ -160,13 +177,98 @@ def test_the_main_chats_text_refuses_a_network_id_ending_in_its_local_label_and_
     assert reply.status_code == 200 and main_chat_choice()["model_choice"] == api, reply.text
 
 
-def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
-    root, client = room
+def test_unconfirmed_main_fast_never_seeds_a_subscription_room(tier_room):
+    root, client = tier_room
+    config.SETTINGS_PATH.write_text(json.dumps({**OWNER, ROLES: '{"main":"fast"}'}), encoding="utf-8")
+    assert not client.get("/api/state").json()["processing_tiers"]["main"]
+    assert not send_processing_preference({}, SOL, False, "main")
+    row = projects.create_project(root, "legacy", origin="owner_ui")
+    assert row["model_choice"] == FIRST
+    assert not {"processing_choice", "processing_choice_copied", "processing_accelerated"} & row.keys()
+
+
+def test_a_new_room_copies_only_the_confirmed_remote_main_recipient(tier_room):
+    from ouroboros.model_slots import send_processing_options
+    from ouroboros.remote_placement import processing_recipient
+    from tests._remote_recipient_fixtures import ENGINE, STORE_AGAIN, THERE, _settings, _write
+    from tests._task_settings_helpers import save_role_choices
+
+    root, _ = tier_room
+    before = _settings(THERE, **{ROLES: {"main": "fast"}})
+    _write(before)
+    save_role_choices({"main": (THERE, False)})
+    recipient = processing_recipient(ENGINE, before)
+    row = projects.create_project(root, "remote", settings=before)
+    assert recipient and row["processing_accelerated"] == {
+        "tier": "fast", "chosen_on": [THERE, False], "recipient": recipient, "generation": 0}
+    work = {"id": "admitted", "project_id": "remote"}
+    route_choice.capture_lead(work, root, admitted=True, project=row, settings=before)
+    assert work["metadata"]["processing"] == _room_tier(THERE, recipient=recipient)
+    assert send_processing_options(work["metadata"], THERE, False, "lead") == {
+        "processing_preference": "fast", "processing_connection": ("remote:" + recipient, "")}
+    _write(_settings(THERE, trust=STORE_AGAIN, **{ROLES: {"main": "fast"}}))
+    save_role_choices({"main": (THERE, False)})
+    assert processing_recipient(ENGINE) != recipient
+    assert "processing_accelerated" not in new_room_choice(before)
+    assert not send_processing_preference(work["metadata"], THERE, False, "lead")
+
+
+def test_remote_main_chat_ultrafast_keeps_the_exact_profile_and_recipient_on_the_card(tier_room, monkeypatch):
+    from ouroboros import owner_model
+    from ouroboros.composer_cognition import chat_consent_word
+    from ouroboros.lead_fact import processing_fields
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.remote_placement import processing_recipient
+    from ouroboros.task_results import write_task_result
+    from supervisor.conversation_lane import handle_direct_turn_bound
+    from tests._remote_recipient_fixtures import ENGINE, STORE_AGAIN, THERE, _grant, _settings, _write
+
+    root, _ = tier_room
+    settings = _settings(THERE, grants=[_grant("main")], OUROBOROS_MODEL_ACCOUNTS={"main": "pinned"})
+    digest = processing_recipient(ENGINE, settings)
+    route = [THERE, False, "pinned"]
+    settings[MAIN_CHAT_TIER] = "ultrafast@" + chat_consent_word(route, digest)
+    _write(settings)
+    task = {"id": "turn"}
+    route_choice.capture_lead(task, root, admitted=True, settings=settings)
+    expected = {"source": "room", "bound_tier": "ultrafast", "route": route, "recipient": digest}
+    assert digest and task["metadata"]["processing"] == expected
+    row = {"id": "turn"}
+    frame = {"task_id": "turn", "facts": task["metadata"]}
+    handle_direct_turn_bound(json.loads(json.dumps(frame)), types.SimpleNamespace(RUNNING={"turn": {"task": row}}))
+    assert row["metadata"]["processing"] == expected
+    lead = {"basis": "main", "model": THERE, "use_local": False}
+    assert processing_fields(row, lead)["processing"] == {
+        "choice": "ultrafast", "source": "room", "bound": True, "resolved": "ultrafast"}
+
+    # Moving the same work to a Project does not adopt that room's model or tier.
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: types.SimpleNamespace(broadcast=lambda frame: None))
+    moved = move_task_to_project(root, "turn", "alpha", origin={"absent": "mid_task_no_origin"},
+                                 basis=placement_basis(root, "turn", "alpha"), running={}, pending=[row])
+    assert row["project_id"] == "alpha"
+    route_choice.capture_lead(row, root, admitted=True, project=moved["project"], settings=settings)
+    assert row["metadata"]["lead"] == {"source": "main"} and row["metadata"]["processing"] == expected
+    write_task_result(root, "turn", "running", metadata=row["metadata"], project_id="alpha")
+    ctx = types.SimpleNamespace(drive_root=root, task_id="turn", task_metadata={})
+    for change in ({"OUROBOROS_MODEL_ACCOUNTS": {"main": "other"}},
+                   _settings(THERE, trust=STORE_AGAIN, grants=[_grant("main", store=STORE_AGAIN)])):
+        _write({**settings, **change})
+        owner_model.apply_current(ctx)
+        assert ctx.task_metadata["processing"] == expected
+        assert processing_fields(row, lead)["processing"] == {"choice": "", "withheld": "ultrafast", "resolved": ""}
+        assert send_processing_preference(ctx.task_metadata, THERE, False, "main") == ""
+    _write(settings)
+    assert send_processing_preference(ctx.task_metadata, THERE, False, "main") == "ultrafast"
+
+
+def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(fast_room):
+    root, client = fast_room
     # The Main chat follows Main: the room starts with Main's route by name AND copies Main's visible ordinary tier once (2A).
     projects.create_project(root, "from-main", origin="owner_ui")
     row = _registry_row(root, "from-main")
     assert (row["model_choice"], row["model_choice_copied"]) == (FIRST, True)
-    assert (row["processing_choice"], row["processing_choice_copied"]) == ("fast", True)
+    assert (row["processing_choice"], row["processing_choice_copied"]) == ("", True)
+    assert row["processing_accelerated"] == {"tier": "fast", "chosen_on": [SOL, False], "generation": 0}
     # The Main chat's own tier overrides Main's when set.
     save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
     projects.create_project(root, "tiered", origin="owner_ui")
@@ -193,7 +295,7 @@ def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
     assert lead_fact.project_lead(task=work, queued=True) == {"model": "local-model", "use_local": True, "basis": "room", "copied": True}
     assert "copied" not in lead_fact.project_lead(task=in_main, queued=True)
     assert lead_fact.chooser_words("room", copy) == "the initial model of this room; my human did not choose it here"
-    assert lead_fact.chooser_words("room", in_main["metadata"]["lead"]) == "set by my human for this chat"
+    assert lead_fact.chooser_words("room", in_main["metadata"]["lead"]) == "this chat's model when the work started"
     assert "copied" not in route_choice.lead_snapshot({**copy, "source": "owner"}), "only a room's model is a copy"
     # The Main chat's later choice reaches no room that exists; a pick in the room makes its model the owner's own,
     # and so does picking the very model it started with.
@@ -203,14 +305,14 @@ def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
     assert "model_choice_copied" not in _registry_row(root, "copied")
     chosen = {"id": "after-the-pick", "project_id": "copied"}
     route_choice.capture_lead(chosen, root)
-    assert chosen["metadata"]["lead"] == LEAD and lead_fact.chooser_words("room", LEAD) == "set by my human for this chat"
+    assert chosen["metadata"]["lead"] == LEAD and lead_fact.chooser_words("room", LEAD) == "this chat's model when the work started"
     client.post("/api/owner/chat-model", json={**FIRST, "project_id": "from-main"})
     row = _registry_row(root, "from-main")
     assert row["model_choice"] == FIRST and "model_choice_copied" not in row
 
 
-def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_there(room):
-    root, client = room
+def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_there(fast_room):
+    root, client = fast_room
     projects.create_project(root, "orchard", origin="owner_ui")  # made while Main is SOL
     admitted = {"id": "before", "project_id": "orchard"}
     route_choice.capture_lead(admitted, root)
@@ -220,7 +322,7 @@ def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_the
     for task in (admitted, after):  # the room's own route: Auto, its own window, and the ordinary tier copied once at creation
         assert task["metadata"]["lead"] == FIRST_LEAD
         assert task_model_binding({"task_metadata": task["metadata"]}) == ("lead", "")
-        assert task_processing_preference({"task_metadata": task["metadata"]}, model_role="lead") == "fast"
+        assert send_processing_preference(task["metadata"], SOL, False, "lead") == "fast"
     # Following Main is the owner's choice there; the copied tier drops in one tap and new work moves with Main again.
     assert client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "orchard"}).status_code == 200
     assert not {"model_choice", "model_choice_copied", "processing_choice", "processing_choice_copied"} & set(_registry_row(root, "orchard"))
@@ -240,12 +342,13 @@ def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_the
         assert task["metadata"]["lead"] == lead, "admitted work keeps the lead it was admitted with"
 
 
-def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_follows_main(room):
+def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_follows_main(fast_room):
     """Main's pinned account and manual window stay Main's (Auto + own window in the room), while Main's visible
     ordinary tier is copied once at creation (2A) and does not move with Main until the room follows Main."""
     from ouroboros.context_fit import _context_route
 
-    root, client = room
+    root, client = fast_room
+    projects.create_project(root, "seeded", origin="owner_ui")
 
     def binding(project_id):
         task = {"id": f"in-{project_id or 'main'}", "project_id": project_id}
@@ -253,15 +356,15 @@ def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_foll
         route, settings = _context_route({"metadata": task["metadata"]})
         return (route["model"], route["options"]["credential_profile_id"],
                 model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings),
-                task_processing_preference({"task_metadata": task["metadata"]}, model_role=route["model_role"]))
+                send_processing_preference(task["metadata"], route["model"], False, route["model_role"]))
 
     assert binding("") == (SOL, "acc-main", 123456, "fast")
-    assert binding("alpha") == (SOL, "", 0, "fast")
+    assert binding("seeded") == (SOL, "", 0, "fast")
     save_owner({**OWNER, MODEL_PROCESSING_PREFERENCES_KEY: json.dumps({"main": "economy"})})
     assert binding("") == (SOL, "acc-main", 123456, "economy")
-    assert binding("alpha") == (SOL, "", 0, "fast")  # frozen copy stays independent of Main
-    client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "alpha"})
-    assert binding("alpha") == binding("")
+    assert binding("seeded") == (SOL, "", 0, "fast")  # frozen copy stays independent of Main
+    client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "seeded"})
+    assert binding("seeded") == binding("")
 
 
 @pytest.mark.parametrize("main,choice", [
@@ -300,9 +403,10 @@ def test_a_new_room_names_mains_effective_route(room, main, choice):
 
 @pytest.mark.parametrize("model", ["claudexor::codex", "vendor/a\nb"])
 def test_a_main_whose_route_is_no_model_choice_leaves_a_new_room_following_it(model):
-    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {
-        "processing_choice": "fast", "processing_choice_copied": True,
+    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"}) == {
+        "processing_choice": "economy", "processing_choice_copied": True,
     }
+    assert not new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"})
 
 
 def test_a_room_made_while_main_runs_locally_keeps_that_model_when_mains_local_box_is_cleared(room):
@@ -423,14 +527,14 @@ def test_an_unreadable_settings_document_refuses_a_cloned_room_before_its_clone(
         assert (cloned / pid / ".git").is_dir()
 
 
-def test_an_unreadable_settings_document_refuses_a_works_new_room_before_its_naming(room, monkeypatch):
+def test_an_unreadable_settings_document_refuses_a_works_new_room_before_its_naming(fast_room, monkeypatch):
     """Turn into project reads the new room's settings before a model is asked for its name: an unreadable document
     refuses with nothing named, registered or bound, and once it reads again the same press names and makes the room."""
     from ouroboros import project_naming
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
     from tests._project_conversion_shared import _convert, _origin
 
-    root, _client = room
+    root, client = fast_room
     text, named = "Draw the coastline near the old harbor.", []
 
     async def name(words, **_kwargs):
@@ -445,10 +549,15 @@ def test_an_unreadable_settings_document_refuses_a_works_new_room_before_its_nam
     assert (status, refused.get("error_code"), named) == (409, "settings_unreadable", [])
     assert projects.get_project(root, "task-work") is None and not projects.project_binding_for_task(root, "work")
     config.SETTINGS_PATH.write_bytes(saved)
+    # Replacing settings invalidates its proof. Reconfirm the same Fast before retrying creation.
+    assert not send_processing_preference({}, SOL, False, "main")
+    assert _main_tier(client, "fast", _binding()).is_success
     status, made = _convert(root, task_id="work")
     assert (status, named, made.get("reason")) == (200, [text], "created"), made
     row = _registry_row(root, "task-work")
     assert (row["name"], row["model_choice"]) == ("Harbor map", FIRST)
+    assert made["project"]["processing_choice"] == "fast" and made["project"]["processing_target"]
+    assert "processing_accelerated" not in made["project"]
 
 
 def test_a_row_that_exists_never_takes_a_starts_model(room):
@@ -617,8 +726,8 @@ def test_admission_snapshots_the_room_once_and_records_mains_reference(room, mon
         route_choice.capture_lead({"id": "new"}, root)
 
 
-def test_the_owners_work_in_main_takes_the_main_chats_choice_and_a_schedule_keeps_following_main(room):
-    root, client = room
+def test_the_owners_work_in_main_takes_the_main_chats_choice_and_a_schedule_keeps_following_main(fast_room):
+    root, client = fast_room
     client.post("/api/owner/chat-model", json={**CHOSEN, **MAIN_CHAT})
     save_owner({**_saved(), "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
     turn = {"id": "turn"}
@@ -643,7 +752,7 @@ def test_the_owners_work_in_main_takes_the_main_chats_choice_and_a_schedule_keep
     route_choice.capture_lead(plain, root)
     assert plain["metadata"] == {"lead": {"source": "main"}, "processing": {"source": "default"}}
     assert task_model_binding({"task_metadata": plain["metadata"]}) == ("main", None)
-    assert task_processing_preference({"task_metadata": plain["metadata"]}, model_role="main") == "fast"
+    assert send_processing_preference(plain["metadata"], SOL, False, "main") == "fast"
 
 
 @pytest.mark.parametrize("extra,stamp", [
@@ -684,7 +793,7 @@ def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_
     inherited = dict(place, schedule_writer_kind=writer) if writer else place
     fresh = {"id": "inside", "source": "presence_promote", "project_id": "alpha"}
     inside = dict(fresh, metadata=dict(inherited))
-    fast = {"source": "room", "tier": "fast"}
+    fast = {"source": "room", "bound_tier": "fast", "chosen_on": []}  # no record of the original payment source
     route_choice.capture_lead(inside, root)
     assert inside["metadata"] == {**inherited, "lead": LEAD, "processing": fast}
     for lead, tier in ((LEAD, fast), ({**LEAD, "source": "owner_words", "cited": "a verified choice"}, fast),
@@ -1323,3 +1432,419 @@ def test_a_minds_primary_uses_the_same_carrier_and_cannot_be_recaptured(room):
     assert ctx.task_model_override is None
     route_choice.bind_task_route(ctx, legacy_pair, presence=True)
     assert ctx.task_model_override == OPUS and ctx.task_route_source == 'presence'
+
+
+@pytest.mark.parametrize("project_id", ["", "alpha"], ids=["main-chat", "project"])
+def test_a_fast_choice_waits_on_other_sources_and_returns_with_the_subscription(tier_room, project_id, monkeypatch):
+    from ouroboros.composer_cognition import new_work_choice, saved_choice
+    from ouroboros.gateway.projects import _answered_row
+
+    root, client = tier_room
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-first"})
+    monkeypatch.setattr("ouroboros.routing_policy.require_room_rules", lambda *_args: None)
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    first = _shown(client, project_id)
+    chat_id = first.get("chat_id", 1)
+    token = saved_choice(root, project_id)["choice_token"]
+    taken = _room_pick(client, "fast", scope)
+    assert taken.is_success and taken.json()["processing_target"] == first["processing_target"]
+    # The token for a new message names only its model. The acceptance carries the tier just chosen.
+    accepted = new_work_choice(root, chat_id, "hello", None, token)
+    assert accepted["processing"] == _room_tier(SOL) and accepted["processing_choice"] == ""
+
+    for pick, expected in ((CHOSEN, "fast"), ({**CHOSEN, "model": OPUS}, ""), ({"kind": "rules"}, ""), (CHOSEN, "fast")):
+        answer = client.post(CHAT_MODEL, json={**pick, **scope})
+        assert answer.is_success, answer.text
+        shown = _shown(client, project_id)
+        if pick["kind"] == "rules":
+            assert shown["model_choice"]["fallback"] == {**CHOSEN, "model": OPUS}
+        for value in (answer.json(), shown):
+            assert value["processing_choice"] == expected and value["processing_target"] == shown["processing_target"]
+            assert value.get("processing_withheld", "") == ("" if expected else "fast")
+            assert not {"processing_chosen_on", "processing_connection", "processing_accelerated",
+                        "processing_recipient"} & value.keys()
+        if project_id:
+            direct = _answered_row(_registry_row(root, project_id))
+            assert direct["processing_choice"] == expected and "processing_accelerated" not in direct
+        task = {"id": "next", "project_id": project_id}
+        route_choice.capture_lead(task, root)
+        assert task["metadata"]["processing"] == _room_tier(SOL)
+        assert send_processing_preference(task["metadata"], ASTRA, False, "lead") == "fast"
+        assert send_processing_preference(task["metadata"], "claudexor@desk::codex=other", False, "lead") == ""
+        assert send_processing_preference(task["metadata"], OPUS, False, "lead") == ""
+
+
+@pytest.mark.parametrize("project_id", ["", "alpha"], ids=["main-chat", "project"])
+def test_legacy_fast_keeps_waiting_across_model_changes_until_chosen_again(tier_room, project_id):
+    from ouroboros.composer_cognition import _update_room, saved_choice
+
+    root, client = tier_room
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-first"})
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    if project_id:
+        _update_room(root, project_id, lambda row: row.update(processing_choice="fast", model_choice=CHOSEN))
+    else:
+        save_owner({**_saved(), MAIN_CHAT_TIER: "fast", "OUROBOROS_MAIN_CHAT_MODEL": ASTRA})
+    for index, model in enumerate((ASTRA, OPUS, SOL)):
+        assert client.post(CHAT_MODEL, json={**CHOSEN, **scope, "model": model}).is_success
+        shown = _shown(client, project_id)
+        assert shown["processing_withheld"] == "fast" and not shown["processing_choice"]
+        assert saved_choice(root, project_id)["processing_chosen_on"] == []
+        if not project_id:
+            assert config.role_tier_document(_saved())[MAIN_CHAT_TIER] == ("fast" if index == 0 else "fast@[]")
+            assert "processing_choice" not in projects.create_project(root, f"legacy-{index}")
+    assert _room_pick(client, "fast", scope).json()["previous_processing_choice"] == "fast"
+    assert _shown(client, project_id)["processing_choice"] == "fast"
+    assert saved_choice(root, project_id)["processing_chosen_on"] == [SOL, False]
+
+
+@pytest.mark.parametrize("project_id,tier", [("", "fast"), ("alpha", "fast"), ("alpha", "ultrafast")])
+def test_paid_choice_requires_the_target_shown_before_the_model_or_api_key_changed(tier_room, project_id, tier):
+    from ouroboros.composer_cognition import new_work_choice, saved_choice
+    from ouroboros.provider_connections import live_connection_account
+
+    root, client = tier_room
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    old = _shown(client, project_id)["processing_target"]
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-first"})
+    answer = client.post(CHAT_MODEL, json={**scope, "kind": "model", "model": OPUS})
+    assert answer.is_success
+    target = answer.json()["processing_target"]
+    assert target and target != old
+    before = _saved(), _registry(root)
+    for condition in ({}, {"if_target": old}, {"if_target": ""}):
+        refused = client.post(CHAT_PROCESSING, json={**scope, "processing": tier, **condition})
+        assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere"
+        assert refused.json()["saved"] is False and (_saved(), _registry(root)) == before
+    click = {**scope, "processing": tier, "if_target": target}
+    receipt = client.post(CHAT_PROCESSING, json=click)
+    assert receipt.is_success and receipt.json()["processing_target"] == target
+    connection = live_connection_account(OPUS)
+    assert connection.startswith("api:anthropic#") and connection not in receipt.text
+    assert "synthetic-first" not in receipt.text
+    saved = saved_choice(root, project_id)
+    assert saved["processing_connection"] == connection and saved["processing_chosen_on"] == [OPUS, False]
+    assigned = new_work_choice(root, _shown(client, project_id).get("chat_id", 1), "New task", None, saved["choice_token"])
+    work = route_choice.new_work_carriers(assigned)
+    assert work["processing"] == _room_tier(OPUS, tier, connection=connection)
+    assert send_processing_preference(work, OPUS, False, "lead") == tier
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-replacement"})
+    assert live_connection_account(OPUS) != connection
+    assert _shown(client, project_id)["processing_withheld"] == tier
+    assert send_processing_preference(work, OPUS, False, "lead") == ""
+    before = _saved(), _registry(root)
+    assert client.post(CHAT_PROCESSING, json=click).status_code == 409 and (_saved(), _registry(root)) == before
+    assert _room_pick(client, tier, scope).is_success
+    assert saved_choice(root, project_id)["processing_connection"] == live_connection_account(OPUS)
+    assert send_processing_preference(work, OPUS, False, "lead") == ""
+
+
+@pytest.fixture
+def sdk_chat(tier_room, monkeypatch):
+    root, client = tier_room
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "fixture-project-A")
+    monkeypatch.setenv("OPENAI_ORG_ID", "fixture-org-A")
+    model = "openai::fixture"
+    save_owner({**_saved(), "OPENAI_API_KEY": "fixture-key", "OPENAI_API_SURFACE": "responses"})
+    selected = client.post(CHAT_MODEL, json={**MAIN_CHAT, "kind": "model", "model": model})
+    assert selected.is_success, selected.text
+    asked = tier_choices._asked(model, "", connection="openai")
+    return root, client, {**MAIN_CHAT, "processing": "ultrafast", "confirmed": asked,
+                          "if_target": selected.json()["processing_target"]}
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_main_chat_ultrafast_keeps_the_confirmed_sdk_account(sdk_chat, token):
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import processing_on_target, send_processing_options
+    from ouroboros.provider_connections import processing_revision
+    from ouroboros.transport_custody import apply_processing_preference
+
+    root, client, pick = sdk_chat
+    model = pick["confirmed"]["model"]
+    if not token:  # the connection guard also serves clients without an if_target
+        pick.pop("if_target")
+    reply = client.post(CHAT_PROCESSING, json=pick)
+    assert reply.is_success and reply.json()["processing_choice"] == "ultrafast", reply.text
+    target = resolve_target(model, require_configured=True)
+    raw = target["dispatch_account"]
+    witness = processing_revision(raw, target=target)
+    assert witness != raw and witness not in reply.text
+    assert _saved()[MAIN_CHAT_TIER] == "ultrafast@" + tier_choices.chat_consent_word([model, False, ""], witness)
+    work = tier_choices._main_work(root, "confirmed-api")
+    assert work["processing"] == {**_confirmed(model, ""), "connection": witness}
+    options = send_processing_options(work, model, False, "lead")
+    assert options == {"processing_preference": "ultrafast", "processing_connection": (witness, "")}
+    target["processing_preference"] = processing_on_target(target, "ultrafast", options["processing_connection"])
+    payload = {}
+    apply_processing_preference(target, payload)
+    assert payload == {"service_tier": "ultrafast"}
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_main_chat_fast_checks_its_api_payer_before_queue_lock(tier_room, monkeypatch, durable):
+    from ouroboros import room_choices
+    from supervisor import queue
+
+    _, client = tier_room
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-launch")
+    assert client.post(CHAT_MODEL, json={**MAIN_CHAT, "kind": "model", "model": "openai::fixture"}).is_success
+    pick = _room_pick(client, "fast")
+    assert pick.is_success, pick.text
+    expected = main_chat_choice()
+    original = room_choices._api_target
+    reads = []
+
+    def observe(model):
+        reads.append(queue._queue_lock._is_owned())
+        return original(model)
+
+    monkeypatch.setattr(room_choices, "_api_target", observe)
+    task = {"id": "queue-fast", "type": "task", "metadata": {"owner_ingress": True}}
+    if durable:
+        admitted = queue.enqueue_with_admission_receipt(task, durable=True)
+    else:
+        admitted = queue.enqueue_task(task)
+    assert not admitted.get("_admission_blocked"), admitted
+    assert reads and not any(reads)
+    assert admitted["metadata"]["processing"] == route_choice.room_processing(expected)
+    assert admitted["metadata"]["processing"]["bound_tier"] == "fast"
+    assert admitted["metadata"]["processing"]["connection"].startswith("proc:")
+
+
+@pytest.mark.parametrize("change", ["default", "project", "organization"])
+def test_main_chat_ultrafast_withholds_another_sdk_account(sdk_chat, monkeypatch, change):
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import processing_on_target, send_processing_options
+
+    root, client, pick = sdk_chat
+    model = pick["confirmed"]["model"]
+    assert client.post(CHAT_PROCESSING, json=pick).is_success
+    original = resolve_target(model)
+    work = tier_choices._main_work(root, "before-move")
+    guard = send_processing_options(work, model, False, "lead")["processing_connection"]
+    before = _saved()
+    if change == "default":
+        monkeypatch.delenv("OPENAI_PROJECT_ID")
+        monkeypatch.delenv("OPENAI_ORG_ID")
+    else:
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"OpenAI-{change}: fixture-B")
+    moved = resolve_target(model)
+    assert moved["dispatch_account"] == original["dispatch_account"]
+    assert processing_on_target(moved, "ultrafast", guard) == ""
+    assert send_processing_options(work, model, False, "lead") == {"processing_preference": ""}
+    assert _shown(client)["processing_withheld"] == "ultrafast"
+    assert tier_choices._main_work(root, "after-move")["processing"] == {"source": "default"}
+    stale = tier_choices._chat_ultrafast(client, pick["confirmed"])
+    assert stale.status_code == 409 and stale.json()["saved"] is False and _saved() == before
+
+
+def test_main_chat_ultrafast_cannot_pair_a_prepared_target_with_another_confirmation(sdk_chat, monkeypatch):
+    from ouroboros.gateway import owner_effort
+
+    _, client, pick = sdk_chat
+    before = _saved()
+    prepare = owner_effort.processing_target
+
+    def move_after_preparation(*args, **kwargs):
+        target = prepare(*args, **kwargs)
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "fixture-project-B")
+        return target
+
+    with monkeypatch.context() as other:
+        other.setenv("OPENAI_PROJECT_ID", "fixture-project-B")
+        pick["confirmed"] = tier_choices._asked(pick["confirmed"]["model"], "", connection="openai")
+    monkeypatch.setattr(owner_effort, "processing_target", move_after_preparation)
+    reply = client.post(CHAT_PROCESSING, json=pick)
+    assert reply.status_code == 409 and reply.json()["saved"] is False and _saved() == before
+
+
+def test_main_chat_ultrafast_reports_an_unrecorded_save(sdk_chat, monkeypatch):
+    _, client, pick = sdk_chat
+    monkeypatch.setattr("ouroboros.provider_connections.record_connection_revisions", lambda *_a, **_kw: None)
+    reply = client.post(CHAT_PROCESSING, json=pick)
+    assert reply.status_code == 500 and reply.json()["saved"] is True
+    assert reply.json()["post_commit_failed"] == "Ultrafast confirmation"
+    assert _shown(client)["processing_withheld"] == "ultrafast"
+
+
+@pytest.mark.parametrize("project_id", ["", "alpha"], ids=["main-chat", "project"])
+@pytest.mark.parametrize("source", ["launch", "mixed", "shadowed", "colab"])
+def test_explicit_room_fast_can_use_a_launch_or_unrecorded_key(tier_room, monkeypatch, project_id, source):
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import processing_on_target, send_processing_options
+    from ouroboros.provider_connections import live_processing_revision
+
+    root, client = tier_room
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    model = "openai::fixture"
+    monkeypatch.setattr("ouroboros.route_health._session_boot_id", lambda: "a" * 12)
+    if source in ("launch", "shadowed"):
+        monkeypatch.setenv("OPENAI_API_KEY", "synthetic-launch")
+    if source in ("mixed", "shadowed"):
+        save_owner({**_saved(), "OPENAI_API_KEY": "synthetic-saved"})
+    if source == "mixed":
+        monkeypatch.setenv("OPENAI_API_SURFACE", "responses")
+    assert client.post(CHAT_MODEL, json={**scope, "kind": "model", "model": model}).is_success
+    if source == "colab":
+        from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
+
+        drive = build_colab_settings({"OPENAI_API_KEY": "synthetic-saved"}, models={"OUROBOROS_MODEL": model})
+
+        def boot():
+            with monkeypatch.context() as notebook:  # the notebook writes Drive before exporting the server paths
+                notebook.setattr(config, "SETTINGS_PATH", root.parent / "kernel.json")
+                write_colab_settings(root, drive)
+
+        boot()
+        first = _shown(client, project_id)["processing_target"]
+        boot()
+        assert first and first != _shown(client, project_id)["processing_target"]
+        assert client.post(CHAT_PROCESSING, json={**scope, "processing": "fast", "if_target": first}).status_code == 409
+    before = live_processing_revision(model)
+    assert before.startswith("proc:")
+    shown = _shown(client, project_id)["processing_target"]
+    assert shown
+    extra = {} if project_id else {"confirmed": tier_choices._asked(model, "", connection="openai")}
+    refused = client.post(CHAT_PROCESSING, json={**scope, "processing": "ultrafast", "if_target": shown, **extra})
+    assert refused.status_code == 409 and refused.json()["saved"] is False
+    if source == "colab" and not project_id:
+        assert "no saved revision" in refused.text and "save another tier" in refused.text
+    reply = client.post(CHAT_PROCESSING, json={**scope, "processing": "fast", "if_target": shown})
+    assert reply.is_success and reply.json()["processing_choice"] == "fast", reply.text
+    assert reply.json()["processing_target"] == _shown(client, project_id)["processing_target"]
+    saved = saved_choice(root, project_id)
+    witness = saved["processing_connection"]
+    assert witness == live_processing_revision(model)
+    assert (witness == before) == bool(project_id)  # only Main chat rewrites Settings
+    assert "synthetic-" not in reply.text and witness not in reply.text
+    work = route_choice.new_work_carriers(saved)
+    guard = send_processing_options(work, model, False, "lead")["processing_connection"]
+    assert guard[0] == witness
+    target = resolve_target(model, require_configured=True)
+    assert target["api_key"] == ("synthetic-launch" if source == "launch" else "synthetic-saved")
+    if source == "mixed":
+        assert not _saved().get("OPENAI_API_SURFACE") and target["api_surface"] == "responses"
+    assert processing_on_target(target, "fast", guard) == "fast"
+    monkeypatch.setattr("ouroboros.route_health._session_boot_id", lambda: "b" * 12)
+    if witness.startswith("proc:"):
+        assert not processing_on_target(resolve_target(model), "fast", guard)
+        assert route_choice.task_processing(work, (model, False)) is None
+    if project_id or source in ("launch", "mixed"):
+        assert _shown(client, project_id)["processing_withheld"] == "fast"
+        assert client.post(CHAT_PROCESSING, json={**scope, "processing": "fast", "if_target": shown}).status_code == 409
+        assert _room_pick(client, "fast", scope).json()["processing_choice"] == "fast"
+
+
+def test_launch_chat_fast_needs_the_record_of_the_file_just_saved(tier_room, monkeypatch):
+    from ouroboros import provider_connections as pc
+
+    root, client = tier_room
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-launch")
+    model = "openai::fixture"
+    assert client.post(CHAT_MODEL, json={**MAIN_CHAT, "kind": "model", "model": model}).is_success
+    with monkeypatch.context() as fault:
+        fault.setattr(pc, "record_connection_revisions", lambda *_a, **_kw: None)
+        reply = _room_pick(client, "fast")
+    assert reply.status_code == 500 and reply.json()["saved"] is True
+    assert reply.json()["post_commit_failed"] == "Fast confirmation"
+    assert _shown(client)["processing_withheld"] == "fast"
+    assert saved_choice(root)["processing_chosen_on"] == []
+    assert _room_pick(client, "fast").is_success
+    assert saved_choice(root)["processing_connection"] == pc.live_processing_revision(model)
+
+
+def test_follow_main_and_rules_use_the_ordinary_route_as_shown(tier_room, monkeypatch):
+    root, client = tier_room
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-first"})
+    monkeypatch.setattr("ouroboros.routing_policy.require_room_rules", lambda *_args: None)
+    scope = {"project_id": "alpha"}
+    assert client.post(CHAT_MODEL, json={**scope, "kind": "main"}).is_success
+    assert client.post(CHAT_MODEL, json={**MAIN_CHAT, "kind": "rules"}).is_success
+    assert _shown(client)["model_choice"]["fallback"] == {"kind": "main"}
+    read = [_shown(client, pid)["processing_target"] for pid in ("alpha", "")]
+    assert _main_model(client, ASTRA).is_success
+    for index, where in enumerate((scope, MAIN_CHAT)):
+        refused = client.post(CHAT_PROCESSING, json={**where, "processing": "fast", "if_target": read[index]})
+        assert refused.status_code == 409 and refused.json()["saved"] is False
+        assert _room_pick(client, "fast", where).is_success
+    assert _main_model(client, OPUS).is_success
+    for pid in ("", "alpha"):
+        assert _shown(client, pid)["processing_withheld"] == "fast"
+    save_owner({**_saved(), ROLES: json.dumps({"main": "economy"})})
+    copied = projects.create_project(root, "current-economy", origin="owner_ui")
+    assert copied["processing_choice"] == "economy" and copied["processing_choice_copied"]
+    assert _main_model(client, SOL).is_success
+    assert _shown(client)["processing_choice"] == "fast"
+    assert _shown(client, "alpha")["processing_choice"] == "fast"
+    copied = projects.create_project(root, "other-source", initial_choice={"model_choice": {**CHOSEN, "model": OPUS}})
+    assert "processing_choice" not in copied and "processing_accelerated" not in copied
+
+
+@pytest.mark.parametrize("project_id,tier", [("", "fast"), ("alpha", "fast"), ("", "ultrafast"), ("alpha", "ultrafast")])
+def test_an_engine_name_never_transfers_acceleration_to_another_server(tier_room, project_id, tier):
+    from ouroboros.composer_cognition import _update_room, new_work_choice
+    from ouroboros.remote_placement import processing_recipient
+    from tests._remote_recipient_fixtures import ENGINE, STORE_AGAIN, THERE, _grant, _settings, _write
+
+    root, client = tier_room
+    scope = {"project_id": project_id} if project_id else MAIN_CHAT
+    settings = _settings(OUROBOROS_MAIN_CHAT_MODEL=THERE, grants=[_grant("main_chat")])
+    _write(settings)
+    if project_id:
+        _update_room(root, project_id, lambda row: row.update(model_choice={**CHOSEN, "model": THERE}))
+    shown = _shown(client, project_id)
+    recipient = processing_recipient(ENGINE, settings)
+    assert recipient and shown["processing_target"]
+    click = {**scope, "processing": tier, "if_target": shown["processing_target"]}
+    if tier == "ultrafast" and not project_id:
+        click["confirmed"] = {"model": THERE, "use_local": False, "account": ""}
+        assert client.post(CHAT_PROCESSING, json={k: v for k, v in click.items() if k != "if_target"}).status_code == 409
+    chosen = client.post(CHAT_PROCESSING, json=click)
+    assert chosen.is_success, chosen.text
+    assert "processing_recipient" not in chosen.json() and "processing_recipient" not in _shown(client, project_id)
+    saved = saved_choice(root, project_id)
+    assert saved["processing_recipient"] == recipient
+    if project_id:
+        assert _registry_row(root, project_id)["processing_accelerated"]["recipient"] == recipient
+    elif tier == "fast":
+        assert json.loads(_saved()[MAIN_CHAT_TIER].partition("@")[2]) == [THERE, False, recipient]
+    accepted = new_work_choice(root, shown.get("chat_id", 1), "A new work", None, saved["choice_token"])
+    expected = (_confirmed(THERE, "", recipient=recipient) if tier == "ultrafast" and not project_id
+                else _room_tier(THERE, tier, recipient=recipient))
+    assert accepted["processing_choice"] == "" and accepted["processing"] == expected
+    assert "processing_recipient" not in accepted
+    assert route_choice.new_work_carriers(accepted)["processing"] == expected
+    original = _saved()
+    _write({**original, **_settings(trust=STORE_AGAIN, OUROBOROS_MAIN_CHAT_MODEL=THERE,
+                                     grants=[_grant("main_chat", store=STORE_AGAIN)])})
+    moved = _shown(client, project_id)
+    assert moved["processing_target"] != shown["processing_target"]
+    assert not moved["processing_choice"] and moved["processing_withheld"] == tier
+    before = _saved(), _registry(root)
+    assert client.post(CHAT_PROCESSING, json=click).status_code == 409
+    assert before == (_saved(), _registry(root))
+    _write(original)
+    assert _shown(client, project_id)["processing_choice"] == tier
+
+
+def test_a_slow_project_creation_never_pairs_a_main_tier_with_a_replacement_api_key(tier_room):
+    from ouroboros.provider_connections import live_connection_account
+
+    root, client = tier_room
+    save_owner({"OUROBOROS_MODEL": OPUS, "ANTHROPIC_API_KEY": "synthetic-first"})
+    confirmed = _main_tier(client, "fast", _binding("anthropic"))
+    assert confirmed.is_success, confirmed.text
+    before = config.load_settings(strict=True)
+    seeded = projects.create_project(root, "first", settings=before)
+    revision = live_connection_account(OPUS)
+    assert revision and seeded["processing_accelerated"] == {
+        "tier": "fast", "chosen_on": [OPUS, False], "connection": revision, "generation": 0}
+    save_owner({**_saved(), "ANTHROPIC_API_KEY": "synthetic-next"})
+    assert live_connection_account(OPUS) != revision
+    delayed = projects.create_project(root, "second", settings=before)
+    assert "processing_accelerated" not in delayed and "processing_choice" not in delayed
+    assert _main_tier(client, "fast", _binding("anthropic")).is_success
+    assert "processing_accelerated" not in new_room_choice(before)
+    assert new_room_choice()["processing_accelerated"]["connection"] == live_connection_account(OPUS)

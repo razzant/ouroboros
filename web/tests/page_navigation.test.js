@@ -26,18 +26,107 @@ test('a jump made from a key focuses the destination\'s round Back; a pointer\'s
     const back = { focus() { doc.activeElement = back; } };
     const doc = { activeElement: null, addEventListener: (_, handler) => { onClick = handler; }, removeEventListener() {},
         querySelector: (selector) => (selector === `[data-shell-back][data-page-layer="${layers.returnPage()?.id}"]` ? back : null) };
-    const nav = createPageNavigation({ layers, doc, canLeave: () => true,
-        capture: () => ({ key: 'chat', label: 'Main', restore: () => {} }) });
-    for (const [detail, row, focused] of [[0, '', true], [1, '', false], [0, 'TOTAL_BUDGET', false]]) {
+    let free = null;  // place_window.js `uncovered`: a room a closing window still covers can take no focus yet
+    const nav = createPageNavigation({ layers, doc, canLeave: () => true, page: () => 'settings', uncovered: () => free,
+        capture: () => ({ key: 'settings:', label: 'Settings', restore: () => {} }) });
+    const press = async (key, detail, row = '') => {
         doc.activeElement = null;
         const event = { target: { closest: () => null }, eventPhase: 1, detail };
         onClick(event);
-        await nav.go('skills', () => {}, { row });
+        await nav.go(key, () => {}, { row });
         event.eventPhase = 0;
+    };
+    for (const [detail, row, focused] of [[0, '', true], [1, '', false], [0, 'TOTAL_BUDGET', false]]) {
+        await press('circles', detail, row);
         assert.equal(doc.activeElement === back, focused, `detail ${detail}, row "${row}"`);
         layers.back(); await settle();
     }
+    for (const uncovered of [true, false]) {
+        let answer;
+        free = new Promise((resolve) => { answer = resolve; });
+        await press('chat', 0);
+        assert.equal(doc.activeElement, null, 'the room is still under the window that closes');
+        answer(uncovered); await settle();
+        assert.equal(doc.activeElement, uncovered ? back : null, uncovered ? 'then its Back has it' : 'a place opened again keeps its own');
+        layers.back(); await settle();
+    }
     nav.destroy(); layers.destroy();
+});
+
+test('a place opened from a room owes no return and measures nothing of it; it still lands, or shows the row it was asked for', async () => {
+    const layers = createLayerStack({ win: null, doc: null }), calls = [], field = { blur: () => calls.push('blur') };
+    let here = 'chat';
+    const nav = createPageNavigation({ layers, doc: { activeElement: field, addEventListener() {}, removeEventListener() {} }, canLeave: () => true,
+        page: () => here.split(':')[0], land: () => calls.push('top'), leave: () => calls.push('leave'),
+        capture: () => { calls.push('capture'); return { key: here, label: here, restore: () => () => {} }; } });
+    const go = (key, options) => nav.go(key, () => { calls.push('show'); here = key; }, options);
+    await go('settings:models');
+    assert.deepEqual([calls.splice(0), layers.ids()], [['show', 'top'], []], 'closing its window is the way back; the window takes the focus itself');
+    here = 'chat';
+    await go('dashboard:costs', { row: 'TOTAL_BUDGET' });
+    assert.deepEqual([calls.splice(0), layers.ids()], [['show'], []]);
+    here = 'settings:';
+    await go('circles');
+    assert.deepEqual([calls.splice(0), layers.returnPage().back.label], [['capture', 'leave', 'blur', 'show', 'top'], 'settings:'], 'one place leads to another as a jump');
+    await go('project:nova');
+    assert.deepEqual([calls.splice(0), layers.returnPage().back.label], [['capture', 'leave', 'blur', 'show'], 'circles'], 'and into a room');
+    nav.destroy(); layers.destroy();
+});
+
+test('the returns change once the window\'s layer stands where the destination needs it: what a room owes waits under it', async () => {
+    const layers = createLayerStack({ win: null, doc: null }), released = [];
+    let here = 'chat';
+    const nav = createPageNavigation({ layers, doc: { addEventListener() {}, removeEventListener() {} }, canLeave: () => true, page: () => (here.startsWith('project:') ? 'chat' : here.split(':')[0]),
+        capture: () => { const key = here; return { key, label: key, restore: (turn) => { here = key; if (key !== 'chat') open(); turn?.(); return () => {}; }, release: () => released.push(key) }; } });
+    const open = () => layers.push({ id: 'place', container: true, focus: false });
+    const go = (key, options) => nav.go(key, (turn) => {
+        here = key;
+        if (key === 'chat' || key.startsWith('project:')) layers.remove('place'); else open();
+        turn();
+        layers.push({ id: 'level', page: true, focus: false }); layers.remove('level');
+    }, options);
+    await go('project:nova');  // a jump out of Main: the room's own way back
+    await go('settings:', { map: true });
+    assert.deepEqual(layers.ids(), ['page-return-1', 'place'], 'an icon clears nothing of the room the window opens over');
+    await go('circles:');
+    assert.deepEqual([layers.ids(), layers.page().back.label], [['page-return-1', 'place', 'page-return-2'], 'settings:']);
+    await go('files', { map: true });
+    assert.deepEqual([layers.ids(), released.splice(0)], [['page-return-1', 'place'], ['settings:']], 'inside, a map choice clears the window\'s own');
+    // A conversation asked for from Circles, which Settings had led to: the window goes with its return, and both come back.
+    await go('settings:', { map: true });
+    await go('circles:');
+    await go('project:nova');
+    assert.deepEqual([layers.ids(), layers.returnPage().back.label], [['page-return-1', 'page-return-4'], 'circles:']);
+    const held = layers.returnPage().returnTo;
+    layers.back(); await settle();
+    assert.deepEqual([here, layers.ids(), layers.returnPage().back.label], ['circles:', ['page-return-1', 'place', 'page-return-3'], 'settings:']);
+    assert.deepEqual(released.splice(0), ['circles:', 'settings:'], 'let go only as they came back');
+    layers.back(); await settle();
+    assert.deepEqual([here, layers.ids()], ['settings:', ['page-return-1', 'place']]);
+    assert.equal(held.retains?.({}), false);
+    await go('project:orion', { map: true });
+    assert.deepEqual(layers.ids(), [], 'the list of rooms clears the room\'s own');
+    nav.destroy(); layers.destroy();
+});
+
+test('a place comes back over the room it lay over, whichever room is on screen by then', () => {
+    for (const [under, now, closes, shown] of [[null, null, false, null], ['nova', 'nova', false, 'nova'], [null, 'orion', true, null], ['nova', 'orion', true, 'nova'], ['nova', null, true, 'nova']]) {
+        const said = [], navState = { activeProjectId: under }, title = { textContent: 'Nova' };
+        const rooms = { settle: (id) => said.push(['settle', id]), show: (id) => said.push(['show', id]) };
+        const projectInstances = new Map([['nova', { page: { hidden: true } }], ['orion', { page: {} }]]);
+        const captured = capturePagePlace({ state: { activePage: 'files' }, navState, projectInstances, projectPanelTitle: title, rooms,
+            mainChat: { captureReading() { throw new Error('a covered room is not measured'); } }, doc: { getElementById: (id) => id },
+            restorePlaces: { capture: (root) => { said.push(root); return () => {}; } },
+            commitPage(page, options, turn) {
+                if (options.closeProject) navState.activeProjectId = null;
+                turn(); options.enter(); said.push([page, options.closeProject]);
+            } });
+        assert.deepEqual([captured.key, captured.label], ['files', 'Files'], 'the place is what is left, not the room under it');
+        navState.activeProjectId = now; title.textContent = 'Orion';
+        captured.restore(() => said.push('returns'));
+        assert.deepEqual([said, navState.activeProjectId], [['page-files', 'returns', ['settle', under], ['files', closes]], shown], `${under} under it, ${now} now`);
+        if (shown && closes) assert.deepEqual([title.textContent, projectInstances.get('nova').page.hidden], ['Nova', false]);
+    }
 });
 
 test('a sidebar choice keeps the focus on its row, the opener a Project returns to; a jump lets the page it leaves go', async () => {
@@ -48,8 +137,8 @@ test('a sidebar choice keeps the focus on its row, the opener a Project returns 
     const layers = createLayerStack({ win: null, doc });
     const nav = createPageNavigation({ layers, doc, canLeave: () => true,
         capture: () => ({ key: 'chat', label: 'Main', restore: () => () => {} }) });
-    row.focus();  // Enter on the sidebar's Skills
-    await nav.go('skills', () => {}, { map: true });
+    row.focus();  // Enter on the sidebar's Circles
+    await nav.go('circles', () => {}, { map: true });
     assert.equal(doc.activeElement, row, 'a sidebar choice keeps the focus on the row pressed');
     for (const [pressed, map] of [[row, true], [link, false]]) {
         let seen = null;
@@ -81,21 +170,21 @@ test('a jump and its return let the room keep its selection before their blur; a
     assert.deepEqual(calls, ['leave', 'blur', 'leave', 'blur'], 'and so does its return');
     calls.length = 0;
     field.focus();
-    await nav.go('skills', () => {}, { map: true });
+    await nav.go('circles', () => {}, { map: true });
     assert.deepEqual(calls, [], 'a sidebar choice neither blurs nor needs to keep');
     nav.destroy(); layers.destroy();
 });
 
 test('a sidebar choice checks the guard but never measures a return place, even on veto', async () => {
     const layers = createLayerStack({ win: null, doc: null }), calls = [];
-    const nav = createPageNavigation({ layers, doc: { addEventListener() {}, removeEventListener() {} },
+    const nav = createPageNavigation({ layers, doc: { addEventListener() {}, removeEventListener() {} }, page: () => 'circles',
         canLeave(key) { calls.push(key); return key !== 'dashboard'; },
         capture() { calls.push('capture'); return { key: 'chat' }; } });
     const commit = () => calls.push('commit');
     assert.equal(await nav.go('dashboard', commit, { map: true }), false);
     assert.equal(await nav.go('project:one', commit, { map: true }), true);
     assert.deepEqual(calls, ['dashboard', 'project:one', 'commit']);
-    await nav.go('skills:browse', commit, { map: 'section' });
+    await nav.go('circles:browse', commit, { map: 'section' });
     assert.equal(calls[3], 'capture', 'a section still compares its origin');
     nav.destroy(); layers.destroy();
 });
@@ -152,10 +241,10 @@ test('a jump that continues the one into the room it leaves keeps that one retur
 test('only keyboard dismissals ask the returned place to show its focus ring', async () => {
     const layers = createLayerStack({ win: null, doc: null }), restored = [];
     const doc = { addEventListener() {}, removeEventListener() {} };
-    const nav = createPageNavigation({ layers, doc, canLeave: () => true,
-        capture: () => ({ key: 'chat', label: 'Main', restore: () => input => restored.push(input) }) });
+    const nav = createPageNavigation({ layers, doc, canLeave: () => true, page: () => 'settings',
+        capture: () => ({ key: 'settings:', label: 'Settings', restore: () => input => restored.push(input) }) });
     for (const reason of ['pointer', 'keyboard', 'escape', 'shortcut', 'telegram', 'history']) {
-        await nav.go('skills', () => {}); layers.back(reason); await settle();
+        await nav.go('circles', () => {}); layers.back(reason); await settle();
         assert.deepEqual(restored.at(-1), { keyboard: ['keyboard', 'escape', 'shortcut'].includes(reason) });
     }
     nav.destroy(); layers.destroy();
@@ -165,10 +254,10 @@ test('only a forward jump without a named row lands at the top; vetoes, map choi
     const layers = createLayerStack({ win: null, doc: null });
     const calls = [], doc = { addEventListener() {}, removeEventListener() {} };
     let allow = true;
-    const nav = createPageNavigation({ layers, doc, canLeave: () => allow, land: () => calls.push('top'),
-        capture: () => ({ key: 'chat', label: 'Main', restore: () => { calls.push('restore'); } }) });
+    const nav = createPageNavigation({ layers, doc, canLeave: () => allow, land: () => calls.push('top'), page: () => 'settings',
+        capture: () => ({ key: 'settings:', label: 'Settings', restore: () => { calls.push('restore'); } }) });
     const commit = () => calls.push('show');
-    await nav.go('skills', commit);
+    await nav.go('circles', commit);
     assert.deepEqual(calls.splice(0), ['show', 'top']);
     layers.back(); await settle();
     assert.deepEqual(calls.splice(0), ['restore']);
@@ -176,40 +265,41 @@ test('only a forward jump without a named row lands at the top; vetoes, map choi
         await nav.go('dashboard:costs', commit, options);
         assert.deepEqual(calls.splice(0), ['show']);
     }
-    await nav.go('chat', commit);
+    await nav.go('settings:', commit);
     assert.deepEqual(calls.splice(0), ['show'], 'reopening the same place is not a forward jump');
     await nav.go('project:nova', commit);
     assert.deepEqual(calls.splice(0), ['show'], 'a Project lands its own room; what was scrolled in Main beside it stays');
+    await nav.go('chat', commit);
+    assert.deepEqual(calls.splice(0), ['show'], 'nor is Main turned to its top: a long draft and a wide block stand where they were read');
     allow = false;
-    await nav.go('skills', commit);
+    await nav.go('circles', commit);
     assert.deepEqual(calls, []);
     nav.destroy(); layers.destroy();
 });
 
 test('a captured place restores its retained owners before their independent reading snapshots', () => {
-    for (const page of ['settings', 'dashboard', 'skills', 'chat']) {
+    for (const page of ['settings', 'dashboard', 'chat']) {
         const restored = [], opener = {}, root = {}, state = { activePage: page, settingsPath: 'tools', dashboardActiveSubtab: 'logs' };
-        const owner = { capture: () => ({ label: page === 'settings' ? 'Tools' : 'Logs', title: page === 'settings' ? 'Settings › Tools' : 'Dashboard › Logs', restore: () => restored.push('level') }) };
+        const owner = { capture: () => ({ label: page === 'settings' ? 'Tools' : 'Logs', title: page === 'settings' ? 'Settings › Tools' : 'Dashboard › Logs',
+            retains: el => el === root, release: () => restored.push('release'), restore: () => restored.push('level') }) };
         const captured = capturePagePlace({ state, navState: {}, settingsControls: owner, dashboardControls: owner,
-            skillsControls: { capture: () => ({ key: 'skills:tools/docs', label: 'Docs', title: 'Extensions › MCP servers › Docs',
-                retains: el => el === root, release: () => restored.push('release'), restore: () => restored.push('level') }) },
             mainChat: { captureReading: () => () => restored.push('feed') }, logsControls: { captureReading: () => () => restored.push('logs') },
-            doc: { getElementById: () => root }, restorePlaces: { capture: (place, pressed) => {
+            rooms: { settle() {} }, doc: { getElementById: () => root }, restorePlaces: { capture: (place, pressed) => {
                 assert.equal(place, root); assert.equal(pressed, opener); return () => restored.push('scroll/focus');
             } }, commitPage: (name, options) => { assert.equal(name, page); assert.equal(options.reveal, true); options.enter(); },
         }, opener);
         state.activePage = 'widgets'; state.settingsPath = ''; state.dashboardActiveSubtab = 'costs';
         const reading = captured.restore();
-        assert.deepEqual(restored, ['settings', 'dashboard', 'skills'].includes(page) ? ['level'] : []);
+        assert.deepEqual(restored, page === 'chat' ? [] : ['level']);
         reading();
         assert.ok(restored.includes('scroll/focus'));
         assert.equal(restored.includes('feed'), page === 'chat');
         assert.equal(restored.includes('logs'), page === 'dashboard');
-        assert.equal(captured.key, ({ settings: 'settings:tools', dashboard: 'dashboard:logs', skills: 'skills:tools/docs', chat: 'chat' })[page]);
-        assert.equal(captured.label, ({ settings: 'Tools', dashboard: 'Logs', skills: 'Docs', chat: 'Main' })[page]);
-        assert.equal(captured.title, ({ settings: 'Settings › Tools', dashboard: 'Dashboard › Logs', skills: 'Extensions › MCP servers › Docs', chat: 'Main' })[page],
+        assert.equal(captured.key, ({ settings: 'settings:tools', dashboard: 'dashboard:logs', chat: 'chat' })[page]);
+        assert.equal(captured.label, ({ settings: 'Tools', dashboard: 'Logs', chat: 'Main' })[page]);
+        assert.equal(captured.title, ({ settings: 'Settings › Tools', dashboard: 'Dashboard › Logs', chat: 'Main' })[page],
             'a section\'s return names the section, then its page');
-        if (page === 'skills') {
+        if (page === 'settings') {
             assert.equal(captured.retains(root), true);
             captured.release();
             assert.equal(restored.at(-1), 'release');
@@ -222,10 +312,10 @@ test('jumps stack after the veto, section choices retain them, the map clears th
     const layers = createLayerStack({ win: null, doc: null, history: {
         pushState: (...args) => history.push(['push', ...args]), back: () => history.push(['back']),
     } });
-    let place = { key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', scroll: 240, focus: 'Skills row' };
+    let place = { key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', scroll: 240, focus: 'Circles row' };
     let allow = true;
     const doc = { activeElement: {}, addEventListener() {}, removeEventListener() {} };
-    const nav = createPageNavigation({ layers, doc, canLeave: async () => allow, capture: () => {
+    const nav = createPageNavigation({ layers, doc, canLeave: async () => allow, page: () => place.key.split(':')[0], capture: () => {
         const saved = { ...place };
         return { ...saved, restore() { place = saved; layers.push({ id: 'tools', page: true, focus: false }); } };
     } });
@@ -234,29 +324,29 @@ test('jumps stack after the veto, section choices retain them, the map clears th
     await settle();
     const move = key => () => { layers.remove('tools'); place = { key, label: key, scroll: 0 }; };
     allow = false;
-    assert.equal(await nav.go('skills', move('skills')), false);
+    assert.equal(await nav.go('circles', move('circles')), false);
     assert.deepEqual(layers.ids(), ['tools']);
     assert.equal(place.scroll, 240, 'a veto changes neither the place nor the stack');
     allow = true;
-    await nav.go('skills', move('skills'));
+    await nav.go('circles', move('circles'));
     assert.deepEqual(layers.ids(), ['page-return-1']);
     assert.equal(layers.page().back.title, 'Settings › Tools');
-    await nav.go('skills:browse', move('skills:browse'), { map: 'section' });
+    await nav.go('circles:browse', move('circles:browse'), { map: 'section' });
     assert.equal(layers.size(), 1, 'tabs keep the return without making a step');
     place.scroll = 120;
     await nav.go('dashboard:costs', move('dashboard:costs'));
     assert.equal(layers.size(), 2);
     layers.back(); await settle();
-    assert.equal(place.key, 'skills:browse');
+    assert.equal(place.key, 'circles:browse');
     assert.equal(place.scroll, 120);
     layers.remove('tools');
     layers.back(); await settle();
-    assert.deepEqual(place, { key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', scroll: 240, focus: 'Skills row' });
+    assert.deepEqual(place, { key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', scroll: 240, focus: 'Circles row' });
     assert.ok(changes.every(ids => ids.length), 'one-column jumps and returns never expose an empty stack');
     assert.deepEqual(history, [['push', { ouroLayers: 1 }, '']], 'no consumed sentinel, URL or second history');
     const pending = nav.capture();
     place.scroll = 500;
-    await nav.go('skills', move('skills'), { origin: pending });
+    await nav.go('circles', move('circles'), { origin: pending });
     assert.equal(layers.returnPage().returnTo.scroll, 240, 'an asynchronous destination keeps the place at the press');
     await nav.go('widgets', move('widgets'), { map: true });
     await settle();
@@ -279,10 +369,9 @@ test('a vetoed asynchronous Back keeps the same return and a second press does n
     layers.destroy();
 });
 
-test('boot accepts only a mounted destination and never adds a jump or reopens the current page', () => {
-    const calls = [], show = (...args) => calls.push(args);
-    const doc = { getElementById: id => ['page-settings', 'page-chat'].includes(id) };
-    for (const hash of ['', '#missing', '#chat', '# settings ']) openInitialPage(show, 'chat', { location: { hash } }, doc);
+test('boot hands the fragment\'s page to the shell once, as a map choice: never a jump, never the current page again', () => {
+    const calls = [], show = (...args) => calls.push(args);  // app.js showPage, which refuses a name it does not know
+    for (const hash of ['', '#', '#chat', '# settings ']) openInitialPage(show, 'chat', { location: { hash } });
     assert.deepEqual(calls, [['settings', { map: true }]]);
 });
 

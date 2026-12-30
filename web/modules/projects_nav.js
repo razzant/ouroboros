@@ -1,35 +1,22 @@
 /**
- * The sidebar's Projects list (docs/DESIGN.md "Shell"): its keyed rows, their marks and names, the pin group, and the
- * way to every Project older than the recent feed.
- *
- * `/api/state` carries a compact feed, the pins and the Projects with the newest messages; app.js decides what it says
- * (unread, the open room, the read cursors) and hands its rows over with that read's request order. Older Projects are
- * reached by name in Find a project or by Show more, from the registry's complete list (`GET /api/projects?all=1`):
- * read as a find or a browse starts and again, while one is open, when the registry announces a change (`refresh`) or,
- * for a browse and a find that shows a room beyond the feed, when a room's newest message or what it is moved
- * (`messagesRevision`); never on a timer. Nothing here acknowledges a read. A row opens through app.js: one the feed
- * carries at once, as it shows; one older than the feed names its id and app.js reads its room first. The unread app.js
- * shows for the Projects is what this list shows: the feed's rooms, hidden or not, and the older rooms an open find or
- * browse lists, never one only a held list names (`unreadRows`; `onShown` and `onListRead` say when it may have
- * changed). Whether rooms lie beyond the feed before that list is read comes from the state's complete set of Project
- * rooms (`reserved`), never from a guessed cap.
+ * The sidebar's Projects (DESIGN "Shell"). app.js supplies the compact /api/state feed, cursors and request order.
+ * Find and Show more read an ordered slice and the rooms still shown (project_catalog.js). Registry changes
+ * refresh an open list. A moved message revision refreshes a browse or a find showing rooms beyond the feed.
+ * No timer or read acknowledgement here. app.js opens a feed room directly and checks older rows by id.
+ * Unread includes all feed rooms and only the older rooms actually listed (unreadRows, onShown, onListRead).
+ * The state's count or reservations say whether more rooms exist.
  *
  * A read is as fresh as its request. Requests are ordered by the state reads' own generation (state_snapshots.js):
  * a feed carries the generation it was read under, and a list read or a confirmed change takes the next one, so two
- * reads in one millisecond keep their order. Once a complete list is held it keeps each Project's newest observed
- * row with its request order: a feed row replaces an older one and stays after it leaves the feed, a complete
- * list drops what it omits unless something newer named it, and a feed older than that list adds nothing back (a
- * capped feed proves no absence). Only an answer that read every row (`complete: true`, CLIENT_CONTRACT §6) drops
- * anything: one that could not keeps every row of its data profile it omits as last observed, takes the rows it names
+ * reads in one millisecond keep their order. Each Project keeps its newest observation. A complete page can retire
+ * only exact addresses asked for. Only Show all and the old server's full list can speak for the whole registry.
+ * A read with a gap keeps the rows of its data profile it omits as last observed, takes the rows it names
  * (a rename, a deletion begun), says so with the time of the read that left the rows it kept, and offers to read again;
  * an answer of another data profile keeps nothing of the list held before it.
- * A failed read keeps the list, says so with its time and offers to try again; a time said follows the calendar at
- * every state read. While a read is unanswered, failed or incomplete, nothing is said to be missing. The list
- * owns its order, at rest and in a browse
- * alike: pins, then the newest message (`last_message_at`; unread is a mark, never a rank); a browse keeps every row
- * it showed. A repaint away from the list's top keeps the first row in view (in a short window, the first one shown
- * under the column's pinned head) whose place did not change where it was, and the keyboard on its row wherever it
- * moved; a find keeps its rows where they stand while words are in the field.
+ * While a read is unanswered, failed or incomplete, nothing is said to be missing. A failed read offers Retry.
+ * The resting list and browse sort pins then ordinary rows, newest message first. A browse keeps every shown row.
+ * A find takes its order from its first answer, then holds its rows while the query stands. Off the top a repaint
+ * anchors the first visible row whose place did not change, and keeps the keyboard on its row wherever it moved.
  */
 import { fmt, fmtInto, tr } from './i18n.js';
 import { SHELL_ICONS, controlIcon } from './page_icons.js';
@@ -37,9 +24,12 @@ import { IDLE_SUMMARY, markWords } from './project_activity.js';
 import { pinWords, repositionProjectRowMenu } from './project_create.js';
 import { createStatusMark, markView, paintStatusMark } from './status_mark.js';
 import { clockTime, dayTime, listTime } from './utils.js';
+import { PROJECT_PAGE_SIZE as PAGE, createProjectLookup, listOrder, projectsLeft,
+    readProjectWindow, recency, refreshedPage } from './project_catalog.js';
+import { withinRequestLifetime } from './api_client.js';
 
-const PAGE = 50;  // Show more adds a page; Show all projects (after a find with no match) opens the rest
 export const PROJECT_LIST_TIMEOUT_MS = 30000;
+export { listOrder };
 const ELIGIBLE = new Set(['active', 'deleting']);
 const listable = (row) => Boolean(row?.id) && ELIGIBLE.has(String(row.lifecycle || 'active'));
 const isDeleting = (row) => String(row?.lifecycle || 'active') === 'deleting';
@@ -79,30 +69,14 @@ export function rowLine(summary = IDLE_SUMMARY) {
     return { kind: summary.mark === 'pause' ? 'rest' : 'live', text };
 }
 
-// The server's order (projects_summary): the newest message, else the activity of a store still dating its history.
-const recency = (row) => String(row.last_message_at || row.last_active_at || row.updated_at || row.created_at || '');
-// The registry's own order (project_closure.select_projects): that time, then id, newest first.
-const newestFirst = (a, b) => {
-    const [x, y] = [recency(a), recency(b)];
-    if (x !== y) return x < y ? 1 : -1;
-    return String(a.id) < String(b.id) ? 1 : String(a.id) > String(b.id) ? -1 : 0;
-};
-// The list's order: pins first, then the server's (equal times, empty ones too, by id, newest first).
-export const listOrder = (a, b) => ((a.pinned === true) !== (b.pinned === true) ? (a.pinned === true ? -1 : 1)
-    : newestFirst(a, b));
-// A row keeps its place while this key does.
-const placeKey = (row) => `${row?.pinned === true}|${row ? recency(row) : ''}`;
-
 export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, reserved, listableCount, activeId,
-    isUnread, readList, onListRead, onShown, open, openMenu, pin, isPinPending, messagesRevision = () => null }) {
-    // `browse`: the ids a browse shows (sorted with the list) and the rows Show more still owes; `found`: the ids a
-    // find shows (null: the owner's new words, laid out anew) and how many rows besides the pins it may show.
+    isUnread, readList, readPage, profileScope = () => '', foreignProfile = () => false,
+    onListRead, onShown, open, openMenu, pin, isPinPending, messagesRevision = () => null }) {
+    // `listed` includes provisional matches. Only `found` holds a confirmed order for these words.
     const state = { query: '', browse: null, found: null, budget: PAGE, resume: null, handoff: null };
-    // Once a complete list was read: each Project's newest observed row and its read's request order (`at`).
-    // `complete`: the last answer read every row; `profile`: the data profile it named ('' none); `older`: it could
-    // not, so the rows it omits stand as an earlier read left them, and `time` is that earlier read's.
-    let held = null;       // { rows: Map id → { row, at }, at, time: its clock time, folded, revision, complete, profile, older }
-    let reading = null;    // the read in flight: { controller }
+    // Newest observations by Project id, each with its request order. A page's cursor belongs to one query only.
+    let held = null;
+    let reading = null;
     let failure = '';      // why the last read failed; '' once one answered
     let listed = new Set();  // the rooms an open find or browse showed at the last paint; none at rest
     let activity = { byChat: new Map() };  // the census index the last patch painted from
@@ -113,59 +87,114 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     const feedRows = () => (Array.isArray(feed()) ? feed() : []);
     const searching = () => state.query.trim() !== '';
     const beyondFeed = () => searching() || Boolean(state.browse);
+    const wholeBrowse = () => !searching() && state.browse?.all;
+    const wholeList = () => held && !held.initial && !held.page;
+    const currentList = () => wholeList() || (!wholeBrowse() && held?.page?.query === state.query.trim());
+    const scopeNow = () => profileScope() ?? '';
+    const lookup = createProjectLookup(nextOrder, scopeNow);
+    const hasNext = () => held?.page?.key != null;
+    // A cleared find's clock can predate the feed's first message dates.
+    const basis = () => beyondFeed() && currentList() && held?.page?.basis;
+    const orderByTime = (a, b) => listOrder(a, b, basis());
+    const placeKey = row => `${row.pinned === true}|${recency(row, basis())}`;
     const failed = () => Boolean(failure) && !reading;
     // A feed row carries its unread from app.js; a listed row's is read from the shared cursors the same way.
-    const unreadOf = (row) => (typeof row._unread === 'boolean' ? row._unread : !isDeleting(row) && isUnread(row));
+    const unreadOf = row => row.chat_id !== 1 && (row._unread ?? (!isDeleting(row) && isUnread(row)));
     const foldOf = (row) => {
         const name = String(row.name || row.id || '');
         if (!folded.has(name)) folded.set(name, foldName(name));
         return folded.get(name);
     };
+    const matcher = query => {
+        const words = foldName(query).split(' ').filter(Boolean);
+        return row => listable(row) && words.every(word => foldOf(row).includes(word));
+    };
     const readTime = () => clockTime(held.time);  // the chat's clock: the interface's words, the 24-hour day
     const plain = (row) => { const { _unread, ...copy } = row; return copy; };  // unread is read from the cursors
+    const initialFeed = (scope, at = feedOrder()) => ({ initial: true, scope, profile: scope, folded: at,
+        wholeAt: 0, absent: new Map(), rows: new Map(feedRows().map(row => [row.id, { row: plain(row), at }])) });
 
-    // A feed folds in once: its rows replace older observations; a room no row names is added only when the feed was
-    // requested after the last complete list (a room created since), never one that list omitted.
+    // A late feed can name a room the page was never asked about. Only a later observation of that address wins.
     function observeFeed() {
-        const at = feedOrder();
-        if (!held) return;
-        const fresh = at > held.folded;
-        if (fresh) held.folded = at;
+        if (!held || foreignProfile()) return;
+        const at = feedOrder(), scope = scopeNow(), fresh = at > held.folded;
+        if (held.scope !== scope) {
+            // A socket can name the profile after a find started. Only a new feed may replace the old view.
+            if (!fresh) return;
+            if (scope && held.profile === scope) held.scope = scope;  // the page already named it
+            else {
+                held = initialFeed(scope, at);
+                state.found = state.resume = null;
+                if (state.browse) state.browse = { ...state.browse, shown: new Set(), hidden: null };
+                if (beyondFeed() && !reading) failure ||= fmt('the answer could not be read');
+                return;
+            }
+        }
+        // An unscoped document may hear the registry's profile before the socket names the feed's.
+        if (held.profile && held.profile !== scope) { held.folded = at; return; }
+        if (fresh) {
+            held.folded = at;
+            if (!beyondFeed() && !wholeList()) {
+                const feedIds = new Set(feedRows().map(row => row.id));
+                for (const id of held.rows.keys()) if (!feedIds.has(id)) held.rows.delete(id);
+            }
+        }
         for (const row of feedRows()) {
             const seen = held.rows.get(row.id);
-            if (fresh && (seen ? seen.at < at : at > held.at)) {
+            if (fresh && at > (seen?.at ?? held.absent.get(row.chat_id) ?? held.wholeAt)) {
                 held.rows.set(row.id, { row: plain(row), at });
-            } else if (seen && row._unread && Number(row.visible_revision) > Number(seen.row.visible_revision)) {
-                // A state response requested before a complete-list read can land after it. Its feed row still carries
-                // the authoritative newer unread revision; merge that fact without letting stale feed names or order
-                // resurrect a room the list has already removed.
+            } else if (held.profile === scope && seen && seen.row.chat_id === row.chat_id && row._unread
+                && Number(row.visible_revision) > Number(seen.row.visible_revision)) {
+                // A late state response may advance unread without restoring an older name, rank or removed room.
                 held.rows.set(row.id, { ...seen, row: { ...seen.row, visible_revision: row.visible_revision } });
             }
         }
     }
-    function observeList(rows, at, time, revision, complete, profile) {
+    function observeList({ answer, page, checked, confirm, legacy }, { at, time, revision, keep, more, scope }) {
         observeFeed();
-        // Only one data profile's reads are held together (none named is one more: `''`, as an unscoped core answers).
-        // An answer that names another starts over as the first read does, so no row of the other stands in this one:
-        // not one it omits, not one observed or changed after it was asked, not one under the same id.
-        const prior = held?.profile === profile ? held : null;
-        // Every row as last observed: the held list's, or before one was read, the feed's at its own request order.
-        const before = prior?.rows || new Map(feedRows().map((row) => [row.id, { row: plain(row), at: feedOrder() }]));
-        // A row the answer omits leaves only when the answer read every row and nothing newer named it; an answer that
-        // could not read every row (`complete: false`, or none said) proves none absent, so the rows it omits stay as
-        // last observed.
-        const keep = !complete;
+        const profile = String(answer.profile_scope ?? ''), complete = answer.complete === true;
+        const prior = held.profile === profile && held.scope === scope ? held : null;
+        if (!prior && page) state.found = null;
+        if (!prior && state.browse) {
+            state.browse.shown.clear();
+            delete state.browse.hidden;
+        }
+        if (!page) mergeBrowse(true);
+        const before = prior?.rows || new Map();
+        const absent = new Map(prior?.absent);
+        const live = new Set([...feedRows().map(row => row.id), ...listed]);
         const next = new Map();
-        for (const row of rows) {
+        for (const row of answer.projects.filter(listable)) {
             const seen = before.get(row.id);
             next.set(row.id, seen && seen.at > at ? seen : { row, at });
         }
-        for (const [id, seen] of before) if (!next.has(id) && (keep || seen.at > at)) next.set(id, seen);
-        // What the list says of when it was read is the oldest read a row it shows may come from: a kept row is as an
-        // earlier read left it, so that read's time stays until an answer reads every row again.
-        const older = keep && Boolean(prior);
-        held = { rows: next, at, time: older ? prior.time : time, folded: prior?.folded || 0, revision, complete,
-            profile, older };
+        for (const [id, seen] of before) {
+            if (next.has(id)) continue;
+            const covered = !page || checked.get(seen.row.chat_id) === id;
+            if (seen.at <= at && complete && covered) {
+                if (page) absent.set(seen.row.chat_id, at);
+                state.browse?.hidden?.delete(id);
+            } else if (seen.at > at || !page || live.has(id) || keep.has(id) || page.ranked.has(id)) next.set(id, seen);
+        }
+        // A later feed supersedes old absence evidence. Do not accumulate a record of former searches.
+        for (const [chat, order] of absent) if (order < feedOrder()) absent.delete(chat);
+        const older = !complete && Boolean(prior && currentList());
+        if (!more && complete && prior?.complete) page = refreshedPage(page, prior.page, next);
+        held = { rows: next, at, time: older ? prior.time : time, folded: feedOrder(), revision, complete, profile, older,
+            page, legacy, scope, absent, wholeAt: !page && complete ? at : prior?.wholeAt ?? 0 };
+        const unavailable = lookup.list(held, keep, checked);
+        // A refresh may bring a new match above a full page. Keep the rows already being read and append it.
+        if (page?.query && state.found && !more) state.found = [...new Set([...state.found, ...page.ranked])];
+        confirm?.(id => next.get(id)?.at > at, unavailable);
+    }
+    // A find can cover a very deep browse. Park it by reference and carry back only fresh observations of its rows.
+    function mergeBrowse(restore) {
+        const hidden = state.browse?.hidden;
+        if (!hidden) return;
+        for (const [id, seen] of held.rows) if (restore || hidden.has(id)) hidden.set(id, seen);
+        if (!restore) return;
+        held.rows = hidden;
+        delete state.browse.hidden;
     }
     // Every Project's newest row: the held list's, or the feed's before one is read.
     function facts() {
@@ -182,28 +211,28 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     // What this sidebar shows unread: the feed's rooms, hidden or not (a find shows only its matches), and the
     // rooms an open find or browse lists. A room only the held list names is shown nowhere here, so it counts nowhere.
     const unreadRows = () => {
-        const rows = facts();
-        return [...new Set([...feedRows().map((row) => row.id), ...listed])].map((id) => rows.get(id))
-            .filter((row) => listable(row) && unreadOf(row));
+        observeFeed();
+        const rows = held ? Array.from(new Set([...feedRows().map(row => row.id), ...listed]), id => held.rows.get(id)?.row) : feedRows();
+        return rows.filter(row => listable(row) && unreadOf(row));
     };
     // The resting list: the feed's rooms, each as its newest observation tells it, in the list's order.
-    const resting = (rows) => feedRows().map((row) => rows.get(row.id)).filter(listable).sort(listOrder);
+    const resting = (rows) => feedRows().map((row) => rows.get(row.id)).filter(listable).sort(orderByTime);
     // Pins lead any order: a row pinned meanwhile ends the pins, one unpinned starts the rest.
     const pinsFirst = (ids, rows) => [...ids.filter((id) => rows.get(id).pinned === true),
         ...ids.filter((id) => rows.get(id).pinned !== true)];
-    // What a press hands app.js: a row the feed carries opens as it shows, at once; an older row may be as old as the
-    // list it came from, so it names only its id and name and its room is read first.
-    const pressed = (row) => (feedRows().some(({ id }) => id === row.id) ? row : { id: row.id, name: row.name });
-    // Before the complete list is read: how many Project rooms the state knows beyond the feed's (the count of the
-    // listable ones it states), or, where it states none, whether its Project rooms name one the feed does not show
-    // (true: some, how many unknown, since a deleted room keeps its place there).
+    // Only a feed address opens directly. An older row carries its address for comparison with the exact lookup.
+    const pressed = row => row.chat_id !== 1 && (!held || held.profile === scopeNow()) && !foreignProfile()
+        && feedRows().some(item => item.id === row.id && item.chat_id === row.chat_id)
+        ? row : { id: row.id, name: row.name, expectedChatId: row.chat_id, profileScope: held?.profile };
+    // Without a listable count, a reservation outside the feed says only “maybe more” (tombstones keep theirs).
     const roomsBeyond = () => {
         const total = listableCount?.();
         if (Number.isSafeInteger(total) && total >= 0) {
             return Math.max(0, total - feedRows().filter(listable).length);
         }
         const shown = new Set(feedRows().map((row) => Number(row.chat_id)));
-        return [...(reserved() || [])].some((chat) => !shown.has(Number(chat)));
+        for (const chat of reserved() || []) if (!shown.has(Number(chat))) return true;
+        return false;
     };
 
     // ---- the find field, the list's first control, always there: "+" (New project) ends its row ------------------
@@ -287,7 +316,8 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     };
     const asRead = (key, params = {}) => () => fmt(key, { ...params, time: readTime() });
     const busy = (button, key) => { labelled(button, key); button.setAttribute('aria-busy', 'true'); return button; };
-    const moreOf = (left) => labelled(more, 'Show {n} more', { n: Math.min(PAGE, left) });
+    const moreOf = left => left === true ? labelled(more, 'Show more') : labelled(more, 'Show {n} more', { n: Math.min(PAGE, left) });
+    const leftToShow = (shown, local) => projectsLeft(held.page, shown, local);
 
     // ---- what the list shows ------------------------------------------------------------------------------------
     function view() {
@@ -299,26 +329,31 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         const ids = new Set(rest.map((row) => row.id));
         // Show more says how many it adds whenever that is known (owner's sweep 14.11: one control, one wording); only
         // a state that counts no rooms leaves it unsaid.
-        const left = held ? all.filter((row) => !ids.has(row.id)).length : roomsBeyond();
-        return { shown: rest, after: left === true ? [labelled(more, 'Show more')] : left ? [moreOf(left)] : [] };
+        const left = wholeList() ? all.filter(row => !ids.has(row.id)).length : roomsBeyond();
+        return { shown: rest, after: left ? [moreOf(left)] : [] };
     }
 
     // A browse shows every room it has shown, sorted with the list: the feed's rooms (a new one too), the rows Show more
     // brought and, from every answer held, the next ones it owes; a room the registry no longer lists goes.
     function browsed(rows, rest, all) {
         const shown = new Set([...state.browse.shown, ...rest.map((row) => row.id)].filter((id) => listable(rows.get(id))));
-        if (held && state.browse.owed) {
-            const paid = all.filter((item) => !shown.has(item.id)).sort(newestFirst).slice(0, state.browse.owed);
+        const current = currentList();
+        const candidates = current ? all.filter(row => !shown.has(row.id) && (!held.page || held.page.ranked.has(row.id))) : [];
+        if (current && !reading) {
+            // A pin takes no room from the next fifty. A browse retains an unpinned row in its new place.
+            for (const row of candidates) if (row.pinned === true) shown.add(row.id);
+            const paid = candidates.filter(row => !shown.has(row.id)).sort(orderByTime).slice(0, state.browse.owed);
             for (const row of paid) shown.add(row.id);
-            // An answer that read every row settles what Show more owes; one that could not (CLIENT_CONTRACT §6) pays
-            // only the rows it brought, and the rest stay owed until an answer reads every row (Try again, a refresh).
-            state.browse.owed = held.complete ? 0 : state.browse.owed - paid.length;
+            state.browse.owed = held.complete && !hasNext() ? 0 : Math.max(0, state.browse.owed - paid.length);
         }
         state.browse.shown = shown;
+        // The state can bring one of the requested rows while the catalog read is out. Finish the same press.
+        if (current && state.browse.owed && held.complete && hasNext() && !reading && !failure) load(true);
         const after = [];
-        if (!held) {
+        const waiting = Boolean(reading && state.browse.owed);
+        if (!current || waiting) {
             after.push(...(failed() ? [said(fmt('Could not load more projects: {error}', { error: failure })),
-                labelled(retry, 'Try again')] : [busy(more, 'Loading projects…')]));
+                labelled(retry, 'Try again')] : [busy(wholeBrowse() ? showAll : more, 'Loading projects…')]));
         } else {
             if (failed()) {
                 after.push(said(asRead('Could not read all projects again: {error}. Older rows are as read at {time}.',
@@ -328,42 +363,44 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
                 after.push(said(held.older ? asRead('Some projects could not be read again. Older rows are as read at {time}.')
                     : fmt('Some projects could not be read, so they are not listed.')), labelled(retry, 'Try again'));
             }
-            const left = all.length - shown.size;
-            if (left > 0) after.push(moreOf(left));
+            const left = leftToShow(shown, candidates.filter(row => !shown.has(row.id)).length);
+            if (left && !state.browse.owed) after.push(moreOf(left));
         }
-        // What Show more owes waits for a read: the first, or one out over an incomplete list (a key's Try again hands
-        // the keyboard to the row it brings once it answers); an answer or a failure settles the wait.
-        return { shown: [...shown].map((id) => rows.get(id)).sort(listOrder), after,
-            waiting: Boolean(state.browse.owed) && (!held || reading !== null) && !failed() };
+        // A keyboard Retry hands focus to a new row only when the read settles.
+        return { shown: [...shown].map((id) => rows.get(id)).sort(orderByTime), after, waiting };
     }
 
-    // A find keeps the rows it shows where they stand while their names still match; a match it does not show yet
-    // (the complete list arriving, a renamed room) joins at the end while the find's page has room.
+    // A find keeps confirmed matches in place. New matches join in the order the server returned them.
     function found(rows, all) {
-        const words = foldName(state.query).split(' ').filter(Boolean);
-        const matches = (row) => listable(row) && words.every((word) => foldOf(row).includes(word));
-        const hits = all.filter(matches).sort(listOrder);
+        const matches = matcher(state.query), current = currentList() && (state.found !== null || (!reading && !failure));
         const order = (state.found || []).filter((id) => matches(rows.get(id)));
         const known = new Set(order);
+        const ranked = current && held.page?.ranked;
+        const local = all.filter(row => (!ranked || (!ranked.has(row.id)
+            && (!held.complete || known.has(row.id) || held.rows.get(row.id).at > held.at))) && matches(row)).sort(orderByTime);
+        const hits = ranked ? [...ranked].map(id => rows.get(id)).filter(matches).concat(local) : local;
         let others = order.filter((id) => rows.get(id).pinned !== true).length;
         for (const row of hits) {
             if (known.has(row.id) || (row.pinned !== true && others >= state.budget)) continue;
             order.push(row.id);
             if (row.pinned !== true) others += 1;
         }
-        state.found = pinsFirst(order, rows);
+        const ids = pinsFirst(order, rows);
+        if (current) state.found = ranked && !held.complete ? ids.filter(id => ranked.has(id) || known.has(id)) : ids;
+        if (current && others < state.budget && held.complete && hasNext() && !reading && !failure) load(true);
+        const left = current && leftToShow(new Set(order), hits.length - order.length);
         const after = [];
         let spoken;
         if (failed()) {
-            spoken = said(!held ? fmt('Could not search all projects: {error}', { error: failure })
+            spoken = said(!currentList() ? fmt('Could not search all projects: {error}', { error: failure })
                 : order.length ? asRead('Could not search all projects again: {error}. These matches are from the list read at {time}.',
                     { error: failure }) : fmt('Could not search all projects again: {error}.', { error: failure })).textContent;
             after.push(note, labelled(retry, 'Try again'));
-        } else if (!held || (reading && !hits.length)) {
+        } else if (!current || (reading && !hits.length)) {
             spoken = fmt('Searching all projects…');  // unanswered: nothing is said to be missing
             after.push(said(spoken));
             // Read again: both ways on stay where the last answer put them, the keyboard with them.
-            if (held) after.push(labelled(clearCommand, 'Clear search'), labelled(showAll, 'Show all projects'));
+            if (current && held.complete) after.push(labelled(clearCommand, 'Clear search'), labelled(showAll, 'Show all projects'));
         } else if (!held.complete) {
             // An answer that could not read every row proves no name absent: its matches show, a no-match is never
             // said, and the way to read it again stands beside them; a match it could not read again is as an earlier
@@ -379,11 +416,13 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
             spoken = fmt('No project names contain “{query}”.', { query: state.query.trim() });
             after.push(said(spoken), labelled(clearCommand, 'Clear search'), labelled(showAll, 'Show all projects'));
         } else {
-            spoken = fmt(hits.length === 1 ? '{n} project found' : '{n} projects found', { n: hits.length });
+            const total = Number.isSafeInteger(left) ? order.length + left : hits.length;
+            spoken = fmt(total === 1 ? '{n} project found' : '{n} projects found', { n: total });
         }
-        if (held && hits.length > order.length) after.push(moreOf(hits.length - order.length));
+        if (reading && reading.more) after.push(busy(more, 'Loading projects…'));
+        else if (left && !failed()) after.push(moreOf(left));
         if (status.textContent !== spoken) status.textContent = spoken;
-        return { shown: state.found.map((id) => rows.get(id)), after };
+        return { shown: ids.map(id => rows.get(id)), after, waiting: Boolean(reading) };
     }
 
     // ---- painting -----------------------------------------------------------------------------------------------
@@ -564,6 +603,7 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     function paintRows() {
         if (destroyed) return;
         more.removeAttribute('aria-busy');
+        showAll.removeAttribute('aria-busy');
         const beyond = beyondFeed();
         const measured = rowsInView();
         const { shown, after, waiting } = view();
@@ -594,19 +634,19 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         if (focused?.isConnected && list.contains(focused) && focused !== document.activeElement) focused.focus({ preventScroll: true });
         // A removed row hands its lost keyboard to Find; a control that already took it keeps it, and a key's Show more
         // whose read failed hands it on below (to Try again).
-        else if (ownedFocus && !focused.isConnected && !(state.handoff && !waiting && state.handoff.from === focused) &&
+        else if (ownedFocus && !focused.isConnected && state.handoff?.from !== focused &&
             (!document.activeElement || document.activeElement === document.body || document.activeElement === focused)) {
             keyboardHome()?.focus({ preventScroll: true });
         }
         if (state.handoff && !waiting) handOff(state.handoff, nodes);
         repositionProjectRowMenu();  // anchoring may have scrolled its row after visibility settled
         if (relisted) onShown();  // app.js says its marks and ☰ again, in place: no read, no render
-        // A browse, or a find showing a room the feed does not carry, reads the complete list again once a room's
+        // A browse, or a find showing a room the feed does not carry, reads its rows again once a room's
         // newest message or what it is (a first message in its creation's second) moved since that list was asked
         // for: only a moved revision reads, a read in flight or a failed one waits (its answer, or Try again, repaints).
         const carried = new Set(feedRows().map(({ id }) => id));
-        const older = state.browse || (searching() && shown.some((row) => !carried.has(row.id)));
-        if (older && held && !reading && !failure && messagesRevision() !== held.revision) load();
+        const older = searching() ? shown.some(row => !carried.has(row.id)) : state.browse;
+        if (older && currentList() && !reading && !failure && messagesRevision() !== held.revision) refresh();
     }
 
     // A key's Show more or Show all hands the keyboard on once, when its rows have settled (read, or the read
@@ -616,9 +656,11 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         state.handoff = null;
         const at = document.activeElement;
         if (at && at !== document.body && at !== from) return;
-        const first = nodes.find((node) => node.dataset?.navProjectId && !before.has(node.dataset.navProjectId));
-        if (first) first.querySelector('.nav-project-row')?.focus();
-        else if (!from.isConnected) (retry.isConnected ? retry : input).focus();
+        const first = nodes.find(node => node.dataset?.navProjectId && !before.has(node.dataset.navProjectId)
+            && !node.querySelector('.nav-project-row')?.disabled);
+        const fallback = list.contains(retry) ? retry : list.contains(from) ? from : input;
+        const target = first?.querySelector('.nav-project-row') || fallback;
+        if (at !== target) target.focus();
     }
 
     /** The marks, times and names of the shown rows, in place: focus, menus and keyboard navigation stay. Every state
@@ -626,6 +668,8 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
      *  window with no read of its own, and so does the time the list's note says it was read at. */
     function patch(activityIndex = activity) {
         activity = activityIndex || activity;
+        lookup.feed(feedRows(), feedOrder());
+        if (reading && !reading.current()) reading.controller.abort();
         const now = Date.now();
         // What each shown row says now, before any of it is written.
         const rows = [];
@@ -704,55 +748,79 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         patch();
     }
 
-    // ---- the registry's complete list ---------------------------------------------------------------------------
-    function load() {
+    // ---- reading beyond the feed --------------------------------------------------------------------------------
+    function retire() {
+        reading?.controller.abort();
+        reading = null;
+    }
+
+    function load(more = false) {
+        const replacing = Boolean(reading);
+        if (more && replacing) retire();  // Show more overtook a refresh whose request did not include this step
         if (reading || destroyed) return;
-        const controller = new AbortController();
-        let timedOut = false;
-        const timeout = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-        }, PROJECT_LIST_TIMEOUT_MS);
-        const at = nextOrder();  // after every state read requested so far, before every later one
-        const time = Date.now();  // only for saying when the list shown was read
-        const revision = messagesRevision();  // the rooms' message times this read answers at least
-        reading = { controller };
-        Promise.resolve().then(() => readList({ signal: controller.signal })).then((data) => {
-            if (!Array.isArray(data?.projects)) throw new Error(fmt('the answer could not be read'));
-            if (reading?.controller !== controller) return;
-            observeList(data.projects.filter(listable), at, time, revision, data.complete === true,
-                String(data.profile_scope ?? ''));
+        if (foreignProfile()) { failure = fmt('the answer could not be read'); return; }
+        const query = state.query.trim(), scope = scopeNow(), matches = matcher(query);
+        const current = () => scope === scopeNow() && !foreignProfile();
+        // Keep browsed rows even if a new feed displaces them during a failed first read.
+        held ||= initialFeed(scope);
+        const same = held.scope === scope;
+        const rows = same ? facts() : new Map();
+        const feedIds = feedRows().map(row => row.id).filter(id => rows.has(id));
+        const shown = new Set(!same ? [] : query ? state.found : [...feedIds, ...state.browse.shown]);
+        // Local guesses do not spend a slot or ask the server to repeat a previous search or the hidden browse.
+        const keep = new Map();
+        for (const id of [...feedIds, ...shown, activeId()]) if (rows.has(id)) keep.set(id, rows.get(id));
+        const goal = query ? state.budget : state.browse.owed;
+        const prior = same && more && !replacing && currentList() && hasNext() && held.complete && !failure ? held : null;
+        const request = { controller: new AbortController(), at: nextOrder(), time: Date.now(), scope, current,
+            revision: messagesRevision(), keep, more };
+        reading = request;
+        const page = wholeBrowse() ? null : readPage;
+        const wanted = () => reading === request && !request.superseded && current();
+        withinRequestLifetime(signal => readProjectWindow({ readPage: page, readList, signal, query, scope,
+            keep, shown, goal, matches, prior, current: wanted }), { signal: request.controller.signal, lifetimeMs: PROJECT_LIST_TIMEOUT_MS })
+        .then(result => {
+            if (!wanted()) return;
+            if (result) observeList(result, request);
             failure = '';
         }).catch((err) => {
-            // The last complete list stays and the failure is said beside it; without one, never "no match".
-            if (reading?.controller === controller && (timedOut || err?.name !== 'AbortError')) {
-                failure = timedOut ? fmt('Project list did not arrive within {seconds} seconds',
-                    { seconds: Math.round(PROJECT_LIST_TIMEOUT_MS / 1000) }) : err?.message || 'unknown error';
+            if (!wanted()) return;
+            // Only a failed find needs to search a covered browse locally. These guesses never become its order.
+            if (same && query && !state.found && state.browse?.hidden) {
+                let left = PAGE;
+                for (const [id, seen] of state.browse.hidden) {
+                    if (held.rows.has(id) || (!seen.row.pinned && !left) || !matches(seen.row)) continue;
+                    held.rows.set(id, seen);
+                    if (!seen.row.pinned) --left;
+                }
             }
+            failure = err?.reason === 'expired' ? fmt('Project list did not arrive within {seconds} seconds',
+                { seconds: Math.round(PROJECT_LIST_TIMEOUT_MS / 1000) }) : err?.message || 'unknown error';
         }).finally(() => {
-            clearTimeout(timeout);
-            if (reading?.controller !== controller) return;
+            if (reading !== request) return;
             reading = null;
+            if (!current()) failure = fmt('the answer could not be read');
+            else if (request.superseded) return load();
             render();
-            onListRead();
+            if (current()) onListRead();
         });
     }
 
-    /** The registry changed (or may have, across a reconnect): a find or browse that goes on reads its list again. A
-     *  list kept after both ended counts no unread and is read again only as the next one starts. */
-    function refresh() {
+    // Registry change or reconnect: read only an open browse or find again.
+    function refresh(id, chat) {
+        lookup.changed(id, chat);
         if (destroyed || !beyondFeed()) return;
-        reading?.controller.abort();
-        reading = null;
+        retire();
         load();
         // No-match is no longer said while this is unanswered; rows and focus stay. A failure says nothing is missing,
         // so it stands with its Try again until this read answers.
         if (!failure) render();
     }
 
-    function setQuery(value, { typed = false } = {}) {
+    function setQuery(value, { typed = false, handoff = null } = {}) {
         const was = searching();
         const now = value.trim() !== '';
+        const changed = state.query.trim() !== value.trim();
         // Measure before changing the field or its clear button: WebKit can reveal a focused field while that
         // layout changes, losing the whole-column browsing position before we had a chance to keep it.
         if (now && !was) {
@@ -762,8 +830,28 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         state.query = value;
         if (!typed && input.value !== value) input.value = value;
         clear.hidden = !value;
-        if (now && !was && !state.browse) load();  // a find reads the complete list as it starts (a browse has)
-        Object.assign(state, { found: null, budget: PAGE, handoff: null });
+        if (changed) {
+            Object.assign(state, { found: null, budget: PAGE, handoff });
+            folded.clear();
+            if (now && !was && state.browse && readPage && held && !held.legacy) {
+                state.browse.hidden = held.rows;
+                const rows = new Map();
+                for (const id of [...feedRows().map(row => row.id), activeId()]) {
+                    if (held.rows.has(id)) rows.set(id, held.rows.get(id));
+                }
+                held = { ...held, rows, page: null, initial: true };
+            } else mergeBrowse(!now);
+            if (readPage && (!wholeList() || reading)) {
+                failure = '';
+                // Aborting fetch cannot stop the registry scan. Paint local matches now and read only the
+                // latest words as soon as this find settles. Clearing or leaving a paging step takes effect now.
+                if (was && now && reading && !reading.more && reading.current()) reading.superseded = true;
+                else {
+                    retire();
+                    if (beyondFeed()) load();
+                }
+            } else if (now && !was && !state.browse) load();
+        }
         render();
         let restored = null;
         if (now && !was) {
@@ -774,7 +862,7 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         }
         else if (was && !now && state.resume) {
             restored = [...list.children].find((el) => el.dataset.navProjectId === state.resume.id) || null;
-            if (restored) keepOnScreen(restored, state.resume.top);
+            if (restored && !handoff) keepOnScreen(restored, state.resume.top);
             state.resume = null;
         }
         return restored;
@@ -791,7 +879,7 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     }
 
     // A browse starts from the resting rows as they stand; Show all projects owes every other room.
-    const browseFrom = (owed) => ({ shown: new Set(resting(facts()).map((row) => row.id)), owed });
+    const browseFrom = owed => ({ shown: new Set(resting(facts()).map(row => row.id)), owed, all: owed === Infinity });
 
     // ---- the owner's keys and presses ---------------------------------------------------------------------------
     const rowStops = () => [...list.querySelectorAll(':scope > .nav-project-item > .nav-project-row:not(:disabled), :scope > .nav-projects-more')];
@@ -823,26 +911,30 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     };
     const onMore = (event) => {
         if (more.getAttribute('aria-busy') === 'true') return;
+        const start = !beyondFeed();
         state.handoff = event.detail === 0
             ? { before: new Set([...list.children].map((el) => el.dataset.navProjectId).filter(Boolean)), from: more } : null;
-        if (searching()) state.budget += PAGE;
-        else if (state.browse) state.browse.owed += PAGE;
-        else {
-            state.browse = browseFrom(PAGE);
-            load();  // a browse reads the complete list as it starts
+        if (searching()) {
+            const rows = facts();  // pin changes can have left more ordinary rows than the last budget
+            state.budget = PAGE + (state.found || []).filter(id => rows.get(id)?.pinned !== true).length;
         }
+        else if (state.browse) state.browse.owed += PAGE;
+        else state.browse = browseFrom(PAGE);
+        if (start || hasNext()) load(true);
         render();
     };
     const onClearCommand = () => settleAfterClear(setQuery(''));
     const onShowAll = (event) => {
-        state.browse = browseFrom(Number.POSITIVE_INFINITY);
-        const restored = setQuery('');
-        if (event.detail !== 0) { settleAfterClear(restored); return; }
-        // A key: the first room beyond the recent ones takes the keyboard (the command itself is gone).
-        state.handoff = { before: new Set(feedRows().map((row) => row.id)), from: showAll };
-        render();
+        if (showAll.getAttribute('aria-busy') === 'true') return;
+        state.browse ||= browseFrom(0);
+        Object.assign(state.browse, { owed: Infinity, all: true });
+        // Register the key before the first repaint removes its button. Hand it on after the full read settles.
+        const handoff = event.detail === 0 ? { before: new Set(state.browse.shown), from: showAll } : null;
+        const restored = setQuery('', { handoff });
+        if (!handoff) settleAfterClear(restored);
     };
     const onRetry = (event) => {
+        if (reading) return;
         state.handoff = event.detail === 0
             ? { before: new Set([...list.children].map((el) => el.dataset.navProjectId).filter(Boolean)), from: retry } : null;
         load();
@@ -872,11 +964,20 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         markPinGroup,
         keyboardHome,
         refresh,
-        /** A change the server just confirmed for a Project (a pin, a deletion begun): newest for that row, so a read
-         *  requested before it cannot undo it. Before a complete list is held, the feed row app.js changed speaks. */
+        watchLookup: lookup.watch,
+        disconnected() {
+            lookup.clear();
+            if (!reading) return;
+            retire();
+            failure = fmt('the answer could not be read');
+            render();
+        },
+        /** A pin or deletion must survive any read that started before the change. Until the first catalog
+         *  request, app.js owns the only copy of the row. */
         noteChange(id, fields) {
-            const seen = held?.rows.get(id);
-            if (seen) held.rows.set(id, { row: { ...seen.row, ...fields }, at: nextOrder() });
+            if (isDeleting(fields)) lookup.changed(id);
+            const row = factOf(id) || state.browse?.hidden?.get(id)?.row;  // Find may have covered a pending pin
+            if (held && row) held.rows.set(id, { row: { ...plain(row), ...fields }, at: nextOrder() });
         },
         /** Every Project this list shows unread, the feed's hidden or not and those an open find or browse lists: what
          *  ☰ and the re-read of the shared cursors go by. */
@@ -888,8 +989,8 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
         },
         destroy() {
             destroyed = true;
-            reading?.controller.abort();
-            reading = null;
+            lookup.clear();
+            retire();
             for (const [node, type, handler] of bindings) node.removeEventListener(type, handler);
             find.remove();
         },

@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests._phone_room_shared import shot, telegram_sdk
+from tests._shell_navigation import close_place
 from tests.test_design_system_gate_browser import open_nav, rest
 from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading, settle_frames
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
@@ -76,40 +77,40 @@ def _gap_heads_history(page, host):
     }""", host)
 
 
-def test_hidden_main_reads_no_history_until_shown_and_tells_its_gap_at_its_head(shell_ui):
+@pytest.mark.parametrize("sheet", [False, True], ids=["window", "sheet"])
+def test_a_main_first_opened_under_a_place_reads_once_and_tells_its_gap_at_its_head(shell_ui, sheet):
     page = shell_ui["page"]
+    if sheet:
+        page.set_viewport_size({"width": 390, "height": 844})
     page.add_init_script(_ROOM_NOTICES)
     transport = Transport(page, history={1: reading(14)})
     reads = _gap_history(page, transport)
     page.goto(shell_ui["url"] + "/#settings")
     page.wait_for_selector("#page-settings.active")
-    # A room behind another page neither draws nor reads (5e72b85224, "a page change ... stops drawing and reading
-    # there"): Main opened behind Settings has read nothing and raised nothing.
+    # Main goes on living under a window and reads as it would alone; under a phone's sheet it rests until it is shown.
+    # Either way nothing of it is said over the place.
     page.wait_for_timeout(1500)
     hidden_notices = page.locator("#toast-stack .toast").count()
     hidden_reads = list(reads)
-    page.locator('[data-nav-page="chat"]').first.click()
-    page.wait_for_selector("#page-chat.active")
+    close_place(page)
     page.wait_for_selector("#page-chat .chat-load-older-note")
     shown = _room_notices(page)
     edge = _gap_heads_history(page, "#page-chat")
     first_show = len(reads)
     capture(page, f"hidden-main-shown-{shell_ui['engine']}")
-    record(f"hidden-main-{shell_ui['engine']}", {"hidden_notices": hidden_notices, "shown_notices": shown,
+    record(f"hidden-main-{sheet}-{shell_ui['engine']}", {"hidden_notices": hidden_notices, "shown_notices": shown,
                                                "hidden_reads": hidden_reads, "reads_after": len(reads), **edge})
-    assert hidden_notices == 0, "a hidden room raises no notice"
-    assert hidden_reads == [], "a room behind another page reads no history"
+    assert hidden_notices == 0, "a covered room raises no notice"
+    assert hidden_reads == ([] if sheet else [1]), "a room under a sheet reads no history, one under a window its own once"
     assert shown == [], "a shown room tells its gap at the head of its history, never as a notice over its newest rows"
     assert edge["heads"] and "gaps" in edge["note"], edge
     assert reads == [1], "showing the room reads its history once"
-    page.locator('[data-nav-page="settings"]').first.click()
-    page.wait_for_selector("#page-settings.active")
-    page.locator('[data-nav-page="chat"]').first.click()
-    page.wait_for_selector("#page-chat.active")
+    open_nav(page, "settings")
+    close_place(page)
     assert _room_notices(page) == []
     assert "gaps" in page.locator("#page-chat .chat-load-older-note").inner_text()
     assert _gap_heads_history(page, "#page-chat")["heads"], "the returned room keeps its gap at the head of its history"
-    assert len(reads) - first_show <= 1, ("a returned room catches up with at most one read", reads)
+    assert len(reads) - first_show <= (1 if sheet else 0), ("a room that rested catches up with at most one read, one that lived with none", reads)
 
 
 @pytest.mark.parametrize("chat_id", [1, 42])
@@ -722,26 +723,41 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
     assert reserve["line"] <= min(reserve["button"], reserve["composer"]) + 0.5, ("the end reserve clears ↓ and the composer", facts)
 
 
-# A file dragged over a gap of a room's bar, where its strip takes the pointer: each drag event on the element there
-# (whether the page cancelled it), the rooms whose input area shows the drop state, and each room's staged files.
-BAR_DROP = """([scope, barSel]) => {
-    const bar = document.querySelector(scope).querySelector(barSel), b = bar.getBoundingClientRect();
-    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
-        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
-    const y = (Math.min(...caps.map((c) => c.top)) + Math.max(...caps.map((c) => c.bottom))) / 2;
-    let x = null, at = null;
-    for (let px = b.left + 4; px < b.right - 4 && at !== bar; px += 4) { x = px; at = document.elementFromPoint(px, y); }
-    if (at !== bar) return null;
+# A file dragged over a gap of a room's bar, where its strip takes the pointer: aimed at the middle of the widest gap
+# between two capsules, clear of both and of the bar's own ends. `at` names what is met there and `row` everything met
+# along the capsules' line, as [what, from, to] (null is past the window's edge); they come back whatever is met, with
+# the boxes and each room's staged files. With `release`, and only on the bar itself, the file is let go there: each
+# drag event (whether the page cancelled it) and the rooms whose input area shows the drop state.
+BAR_DROP = """([scope, barSel, release]) => {
+    const host = document.querySelector(scope), bar = host.querySelector(barSel);
+    const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+    const name = (el) => (!el ? null : el === bar ? 'bar' : el.closest('.chat-messages, #chat-messages') ? 'feed'
+        : el.id || el.getAttribute('class') || el.localName);
+    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
+        .filter((c) => c.getClientRects().length).map(box).sort((a, b) => a[0] - b[0]);
+    const line = caps.length ? caps : [box(bar)], [left, , right] = box(bar);
+    const y = (Math.min(...line.map((c) => c[1])) + Math.max(...line.map((c) => c[3]))) / 2;
+    const row = [];
+    for (let px = left + 4; px < right - 4; px += 4) {
+        const met = name(document.elementFromPoint(px, y)), run = row.at(-1);
+        if (run && run[0] === met) run[2] = px; else row.push([met, px, px]);
+    }
+    let gap = null, end = line[0][2];
+    for (const c of line) { if (c[0] - end > (gap ? gap[1] - gap[0] : 0)) gap = [end, c[0]]; end = Math.max(end, c[2]); }
+    const x = gap && (gap[0] + gap[1]) / 2, at = gap && document.elementFromPoint(x, y);
+    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    const seen = () => ({ at: name(at), x, y, gap, row, bar: box(bar),
+        host: { class: host.className, box: box(host), moving: host.getAnimations().map((motion) => motion.playState) },
+        rooms: Object.fromEntries(rooms().map((r) => [r.id, { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) });
+    if (!release || at !== bar) return seen();
     const transfer = new DataTransfer();
     transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
     const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
         clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
-    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
     const enter = fire('dragenter'), over = fire('dragover');
     const active = rooms().filter((r) => r.querySelector('.drag-active')).map((r) => r.id);
     const drop = fire('drop');
-    return { enter, over, drop, active, rooms: Object.fromEntries(rooms().map((r) => [r.id,
-        { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) };
+    return { enter, over, drop, active, ...seen() };
 }"""
 
 
@@ -754,17 +770,23 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
     Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
                                                               43: _addressed(43, "Other")})
     facts = {"engine": shell_ui["engine"]}
+    open_project = "p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))"
+    shown_room = "#project-panel.open #panel-pchat-{}:not([hidden])"  # known by its own room: the panel and its bar serve every Project
     try:
         page.goto(shell_ui["url"])
         page.wait_for_selector("#chat-input")
         page.wait_for_selector("#chat-messages .chat-message-reply")
-        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header"])  # before a Project docks beside it
+        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header", True])  # before a Project docks beside it
         page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
-        for project in (PROJECT, OTHER_PROJECT):
-            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", project)
-            page.wait_for_selector("#project-panel.open .rw-trigger:not([hidden])")
+        page.evaluate(open_project, PROJECT)
+        page.wait_for_selector(shown_room.format(PROJECT["id"]))
+        page.evaluate(open_project, OTHER_PROJECT)
+        # Evidence alone (#6022): where a slow machine has the panel, its rooms and its bar half a second into the second open.
         page.wait_for_timeout(500)
-        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar"])
+        facts["early"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar", False])
+        page.wait_for_selector(shown_room.format(OTHER_PROJECT["id"]) + " .chat-message-reply")
+        _wait_for_project_motion(page)
+        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar", True])
         # A status line in the Project room moves the feed's first row up under it; focus follows the same top.
         facts["top"] = page.evaluate("""() => { const room = document.querySelector('#project-panel .chat-instance-panel:not([hidden])');
             const feed = room.querySelector('.chat-messages'), read = () => { const s = getComputedStyle(feed);
@@ -775,10 +797,10 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
         record(f"room-bar-drop-{shell_ui['engine']}", facts)
         page.close()
     project, main = facts["project"], facts["main"]
-    assert project and main, ("the case: a gap of each bar where its strip takes the pointer", facts)
+    assert main["at"] == project["at"] == "bar", ("the case: a gap of each bar where its strip takes the pointer", facts)
     panels = {room: each for room, each in project["rooms"].items() if room != "page-chat"}
     shown = [room for room, each in panels.items() if not each["hidden"]]
-    assert len(shown) == 1 and len(panels) >= 2, ("the case: one Project room shown, another kept hidden", facts)
+    assert shown == [f"panel-pchat-{OTHER_PROJECT['id']}"] and panels[f"panel-pchat-{PROJECT['id']}"]["hidden"], facts
     assert project["enter"] and project["over"] and project["drop"], ("the drop is the page's own", facts)
     assert project["active"] == shown, ("the drop state shows in the room shown, only there", facts)
     assert {room: each["staged"] for room, each in panels.items()} == {room: int(room in shown) for room in panels}, (
@@ -1194,18 +1216,16 @@ def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_p
 
 
 def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):
-    """With no room on screen (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
+    """With a place open over the rooms (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
     included, lights and softens nothing and is staged nowhere, and every event is still the page's own, so the browser
     never opens the file. The dialog gone, the room receives again; a room's own work list, which is no dialog, leaves
     its room receiving while it is open, as before."""
     page = _desk(shell_ui, projects=[PROJECT])
     facts = {"engine": shell_ui["engine"]}
     try:
-        page.locator('[data-nav-page="settings"]').first.click()
-        page.wait_for_selector("#page-settings.active")
+        open_nav(page, "settings")
         facts["settings"] = [_window_drag(page, place) for place in ("#page-settings", "#primary-sidebar")]
-        page.locator('[data-nav-page="chat"]').first.click()
-        page.wait_for_selector("#page-chat.active")
+        close_place(page)
         page.evaluate("""() => import('/static/modules/confirm_dialog.js').then((dialogs) => {
             dialogs.openConfirmDialog({ title: 'A question', body: 'Over the room.' }); })""")
         page.wait_for_selector('[role="dialog"][aria-modal="true"]')

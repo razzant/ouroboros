@@ -162,6 +162,31 @@ def test_answer_turn_and_clarification_stay_on_same_thread(plan_setup):
     assert p.engine.calls[-1][0] == path and "answersPlanRunId" not in p.engine.calls[-1][1]
 
 
+@pytest.mark.parametrize("own,expected", [
+    ("fast", "fast"), ("standard", "standard"), ("economy", "economy"), ("", "fast"), ("fast", ""),
+])
+def test_answer_turn_keeps_the_rows_own_choice_and_the_proven_run_tier(plan_setup, monkeypatch, own, expected):
+    p = plan_setup
+    capabilities = p.engine.agent_capabilities()
+    capabilities["harnesses"][0]["processingPreferences"] = ["fast", "standard", "economy"]
+    monkeypatch.setattr(p.engine, "agent_capabilities", lambda **kw: capabilities)
+    p.snapshot.update(processing_preference=own, work_processing=expected)
+    if expected == "fast":
+        p.snapshot["processing_chosen_on"] = ["claudexor::some-route=auto", False]
+    first = p.start(mode="plan")
+    entry, receipt = p.finish(first["run_id"])
+    custody._CUSTODY.clear()
+    answer = json.loads(_delegate_answer(p.ctx, entry.run_id,
+        answers=[{"question_id": "q1", "free_text": "README.md"}], reply_to=receipt["plan"]["reply_to"]).text)
+    assert answer["status"] == "started", answer
+    path, body, _key = p.engine.calls[-1]
+    assert path == f'/v2/threads/{entry.thread_id}/turns'
+    assert body.get("processingPreference", "") == expected
+    saved = current.run(p.root, answer["run_id"])
+    assert saved.row_processing == own and saved.processing_preference == expected
+    assert saved.processing_source == entry.processing_source
+
+
 def test_a_plan_threads_workspace_fact_survives_its_saved_record_retry_and_continue(plan_setup):
     """A plan's turn body names no execution folder; its thread works in the private copy it was created on. That one
     workspace fact rides the START row and the saved invocation, a retry of a lost answer claims with it again, and a

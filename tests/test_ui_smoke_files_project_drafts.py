@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 import pytest
 
 from ouroboros import projects_registry as registry
+from tests._shell_navigation import HOLD_CLOSING, LET_CLOSE, close_place, open_nav, rest
 from tests._shared import LINE_END_SCALES, press_native_clear, producer_evidence_dir
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_document_reader_browser import set_glyph
@@ -399,6 +400,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             expect(row).to_be_focused()
             _same_draft(page, "Draft before save\nKeep this text.")
 
+            close_place(page)
             page.locator("#nav-projects-add").click()
             page.locator("[data-np-name]").fill("Keep name")
             page.locator("[data-np-name]").press("Home")
@@ -406,6 +408,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             expect(page.locator(".confirm-dialog-backdrop")).to_have_count(0)
             expect(page.locator(".new-project-backdrop")).to_be_visible()
             page.keyboard.press("Escape")
+            open_nav(page, "files")
             _same_draft(page, "Draft before save\nKeep this text.")
 
             page.evaluate("""() => {
@@ -507,10 +510,10 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             _same_draft(page, "Draft survives list error")
             expect(page.locator("#files-save")).to_be_enabled()
             # Another page keeps the draft for the return (owner 2026-11-03): no question, the same draft.
-            page.locator('[data-nav-page="dashboard"]').click()
+            open_nav(page, "dashboard")
             expect(page.locator("#page-dashboard")).to_have_class(re.compile(r"\bactive\b"))
             expect(page.get_by_role("button", name="Stay", exact=True)).to_have_count(0)
-            page.locator('[data-nav-page="files"]').click()
+            open_nav(page, "files")
             expect(page.locator("#page-files")).to_have_class(re.compile(r"\bactive\b"))
             _same_draft(page, "Draft survives list error")
 
@@ -913,7 +916,7 @@ def test_files_put_away_keeps_its_words_and_says_them_once_on_return_in_the_lang
     finals = ["Записано.", f"{len(first)} байт · можно править", f"{len(second)} байт · можно править", "31 байт"]
 
     def go(name):
-        page.locator(f'[data-nav-page="{name}"]').click()
+        close_place(page) if name == "chat" else open_nav(page, name)
         expect(page.locator(f"#page-{name}")).to_have_class(re.compile(r"\bactive\b"))
 
     def save(text):
@@ -1104,7 +1107,7 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     tab = "Alt+Tab" if engine == "webkit" else "Tab"
     page = ui["new_page"](viewport={"width": 1280, "height": 560})
     fixture = _files_gateway(page)
-    fixture["content"]["large.txt"] = "\n".join(f"line {i:03d} of a read-only preview, longer than the box it is read in" for i in range(1, 81))
+    fixture["content"]["large.txt"] = "\n".join(f"line {i:03d} of a read-only preview, longer than the box it is read in" for i in range(1, 29))
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
     page.click('[data-nav-page="files"]')
@@ -1137,8 +1140,8 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
 
     # 2. The stop lasts while the text overflows: a window that holds it all has none, and the short one has it again.
     # It reads at the chat reader's size (owner decision 27.11.2026, #4375 item 3): wider than the reading measure, the
-    # pane holds each line whole, so the tall window holds all eighty.
-    page.set_viewport_size({"width": 1600, "height": 2400})
+    # pane holds each line whole. The window of a place is 900 px at most: that much holds these lines, a short app does not.
+    page.set_viewport_size({"width": 1600, "height": 1100})
     page.wait_for_function("(() => { const el = document.querySelector('#files-preview-content'); return el.scrollHeight <= el.clientHeight + 1; })()")
     page.evaluate(FRAMES)
     fits = facts("fits")
@@ -1429,7 +1432,7 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
 
 
 # The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
-# switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
+# switch's reach (its input) against the filter's box, a point just inside the straight part of the filter's bottom edge,
 # the words' centre, the switch's state, and whether the filter's example fits its field whole (measured in its font).
 TOOLBAR_REACH = """() => {
     const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
@@ -1440,7 +1443,7 @@ TOOLBAR_REACH = """() => {
     return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
             whole: pen.measureText(filter.placeholder).width <= filter.clientWidth,
             minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
-            reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
+            reachTop: r.top, filterBottom: f.bottom, filterEdge: [Math.max(r.left + r.width / 2, f.left + f.height / 2), f.bottom - 2],
             words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
             focus: document.activeElement?.id || null};
 }"""
@@ -1541,7 +1544,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     location and the filter share the band under it, and the first folder starts right under those two rows. Where the
     row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
     switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
-    Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
+    under Telegram's own row the sheet keeps the same two rows; a file shown alone has no filter over it."""
     ui, engine = files_ui, files_ui["engine"]
     page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
     _files_gateway(page)
@@ -1577,7 +1580,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
 
     # A sideways swipe on a strip that travels is the strip's own: Files marks its strips for the drawer exactly while
     # they travel (scroll_fade.js `sideways`, drawer_drag.js SIDEWAYS_SELECTOR), so the row that scrolls is marked and
-    # the location that fits is not (test_a_fitting_location_leaves_the_drawer_its_drag). With a real finger (CDP touch,
+    # the location that fits is not (test_the_drawer_never_comes_out_over_files_and_a_long_location_keeps_its_own_finger). With a real finger (CDP touch,
     # Chromium) dragging the row back towards its start scrolls it and never opens the drawer.
     sideways = page.evaluate("""async () => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
         return ['#page-files .app-page-toolbar', '#files-breadcrumb'].map((s) => document.querySelector(s).matches(SIDEWAYS_SELECTOR)); }""")
@@ -1619,9 +1622,8 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
         seen = page.evaluate(PHONE_ROWS)
         assert (seen["places"]["filter"], seen["focus"], seen["words"], seen["same"]) == (place, "files-search", "sam", True), seen
 
-    # Telegram's fullscreen row keeps its own placement: the location in the row, the filter and the switch at the
-    # list's head; leaving it gives the two rows back.
-    for mode, places in (("active", {**phone, "files-breadcrumb": "lead", "filter": "list", "switch": "list"}), ("expanded", phone)):
+    # Under Telegram's own row, whose fullscreen the sheet shares with nobody, the two rows stay as they are.
+    for mode, places in (("active", phone), ("expanded", phone)):
         page.evaluate("mode => { document.documentElement.dataset.telegramFullscreen = mode; window.dispatchEvent(new Event('ouro:host-chrome')); }", mode)
         page.evaluate(FRAMES)
         assert page.evaluate(PHONE_ROWS)["places"] == places, mode
@@ -1907,14 +1909,11 @@ def _long_drag(page, x, y):
     page.wait_for_timeout(500)
 
 
-def test_a_fitting_location_leaves_the_drawer_its_drag(files_ui):
-    """A phone's drawer opens with a finger's drag from anywhere on the room, the band's location included, while that
-    strip fits (C-6 review, Astra A4; DESIGN "Shell": only what scrolls sideways keeps its own finger). Files marks each
-    of its strips for the drawer exactly while it travels (scroll_fade.js `sideways`), so at 600 px a location that fits
-    and a command row that fits leave the drag to the drawer, and a location wider than its strip keeps it: the same drag
-    scrolls it back towards its start and the drawer stays shut. A phone's command row that scrolls is the same case
-    (test_files_on_a_phone_stands_two_rows_above_its_list). The marks in both engines, the drags with a real finger in
-    Chromium (CDP touch)."""
+def test_the_drawer_never_comes_out_over_files_and_a_long_location_keeps_its_own_finger(files_ui):
+    """While Files is open as a sheet the list cannot be pulled out over it: a finger's long drag on a location that fits
+    moves nothing, one on a location wider than its strip scrolls it back towards its start. Files marks each of its strips
+    exactly while it travels (scroll_fade.js `sideways`). The sheet closed, the same drag on the room opens the drawer. The
+    marks in both engines, the drags with a real finger in Chromium (CDP touch)."""
     ui, engine = files_ui, files_ui["engine"]
     for names in (None, ["Workspace", "notes", "quarterly-planning", "drafts", "2026", "plan"]):
         page, _ = _files_at(ui, 600, 838, True, names)
@@ -1927,10 +1926,12 @@ def test_a_fitting_location_leaves_the_drawer_its_drag(files_ui):
         if engine == "chromium":
             _long_drag(page, *point)
             after = page.evaluate(STRIPS, point)
+            assert not after["drawer"] and page.locator("html").get_attribute("data-place-open") == "files", after
             if travels:
-                assert after["location"]["at"] < rest["location"]["at"] and not after["drawer"], ("the strip's own", rest, after)
-            else:
-                assert after["drawer"], ("a fitting location leaves the drawer its drag", after)
+                assert after["location"]["at"] < rest["location"]["at"], ("the strip's own", rest, after)
+            close_place(page)
+            _long_drag(page, 200, 400)
+            assert page.evaluate(STRIPS, point)["drawer"], "the room gives the drawer its drag again"
         page.close()
 
 
@@ -2135,7 +2136,7 @@ def test_a_hidden_folder_past_the_lists_cap_is_found_by_the_filter(files_ui):
     page.route("**/api/files/list*", listing)
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
-    page.click('[data-nav-page="files"]')
+    open_nav(page, "files")
     page.wait_for_selector("#page-files.active .files-entry")
     assert page.evaluate(LISTED) == ["Desktop", "Documents", "Projects"], "the cap cuts the hidden folder first"
     page.fill("#files-search", ".ass")
@@ -2202,7 +2203,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(page, {".": ["notes.txt", "plan.txt"]})
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
-    page.click('[data-nav-page="files"]')
+    open_nav(page, "files")
     answer()
     page.wait_for_selector("#page-files.active .files-entry")
     page.fill("#files-search", "notes")
@@ -2231,7 +2232,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(first, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
     first.goto(ui["url"] + "/")
     first.wait_for_selector("#page-chat")
-    first.click('[data-nav-page="files"]')
+    open_nav(first, "files")
     for _ in range(200):
         if held:
             break
@@ -2254,7 +2255,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
                                                   "Projects": ["app.py", "plan.txt", "readme.md", "zeta.md"]})
     opening.goto(ui["url"] + "/")
     opening.wait_for_selector("#page-chat")
-    opening.click('[data-nav-page="files"]')
+    open_nav(opening, "files")
     answer()
     opening.wait_for_selector("#page-files.active .files-entry")
     opening.fill("#files-search", "pro")
@@ -2275,7 +2276,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(superseded, {".": ["aa.txt", "bb.txt", "cc.txt", "zz.txt"]})
     superseded.goto(ui["url"] + "/")
     superseded.wait_for_selector("#page-chat")
-    superseded.click('[data-nav-page="files"]')
+    open_nav(superseded, "files")
     answer()
     superseded.wait_for_selector("#page-files.active .files-entry")
     superseded.click("#files-refresh")
@@ -3091,7 +3092,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             expect(editor).to_be_visible()
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["list"], panes["file"], panes["back"], panes["focus"], panes["layers"]) == (
-                "file", False, True, True, "back", ["files-file"]), panes
+                "file", False, True, True, "back", ["place", "files-file"]), panes
             editor.fill("Draft typed on a phone")
             editor.evaluate("el => { window.filesEditor = el; }")
             expect(page.locator("#files-save")).to_be_enabled()
@@ -3100,7 +3101,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             page.get_by_role("button", name="Back to Files", exact=True).click()
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["list"], panes["file"], panes["focus"], panes["unsaved"], panes["layers"]) == (
-                "list", True, False, "sample.txt", ["sample.txt"], []), panes
+                "list", True, False, "sample.txt", ["sample.txt"], ["place"]), panes
             expect(page.locator(".confirm-dialog")).to_have_count(0)
             assert fixture["writes"] == []
             row.click()
@@ -3147,7 +3148,7 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             _resize(page, 1280, 800)
             panes = page.evaluate(_PANES)
             assert (panes["list"], panes["file"], panes["back"], panes["unsaved"], panes["focusShown"], panes["layers"]) == (
-                True, True, False, [], True, []), panes
+                True, True, False, [], True, ["place"]), panes
             assert page.evaluate("document.activeElement === window.filesEditor")
             _resize(page, 390, 844)
             panes = page.evaluate(_PANES)
@@ -3171,10 +3172,10 @@ def test_a_narrow_files_page_shows_the_list_first_and_back_keeps_the_draft(direc
             _capture(page, f"files-{engine}-390-image")
             # Another page put in front drops the file's layer with the page's watch; Files shown again re-reads its
             # panes and the file alone is a layer once more.
-            page.evaluate("document.querySelector('[data-nav-page=\"widgets\"]').click()")
-            page.wait_for_function("document.querySelector('#page-widgets').classList.contains('active')")
-            assert page.evaluate("window.__ouroLayers.ids()") == []
-            page.evaluate("document.querySelector('[data-nav-page=\"files\"]').click()")
+            close_place(page)
+            open_nav(page, "widgets")
+            assert page.evaluate("window.__ouroLayers.ids()") == ["place"]
+            open_nav(page, "files")
             page.wait_for_function("window.__ouroLayers.ids().includes('files-file')")
             panes = page.evaluate(_PANES)
             assert (panes["view"], panes["list"], panes["file"], panes["back"]) == ("file", False, True, True), panes
@@ -3242,62 +3243,62 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             browser.close()
 
 
-_STACKED = """() => {
-    const preview = document.querySelector('.files-preview'), drawer = document.getElementById('primary-sidebar');
-    const rect = drawer.getBoundingClientRect(), hit = document.elementFromPoint(rect.left + 24, innerHeight / 2);
-    return {layers: window.__ouroLayers.ids(), view: document.querySelector('.files-layout').dataset.filesView,
-        fileInert: Boolean(preview.closest('[inert]')), drawerInert: Boolean(drawer.closest('[inert]')),
-        drawerOnTop: rect.width > 0 && rect.right > 0 && Boolean(hit) && drawer.contains(hit)};
-}"""
-
-
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_a_file_read_landing_behind_the_phone_drawer_stays_under_it(direct_server_with_data, engine):  # noqa: F811
-    """#7 with a slow read: the chosen file arrives after the person opened the drawer. The file takes its layer under
-    the drawer, which stays the top layer over an inert room: Escape closes the drawer and leaves the file shown, the
-    next Escape returns the file to the list as Back to folder does."""
+def test_a_file_read_landing_after_the_sheet_was_closed_costs_no_back_outside_files(direct_server_with_data, engine):  # noqa: F811
+    """A slow read on a phone: the chosen file arrives as the sheet folds away, or later, under the opened drawer. It puts no
+    step into the stack and takes no focus; Files opened again shows it, with a Back of its own to the list."""
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         browser = _browser(pw, engine)
         try:
-            page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            fixture = _files_gateway(page)
-            page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
-            row = page.locator(".files-entry").filter(has_text="other.txt")
-            row.wait_for()
-            fixture["hold_navigation"] = True
-            row.click()
-            for _ in range(100):
-                if fixture["pending_navigation"]:
-                    break
-                page.wait_for_timeout(50)
-            assert len(fixture["pending_navigation"]) == 1, fixture["pending_navigation"]
-            page.locator("[data-mobile-nav-toggle]:visible").first.click()
-            page.wait_for_function("window.__ouroLayers.top() === 'drawer'")
-            pending, payload = fixture["pending_navigation"].pop()
-            fixture["hold_navigation"] = False
-            pending.fulfill(json=payload)
-            page.wait_for_function("window.__ouroLayers.ids().includes('files-file')")
-            _resize(page, 390, 844)
-            stacked = page.evaluate(_STACKED)
-            _capture(page, f"files-{engine}-390-late-read-under-drawer")
-            assert stacked == {"layers": ["files-file", "drawer"], "view": "file", "fileInert": True,
-                               "drawerInert": False, "drawerOnTop": True}, stacked
+            for when in ("on the way out", "under the drawer"):
+                page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                fixture = _files_gateway(page)
+                page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
+                row = page.locator(".files-entry").filter(has_text="other.txt")
+                row.wait_for()
+                rest(page)
+                fixture["hold_navigation"] = True
+                row.click()
+                for _ in range(100):
+                    if fixture["pending_navigation"]:
+                        break
+                    page.wait_for_timeout(50)
+                assert len(fixture["pending_navigation"]) == 1, fixture["pending_navigation"]
+                pending, payload = fixture["pending_navigation"].pop()
+                fixture["hold_navigation"] = False
+                if when == "on the way out":  # held still there, as long as the answer takes
+                    assert page.evaluate(HOLD_CLOSING)
+                    pending.fulfill(json=payload)
+                    page.wait_for_function("document.querySelector('.files-layout').dataset.filesView === 'file'")
+                    assert page.evaluate("[window.__ouroLayers.ids(), Boolean(document.activeElement?.closest('.files-layout, .files-preview'))]") == [[], False]
+                    page.evaluate(LET_CLOSE)
+                    rest(page)
+                else:
+                    close_place(page)
+                    page.locator("[data-mobile-nav-toggle]:visible").first.click()
+                    page.wait_for_function("window.__ouroLayers.top() === 'drawer'")
+                    pending.fulfill(json=payload)
+                    page.wait_for_function("document.querySelector('.files-layout').dataset.filesView === 'file'")
+                    assert page.evaluate("window.__ouroLayers.ids()") == ["drawer"]
+                    page.keyboard.press("Escape")
+                    page.wait_for_function("!window.__ouroLayers.size()")
+                    rest(page)
+                assert page.evaluate("window.__ouroLayers.ids()") == [], when
 
-            page.keyboard.press("Escape")
-            page.wait_for_function("!window.__ouroLayers.ids().includes('drawer')")
-            _resize(page, 390, 844)
-            stacked = page.evaluate(_STACKED)
-            assert (stacked["layers"], stacked["view"], stacked["fileInert"]) == (["files-file"], "file", False), stacked
-            page.keyboard.press("Escape")
-            page.wait_for_function("document.querySelector('.files-layout').dataset.filesView === 'list'")
-            panes = page.evaluate(_PANES)
-            assert (panes["layers"], panes["list"], panes["file"], panes["focus"]) == ([], True, False, "other.txt"), panes
-            assert not errors, errors
+                open_nav(page, "files")
+                panes = page.evaluate(_PANES)
+                assert (panes["layers"], panes["view"], panes["file"], panes["back"]) == (["place", "files-file"], "file", True, True), (when, panes)
+                page.keyboard.press("Escape")
+                page.wait_for_function("document.querySelector('.files-layout').dataset.filesView === 'list'")
+                panes = page.evaluate(_PANES)
+                assert (panes["layers"], panes["list"], panes["file"], panes["focus"]) == (["place"], True, False, "other.txt"), (when, panes)
+                assert not errors, errors
+                page.close()
         finally:
             browser.close()
 

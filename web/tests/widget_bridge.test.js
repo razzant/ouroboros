@@ -537,3 +537,23 @@ test('a frame stopped before the parent accepted it settles neither input nor re
     await flush();
     assert.deepEqual(settled, []);
 });
+
+test('Escape and the Back shortcut the widget leaves unused are said to the app; one it used, or its own open dialog, are not', () => {
+    const { window, posted, listeners } = bridgeHarness();
+    let dialog = null;
+    window.document.querySelector = (selector) => (selector === 'dialog[open]' ? dialog : null);
+    const press = (fields, uses = false) => {
+        const event = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...fields };
+        const heard = listeners.get('keydown');
+        heard(event);
+        if (uses) event.preventDefault();
+        const last = listeners.get('keydown');  // added as the key goes down: it runs after every listener of the widget
+        if (last !== heard) last(event);
+        listeners.set('keydown', heard);
+        return posted.splice(0).filter(({ type }) => type === 'ouro-widget-back').map(({ reason }) => reason);
+    };
+    assert.deepEqual([press({}), press({ key: '[', metaKey: true }), press({ key: '[', ctrlKey: true })], [['escape'], ['shortcut'], ['shortcut']]);
+    assert.deepEqual([press({}, true), press({ key: '[' }), press({ key: 'a' }), press({ isComposing: true })], [[], [], [], []]);
+    dialog = {};
+    assert.deepEqual(press({}), []);
+});

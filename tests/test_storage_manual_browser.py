@@ -167,7 +167,7 @@ def drive(page, url, stub, evidence, errors):
 
     # Declining sends nothing; the acknowledgement is the dialog's confirm, naming the whole copy's loss.
     capsule.click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("This deletes 1 copy whole. 61 files in them are not verified saved (1.9 MB) and can be lost for good.")
     page.screenshot(path=str(evidence / "manual-dialog.png"))
     dialog.get_by_role("button", name="Cancel").click()
@@ -177,7 +177,7 @@ def drive(page, url, stub, evidence, errors):
     # The answer is lost: the request is not repeated, the screen offers only a new list.
     stub.mode = "lose"
     capsule.click()
-    page.get_by_role("dialog").get_by_role("button", name="Discard 1 copy").click()
+    page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Discard 1 copy").click()
     expect(tray).to_contain_text("The answer to Discard was lost. It may still start, so nothing is sent again from this list.")
     expect(page.locator(".toast")).to_contain_text(LOST)
     assert stub.posts == [{"plan": "p1", "manual": ["many"], "accept_loss": True}]
@@ -194,7 +194,7 @@ def drive(page, url, stub, evidence, errors):
     assert tray.locator("[data-free-manual-pick]:checked").count() == 0
     tray.locator("[data-free-manual-pick]").nth(0).check()
     tray.locator("[data-free-manual-go]").click()
-    page.get_by_role("dialog").get_by_role("button", name="Discard 1 copy").click()
+    page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Discard 1 copy").click()
     expect(tray).to_contain_text("Removed 1 item.", timeout=10_000)
     assert stub.posts[-1] == {"plan": "p2", "manual": ["small"], "accept_loss": True}
     assert sorted(stub.posts[-1]) == ["accept_loss", "manual", "plan"], "its own form"

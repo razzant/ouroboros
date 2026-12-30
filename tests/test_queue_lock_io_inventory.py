@@ -50,17 +50,11 @@ ALLOWED: Dict[Site, str] = {
         "manual Resume publishes queue companion documents and the next alive stamp",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename:queue_snapshot.json"):
         "manual Resume atomically publishes the installed grant before returning success; Q stays held",
-    ("supervisor/continuation_admission.py in admit_continuation", "store.write"):
-        "the successor's receipt (write_task_result) is written under the second hold with the row revalidated still "
-        "queued, so a replay under Q never meets a row without it and a Stop's record is never written over",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.write"):
         "the API admission's receipt itself, under the same hold (the launch and the Stop write under Q: one state)",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
         "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
         "terminal): the read of that record and the readback of the exact receipt, under the second hold",
-    ("supervisor/continuation_admission.py in _replay", "store.read"):
-        "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
-        "one state for the replay); its barrier runs outside Q; a residual named in the journal",
     ("supervisor/queue.py in enqueue_with_admission_receipt", "store.write"):
         "a host admission's scheduled receipt (task_admission._host_receipt), one short store transaction under the hold "
         "that finds its row still queued; a durable admission's queue barrier, and a restart list's wait for it, run "
@@ -114,7 +108,8 @@ _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "patch_document", "store.write"),
                 ("ouroboros.task_store", "patch_document", "store.write"),  # direct writers, e.g. the pause CAS
                 ("ouroboros.store_bindings", "_current", "store.read:bindings_projection"),
-                ("ouroboros.store_bindings", "task_row", "store.read"),
+                ("ouroboros.store_bindings", "_capture", "store.read:binding_keys"),
+                ("ouroboros.store_bindings", "_read", "store.read:binding_selection"),
                 ("ouroboros.store_bindings", "bind", "store.write"))
 _CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".so", ".dylib", ".pth", ".zip")
 _INTERPRETER = tuple(pathlib.Path(p).resolve() for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})
@@ -250,6 +245,8 @@ def _drive_continue(tmp_path, monkeypatch) -> None:
     _interrupted(tmp_path)
     answer = admit_continuation("pred-1", action_nonce=NONCE)
     assert answer["ok"] is True, answer
+    replay = admit_continuation("pred-1", action_nonce=NONCE)
+    assert replay["ok"] and replay["replay"] and replay["successor_task_id"] == answer["successor_task_id"], replay
 
 
 def _own_queue(data, monkeypatch) -> None:
@@ -759,16 +756,22 @@ def test_binding_projection_cache_hit_is_not_store_io(tmp_path, audited, store_s
     def prepared_read():
         with queue.bindings_before_q(root), queue._queue_lock:
             assert store_bindings.projection(root) is current
+            assert store_bindings.slim_rows(root, ["warm"]) == {}
+            assert store_bindings.project_activity(root, ("unbound",)) == (set(), True)
+            assert store_bindings.select_bindings(root, task_ids=["warm"]).task("warm") == (False, None)
 
     def ordinary_read():
         with queue._queue_lock:
             assert store_bindings.projection(root) is current  # same map, but rechecks SQLite revision
+            assert store_bindings.slim_rows(root, ["warm"]) == {}
+            assert store_bindings.project_activity(root, ("unbound",)) == (set(), True)
+            assert store_bindings.select_bindings(root, task_ids=["warm"]).task("warm") == (False, None)
 
     prepared_read()
     ordinary_read()
-    event = "store.read:bindings_projection"
-    assert ("tests/test_queue_lock_io_inventory.py in prepared_read", event) not in audited
-    assert ("tests/test_queue_lock_io_inventory.py in ordinary_read", event) in audited
+    for event in ("store.read:bindings_projection", "store.read:binding_selection", "store.read:binding_keys"):
+        assert ("tests/test_queue_lock_io_inventory.py in prepared_read", event) not in audited
+        assert ("tests/test_queue_lock_io_inventory.py in ordinary_read", event) in audited
 
 
 def test_every_row_names_a_reason():

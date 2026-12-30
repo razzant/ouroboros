@@ -8,35 +8,24 @@ import { createLayerStack } from '../modules/layers.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { ClassList, installDom, restoreDom } from './chat_dom_fixture.js';
 
-test('Extensions keeps the shared section band; its own box decides, never the window', () => {
+test('the skill pages keep the band and the geometry of every page of Settings; the place\'s box decides, never the window', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     const ui = readFileSync(new URL('../ui.css', import.meta.url), 'utf8');
-    // The place is a section (ui.css "The section list"): the shared container measures it. Its own
-    // container left with the old Skills page, and the views are pages of the section, so no tabs band
-    // of its own survives.
+    const settings = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
+    // Settings is a section (ui.css "The section list"): the shared container measures it. Extensions has no container,
+    // band or shell of its own (docs/DESIGN.md §10 "A section with pages").
     assert.match(ui, /\.section-place \{\n    container: sectionplace \/ inline-size;/);
-    assert.doesNotMatch(css, /#page-skills \{ container:/, 'no container of its own: the retired skillspage is gone');
-    assert.doesNotMatch(css, /@container skillspage/);
-    assert.doesNotMatch(css, /#page-skills[^{]*\.app-page-tabs/, 'no tabs band survives the section');
+    for (const sheet of [css, settings, ui]) assert.doesNotMatch(sheet, /#page-skills|\.extensions-|@container skillspage/);
     assert.match(css, /html\[data-layout="docked"\] \.app-page-header\[data-lead\] \{[\s\S]*?grid-template-areas: "title toolbar"/,
         'a wide column keeps the single existing row');
-    // The views own only their search and scroller; the band's end holds the open view's actions, and a
-    // registry page hides that end (extensions.js paintLead).
-    assert.match(css, /\.extensions-toolbar \{ margin-inline-start: auto; \}/);
-    assert.match(css, /\.extensions-toolbar\[hidden\] \{ display: none; \}/);
-    assert.match(css, /#page-skills,\n#page-widgets \{\n    flex-direction: column;\n    min-height: 0;\n    overflow: hidden;\n\}/);
-    assert.match(css, /#page-skills \.skills-scroll \{ padding-top: 0; \}/);
-    assert.match(css, /#page-skills :is\(\.skills-scroll, \.skills-search-chrome\) \{ padding-inline: var\(--page-header-padding-x\); \}/);
-    assert.match(css, /\.extensions-views > \.skills-search-chrome \{ margin-top: var\(--space-2\); \}/);
-    // A return and a page alone rearrange the band by the place's own box, never the window's width.
-    const narrow = css.slice(css.indexOf('.extensions-mark[hidden]'), css.indexOf('.extensions-views[data-settings-arrive'));
-    assert.ok(narrow.includes('@container sectionplace (max-width: calc(40rem - 0.02px)) {'), 'the place\'s box decides');
-    assert.doesNotMatch(narrow, /@media/, 'the column decides, never the window\'s width');
-    assert.match(narrow, /html\[data-layout="stack"\] #page-skills\[data-section-view="page"\] > \.app-page-header \{ grid-template-columns: minmax\(0, 1fr\); grid-template-areas: "lead"; \}/,
-        'a page alone is one lead row: its round Back and its own name');
-    assert.match(narrow, /#page-skills\[data-section-view="home"\] > \.app-page-header\[data-return\] \.section-lead-page \{ display: flex; \}/);
-    assert.match(narrow, /#page-skills\[data-section-view="home"\] > \.app-page-header\[data-return\] \.section-lead-rail \{ display: none; \}/,
-        'a return takes the list\'s row');
+    // A skill page owns only its search and scroller, on the inset of the page's column; its actions end the band's row.
+    assert.match(settings, /\.settings-lead-actions \{ margin-inline-start: auto; \}/);
+    assert.match(settings, /\.settings-lead-actions\[hidden\] \{ display: none; \}/);
+    assert.match(settings, /\.settings-levels > \.settings-live-page \{ grid-area: 1 \/ 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; \}/);
+    assert.match(css, /\.skills-scroll \{ padding: 0 var\(--page-header-padding-x\) var\(--space-5\); \}/);
+    assert.match(css, /\.skills-search-chrome \{\n    flex: 0 0 auto;\n    margin: var\(--space-2\) 0 12px;\n    padding: 0 var\(--page-header-padding-x\);/);
+    assert.match(css, /@container sectionplace \(min-width: 40rem\) \{\n    \.settings-shell\[data-section-view="page"\] :is\(\.skills-scroll, \.skills-search-chrome\) \{ padding-inline-start: var\(--space-4\); \}/,
+        'beside the list the page\'s own box decides, as for every page there');
 });
 
 test('a section band has the same inset without native chrome and one leading edge with or without a return', () => {
@@ -60,11 +49,10 @@ test('a section band has the same inset without native chrome and one leading ed
     const rule = 'html[data-layout="docked"] .section-place > .app-page-header[data-lead] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title"; }';
     assert.ok(css.includes(rule) && css.indexOf(rule) > css.indexOf('html[data-layout="docked"] .app-page-header[data-lead][data-return] {'),
         'after the rule a return sets, so it holds there too');
-    // A phone's page row stands at the same inset (18px below a browser's top), under a system band when there is
-    // one; a room keeps its own top, and Telegram's row and a macOS window's lights outrank this rule.
-    // The drawer's × caps its rail on the page row's one inset, and the head beside it starts on the same line (owner
-    // 24.11; the × stood at 6px, ☰ at 18px, before they shared it).
-    assert.match(css, /:where\(html\[data-layout="stack"\]:not\(\[data-window-chrome="integrated"\]\)\) :is\(#content > \.page:not\(#page-chat\) > \.app-page-header, \.nav-rail, \.sidebar-head\) \{\s*padding-top: max\(calc\(\(var\(--page-header-row-h\) - var\(--control-h-float\)\) \/ 2\), calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\)\);/);
+    // The drawer's rail (its ×) and the head beside it stand at the band's one inset on a phone (18px below a browser's
+    // top), under a system band when there is one (owner 24.11; the × stood at 6px); a room keeps its own top, an open
+    // place's head stands in its window, and a macOS window's lights outrank this rule.
+    assert.match(css, /:where\(html\[data-layout="stack"\]:not\(\[data-window-chrome="integrated"\]\)\) :is\(\.nav-rail, \.sidebar-head\) \{\s*padding-top: max\(calc\(\(var\(--page-header-row-h\) - var\(--control-h-float\)\) \/ 2\), calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\)\);/);
     assert.match(css, /html\[data-layout="stack"\] \.app-page-header \{[^}]*padding-top: calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\);/,
         'rooms keep the stack row\'s own top');
 });
@@ -81,76 +69,6 @@ test('Back is the shell\'s round control; its words are written only for a retur
     const html = renderBackControl({ to: 'Tools', title: 'Settings › Tools', attrs: 'data-shell-back' });
     assert.match(html, /aria-label="Back to Settings › Tools"/);
     assert.doesNotMatch(html, /shell-back-label/);
-});
-
-// The rules of a stylesheet's section, flat (a query's rules too): each selector with its `:is()` alternatives as a set
-// and its declarations by property, so neither the order of alternatives nor the spacing is read as a fact.
-function rulesOf(css) {
-    const tidy = (text) => text.trim().replace(/\s*>\s*/g, ' > ').replace(/\s+/g, ' ');  // `a>b` and `a > b` alike
-    return [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
-        selector: tidy(selector),
-        is: new Set([...selector.matchAll(/:is\(((?:[^()]|\([^()]*\))*)\)/g)].flatMap(([, list]) => list.split(',').map(tidy))),
-        body: Object.fromEntries(body.split(';').map((line) => line.split(':')).filter(([name, ...value]) => name.trim() && value.length)
-            .map(([name, ...value]) => [name.trim(), value.join(':').trim().replace(/\s+/g, ' ')])),
-    }));
-}
-
-test('Telegram sections keep a visible drawer control and one title baseline inside both host buttons', () => {
-    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    const telegram = css.slice(css.indexOf('/* A section shares Telegram'));
-    const rules = rulesOf(telegram);
-    const header = rules.filter(({ selector }) => selector.endsWith('> .app-page-header'));
-    assert.ok(header.some(({ body }) => body['--telegram-header-start'] === '108px' && body['--telegram-header-end'] === '100px'));
-    assert.ok(rules.some(({ selector, body }) => selector.endsWith('> .app-page-header > .app-page-leading') && body.display === 'flex'));
-    assert.ok(!rules.some(({ selector, body }) => selector.endsWith('> .app-page-leading') && body.display === 'none'));
-    // The name is a block whose line is the row's height: centred, and a long name ends in an ellipsis (a flex box cut
-    // "Consciousne" mid-letter).
-    const names = rules.filter(({ is, body }) => is.has('.app-page-title') && is.has('.app-page-lead-title') && body.position === 'absolute');
-    assert.deepEqual(names.map(({ body }) => [body.display, body['line-height']]), [['block', 'var(--touch-target-min)']]);
-    // The row's one action (a toolbar's last button, Logs' Clear, Costs' Refresh) is as wide as its label, which a
-    // translation sets: host_telegram.js measures it as drawn and the name's track ends a gap before it, never a fixed
-    // allowance (a translated Refresh covered the name's end at 416 and 430 px when the row reserved 96 px); and where
-    // the name would keep less than its least width beside it, the action leaves the row (data-telegram-row-full) and
-    // the name keeps its place to the host's buttons. No width of the row stands in for the action's.
-    const action = ['.app-page-toolbar > button:last-child', '.logs-clear-list', '.costs-refresh'];
-    const actions = rules.filter(({ is }) => action.every((alternative) => is.has(alternative)));
-    const full = ({ selector }) => selector.includes('[data-telegram-row-full]');
-    assert.deepEqual(actions.filter((rule) => !full(rule)).map(({ body }) => [body.position, body.right]), [['absolute', 'var(--telegram-header-end)']],
-        'a row that holds both keeps the action in it');
-    // Out of the row the action stays positioned: its finger's reach (ui.css .ui-hit-area) is measured from its own box,
-    // never the header's (a static Refresh took the presses of every Skills tab at 320 and 350 px).
-    assert.deepEqual(actions.filter(full).map(({ body }) => [body.position, body.inset]), [['relative', 'auto']], 'out of the row');
-    assert.deepEqual(names.length && rules.filter((rule) => full(rule) && rule.is.has('.app-page-title') && rule.is.has('.app-page-lead-title'))
-        .map(({ body }) => body.right), ['var(--telegram-header-end)'], 'the name takes the row up to the host\'s buttons');
-    const ends = rules.filter(({ body }) => '--telegram-title-end' in body).map(({ body }) => body['--telegram-title-end']);
-    assert.ok(header.some(({ body }) => body['--telegram-title-end'] === 'calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2))'),
-        `the name's track ends a gap before the action as drawn: ${ends.join(' | ')}`);
-    assert.ok(ends.every((end) => !/\+ \d+px/.test(end)), `no fixed allowance for the action: ${ends}`);
-    assert.doesNotMatch(telegram, /@container tgrow/);
-    // The header is no size container: the lead over the rail reads the place's box (ui.css --section-rail-w), as the
-    // shell's columns do; as one, Logs' chips stood 24 px left of the rail's end at 1200 px.
-    assert.ok(!header.some(({ body }) => 'container' in body || 'container-type' in body), 'the header measures nothing');
-    // A page's name takes the host row's one title slot: a page alone, and two panes of an automatic view; a list
-    // alone (the automatic view in one column) keeps the place's name.
-    const hidden = (view, part) => rules.filter(({ selector, body }) => selector.endsWith(`.section-place[data-section-view="${view}"] > .app-page-header ${part}`)
-        && body.display === 'none');
-    const two = rulesOf(telegram.slice(telegram.indexOf('@container sectionplace (min-width: 40rem) {')).split('\n}')[0]);
-    assert.ok(two.some(({ selector, body }) => selector.endsWith('.section-place[data-section-view="auto"] > .app-page-header .app-page-title') && body.display === 'none'),
-        'two panes of the automatic view hide the place\'s title under the page\'s name');
-    assert.equal(hidden('auto', '.app-page-title').length, 1, 'only inside the two-pane query');
-    assert.equal(hidden('page', '.app-page-title').length, 1);
-    // One column of the automatic view is the list alone: neither the page's name nor its controls (Logs' chips and
-    // Clear) stand in the host row over it; a page alone keeps its lead.
-    const one = rulesOf(telegram.slice(telegram.indexOf('@container sectionplace (max-width: calc(40rem - 0.02px)) {')).split('\n}')[0]);
-    assert.ok(one.some(({ selector, body }) => selector.endsWith('.section-place[data-section-view="auto"] > .app-page-header .app-page-lead') && body.display === 'none'),
-        'the list alone shows no lead in the host row');
-    assert.equal(hidden('auto', '.app-page-lead').length, 1, 'only below the two-pane query');
-    assert.equal(hidden('page', '.app-page-lead').length, 0, 'a page alone keeps its name and controls');
-    // The controls it does not show keep no room from the place's name (Clear's 96px clipped "Dashboard").
-    const room = (view) => ({ selector, body }) => selector.endsWith(`.section-place[data-section-view="${view}"] > .app-page-header`)
-        && body['--telegram-title-end'] === 'var(--telegram-header-end)';
-    assert.ok(one.some(room('auto')), 'the list alone gives its name the whole slot');
-    assert.ok(!rules.some(room('page')), 'a page alone keeps the room its controls take');
 });
 
 test('page headers retain their toolbar contract with an optional chrome recipe', () => {
@@ -184,18 +102,16 @@ test('one header: no icon, no caption line, the tabs are written under the row, 
     assert.match(project, /<h2 class="app-page-title" id="project-panel-title"><\/h2>/);
     assert.doesNotMatch(project, /data-sidebar-names|data-empty|"app-page-lead"/, 'a Project is named by its owner: its name stays');
     assert.match(project, /app-page-trailing/);
-    assert.match(project, /data-mobile-nav-toggle/, 'a header shows ☰ unless its room carries it in the composer');
     assert.match(renderPageHeader({ title: 'x', titleId: '"><i>' }), /id="&quot;&gt;&lt;i&gt;"/);
-    assert.doesNotMatch(renderPageHeader({ title: 'x', showMobileNav: false }), /data-mobile-nav-toggle/);
-    // A room's ☰ (owner 19.10, 1A): the composer row's first control, capsule-sized with the finger's hit area.
-    assert.match(renderMobileNavToggle({ inComposer: true }), /class="shell-icon-control mobile-nav-toggle composer-menu ui-hit-area"/);
-    assert.match(renderMobileNavToggle(), /class="shell-icon-control mobile-nav-toggle"/);
-    // The control is Ouroboros's own picture (press him, and his places open). Both placements carry one status mark
-    // for what waits behind it, hidden until app.js paints it.
-    for (const toggle of [renderMobileNavToggle(), renderMobileNavToggle({ inComposer: true })]) {
-        assert.match(toggle, /aria-label="Open navigation"[^>]*><span class="places-face" aria-hidden="true"><\/span><span class="status-mark" aria-hidden="true" data-shape="none" data-hue="ink" hidden><i><\/i><i><\/i><i><\/i><\/span><\/button>/);
-        assert.doesNotMatch(toggle, /<svg|places-menu|places-back/, 'no prototype variant of the control remains');
-    }
+    // No header holds ☰: an open place's window lies over the list, and a room's (owner 19.10, 1A) is its composer row's
+    // first control, capsule-sized with the finger's hit area.
+    for (const header of [page, acting, project]) assert.doesNotMatch(header, /data-mobile-nav-toggle/);
+    const toggle = renderMobileNavToggle();
+    assert.match(toggle, /class="shell-icon-control mobile-nav-toggle composer-menu ui-hit-area"/);
+    // The control is Ouroboros's own picture (press him, and his places open), with one status mark for what waits behind
+    // it, hidden until app.js paints it.
+    assert.match(toggle, /aria-label="Open navigation"[^>]*><span class="places-face" aria-hidden="true"><\/span><span class="status-mark" aria-hidden="true" data-shape="none" data-hue="ink" hidden><i><\/i><i><\/i><i><\/i><\/span><\/button>/);
+    assert.doesNotMatch(toggle, /<svg|places-menu|places-back/, 'no prototype variant of the control remains');
 });
 
 test('a section keeps one header row with two panes and with a page alone', () => {
@@ -203,15 +119,15 @@ test('a section keeps one header row with two panes and with a page alone', () =
     const settings = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
     const header = 'html[data-layout="stack"] .section-place > .app-page-header';
     const two = ui.slice(ui.indexOf('@container sectionplace (min-width: 40rem) {'));
-    assert.ok(two.includes(`${header} { grid-template-areas: "leading lead lead"; }`), 'Places and both column leads share a row');
+    assert.ok(two.includes(`${header} { grid-template-areas: "lead lead lead"; }`), 'both column leads share the row');
     assert.ok(two.includes(`${header} .app-page-title-row { position: absolute;`), 'the section name stays available to readers without another row');
-    assert.match(two, /grid-template-columns: calc\(var\(--section-rail-w\) - var\(--section-rail-end\) - var\(--space-3\) - 44px - var\(--space-2\)\) minmax\(0, 1fr\)/,
-        'the page lead stays over its column after the places control takes room from the rail lead');
+    assert.match(two, /grid-template-columns: calc\(var\(--section-rail-w\) - var\(--section-rail-end\) - var\(--space-3\)\) minmax\(0, 1fr\)/,
+        'the page lead stays over its column');
     const alone = settings.slice(settings.indexOf('@container sectionplace (max-width: calc(40rem - 0.02px)) {'));
     assert.match(alone, /\[data-section-view="home"\].*grid-template-areas: "leading title toolbar"/,
-        'a list alone keeps Places and its section name');
+        'a list alone keeps its section name');
     // The named-return band: a page alone is the one "lead" area (its round Back and its name), as is any header owing
-    // a return; Settings keeps Search in its list on a touch window, so its two panes keep Places in one row too.
+    // a return; Settings keeps Search in its list on a touch window in one row too.
     assert.match(alone, /\[data-section-view="page"\].*grid-template-areas: "lead";/,
         'a page alone puts Back and its own name in that row');
     assert.ok(settings.includes('#page-settings > .app-page-header[data-return] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }'),
@@ -451,11 +367,8 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
         layout('docked');
         assert.deepEqual(places(), desk);
         assert.equal(doc.activeElement, filter);
-        // Telegram's fullscreen row keeps the desk's places in the stack layout; leaving it gives the phone's back.
+        // In Telegram's fullscreen a place's sheet stands under the host's row: the phone's own places there too.
         doc.documentElement = { dataset: { telegramFullscreen: 'active' } };
-        layout('stack');
-        assert.deepEqual(places(), desk);
-        doc.documentElement.dataset.telegramFullscreen = 'expanded';
         layout('stack');
         assert.deepEqual(places(), phone);
         // A phone turned while the filter composes (an input method's letters not yet committed): an engine ends the
@@ -528,7 +441,7 @@ test('the optional toolbar class cannot create an HTML attribute or node', () =>
 test('a named return occupies one shell slot in both layouts, and clearing releases it', (t) => {
     const { mount, window } = setup(t);
     const page = new NodeStub(); page.className = 'page';
-    page.innerHTML = renderPageHeader({ page: 'skills', tabsHtml: '<div role="tablist"></div>' });
+    page.innerHTML = renderPageHeader({ page: 'widgets', tabsHtml: '<div role="tablist"></div>' });
     mount.append(page);
     const header = page.querySelector('.app-page-header');
     header.toggleAttribute = (name, on) => on ? header.setAttribute(name, '') : header.removeAttribute(name);
@@ -547,6 +460,37 @@ test('a named return occupies one shell slot in both layouts, and clearing relea
     top = null; notify();
     assert.equal(header.querySelector('[data-shell-back]'), null);
     assert.equal(header.hasAttribute('data-return'), false);
+});
+
+test('a header left for another gives its Back up; a room an open place only covers keeps its own', (t) => {
+    const { mount } = setup(t);
+    const add = (parent, name) => {
+        const page = new NodeStub(); page.className = 'page'; page.innerHTML = renderPageHeader({ title: name, titleId: name });
+        parent.append(page);
+        return page;
+    };
+    const box = new NodeStub(); box.className = 'place-window'; mount.append(box);
+    const pages = { nova: add(mount, 'nova'), main: add(mount, 'main'), settings: add(box, 'settings'), files: add(box, 'files') };
+    let here = '', top = null, notify;
+    t.after(bindPageBack({ layers: { page: () => top, onChange: fn => { notify = fn; return () => {}; }, back() {} },
+        currentHeader: () => pages[here]?.querySelector('.app-page-header') }));
+    const say = (name, back) => { here = name; top = back ? { id: back, back: { label: back } } : null; notify(); };
+    const backs = () => Object.keys(pages).filter((name) => pages[name].querySelector('[data-shell-back]'))
+        .map((name) => `${name} to ${pages[name].querySelector('[data-shell-back]').title.slice(8)}`);
+    say('nova', 'Main');
+    say('settings', null);
+    assert.deepEqual(backs(), ['nova to Main'], 'a place over the Project: its bar still says where its Back leads');
+    say('files', 'Settings');
+    assert.deepEqual(backs(), ['nova to Main', 'files to Settings']);
+    pages.files.setAttribute('data-leaving', '');  // place_window.js: the window closes, still drawn on its way out
+    say('nova', 'Main');
+    assert.deepEqual(backs(), ['nova to Main', 'files to Settings'], 'the head of what is leaving stays as it was');
+    pages.files.removeAttribute('data-leaving');
+    say('main', 'Files');
+    assert.deepEqual(backs(), ['main to Files'], 'a room really left, and a place that has gone, hold none');
+    say('settings', null);
+    say('main', null);
+    assert.deepEqual(backs(), [], 'and a covered one gives it up as it is spent');
 });
 
 test('a header that names its place shows its one heading; one the band names by other words hides it', () => {

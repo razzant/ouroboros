@@ -20,10 +20,8 @@ import pytest
 from ouroboros import review_checking as rc
 from ouroboros import subagent_worktrees as sw
 from tests._cases import case_folders
+from tests._review_checkout import EDIT, LOG, TASK, _boom, _frozen, _seat, _work, directory_source
 
-TASK = "task-lifecycle"
-EDIT = b"# reviewer reproduction\n"
-LOG = b"pytest output\n"
 STATES = ("succeeded", "failed", "cancelled", "interrupted")
 # The engine's compact process-scope projections; none of them changes what is released.
 ABSENT = object()  # the key itself is missing, which is not the same fact as ``null``
@@ -33,35 +31,6 @@ UNSETTLED = {**SETTLED, "settled": False, "survivors": 1}
 NO_CENSUS = {"settled": False, "coverage": "tree_only", "completeness": "not_provable",
              "census": "unsupported", "survivors": 0, "unreadable": 0}
 SCOPES = {"absent": ABSENT, "null": None, "settled": SETTLED, "unsettled": UNSETTLED, "no-census": NO_CENSUS}
-LATER = 400 * 86400  # past any retention period
-
-
-def _work(area: Path) -> None:
-    (area / "check.py").write_bytes(EDIT)
-    (area / rc.EVIDENCE_DIRNAME).mkdir(exist_ok=True)
-    (area / rc.EVIDENCE_DIRNAME / "out.log").write_bytes(LOG)
-
-
-def directory_source(folder: Path, data_root: Path) -> dict:
-    """A retained folder view: what a writable skill seat copies (an ordinary folder is read in place)."""
-    return {"kind": "directory", "root": str(folder), "view": str(rc._retained_view(folder, data_root))}
-
-
-def _frozen(tmp_path: Path):
-    root, subject = tmp_path / "data", tmp_path / "subject"
-    subject.mkdir()
-    (subject / "check.py").write_bytes(b"# candidate\n")
-    return root, directory_source(subject, root)
-
-
-def _seat(root: Path, source, operation: str, task: str = TASK) -> Path:
-    area = Path(rc.prepare_seat_area(root, task, operation, source))
-    _work(area)
-    return area
-
-
-def _boom(*_args, **_kwargs):
-    raise OSError(5, "Input/output error")
 
 
 def test_every_terminal_releases_its_copy_after_the_receipt(subtests, tmp_path):
@@ -288,6 +257,7 @@ def test_a_copy_its_receipt_already_stands_for_is_not_reused(tmp_path, monkeypat
     root, source = _frozen(tmp_path)
     area = _seat(root, source, "op-1")
     with monkeypatch.context() as patch:
+        patch.setattr(rc, "_set_aside", lambda *_args: None)  # the move is refused
         patch.setattr(sw, "_force_rmtree", lambda _path: None)
         first = rc.capture_seat_evidence(root, TASK, "op-1")
     assert first["cleanup_error"] and area.is_dir()  # the release left the copy behind
