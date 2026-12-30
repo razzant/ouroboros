@@ -161,6 +161,8 @@ def test_only_a_confirmed_root_retry_follows_the_previous_attempt(tmp_path, monk
     registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
     lineage = {"root_task_id": "parent", "delegation_role": "root",
                "original_task_id": "previous", "timeout_retry_from": retry_from}
+    # The worker's saved record carries the host-written retry names; preparation reads it.
+    seed_result(drive, "retry", {"status": "running", "type": "task", **lineage})
     answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", lineage=lineage)
     assert event is not None and event["project_id"] == room and prepared == [room], answer
 
@@ -206,14 +208,63 @@ def test_a_restored_root_retry_ignores_client_retry_labels_after_it_leaves_runni
     assert "other" not in task["_progress_ancestors"]
 
 
-def test_a_running_root_retry_admission_reads_the_saved_lineage(tmp_path, monkeypatch):
-    """A restored root retry still RUNNING does not let the running row's client labels redirect admission."""
+def test_a_worker_with_an_unreadable_saved_task_ignores_client_retry_labels(tmp_path, monkeypatch):
+    """A worker whose saved task cannot be read must not fall back to client-written metadata retry labels.
+
+    The worker is a restored root retry: its saved record names only the logical root (previous, room-b)
+    and no predecessor, while its metadata carries client-written retry names for another room (other,
+    room-a). With the saved row unreadable, preparation must still use the worker's own root, and admission
+    (the parent now leaves RUNNING) must agree from the saved record, with only the physical parent as
+    progress ancestor.
+    """
     repo, drive = _tree(tmp_path, bound_to="room-b")
     registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
     registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
     seed_result(drive, "retry", {
         "status": "running", "type": "task", "delegation_role": "root",
-        # The saved record names only the logical root (the previous attempt).
+        # The saved record names the logical root (previous) and no predecessor itself.
+        "root_task_id": "previous",
+    })
+    metadata = {"root_task_id": "previous", "delegation_role": "root",
+               "original_task_id": "other", "timeout_retry_from": "other"}
+
+    real_load = load_task_result
+    state = {"fail": True}
+
+    def guarded(root, task_id, *args, **kwargs):
+        if str(task_id) == "retry" and state["fail"]:
+            raise OSError("the saved task is unreadable")
+        return real_load(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", guarded)
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
+                                       lineage=metadata)
+    assert event is not None, answer
+    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
+    state["fail"] = False
+
+    # The parent leaves RUNNING: admission reads only its saved record.
+    from supervisor import events
+
+    supervisor = _supervisor(drive)
+    events._handle_schedule_task(event, supervisor)
+    [task] = supervisor.PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
+    assert task["_prepared_lineage"] == ["retry", "previous"]
+    assert "other" not in task["_prepared_lineage"]
+    assert task["_progress_ancestors"] == ("retry",)
+    assert "other" not in task["_progress_ancestors"]
+
+
+def test_a_running_root_retry_admission_uses_its_running_row_not_the_saved_one(tmp_path, monkeypatch):
+    """A parent still RUNNING decides its room from its running row: its saved record is not read, so a stale
+    saved retry cannot redirect admission, and its client metadata labels are not used either."""
+    repo, drive = _tree(tmp_path, bound_to="room-b")
+    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
+    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
+    # Prep reads the saved row (the parent is not running yet) and follows its saved logical root.
+    seed_result(drive, "retry", {
+        "status": "running", "type": "task", "delegation_role": "root",
         "root_task_id": "previous",
     })
     metadata = {"root_task_id": "previous", "delegation_role": "root",
@@ -223,11 +274,22 @@ def test_a_running_root_retry_admission_reads_the_saved_lineage(tmp_path, monkey
     assert event is not None, answer
     assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
 
-    # The running row carries the client-written labels at the top level and in metadata; admission
-    # merges the saved record over it and drops the copies the saved root retry does not have.
+    # The parent is now RUNNING in room-b. Its saved record is replaced with one pointing at room-a, and any
+    # read of it would fail loudly: admission must use the running row, not the saved one.
+    seed_result(drive, "retry", {
+        "status": "running", "type": "task", "delegation_role": "root",
+        "root_task_id": "other",
+    })
+    real_load = load_task_result
+
+    def guarded(root, task_id, *args, **kwargs):
+        if str(task_id) == "retry":
+            raise AssertionError("admission read the saved parent while it was RUNNING")
+        return real_load(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", guarded)
     stale_running = {"project_id": "room-b", "root_task_id": "previous", "delegation_role": "root",
-                     "original_task_id": "other", "timeout_retry_from": "other",
-                     "metadata": metadata}
+                    "metadata": metadata}
     supervisor = _admit(drive, event, by="retry", running=stale_running)
     [task] = supervisor.PENDING
     assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"

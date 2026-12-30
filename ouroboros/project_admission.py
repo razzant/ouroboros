@@ -464,7 +464,8 @@ def merge_stored_lineage(live: dict, stored: dict) -> dict:
     """Overlay the stored row's authoritative top-level lineage onto a live row.
 
     The store is the durable writer's record: its top-level fields outrank metadata, which can carry
-    client-written copies of the retry names. An empty stored row leaves the live row untouched.
+    client-written copies of the retry names. Only top-level lineage fields are copied, never metadata:
+    a missing or unreadable saved row must not let a client label into a Project lookup.
     """
     if not stored:
         return dict(live)
@@ -472,19 +473,15 @@ def merge_stored_lineage(live: dict, stored: dict) -> dict:
     for key in _LINEAGE_KEYS:
         if stored.get(key) not in (None, ""):
             merged[key] = stored[key]
-    if not isinstance(merged.get("metadata"), dict):
-        metadata = stored.get("metadata")
-        merged["metadata"] = metadata if isinstance(metadata, dict) else {}
     return merged
 
 
 def authoritative_task_row(task_id: str, live: dict, drive_roots: Iterable[Any]) -> dict:
-    """The live task with the stored row's authoritative top-level lineage overlaid.
+    """The live row's top-level lineage with a readable saved row's authoritative top-level lineage overlaid.
 
-    The store is the durable writer's record: its top-level fields outrank metadata, which can
-    carry client-written copies of the retry names. A missing row or an unreadable store leaves
-    the live task untouched, so a lookup never refuses because this read failed.
-    """
+    Only top-level fields are read from the store: metadata retry labels are client-writable and must not
+    enter a Project lookup. A missing or unreadable saved row leaves the live row's IDs unchanged, so an
+    unavailable read cannot resurrect one."""
     import pathlib
 
     from ouroboros.task_results import load_task_result
@@ -498,35 +495,33 @@ def authoritative_task_row(task_id: str, live: dict, drive_roots: Iterable[Any])
             continue
         if not stored:
             continue
-        merged = merge_stored_lineage(live, stored)
-        if any(merged.get(key) not in (None, "") for key in _LINEAGE_KEYS):
-            return merged
-    return live
+        return merge_stored_lineage(dict(live), stored)
+    return dict(live)
 
 
 def child_project_lineage(task_id: str, task: dict) -> list[str]:
     """Binding order for preparing a helper and checking its room again at admission.
 
-    A client can put both retry names in metadata. Only a root retry can inherit another attempt's binding,
-    and a stored root retry's own ``root_task_id`` already names the previous attempt (the old writer allowed
-    one). For such a row, metadata retry names are not evidence of a predecessor when the row carries no
-    top-level retry names of its own: they may be stale client-written copies. A client-written parent on a
-    root retry is not a physical parent either.
-    """
+    The row's top-level caller/parent/root IDs and a host-written retry's own predecessor names are the
+    only identities. Metadata retry labels are never read: a client can put them there, and a readable
+    saved row's top-level fields are the authoritative record when there is one. Metadata is read only
+    for the caller/parent/root IDs a row may omit there, never for the retry names."""
     from ouroboros.task_results import resolve_task_lineage
 
-    # Match the nonempty task fields the worker overlays on metadata in _prepare_task_context.
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     keys = ("root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")
-    fields = {key: task[key] for key in keys if task.get(key) not in (None, "")}
+    fields = {}
+    for key in keys:
+        value = task.get(key)
+        if value in (None, "") and key in ("parent_task_id", "root_task_id", "delegation_role"):
+            # A worker overlays these on metadata; they are caller/parent/root IDs, not retry labels.
+            value = metadata.get(key)
+        if value not in (None, ""):
+            fields[key] = value
     if is_root_retry(task_id, task):
-        # The root is authoritative and already names the previous attempt; metadata copies of the
-        # retry names (and a parent, which a root retry does not have) are stale client labels.
-        if not (task.get("original_task_id") not in (None, "") and task.get("timeout_retry_from") not in (None, "")):
-            fields["original_task_id"] = ""
-            fields["timeout_retry_from"] = ""
-        if task.get("parent_task_id") in (None, ""):
-            fields["parent_task_id"] = ""
-    lineage = resolve_task_lineage(task_id, metadata=task.get("metadata"), **fields)
+        # A root retry has no physical parent; a parent copied into its row is not one.
+        fields["parent_task_id"] = ""
+    lineage = resolve_task_lineage(task_id, **fields)
     identities = [lineage["task_id"]]
     if lineage["is_retry_root_attempt"]:
         identities.append(lineage["original_task_id"])

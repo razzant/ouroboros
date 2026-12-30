@@ -621,9 +621,15 @@ def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: 
     from ouroboros.supervisor_route import cognitive_parent_context
 
     try:
-        # The stored row's top-level lineage outranks the worker's metadata, which can carry
-        # stale client-written retry names after a Resume; fall back to the metadata alone.
-        task = authoritative_task_row(current_task_id, {"metadata": metadata},
+        # The worker's own caller/parent/root IDs come from its metadata; a readable saved row can
+        # supply authoritative top-level retry names. A missing or unreadable saved row must not fall
+        # back to metadata labels, which a client can write.
+        live = {
+            "parent_task_id": metadata.get("parent_task_id"),
+            "root_task_id": metadata.get("root_task_id"),
+            "delegation_role": metadata.get("delegation_role"),
+        }
+        task = authoritative_task_row(current_task_id, live,
                                      (getattr(ctx, "drive_root", None), status_drive_root))
         lineage = child_project_lineage(current_task_id, task)
         bound = lineage_project(status_drive_root, lineage)
