@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from ouroboros.test_evidence import EVIDENCE_ENV, diagnostic_directory
 from tests import _voice_ui_helper as voice
 from tests import test_subscription_setup_browser as browser
 from tests._call_ui_helper import ASSETS, CALL_ID, open_call_ui
@@ -43,7 +44,7 @@ def visible_call_ui(monkeypatch):
 
 @pytest.mark.parametrize("width,scheme", [(360, "dark"), (1280, "light")])
 @pytest.mark.parametrize("engine", ["gemini", "grok", "openai"])
-def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, width, scheme, engine):
+def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, tmp_path, width, scheme, engine):
     page, posts = open_call_ui(subscription_ui, monkeypatch, width=width, scheme=scheme, engine=engine)
     field = page.locator("#page-chat #chat-input")
     talk = page.locator("#page-chat [data-call-entry='talk']")
@@ -109,10 +110,8 @@ def test_talk_a_real_composer_and_loaded_feature(subscription_ui, monkeypatch, w
         voice.no_page_scroll(page)
         browser.capture(page, f"live-ended-{engine}-{width}-{scheme}")
     finally:
-        evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
-        if evidence:
-            target = Path(evidence) / "live-ui"
-            target.mkdir(parents=True, exist_ok=True)
+        if os.environ.get(EVIDENCE_ENV):
+            target = diagnostic_directory(tmp_path, "live-ui")
             (target / f"{engine}-{width}-{scheme}.json").write_text(json.dumps({
                 "synthetic_only": True, "posts": posts,
                 "state": page.evaluate("({microphones: __callFixture.microphones, stopped: __callFixture.stopped, sent: __callFixture.sent})"),

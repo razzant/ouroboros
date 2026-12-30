@@ -68,7 +68,9 @@ def _bindings(body):
             for decorator in statement.decorator_list:
                 if isinstance(decorator, ast.Call) and _attribute(decorator.func, aliases) == "fixture" and any(
                         kw.arg == "params" for kw in decorator.keywords):
-                    fixtures[statement.name] = (decorator, _arguments(statement) - {"request"})
+                    alias = next((kw.value for kw in decorator.keywords if kw.arg == "name"), None)
+                    name = alias.value if isinstance(alias, ast.Constant) and isinstance(alias.value, str) else statement.name
+                    fixtures[name] = (decorator, _arguments(statement) - {"request"})
         elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and statement.value:
             for target in getattr(statement, "targets", None) or [statement.target]:
                 if isinstance(target, ast.Name):
@@ -287,15 +289,15 @@ def plan(base: str) -> tuple[list[str], list[str]]:
 
 def named_jobs(tests: list[str]) -> dict[str, set]:
     """Keep the answer per request. A neighbouring test with a job cannot cover one without any."""
-    jobs, modules, missing = {}, {}, []
+    jobs, modules, errors = {}, {}, []
     for name in tests:
         module, separator, test = name.partition("::")
         module = PurePosixPath(module).as_posix()
         path = REPO / module
-        jobs[name] = set()
         if not path.is_file():
-            missing.append(name)
+            errors.append(f"this checkout has no {name}")
             continue
+        jobs[name] = set()
         if separator and not test:
             continue
         if re.fullmatch(r"web/tests/[^/]+\.test\.js", module):
@@ -314,10 +316,12 @@ def named_jobs(tests: list[str]) -> dict[str, set]:
                 for found, owners in held.items():
                     if not test or found == target or found.startswith(test + "::"):
                         jobs[name].update(owners)
-    if missing:
-        other = [name for name, owners in jobs.items() if not owners and name not in missing]
-        raise ValueError("this checkout has no " + ", ".join(missing)
-                         + ("; no change-check job runs " + ", ".join(other) if other else ""))
+                # A function can span both jobs, but only one can run a particular case.
+                if bracket and jobs[name] == {"systems", "screens"}:
+                    errors.append(f"ambiguous job for {name}. Request the whole function {module}::{target} without brackets.")
+    if errors:
+        errors.extend(f"no change-check job runs {name}" for name, owners in jobs.items() if not owners)
+        raise ValueError("\n".join(errors))
     return jobs
 
 

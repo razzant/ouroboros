@@ -109,7 +109,7 @@ Three rules keep a question or a result from being lost or shown in the wrong ro
 
 **The reader for files and pictures** never reads a path on the disk, only the message's own copy (DESIGN "Document reading").
 
-Code: `chat.js`, `chat_decision.js`, `main_waiting.js`, `project_answer.js`, `work_portal.js`, `routing_receipt.js`, `document_reader.js`; `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js`, `tests/test_main_shared_state_browser.py`, `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/document_reader.test.js`, `tests/test_ui_document_reader_browser.py`. No CI job runs `tests/test_main_answer_census_first_browser.py` and `tests/test_main_materials_browser.py`, so run them yourself.
+Code: `chat.js`, `chat_decision.js`, `main_waiting.js`, `project_answer.js`, `work_portal.js`, `routing_receipt.js`, `document_reader.js`; `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js`, `tests/test_main_shared_state_browser.py`, `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/document_reader.test.js`, `tests/test_ui_document_reader_browser.py`. Run `tests/test_main_answer_census_first_browser.py` and `tests/test_main_materials_browser.py` on demand (chapter 14).
 
 #### What messages, cards and the header say
 
@@ -171,7 +171,7 @@ In `web/modules` ask the owner through `openConfirmDialog` from `confirm_dialog.
 - Release a binding before you remove its element, and close a menu before its action opens a dialog.
 - Bind a message field to its Send button with `bindEnterSubmit`, and add no second way to send, so that a held key sends once. The composer passes its own send, so `/panic` goes out even while the button is disabled.
 
-Tests: `web/tests/ui_interactions.test.js`, `tests/test_ui_quiz_comment_only_browser.py` (no CI job runs it).
+Tests: `web/tests/ui_interactions.test.js`, `tests/test_ui_quiz_comment_only_browser.py` (chapter 14).
 
 ### Declarative widgets
 

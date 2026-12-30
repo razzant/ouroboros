@@ -633,18 +633,15 @@ def _change_passes(args, named, root) -> tuple:
 
 
 def _whose(args, evidence, names) -> int:
-    """Run a change's tests and say whose each red is: the commit gate's own comparison (``ouroboros/preflight_whose.py``).
-
-    What is red runs again alone, then on ``--base`` in a tree of its own, since this checkout is its author's. The last
-    lines are the answer; ``whose.json`` and the job's summary keep it. Only a red the change broke, one that got no
-    answer and a run that did not finish fail.
-    """
+    """Use preflight_whose to retry failures alone, then on --base in a separate tree. Only new or unexplained
+    failures and unfinished runs fail the check. The job summary and whose.json keep the verdict."""
     from ouroboros import preflight_whose as whose
     from ouroboros.preflight_diagnosis import lane_block
     from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory
     from ouroboros.preflight_lanes import Lanes, Stopped
     from ouroboros.preflight_node import run_node_tests
     from ouroboros.preflight_probe import probe_dir, record_admission
+    from ouroboros.test_environment import DIAGNOSTIC_OUTPUT_KEYS
     from ouroboros.test_evidence import CapturedPass, EVIDENCE_ENV, EVIDENCE_POINTER, TEST_DURATIONS_ENV
     from ouroboros.test_parallelism import reserve
     from ouroboros.test_selection import NOT_CHOSEN, _release_versions, _version_only_change
@@ -656,7 +653,6 @@ def _whose(args, evidence, names) -> int:
             stream.reconfigure(errors="backslashreplace")
     root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-whose-"))
     root.mkdir(parents=True, exist_ok=True)
-    os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
     try:
         _retain_selected_evidence(root)
         named = browser_select.named_jobs(names)
@@ -667,20 +663,21 @@ def _whose(args, evidence, names) -> int:
     print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
     scratch, unfinished = pathlib.Path(tempfile.mkdtemp(prefix="whose-")), []
     (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
-    ui_key = "OUROBOROS_UI_EVIDENCE_DIR"
-    ui, owner = os.environ.get(ui_key), os.environ.get(EVIDENCE_ENV)
-    # safe_test supplies <owner>/ui. Anchor explicit paths here even when the base runs in another checkout.
-    custom_ui = REPO / ui if ui and (not owner or pathlib.Path(ui) != pathlib.Path(owner) / "ui") else None
-
+    # Anchor explicit folders here even on the base. Four producers read unprefixed overrides. Container output is a file.
+    keys = (*DIAGNOSTIC_OUTPUT_KEYS, "CHAT_SEARCH_EVIDENCE_DIR", "DIRECT_ADMISSION_UI_EVIDENCE_DIR", "OURO_QUOTE_FRAME_DIR", "QA_OUT")
+    explicit = {key: REPO / path for key in keys if key != "OUROBOROS_CONTAINER_EVIDENCE" and (path := os.getenv(key, "").strip())}
+    ui = "OUROBOROS_UI_EVIDENCE_DIR"  # safe_test defaults only this one. Unset outputs keep per-producer publication.
+    if (owner := os.environ.get(EVIDENCE_ENV)) and explicit.get(ui) == pathlib.Path(owner) / "ui":
+        del explicit[ui]
     python_stop = {}  # A stop ends the run. Only Node prints its own diagnosis.
 
     def run_pytest(spec, _left, node=""):
         if args.screens:
-            directory = custom_ui or root / spec.label / "ui"
-            if custom_ui and spec.label != "screens":
-                directory /= spec.label
-            directory.mkdir(parents=True, exist_ok=True)
-            os.environ[ui_key] = str(directory)
+            for key, path in explicit.items():
+                os.environ[key] = str(path if spec.label == "screens" else path / spec.label)
+            if ui not in explicit:
+                os.environ[ui] = str(root / spec.label / "ui")
+            pathlib.Path(os.environ[ui]).mkdir(parents=True, exist_ok=True)
         command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
         code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, node, python_stop)
         if python_stop:
@@ -715,11 +712,12 @@ def _whose(args, evidence, names) -> int:
 
     lanes = Beside({"path": root}, REPO, root, None, 20_000, run_pytest=run_pytest, run_web=run_web, run_git=None)
     lanes.shared = pathlib.Path(os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or root)
-    outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR", ui_key)}
-    red, inventory, record, node = [], {}, None, {}
+    outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR", TEST_DURATIONS_ENV, ui, *explicit)}
+    red, inventory, record, node, web_ran = [], {}, None, {}, False
     ran, skipped, xfailed, met = 0, 0, 0, set()
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), outer["PYTHONPATH"])))
     try:
+        os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
         if web:
             node = lanes.web(web)
             lanes.node = [node["node"]] if node.get("node") else []  # the passes run the Node the lane ran
@@ -728,13 +726,14 @@ def _whose(args, evidence, names) -> int:
                 diagnosis = node.get("error") or f"the Node lane ended with {node.get('returncode')}"
                 raise Stopped(diagnosis, "memory_stop" if node.get("overload_stop") else "containment")
             code = node.get("returncode")
-            found = whose.red_session(code, node.get("journal"))
+            found = (whose.read_session(node["journal"], code) if named and code == 0 and node.get("journal")
+                     else whose.red_session(code, node.get("journal")))
+            web_ran = bool(found.finished - found.skipped) if found and found.whole else bool(node.get("ran"))
             if named:
                 met.update("web/" + path for path in node.get("ran", ()))
-                if code == 0 and node.get("journal"):
-                    found = whose.read_session(node["journal"], code)
                 if found and found.whole:
                     met.update(found.expected, found.failures)  # a collector can report a module without titles
+                    notes.extend(f"{name}: skipped by Node" for name in named if "::" in name and name in found.skipped)
             if code != 0:
                 if found:
                     red.append((None, found))
@@ -788,7 +787,7 @@ def _whose(args, evidence, names) -> int:
             os.environ.pop(key, None) if value is None else os.environ.update({key: value})
         subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], cwd=str(REPO), capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)  # else the run's own root is kept for what this left in it
-    if not (ran or node.get("ran") or record or unfinished):
+    if not (ran or web_ran or record or unfinished):
         unfinished.append("no test ran")
     notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
@@ -926,7 +925,6 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
     if not (REPO / "tests" / "conftest.py").is_file():
         print(f"{REPO} is not an Ouroboros checkout (no tests/conftest.py)", file=sys.stderr)
         return 2
-    point_at_durations()
     only_selected = args.plan or args.part or args.parts or args.parts_from or args.test_seconds
     if args.whose:
         if args.selected or args.node or args.lane_pass or args.each_commit or only_selected or any(arg.startswith("-") for arg in pytest_args):
@@ -934,6 +932,7 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
         names = [pathlib.PurePath(path).as_posix() + sep + suffix
                  for path, sep, suffix in (arg.partition("::") for arg in pytest_args)]
         return _whose(args, evidence, names)
+    point_at_durations()
     if args.screens:
         parser.error("--screens requires --whose")
     if not args.selected and (args.base or args.extra_test or args.full_tests or args.test_reason or args.defer_full

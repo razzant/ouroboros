@@ -180,6 +180,42 @@ def test_named_tests_go_where_each_of_them_runs(checkout, named, jobs):
     assert sel.legs("HEAD", ["windows"], named) == jobs
 
 
+def test_an_ambiguous_case_needs_the_whole_function(checkout, capsys):
+    (sel.REPO / MIXED).write_text("""import pytest
+kinds = [pytest.param('agent', marks=pytest.mark.browser), 'plain']
+
+@pytest.mark.parametrize('kind', kinds)
+def test_request(kind, tmp_path): pass
+
+@pytest.mark.parametrize('kind', kinds, ids=str.upper)
+def test_generated(kind): pass
+
+@pytest.fixture(name='route', params=kinds)
+def route_fixture(request): return request.param
+
+def test_route(route): pass
+
+@pytest.mark.parametrize('mode', ['fast'])
+@pytest.mark.parametrize('kind', kinds)
+def test_composite(kind, mode): pass
+""", encoding="utf-8")
+    route = MIXED + "::test_route"
+    assert sel.named_jobs([route + "[agent]", route + "[plain]"]) == {
+        route + "[agent]": {"screens"}, route + "[plain]": {"systems"}}
+    for case in ("test_request[agent]", "test_generated[PLAIN]", "test_composite[agent-fast]"):
+        name = f"{MIXED}::{case}"
+        function = name.partition("[")[0]
+        assert sel.legs("HEAD", ["linux"], [function]) == ["linux", "screens"]
+        with pytest.raises(ValueError) as refused:
+            sel.named_jobs([name])  # --whose asks here before starting either job
+        assert name in str(refused.value) and function in str(refused.value).split()
+
+    bad = [MIXED + "::test_request[plain]", "tests/test_gone.py", AGENT + "::test_stand[live]", MIXED + "::test_absent"]
+    assert sel.main(["--base", "HEAD", "--tests", " ".join([PLAIN, *bad])]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out and PLAIN not in captured.err and all(name in captured.err for name in bad)
+
+
 def test_pytest_owns_composite_generated_and_escaped_case_ids(checkout):
     (sel.REPO / "tests/support.py").write_text(
         "import pytest\n@pytest.fixture(params=['chromium', 'webkit'])\ndef engine(request): return request.param\n",

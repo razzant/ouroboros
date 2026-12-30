@@ -17,6 +17,7 @@ import yaml
 
 from ouroboros import test_selection
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
+from ouroboros.test_environment import DIAGNOSTIC_OUTPUT_KEYS
 from tests.test_preflight_runner import _make_repo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +50,8 @@ def cli(tmp_path, monkeypatch):
             "import json, os, pathlib, pytest\n@pytest.mark.ui_browser\n"
             "@pytest.mark.parametrize('engine', ['chromium', 'webkit'])\ndef test_page(engine):\n"
             "    css = (pathlib.Path(__file__).parents[1] / 'web/page.css').read_text()\n"
-            "    (pathlib.Path(os.environ['OUROBOROS_UI_EVIDENCE_DIR']) / 'page.json').write_text(json.dumps(css))\n"
+            "    receipt = [css, os.environ.get('OUROBOROS_BROWSER_EVIDENCE_OUT'), os.environ.get('OUROBOROS_TEST_EVIDENCE_ROOT')]\n"
+            "    (pathlib.Path(os.environ['OUROBOROS_UI_EVIDENCE_DIR']) / 'page.json').write_text(json.dumps(receipt))\n"
             "    assert css == 'a {}\\n' or engine == 'chromium'\n"
             "from unittest.mock import patch\nfrom types import SimpleNamespace\n"
             "app = SimpleNamespace(browser=SimpleNamespace(url=''))\n"
@@ -58,7 +60,10 @@ def cli(tmp_path, monkeypatch):
             "    pytest.param('paid', marks=[pytest.mark.integration, pytest.mark.browser]), 'plain'])\n"
             "def test_request(kind):\n"
             "    if kind == 'agent':\n"
-            "        (pathlib.Path(os.environ['OUROBOROS_UI_EVIDENCE_DIR']) / 'request.txt').write_text(__file__, encoding='utf-8')\n"
+            "        for key in ('OUROBOROS_UI_EVIDENCE_DIR', 'OUROBOROS_BROWSER_EVIDENCE_OUT', 'OUROBOROS_UI_EVIDENCE_OUT'):\n"
+            "            if out := os.environ.get(key):\n"
+            "                pathlib.Path(out).mkdir(parents=True, exist_ok=True)\n"
+            "                (pathlib.Path(out) / 'request.txt').write_text(__file__, encoding='utf-8')\n"
             "    assert kind == 'plain'\n"),
         "tests/test_group.py": "class TestGroup:\n    def test_in_it(self): assert __import__('leaf').value == 1\n",
         "tests/test_torn_browser.py": (
@@ -72,7 +77,8 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_select, "SENTINELS", ())
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))  # as safe_test names the author's checkout to the command
     monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path))
-    monkeypatch.delenv("OUROBOROS_UI_EVIDENCE_DIR", raising=False)
+    for key in DIAGNOSTIC_OUTPUT_KEYS:
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
@@ -81,7 +87,9 @@ def cli(tmp_path, monkeypatch):
 
 
 def _ask(cli, capsys, *args) -> tuple:
+    outer = {key: os.environ.get(key) for key in (*DIAGNOSTIC_OUTPUT_KEYS, "OUROBOROS_TEST_DURATIONS")}
     code = cli.main(["--whose", *args, "--evidence-dir", str(cli.evidence)])
+    assert {key: os.environ.get(key) for key in outer} == outer
     answer = json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))
     reds = answer["reds"] or {}
     return code, {key: [row["id"] for row in reds.get(key, ())] for key in ("broken", "before", "flaky", "unsettled")}, (
@@ -190,22 +198,29 @@ def test_named_tests_run_alone_and_an_unknown_name_runs_nothing(cli, capsys):
 def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("OUROBOROS_TEST_EVIDENCE_ROOT", str(tmp_path))
     monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "ui"))  # safe_test's default
+    monkeypatch.setenv("OUROBOROS_BROWSER_EVIDENCE_OUT", str(tmp_path / "browser"))
     (cli.REPO / "web/page.css").write_text("b {}\n", encoding="utf-8")  # not committed: the author asks while editing
     code, reds, said = _ask(cli, capsys, "--screens", "--base", "HEAD")
     assert code == 1 and reds["broken"] == ["tests/test_page_browser.py::test_page[webkit]"], said
     # A browser failure is re-run against the base too. A module that imports nowhere here stops none of the others.
     assert set(reds["before"]) == {"tests/test_torn_browser.py", "tests/test_page_browser.py::test_request[agent]"}
     assert FLOOR not in said and "3 Python tests ran, only the screens that name a changed file and the sentinels." in said
-    assert os.environ["OUROBOROS_UI_EVIDENCE_DIR"] == str(tmp_path / "ui")
     for label, css in (("screens", "b"), ("again-1", "b"), ("again-2", "a")):
-        assert json.loads((cli.evidence / label / "ui/page.json").read_text()) == css + " {}\n"
+        ui = cli.evidence / label / "ui"
+        browser = tmp_path / "browser" / ("" if label == "screens" else label)
+        assert json.loads((ui / "page.json").read_text()) == [css + " {}\n", str(browser), str(tmp_path)]
+        assert (browser / "request.txt").read_bytes() == (ui / "request.txt").read_bytes()
     cli._retain_selected_evidence(cli.evidence)
     assert len(list(cli.evidence.glob("*/ui.previous-*/page.json"))) == 3
 
 
 def test_each_job_runs_its_own_named_cases_and_only_those(cli, capsys, monkeypatch):
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
-    monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", "my frames")
+    chosen = {"OUROBOROS_UI_EVIDENCE_DIR": ".test-evidence/my frames",
+              "OUROBOROS_BROWSER_EVIDENCE_OUT": ".test-evidence/my browser",
+              "OUROBOROS_UI_EVIDENCE_OUT": ".test-evidence/other frames"}
+    for key, path in chosen.items():
+        monkeypatch.setenv(key, f" {path} ")
     # Moving a red case from browser to ui_browser must still find the same failure at the starting commit.
     page = cli.REPO / "tests/test_page_browser.py"
     page.write_text(page.read_text(encoding="utf-8").replace("marks=pytest.mark.browser", "marks=pytest.mark.ui_browser"),
@@ -215,11 +230,11 @@ def test_each_job_runs_its_own_named_cases_and_only_those(cli, capsys, monkeypat
     code, reds, said = _ask(cli, capsys, "--screens", plain, browser)
     assert code == 0 and reds["before"] == [browser] and "1 Python tests ran" in said
     # Keep the original frame and both repeats even after the base checkout goes away.
-    frames = cli.REPO / "my frames"
-    first = (frames / "request.txt").read_bytes()
-    assert (frames / "again-1/request.txt").read_bytes() == first
-    assert (frames / "again-2/request.txt").read_bytes() != first
-    assert os.environ["OUROBOROS_UI_EVIDENCE_DIR"] == "my frames"
+    for path in chosen.values():
+        frames = cli.REPO / path
+        first = (frames / "request.txt").read_bytes()
+        assert (frames / "again-1/request.txt").read_bytes() == first
+        assert (frames / "again-2/request.txt").read_bytes() != first
     code, reds, said = _ask(cli, capsys, plain, browser)
     assert code == 0 and not any(reds.values()) and "1 Python tests ran" in said
     # A request for a whole mixed module also keeps the default pass and excludes both browser marks.
@@ -229,13 +244,15 @@ def test_each_job_runs_its_own_named_cases_and_only_those(cli, capsys, monkeypat
 
 def test_a_passing_neighbour_cannot_cover_an_unowned_or_uncollected_request(cli, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path))  # an explicit choice survives
+    monkeypatch.setenv("OUROBOROS_TEST_EVIDENCE_ROOT", str(tmp_path / "owner"))
     module = "tests/test_page_browser.py"
     with (cli.REPO / module).open("a", encoding="utf-8") as stream:
         stream.write("@pytest.mark.browser\n@pytest.mark.parametrize('n', range(2))\ndef test_generated(n): pass\n")
     missing = [module + "::test_request[paid]", module + "::test_generated[7]", module + "::test_absent"]
     code, reds, said = _ask(cli, capsys, "--screens", module + "::test_page[chromium]", *missing)
     assert code == 1 and not any(reds.values()) and "1 Python tests ran" in said
-    assert (tmp_path / "page.json").is_file()
+    # Unset browser overrides must leave the managed, per-producer destination in charge.
+    assert json.loads((tmp_path / "page.json").read_text()) == ["a {}\n", None, str(tmp_path / "owner")]
     unfinished = json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))["unfinished"]
     assert all(any(name in reason for reason in unfinished) for name in missing)
 
@@ -275,11 +292,18 @@ def test_named_web_titles_need_their_own_node_receipt(cli, capsys, monkeypatch):
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
     module = "web/tests/x.test.js"
     (cli.REPO / "web/tests").mkdir()
-    (cli.REPO / module).write_text("require('node:test')('opens http://example.test/::x', () => {});\n", encoding="utf-8")
+    (cli.REPO / module).write_text("const test = require('node:test'); test('opens http://example.test/::x', () => {});\n"
+                                   "test.skip('named', () => {}); test.skip('neighbour', () => {});\n", encoding="utf-8")
     missing = module + "::opens http://example.test/"
-    code, _, said = _ask(cli, capsys, LEAF, module, missing + "::x", missing)
+    code, _, said = _ask(cli, capsys, LEAF, module, missing + "::x", missing, module + "::named")
     assert code == 1 and "1 Python tests ran" in said, said
-    assert json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))["unfinished"] == [f"{missing} was not collected"]
+    answer = json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))
+    assert answer["unfinished"] == [f"{missing} was not collected"]
+    assert f"{module}::named: skipped by Node" in answer["not_run"]
+    assert f"{module}::neighbour" not in said
+    (cli.REPO / module).write_text("require('node:test').skip('named', () => {});\n", encoding="utf-8")
+    code, _, said = _ask(cli, capsys, module + "::named")
+    assert code == 1 and 'DID NOT FINISH: no test ran' in said, said
 
 
 def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests_and_those_asked_beside_them(cli, monkeypatch, capsys):
