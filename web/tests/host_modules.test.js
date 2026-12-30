@@ -14,6 +14,11 @@ import { mountCardApp } from '../modules/card_frames.js';
 import { installCardDom } from './helpers/card_dom.js';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+// The fake page's sheets come a turn of the event loop after they are asked for, and a test waits turns for them, never
+// milliseconds: a 5 ms wait asked for before the sheet ends before it when the start itself takes that long, as on a loaded
+// machine. For the same reason a start that brings sheets has seconds (`startMs`): 40 ms can pass between two turns.
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+const settle = async () => { for (let i = 0; i < 4; i += 1) await turn(); };
 
 function events() {
     const listeners = new Map();
@@ -53,7 +58,7 @@ const seeded = (entries) => {
 };
 
 async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#chat', local = storage(),
-    session = storage(), now = 1_000_000, start = true, page = {}, ws, read } = {}) {
+    session = storage(), now = 1_000_000, start = true, page = {}, ws, read, startMs = 40 } = {}) {
     let payload = { contributions: items };
     const reads = [];
     const store = createContributionsStore({ client: { uiContributions: async () => { reads.push(1); return read ? read() : payload; } } });
@@ -70,7 +75,7 @@ async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#
     const drafts = [];
     // The ledger's own page-lifetime listener sits on a window of its own: the runtime's listeners are counted below.
     const holds = createHolds({ win: { location: win.location, localStorage: local, sessionStorage: session }, now: () => clock.now });
-    const runtime = createHostModules({ store, win, doc, holds, ws, mountTimeoutMs: 40, settleMs: 10,
+    const runtime = createHostModules({ store, win, doc, holds, ws, mountTimeoutMs: startMs, settleMs: 10,
         draft: { insert: (text) => { drafts.push(text); return true; } },
         notice: (text, tone, options = {}) => {
             const entry = { text, tone, ...options, disposed: false, dispose() { entry.disposed = true; } };
@@ -88,7 +93,7 @@ async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#
     if (start) runtime.start();
     await tick();
     return { store, runtime, holds, win, doc, local, session, clock, imported, ledgerAtImport, notices, drafts, reads,
-        async publish(next) { payload = { contributions: next }; await store.refresh(); await tick(); } };
+        async publish(next) { payload = { contributions: next }; await store.refresh(); await turn(); } };
 }
 
 test('a live page module mounts with exactly the versioned context and is let go when its skill leaves', async () => {
@@ -140,15 +145,15 @@ test('a page module\'s stylesheet is on the page with it and gone with it; only 
     const own = 'http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/look.css';
     const look = async (path, { loads = true, leave = null, before = null } = {}) => {
         const item = hostItem('my-look:look'), sheets = [], seen = [];
-        const h = await setup({ items: [item], start: false, modules: { [item.render.url]: { async mount(ctx) {
+        const h = await setup({ items: [item], start: false, startMs: 5000, modules: { [item.render.url]: { async mount(ctx) {
             await before?.(h);
             await ctx.style(path).catch((error) => { seen.push(error.message); throw error; });
             seen.push(sheets.map((node) => [node.rel, node.href]));
         } } } });
         Object.assign(h.doc, { createElement: () => { const node = { remove: () => sheets.splice(sheets.indexOf(node), 1) }; return node; },
-            head: { append(node) { sheets.push(node); if (loads !== null) setTimeout(() => (loads ? node.onload() : node.onerror())); } } });
+            head: { append(node) { sheets.push(node); if (loads !== null) setImmediate(() => (loads ? node.onload() : node.onerror())); } } });
         h.runtime.start();
-        await tick(5);
+        await settle();
         await leave?.(h);
         return { seen, left: sheets.length, notices: h.notices.map(({ text }) => text) };
     };
@@ -179,17 +184,17 @@ async function lookPage({ early = [], local = storage(), session = storage(), hr
     // `loads(file)`: it comes (true), is refused (false), or the test answers it by hand (null).
     const asked = (link) => {
         const answer = loads(file(link));
-        if (answer !== null) setTimeout(() => (answer ? link.onload() : link.onerror()));
+        if (answer !== null) setImmediate(() => (answer ? link.onload() : link.onerror()));
     };
     for (const [key, name, pending = false] of early) sheets.push(node({ dataset: { look: key }, pending, href: look(name).href }));
-    const h = await setup({ items, local, session, ws, read, ...(href ? { href } : {}), start: false,
+    const h = await setup({ items, local, session, ws, read, ...(href ? { href } : {}), start: false, startMs: 5000,
         page: { querySelectorAll: (selector) => sheets.filter((link) => selector === 'link' || 'look' in link.dataset),
             createElement: () => node(), head: { append(link) { sheets.push(link); asked(link); } } },
         modules: Object.fromEntries(items.map((item) => [item.render.url,
             { mount: (ctx) => (mount ? mount(ctx) : ctx.style('./look.css')) }])) });
     Object.assign(h.win, { ouroHoldsStore: holdsStore, ouroTheme: { repainted: () => { page.repaints += 1; } } });
     h.runtime.start();
-    await tick(5);
+    await settle();
     return Object.assign(page, h, {
         looks: () => JSON.parse(session.map.get(LOOKS_KEY) || 'null'),
         leave() { h.win.emit('pagehide'); return this.looks(); },
@@ -240,11 +245,11 @@ test('a start the page outlived leaves the stylesheets that came to the next pag
     assert.deepEqual([slow.sheets.length, slow.leave()], [1, null], 'a sheet asked for after the start is no part of it');
 });
 
-test('neither a sheet still on its way nor a start still going is in the record, at another start\'s settle and when the page leaves', async () => {
+test('neither a sheet still on its way nor a start still going is in the record, at another start\'s settle and when the page leaves', async (t) => {
     const page = await lookPage({ items: [hostItem('my-look:over'), hostItem('my-look:going')],
         loads: (name) => (['late.css', 'pending.css'].includes(name) ? null : true),
         mount: async (ctx) => {
-            if (ctx.key === 'my-look:going') { await ctx.style('./going.css'); return new Promise(() => {}); }
+            if (ctx.key === 'my-look:going') { await ctx.style('./going.css'); return new Promise((end) => t.after(end)); }
             ctx.style('./late.css');  // the start ends before any of its sheets arrive
             ctx.style('./over.css');
             ctx.style('./pending.css').catch(() => {});  // still pending at pagehide
@@ -291,7 +296,7 @@ test('the looks of two modules stand as the last page left them, whichever sheet
                 early: rows.map(({ key }, idx) => [key, files[idx], late.includes(files[idx])]),
                 mount: async (ctx) => {
                     const own = ctx.key.split(':')[1];
-                    if (own !== first) await tick(1);
+                    if (own !== first) await turn();
                     await Promise.all(files.filter((name) => name[0] === own).map((name) => ctx.style(`./${name}`)));
                 } });
             await tick(25);
@@ -310,13 +315,13 @@ test('a start\'s own sheets stand in the order it asks for them, also where the 
     }
 });
 
-test('an early sheet no module asks for leaves the page: another file, a skill that is off, a held module, Panic', async () => {
+test('an early sheet no module asks for leaves the page: another file, a skill that is off, a held module, Panic', async (t) => {
     const early = [['module:my-look:look', 'old.css']];
     assert.deepEqual((await lookPage({ early })).hrefs(), ['look.css'], 'the module asked for another file');
     assert.deepEqual((await lookPage({ early, items: [] })).hrefs(), [], 'the skill is off');
     const held = await lookPage({ early, href: 'http://127.0.0.1:8765/?hold=all#chat' });
     assert.deepEqual([held.hrefs(), held.imported], [[], []]);
-    const stopped = await lookPage({ early, mount: () => new Promise(() => {}) });
+    const stopped = await lookPage({ early, mount: () => new Promise((end) => t.after(end)) });
     assert.deepEqual(stopped.hrefs(), ['old.css'], 'it stays while its module starts');
     stopped.win.emit('ouro:panic');
     assert.deepEqual(stopped.hrefs(), []);
@@ -465,6 +470,7 @@ test('after this page\'s Panic the facts are still told when they move: an updat
     let heard = 0;
     h.runtime.onFactsChange(() => { heard += 1; });
     await h.publish([item]);
+    await tick();  // nor a timer later
     assert.equal(heard, 0, 'a store change that moves no fact tells nobody');
     await h.publish([next]);
     assert.equal(heard, 1, 'a new revision while stopped is told');
