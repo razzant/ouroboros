@@ -18,6 +18,7 @@ from typing import Any, Iterator, Mapping
 from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
 from ouroboros.projects_registry import reserved_rooms, RoomResolver
+from ouroboros.store import StoreError
 from ouroboros.store_bindings import one_read
 from ouroboros.task_results import load_plan_review_state
 from ouroboros.tool_access import canonical_data_root
@@ -46,53 +47,117 @@ def _project_maps(root: pathlib.Path) -> tuple[dict, dict]:
     return index.by_chat, index.by_id
 
 
+_RELATED_READ_ERRORS = (StoreError, OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error)
+
+
+def _related_snapshot(root, task_id, tree_id, relatives, gaps):
+    """One binding revision: use the enclosing capture's map or select only these keys.
+    A failed candidate search still leaves explicit relatives; a failed ancestry read
+    still leaves their direct bindings. Neither failure certifies an empty search."""
+    from ouroboros import store_bindings, task_store
+    from ouroboros.store import open_store
+    from ouroboros.store_binding_rows import lineage_in
+
+    def siblings(rows):
+        return tuple(tid for tid, in rows.tuples() if tid != task_id and tid not in relatives)
+
+    pinned = store_bindings.scoped_projection(root)
+    direct = selected = None
+    candidates = ()
+    facts = None
+    try:
+        with open_store(root, write=False) as txn:
+            try:
+                facts = lineage_in(txn, relatives)
+            except _RELATED_READ_ERRORS:
+                if gaps is None or not txn.conn.in_transaction:
+                    raise
+                gaps.add("task_record")
+            if pinned is None and relatives:
+                direct = store_bindings.slim_rows_in(txn, {tid.strip() for tid in facts or relatives} - {""})
+            rows = task_store.plan_candidates(txn, tree_id)
+            if pinned is None and (candidates := siblings(rows)):
+                selected = store_bindings.slim_rows_in(txn, candidates)
+        if pinned is not None:
+            return facts, siblings(rows), pinned
+    except _RELATED_READ_ERRORS:
+        if gaps is None or (pinned is None and direct is None):
+            raise
+        gaps.add("task_record")
+        candidates = ()
+    if pinned is not None:
+        return facts, candidates, pinned
+    bindings = direct.slim(isolate_errors=True) if direct is not None else {}
+    if selected is not None:
+        bindings.update(selected.slim(isolate_errors=True))
+    return facts, candidates, bindings
+
+
 def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project_maps=None,
                   gaps: set | None = None) -> list[dict]:
     """Only Main and task-lineage rooms, using existing registry activity facts."""
-    from ouroboros.store import StoreError
     from ouroboros.store_binding_rows import binding_address
     from ouroboros.task_results import resolve_task_lineage
 
     task_id = str(getattr(ctx, "task_id", "") or "")
     task = {**task_room_record(root, task_id, gaps=gaps), **(getattr(ctx, "task_metadata", {}) or {})}
     lineage = resolve_task_lineage(task_id, metadata=task)
+    tree_id = lineage["root_task_id"]
     relatives = {lineage["parent_task_id"], lineage["root_task_id"]} - {"", task_id}
-    projects, reserved = project_maps if project_maps is not None else _project_maps(root)
-    # Even an unbound relative can inherit a binding whose held chat now names someone else's Project.
-    rooms = RoomResolver(root, strict=True, reserved=reserved)
     chats = {1}
+    try:
+        facts, candidates, bindings = _related_snapshot(root, task_id, tree_id, relatives, gaps)
+    except _RELATED_READ_ERRORS:
+        if gaps is None:
+            raise
+        gaps.add("address")
+        facts, candidates, bindings = None, (), {}
+    # A Project is created before its binding. Capture reservations last when they aren't already lent.
+    projects, reserved = project_maps if project_maps is not None else _project_maps(root)
+    if facts is None:
+        relatives = {tid for tid in relatives if tid in bindings}
+        facts = {tid: {} for tid in relatives}
+    rooms = RoomResolver.from_selection(root, lineage=facts, bindings=bindings, reserved=reserved,
+                                        history_chats=projects.keys())
+    # A second task may independently prove the same registered room.
+    deferred = set()
     for tid in relatives:
         try:
             chat = rooms(tid, history=False) or task_room_record(root, tid, gaps=gaps).get("chat_id")
             if chat is not None and (address := int(chat)) in projects:
                 chats.add(address)
-        except (StoreError, OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        except _RELATED_READ_ERRORS:
             if gaps is None:
                 raise
-            gaps.add("address")
-    for tid, binding in rooms.bindings.items():
-        if tid == task_id or tid in relatives:
+            row = bindings.get(tid)
+            project, _ = binding_address(row)
+            known = reserved.get(project) if project and row.get("task_id", tid) == tid else None
+            deferred.add((known["chat_id"] if known else None, "address"))
+    for tid in candidates:
+        if tid not in bindings:
             continue
-        project, held = binding_address(binding)
+        project, held = binding_address(bindings[tid])
         chat = reserved[project]["chat_id"] if project in reserved else None
         if chat is not None and (chat == own_chat or chat in chats):
-            continue  # Another task cannot add a pointer to a room we already have.
-        if not held or chat is None:
-            # No usable address. Leave the search incomplete without opening the task or assuming kinship.
+            continue
+        if not held or chat is None or bindings[tid].get("task_id", tid) != tid:
             if gaps is None:
                 raise ValueError("Project binding is unavailable")
-            gaps.add("address")
+            deferred.add((chat, "address"))
             continue
-        related = task_room_record(root, tid, gaps=gaps)
-        if related and resolve_task_lineage(tid, metadata=related)["root_task_id"] == lineage["root_task_id"]:
+        related = task_room_record(root, tid, gaps=None if gaps is None else set())
+        if not related or str(related.get("task_id") or "") != tid:
+            if gaps is None:
+                raise ValueError("Task identity unavailable")
+            deferred.add((chat, "task_record"))
+        elif resolve_task_lineage(tid, metadata=related)["root_task_id"] == tree_id:
             chats.add(chat)
-    pointers = []
-    for chat in sorted(chats - {own_chat}):
-        row = projects.get(chat, {})
-        pointers.append({"locator": f"chat:{chat}", "label": row.get("name") or "Main",
-                         "last_active_at": row.get("last_active_at"), "message_count": None,
-                         "count_status": "not_loaded", "delivery": "pointer_only"})
-    return pointers
+    if gaps is not None:
+        gaps.update(kind for chat, kind in deferred if chat not in chats and (chat is None or chat != own_chat))
+    return [{"locator": f"chat:{chat}", "label": (row := projects.get(chat, {})).get("name") or "Main",
+             "last_active_at": row.get("last_active_at"), "message_count": None,
+             "count_status": "not_loaded", "delivery": "pointer_only"}
+            for chat in sorted(chats - {own_chat})]
 
 
 def _source_view(root: pathlib.Path, task_id: str, source: dict, ref: dict | None) -> dict:

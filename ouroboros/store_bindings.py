@@ -593,13 +593,19 @@ def select_in(txn, *, task_ids=(), source_keys=(), project_chats=(), project_ids
     return _capture(txn, BindingRequest.of(task_ids, source_keys, project_chats, project_ids, placement_chats))
 
 
-def _selection(root, request):
+def scoped_projection(root: Any) -> Optional[Dict[str, Any]]:
+    """Use the operation's map or failure. None means the caller owns an independent read."""
     scope = _ONE_READ.get()
+    if scope is None:
+        return None
+    if None in scope and str(pathlib.Path(root)) not in scope:
+        raise store.StoreError("Task bindings were not read for this root before the lock")
+    return projection(root)
+
+
+def _selection(root, request):
     try:
-        if scope is not None:
-            if None in scope and str(pathlib.Path(root)) not in scope:
-                raise store.StoreError("Task bindings were not read for this root before the lock")
-            rows = projection(root)
+        if (rows := scoped_projection(root)) is not None:
             return _index.BindingCapture(request, rows.stamp, pinned=rows)
         with store.open_store(root, write=False) as txn:
             return _capture(txn, request)
