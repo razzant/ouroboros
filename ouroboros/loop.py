@@ -1262,6 +1262,8 @@ def run_llm_loop(
                         drive_root=drive_root, emit_progress=emit_progress)
                     model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
+                        from ouroboros.focus_recovery import recover_focus
+                        recover_focus(model_call)
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan = model_call.context_fit_plan

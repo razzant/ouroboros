@@ -44,6 +44,8 @@ Code: `answer_facts.py`, `owner_words.py`.
 
 With `update_focus` an independent work tells my human and other roots what it is doing in up to 280 characters. Its line is marked as model-authored and gives no orders. Unless I am a helper I see other live works, their rooms, states, open questions and focus. The list reads bindings together, then room names (§6.15). It names gaps. Later `[INDEPENDENT_ROOTS]` notes report only changes.
 
+Draft P1 exception (requires maintainer approval). Before measuring Main's next request, `focus_recovery.py` may replace four consecutive successful focus-only tool turns with one host row through `context_renewal.publish_reclaimed_transcript`, emitting a `focus_recovery` checkpoint event and saving the working checkpoint. It requires a verified task checkpoint, identifies the unread final results and keeps the previous mixed turn and all tool schemas. Visible prose, other arrivals, uncertain records, known waits (`sleep`, `wait`, `wait_task`, `wait_tasks`, `await_messages`, `delegate_wait` anywhere in the previous mixed turn), running children and open delegated runs prevent replacement. The task result's `focus_recovery` field holds the checkpoint reference and round identity and limits this to once per task, even across resume. No automatic pause (task-only pause escalation after a second streak is follow-up work). Authored notes and exposure checks (§6.15) are unchanged.
+
 My human's turn and a wake also get hints for choosing a target: in Main the Projects, live roots, recent messages and works, in a Project only its own roots. Code picks no target from these lists.
 
 Code: `live_works.py`, `peer_roster.py`.

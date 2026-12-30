@@ -206,7 +206,7 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
 
     Prefers structured ``FACTS_DELTA_KEY`` host metadata (immune to multiline citations and producer wording)
     with a fallback to header parsing for synthetic/legacy rows. Resets after any compaction capsule,
-    host-state retirement, view renewal, physical cut, or pause/sleep resume notice so the next facts row
+    host-state retirement, view renewal, focus recovery, physical cut, or pause/sleep resume notice so the next facts row
     re-emits the full static baseline and re-arms the 1A over-target cue.
     Returns ``(carried_static, over_target_active, over_target_cue_shown)``.
     """
@@ -223,7 +223,7 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
                    and content.startswith(("[SYSTEM NOTICE]\nThis task continued from its ",
                                            "[SYSTEM NOTICE]\nYou slept")))
         if (_capsule_metadata(row)[0] or resumed
-                or kind in {"ouroboros_host_state_retired", "ouroboros_view_renewal", "context_physical_cut"}):
+                or kind in {"ouroboros_host_state_retired", "ouroboros_view_renewal", "context_physical_cut", "focus_recovery"}):
             carried.clear()
             over_active, cue_shown = False, ""
             continue
