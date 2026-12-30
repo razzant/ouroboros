@@ -24,9 +24,9 @@ runtime core and are not packaged as app runtime code.
 - `swe_bench/` — standard SWE-bench prediction helpers.
 - `editbench/` — isolated measurement of file-editing tools on a toy repository.
 - `gaia/` — Inspect solver, isolated attempts and scoring against the selected sample ids.
-- `programbench/` — ProgramBench cleanroom runner (`run_programbench_e2e.py`
-  for end-to-end Ouroboros harness runs; `run_programbench.py`
-  prepare/package-only).
+- `programbench/` — ProgramBench on Harbor, scored by the official CLI
+  (`run_programbench.py`): Ouroboros or the paired mini-SWE-agent in the
+  official cleanroom images.
 - `ple/` — [Physical Engineering's Last Exam competition entry](ple/README.md).
   Runs the isolated server and native agents on the kit's injected model.
 - `continual_learning/` — launcher wrapper for the EXTERNAL CL-Bench
@@ -129,7 +129,7 @@ separate, explicitly requested settings-and-counts projection. See the
 
 To check the settings on fresh servers without a provider key, run
 `python scripts/run_tests.py tests/test_benchmark_live_profiles.py` on Linux
-as a separate session. It reads twelve profiles across eleven adapters and
+as a separate session. It reads the registered profiles and
 runs one toy SWE-bench edit through the CLI against a scripted loopback model.
 It neither downloads task sets nor runs external evaluators.
 

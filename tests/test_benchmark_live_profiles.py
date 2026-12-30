@@ -1,11 +1,11 @@
 """Every ordinary benchmark adapter's settings profile, held to the answer of a real server.
 
-Each of the eleven adapters compiles its own profile here, a keyless server is started on it, and
+Each adapter compiles its own profile here, a keyless server is started on it, and
 the server's own ``/api/settings`` is read back with the adapter's reader. Three things must hold:
 the profile is a fresh install plus deviations that each say why; the server serves every value the
 profile predicts; and nothing it serves differs from a fresh install without the record naming it.
 A profile that forbids the web is also held to the tool and skill catalogue the server really
-offers. The twelve profile checks submit nothing. A separate SWE-bench check uses the real CLI
+offers. The profile checks submit nothing. A separate SWE-bench check uses the real CLI
 and a scripted loopback reply to edit a two-line file in a toy repository.
 
 These servers are no default-lane cost, so the module checks nothing unless it is the whole
@@ -345,15 +345,6 @@ def cowork_bench(probe):
                    no_web=True, declared={"web:mcp_servers"})
 
 
-def programbench(probe):
-    """``run_profile render --no-web``, the operator's server, and its own ``served_profile``."""
-    from devtools.benchmarks.programbench import run_programbench_e2e as programbench_run
-
-    record, document = _rendered(probe, "programbench", "--no-web")
-    return _served(probe, record, document, {},
-                   lambda url, data_root, path: programbench_run.served_profile(url, path, data_root), no_web=True)
-
-
 def osworld(probe):
     """``run_profile render``, the operator's server, and its own ``served_profile``."""
     from devtools.benchmarks.osworld import served_profile as osworld_profile
@@ -387,7 +378,7 @@ def ple(probe):
 
 ADAPTERS = {adapter.__name__: adapter for adapter in (
     swe_bench, swe_bench_pro, terminal_bench, harness_bench_fast, gaia, gaia_web_off, continual_learning, cowork_bench,
-    programbench, editbench, osworld, ple)}
+    editbench, osworld, ple)}
 
 
 @pytest.mark.timeout(900)

@@ -1,5 +1,5 @@
-"""EditBench, ProgramBench, OSWorld and PLE take their settings from a fresh install plus reasoned
-deviations, and report what the server that ran the tasks actually served.
+"""EditBench, OSWorld and PLE take their settings from a fresh install plus reasoned
+deviations, and those with a server of their own report what it actually served.
 
 Everything here is inert: synthetic keys, a loopback stub in place of a server, no model call.
 """
@@ -16,12 +16,8 @@ import threading
 import pytest
 
 from devtools.benchmarks.common import run_profile as rp
-from devtools.benchmarks.common.model_slots import pin_single_model
 from devtools.benchmarks.editbench import run_editbench
 from devtools.benchmarks.osworld import served_profile as osworld
-from devtools.benchmarks.programbench import run_programbench_e2e as programbench
-from devtools.benchmarks.programbench.schemas import task_body
-from devtools.benchmarks.swe_bench_pro import run_records
 from tests._benchmark_servers import stub_server as http_server
 
 BENCH = pathlib.Path(rp.__file__).resolve().parents[1]
@@ -77,7 +73,7 @@ def review_seats(view: dict) -> list[dict]:
 # The committed templates: deviations with reasons, nothing copied
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.parametrize("bench", ["programbench", "osworld"])
+@pytest.mark.parametrize("bench", ["osworld"])
 def test_a_template_names_only_reasoned_deviations(bench):
     raw = template(bench)
     why = raw["_why"]
@@ -217,147 +213,6 @@ def test_editbench_spends_nothing_on_a_server_that_serves_another_profile(monkey
     assert (extra["outcome"], extra["refusal"]["stage"]) == ("refused", "server_observation")
     assert set(refused) <= set(extra["refusal"]["refuse"]) == set(extra["server_observation"]["refuse"])
     assert started[0].stopped
-
-
-# --------------------------------------------------------------------------- #
-# ProgramBench: the operator's server, held to the rendered template
-# --------------------------------------------------------------------------- #
-
-def test_programbench_task_withholds_the_web_tools_beside_its_own():
-    body = task_body(description="", workspace_root="", executor_ref={}, protected_paths=[])
-    assert body["disabled_tools"][:2] == ["claude_code_edit", "schedule_subagent"]
-    assert set(rp.NO_WEB_TOOLS) <= set(body["disabled_tools"])
-    assert body["allowed_resources"] == {"web": False, "network": False, "internet": False}
-
-
-def test_programbench_rendered_profile_leaves_no_web_route(tmp_path):
-    _path, document = rendered("programbench", tmp_path, no_web=True)
-    body = task_body(description="", workspace_root="", executor_ref={}, protected_paths=[])
-    assert rp.open_web_routes(rp.expected_view(document), body["disabled_tools"]) == []
-    # Without --no-web the render leaves the starter set to a fresh install's recommendation.
-    _path, plain = rendered("programbench", tmp_path / "plain")
-    assert "starter_skills" in rp.open_web_routes(rp.expected_view(plain), body["disabled_tools"])
-
-
-def test_programbench_accepts_the_server_its_settings_file_describes(tmp_path):
-    path, document = rendered("programbench", tmp_path, no_web=True)
-    with stub_server(served(document)) as address:
-        seen = programbench.served_profile(address, path)
-    assert (seen["server"], seen["available"], seen["refuse"], seen["open_web_routes"]) == ("attached", True, [], [])
-    assert (seen["settings"][ROUNDS], seen["settings"]["OUROBOROS_RUNTIME_MODE"]) == (1000, "pro")
-    assert KEY not in json.dumps(seen)
-
-
-@pytest.mark.parametrize("changes, refused", [
-    ({ROUNDS: 200}, ROUNDS),
-    ({STARTERS: ""}, "web:starter_skills"),
-    ({"OUROBOROS_MAIN_WEB_SEARCH": "on"}, "web:provider_search"),
-    ({"OUROBOROS_MODEL": "openai/gpt-5.5:online"}, "web:online_model"),
-])
-def test_programbench_refuses_a_server_that_differs_or_opens_the_web(tmp_path, changes, refused):
-    path, document = rendered("programbench", tmp_path, no_web=True)
-    with stub_server(served(document, **changes)) as address:
-        seen = programbench.served_profile(address, path)
-    assert refused in seen["refuse"]
-
-
-def test_programbench_does_not_take_silence_or_a_restart_pending_mode_for_agreement(tmp_path):
-    path, document = rendered("programbench", tmp_path, no_web=True)
-    with stub_server(served(document)) as address:
-        pass  # closed again: nothing answers at this address
-    silent = programbench.served_profile(address, path)
-    assert (silent["available"], silent["refuse"]) == (False, ["server_not_observed"])
-    with stub_server(served(document), runtime_mode="advanced") as address:
-        waiting = programbench.served_profile(address, path)
-    assert "runtime_mode_waits_for_restart" in waiting["refuse"]
-
-
-@pytest.mark.parametrize("contents", [None, "[]", "{invalid"], ids=["missing", "not_object", "broken"])
-def test_programbench_refuses_unreadable_settings_without_observing(tmp_path, monkeypatch, contents):
-    named = tmp_path / "settings.json"
-    if contents is not None:
-        named.write_text(contents, encoding="utf-8")
-    monkeypatch.setattr(rp, "observe_server", lambda *_a, **_kw: pytest.fail("no settings to compare"))
-    seen = programbench.served_profile("unused", named)
-    assert (seen["available"], seen["refuse"]) == (False, ["declared_settings_unreadable"])
-    with pytest.raises(SystemExit, match="unable to read --settings-path"):
-        programbench.preflight_model_slots(named, solve_model="fixture")
-
-
-@pytest.fixture
-def programbench_run(tmp_path, monkeypatch):
-    """One ProgramBench run id: its folder, ``launch`` for the e2e CLI on it, and the tasks it solved.
-
-    The server, Docker and the dataset are stand-ins; ``launch(**served)`` names what the server serves."""
-    root, repo, settings = tmp_path / "runs" / "programbench" / "same-id", tmp_path / "repo", tmp_path / "settings.json"
-    repo.mkdir()
-    target, solved = {}, []
-    pin_single_model("openai/gpt-5.5", review_delivery="packet", target=target)
-    settings.write_text(json.dumps(target), encoding="utf-8")
-
-    def solve(instance, cfg):
-        solved.append(instance["instance_id"])
-        folder = cfg.out_root / instance["instance_id"]
-        folder.mkdir(exist_ok=True)
-        (folder / "submission.tar.gz").write_bytes(b"submission")
-        return programbench.task_result_row(benchmark="programbench", instance_id=instance["instance_id"],
-                                            status="completed", reason_code="submission_prepared")
-
-    monkeypatch.setenv("OUROBOROS_BENCH_RUNS_ROOT", str(tmp_path / "runs"))
-    for name, stand_in in {"_ensure_docker_host": lambda: None, "runtime_attestation": lambda *_a: {"ok": True},
-                           "ouroboros_api_request": lambda *_a, **_kw: target, "_process_instance": solve,
-                           "_load_instances": lambda **_kw: [{"instance_id": "case", "image_name": "image"}]}.items():
-        monkeypatch.setattr(programbench, name, stand_in)
-
-    def launch(*argv, **served):
-        def served_profile(*_a, raw=None):
-            if raw is not None:
-                raw.update(served)
-            return {"available": True, "refuse": [], "settings": served}
-
-        monkeypatch.setattr(programbench, "served_profile", served_profile)
-        monkeypatch.setattr(programbench.sys, "argv", [
-            "programbench", "--repo-dir", str(repo), "--run-id", "same-id", "--settings-path", str(settings),
-            "--allow-dirty-seed", *argv])
-        return programbench.main()
-
-    return root, launch, solved
-
-
-@pytest.mark.parametrize("redo", [[], ["--redo-existing"]], ids=["resume", "redo"])
-@pytest.mark.parametrize("damage, reason", [
-    (lambda path: None, "another_configuration"),
-    (lambda path: path.write_text("{broken", encoding="utf-8"), "unreadable_run_configuration"),
-    (lambda path: path.unlink(), "results_without_configuration"),
-], ids=["another", "unreadable", "none"])
-def test_programbench_adds_nothing_to_results_made_another_way(programbench_run, damage, reason, redo):
-    root, launch, solved = programbench_run
-    assert launch(**{ROUNDS: 1000}) == 0
-    damage(root / run_records.CONFIGURATION)
-    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-
-    assert launch(*redo, **{ROUNDS: 200}) == 2
-
-    after = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-    assert before.items() <= after.items() and solved == ["case"]
-    [own] = after.keys() - before.keys()  # the refused launch's record, under a name of its own
-    refusal = json.loads(after[own])["extra"]["refusal"]
-    assert (refusal["stage"], refusal["reason"], refusal["exit_code"]) == ("resume_identity", reason, 2)
-    assert refusal.get("fields", []) == (["served_settings_sha256", f"settings.{ROUNDS}"]
-                                         if reason == "another_configuration" else [])
-
-
-def test_programbench_continues_the_same_run_and_keeps_the_earlier_launch_record(programbench_run):
-    root, launch, solved = programbench_run
-    assert launch(**{ROUNDS: 1000, "TOTAL_BUDGET": 10}) == 0
-    first = (root / "run_manifest.json").read_bytes()
-
-    assert launch(**{ROUNDS: 1000, "TOTAL_BUDGET": 20}) == 0  # a raised money cap is the same run
-
-    assert solved == ["case"]  # the finished submission is taken over, never solved twice
-    assert [path.read_bytes() for path in root.glob("run_manifest_*.json")] == [first]
-    latest = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))
-    assert pathlib.Path(latest["output_paths"]["manifest"]).name == "run_manifest.json"
 
 
 # --------------------------------------------------------------------------- #

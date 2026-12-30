@@ -906,7 +906,7 @@ def shipped_template(path: pathlib.Path, document: Mapping[str, Any]) -> bool:
     root = pathlib.Path(__file__).resolve().parents[3]
     try:
         name = path.resolve().relative_to(root).as_posix()
-        if not re.fullmatch(r"devtools/benchmarks/(?:(?:continual_learning|cowork_bench|gaia|osworld|programbench)/settings_base|"
+        if not re.fullmatch(r"devtools/benchmarks/(?:(?:continual_learning|cowork_bench|gaia|osworld)/settings_base|"
                             r"swe_bench_pro/e1v2/(?:settings_base|settings_sonnet46_probe|profiles/light_subagents_gpt55))\.json", name):
             return False
         shipped = subprocess.run(["git", "show", f"HEAD:{name}"], cwd=root, check=True,

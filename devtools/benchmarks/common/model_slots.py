@@ -336,7 +336,7 @@ def runtime_actor_snapshot(
     """Normalize and compare the actor exposed by a target runtime's settings.
 
     The caller owns transport and refusal policy.  This helper owns the one canonical parser
-    and comparison so ProgramBench and both OSWorld runners cannot disagree about what an
+    and comparison so the OSWorld runners cannot disagree about what an
     exact fixed-model actor means.  The returned payload is non-secret and manifest-safe.
     """
     model = str(expected_model or "").strip()

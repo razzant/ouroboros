@@ -83,7 +83,6 @@ ADMISSION_CALLEE = "admit_benchmark_run"
 # ones whose migration belongs to a LATER phase cannot be silently claimed.
 MIGRATED_LAUNCHERS: tuple[str, ...] = (
     "programbench/run_programbench.py",
-    "programbench/run_programbench_e2e.py",
     "swe_bench/swebench_predictions.py",
     "swe_bench_pro/pro_predictions.py",
     "harness_bench_fast/run_harness_bench_fast.py",
