@@ -5,7 +5,7 @@ batch's earlier records included) and answers a ``PublishResult`` refusal or Non
 (``conflict_ids``), the current revision or room head and a short ``detail``; it never carries record text.
 
 The class holds no state and reads the journal's projection only through the store that inherits it, which
-supplies ``_get``, ``_status``, ``_revisions``, ``_unfolded``, ``_by_sequence``, ``_interpret``,
+supplies ``_head``, ``_get``, ``_status``, ``_revisions``, ``_unfolded``, ``_by_sequence``, ``_interpret``,
 ``_source_version`` and ``_holders`` over the same connection. The vocabulary the rules check lives here: the
 record kinds, the author kinds, which focus roles are delegated, and what marks a late review.
 """
@@ -19,6 +19,9 @@ KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "ma
                    "mark_place", "legacy", "gap", "activation", "account", "selection", "telling"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
 CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account", "telling"})
+# An account or its selection changes the common view, not what one room's story says: neither moves a room head.
+# A telling moves its home room's, as a page does (a conversation page's too, whose rows lie in other rooms).
+HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap", "telling")
 DRAFTABLE = ("page", "part", "telling")  # written by the mind or drafted by a helper; a decision accepts or withdraws one
 _FOLDABLE = frozenset({"page", "part", "legacy"})
 # What a telling stands over by id (``over.tellings``); rows and notes go by ref, each in its room (``over.rooms``).
@@ -44,16 +47,44 @@ class PublishResult(NamedTuple):
     detail: str = ""
 
 
+class ChronicleBusy(TimeoutError):
+    """A reader or another publisher held a chronicle lock past the wait, known before anything was appended: the one
+    failure a publication may try again (``ChronicleStore._publish``)."""
+
+
 class ChronicleWriteUnconfirmed(OSError):
     """Publication may have left journal rows. The store can check them by id."""
 
     def __init__(self, records):
-        super().__init__("Chronicle write was not confirmed. Check its record ids with memory_read(node_id=…) before retrying.")
+        self.activation = any(record["kind"] == "activation" for record in records)
+        what = "The legacy memory import" if self.activation else "Chronicle write"
+        super().__init__(f"{what} was not confirmed. Check its record ids with memory_read(node_id=…) before retrying."
+                         + (" The requested action did not start." if self.activation else ""))
         self.record_ids = tuple(record["id"] for record in records)
 
 
 def refuse(reason: str, detail: str = "", **fields: Any) -> PublishResult:
     return PublishResult(False, reason, detail=detail, **fields)
+
+
+def _latest_correction(db, ident: str, *, after: int = 0) -> Optional[str]:
+    """Only the id is needed under the publication lock. Seek by (target, sequence)."""
+    row = db.execute("SELECT id FROM records WHERE target=? AND sequence>? AND kind='correction' "
+                     "ORDER BY sequence DESC LIMIT 1", (ident, after)).fetchone()
+    return row[0] if row else None
+
+
+def current_revision(db, ident: str) -> str:
+    """The newest correction, or the original."""
+    return _latest_correction(db, ident) or ident
+
+
+def seal_rooms(record: Mapping[str, Any]) -> Mapping[str, Iterable[str]]:
+    """The row and note refs a page or telling claims in each room."""
+    if record["kind"] == "telling":
+        return record["over"]["rooms"]
+    covers = record["covers"]
+    return covers["rooms"] if isinstance(covers.get("rooms"), dict) else {record["room_id"]: covers["rows"]}
 
 
 def mapping(value: Any) -> Mapping[str, Any]:
@@ -110,6 +141,33 @@ def _author_problem(author: Any, kind: Any = None) -> str:
 
 class RecordRules:
     """The preconditions of every record kind, dispatched by kind (``_rule_<kind>``)."""
+
+    def _head_refusal(self, db, room, expected) -> Optional[PublishResult]:
+        if expected is None:
+            return None
+        head = self._head(db, room)
+        if type(expected) is not int or expected < 0:
+            return refuse("invalid", "expected_sequence is the room head (an integer) the text is based on",
+                          current_head=head)
+        if expected == head:
+            return None
+        newer = tuple(rid for (rid,) in db.execute(
+            "SELECT id FROM records WHERE room=? AND sequence>? AND kind IN (%s) ORDER BY sequence"
+            % ",".join("?" * len(HEAD_KINDS)), (room, expected, *HEAD_KINDS)))
+        return refuse("revision_conflict", "the room changed since that head", current_head=head, conflict_ids=newer)
+
+    def _correction_refusal(self, db, target, expected_sequence, expected_revision):
+        refusal = self._head_refusal(db, target["room_id"], expected_sequence)
+        if refusal is not None or target["kind"] not in CORRECTABLE:
+            return refusal
+        current = current_revision(db, target["id"])
+        if expected_revision is None:
+            if current != target["id"]:
+                return refuse("revision_required", "the target already has a correction: pass expected_revision",
+                              current_revision=current)
+        elif expected_revision != current:
+            return refuse("revision_conflict", current_revision=current)
+        return None
 
     def _rules(self, db, record, quotes_verified) -> Optional[PublishResult]:
         kind = record.get("kind")
@@ -238,8 +296,18 @@ class RecordRules:
                                (target["id"],)).fetchone()
             return refuse("invalid", "only an undecided draft can be accepted; a withdrawn record stays withdrawn",
                           conflict_ids=(prior[0],) if prior else ())
-        if record["accepted"] and target.get("metadata", {}).get("candidate"):  # adoption must still have exclusive coverage
-            return self._telling_claims(db, target) if target["kind"] == "telling" else self._rule_page(db, target)
+        if record["accepted"] and status == "candidate":
+            refusal = self._telling_claims(db, target) if target["kind"] == "telling" else self._rule_page(db, target)
+            if refusal is not None:
+                return refusal
+            # A note seal carries only its id. The offer cannot cover corrections made after it was written.
+            notes = (ref[5:] for refs in seal_rooms(target).values() for ref in refs if ref.startswith("note:"))
+            for ident in notes:
+                if revision := _latest_correction(db, ident, after=target["sequence"]):
+                    return refuse("revision_conflict", "A note changed after this offer. Nothing was written. "
+                                  f"Read it with memory_read(node_id='{ident}') before retelling it.",
+                                  current_revision=revision, conflict_ids=(ident,))
+            return None
         holder = db.execute("SELECT part_id FROM folded WHERE member_id=?", (target["id"],)).fetchone()
         if holder and not record["accepted"]:
             return refuse("already_folded", "the record is folded into a part: withdraw that part first",

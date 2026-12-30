@@ -435,9 +435,9 @@ def test_a_text_revised_during_a_task_selection_seals_no_identity_it_lost(tmp_pa
         assert ranged["ok"], ranged
     real = memory_inventory.open_candidate_rows
 
-    def corrected(root, room, entries):  # the correction lands after the selection and before the open check
+    def corrected(root, room, entries, **options):  # the correction lands after the selection and before the open check
         ds.revise_text(root, "chat", seq, "a caption after its correction")
-        return real(root, room, entries)
+        return real(root, room, entries, **options)
 
     monkeypatch.setattr(memory_inventory, "open_candidate_rows", corrected)
     if beside == "nothing":

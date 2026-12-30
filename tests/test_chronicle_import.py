@@ -9,6 +9,8 @@ and stays quiet where it must not.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import pathlib
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +26,10 @@ from ouroboros import chat_chain
 from ouroboros import chronicle_import as ci
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.tools.chronicle import _chronicle_write, _memory_mark
+from ouroboros.tools.registry import ToolContext
 from ouroboros.utils import jsonl_generation_signature
+from tests._chronicle_busy import _Pauses, _can_begin, _leave_index_behind, _work
 from tests._dialogue import import_all
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -490,3 +496,100 @@ def test_the_import_loads_no_model_client(tmp_path):
                           env={**os.environ, "PYTHONPATH": str(REPO)}, timeout=120)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.strip().splitlines()[-1]) == {"kind": "activation", "loaded": [], "after": True}
+
+
+def test_activation_catches_up_before_a_tool_write_with_the_same_budget(tmp_path, monkeypatch):
+    ctx, store, _ids = _work(tmp_path)
+    write, projected = ChronicleStore.write_note, []
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+        _leave_index_behind(store)
+
+        def publish(mine, **args):
+            projected.append(mine.get("left-behind")["text"])
+            reader.enter_context(store._index())
+            return write(mine, **args)
+
+        def meanwhile(n):
+            assert _can_begin(store) and not store.lock_path.exists()
+            if n == 2:
+                reader.close()
+
+        monkeypatch.setattr(ChronicleStore, "write_note", publish)
+        pauses = _Pauses(monkeypatch, meanwhile, PAUSE_SEC=20)
+        reply = _chronicle_write(ctx, kind="note", text="mine")
+    assert projected == ["left behind"] and "ChronicleBusy" in reply and sum(pauses.slept) == 60
+    assert not store.records(kinds=["note"])
+
+
+@pytest.mark.parametrize("tool", ["chronicle_write", "memory_mark"])
+def test_an_unconfirmed_import_names_its_own_ids_before_the_requested_action(tmp_path, monkeypatch, tool):
+    from ouroboros import chronicle_store
+
+    _world(tmp_path)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
+    append = chronicle_store.append_jsonl
+
+    def lost_ack(*args, **kwargs):
+        assert append(*args, **kwargs)
+        raise OSError("lost confirmation")
+
+    monkeypatch.setattr(chronicle_store, "append_jsonl", lost_ack)
+    answer = json.loads(_chronicle_write(ctx, kind="note", text="Mine.") if tool == "chronicle_write"
+                        else _memory_mark(ctx, task_id=ctx.task_id, text="Mine."))
+    assert not answer["ok"] and answer["reason"] == "write_unconfirmed"
+    assert answer["operation"] == "legacy_import" and answer["requested_action_started"] is False
+    imported = ChronicleStore(tmp_path).records()
+    assert {row["kind"] for row in imported} == {"legacy", "activation"}
+    assert answer["record_ids"] == [row["id"] for row in imported]
+
+
+def test_only_a_contended_import_waits_before_the_first_write(tmp_path, monkeypatch):
+    from ouroboros import store, store_hot_facts
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
+    calls, pauses = [], _Pauses(monkeypatch)
+    lock = ci.file_lock_exclusive_nb
+    statuses, missed = store_hot_facts.statuses, []
+
+    def busy_once(root, ids):
+        if pauses.slept and not missed:
+            missed.append(len(calls))
+            return {ctx.task_id: store.StoreBusy("control busy", reason="contention")}
+        return statuses(root, ids)
+
+    def attempt(fd):
+        calls.append(1)
+        if len(calls) == 1:
+            raise PermissionError(errno.EACCES, "permission refused")
+        if len(calls) == 2:
+            raise BlockingIOError(errno.EAGAIN, "another importer")
+        lock(fd)
+
+    monkeypatch.setattr(ci, "file_lock_exclusive_nb", attempt)
+    monkeypatch.setattr(store_hot_facts, "statuses", busy_once)
+    answer = json.loads(_memory_mark(ctx, task_id="task0001", text="refused"))
+    assert answer["reason"] == "memory_not_activated" and not pauses.slept
+    assert json.loads(_memory_mark(ctx, task_id="task0001", text="saved"))["ok"]
+    assert missed == [2] and len(pauses.slept) == 2 and len(calls) == 3
+    assert [record["kind"] for record in ChronicleStore(tmp_path).records()] == ["activation", "mark"]
+
+
+@pytest.mark.parametrize("end", ["cancelled", "expired"])
+def test_import_wait_ends_with_its_pending_receipt_before_retry(tmp_path, monkeypatch, end):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
+    calls = []
+
+    def held(fd):
+        calls.append(fd)
+        raise BlockingIOError(errno.EAGAIN, "another importer")
+
+    pauses = _Pauses(monkeypatch, PAUSE_SEC=20)
+    if end == "cancelled":
+        ctx.model_wait_context = SimpleNamespace(control_reason=lambda: "cancelled" if pauses.slept else None)
+    monkeypatch.setattr(ci, "file_lock_exclusive_nb", held)
+    answer = json.loads(_chronicle_write(ctx, kind="note", text="mine"))
+    assert answer["reason"] == "memory_not_activated"
+    assert all(part in answer["detail"] for part in ("import_pending", "legacy_memory_lock_busy", end))
+    assert len(calls) == len(pauses.slept) == (1 if end == "cancelled" else 3)
+    assert not ChronicleStore(tmp_path).log_path.exists()

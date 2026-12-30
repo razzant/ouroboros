@@ -511,7 +511,7 @@ def read_whole(store, source, wanted: Mapping[int, Tuple[Any, Any]]) -> Dict[int
     stored tail of the same ``source`` and each row's position, coordinate and identity. Later appends and
     publications do not matter: the journal's offset is not compared."""
     positions = sorted(wanted)
-    db = store._current(probe_lock=False, any_offset=True)
+    db = store._current(probe_lock=False, any_offset=True, passive=store._passive_capture())
     if db is None:
         raise HeadsUnproven("the chronicle index cannot be read without its lock")
     store_timing.count("chronicle.read")
