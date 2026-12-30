@@ -469,7 +469,7 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
     when this segment completes the archive. A segment already imported (by this process or
     another) is left alone; one whose size is not the ledger's is recorded ``mismatch`` and
     skipped."""
-    from ouroboros.room_appearances import write_facts
+    from ouroboros.room_appearances import import_speakers, write_facts
 
     root = pathlib.Path(root)
     with ds.transaction(root, write=False) as conn:
@@ -528,13 +528,22 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
     if stream == "chat":
         from ouroboros.projects_registry import RoomResolver
 
+        rooms = RoomResolver(root, strict=True)
         try:
-            messages = room_messages.classified((line.row for line, *_ in parsed), RoomResolver(root, strict=True))
+            messages = room_messages.classified((line.row for line, *_ in parsed), rooms)
         except store.StoreError:
             # The task-store bootstrap itself can import dialogue (upgrade receipts). It cannot
             # answer lineage yet; preserve the import and leave its message coverage to maintenance.
             messages = []
             log.debug("Imported message lineage left to maintenance", exc_info=True)
+        # Batch the reads the two write_facts passes need. A miss here leaves write_facts
+        # to decide per row, never discarding the dates we already know for ordinary messages.
+        if speakers := import_speakers(line.row for line, *_ in parsed):
+            try:
+                if not rooms.warm(speakers):
+                    log.debug("Imported appearance lineage unavailable for the segment")
+            except store.StoreError:
+                log.debug("Imported appearance lineage left to individual reads", exc_info=True)
         for row in messages:
             dated.extend((chat, str(row.get("ts") or "")) for chat in (ds.facts(row)["chat_id"], *write_facts(root, row)[1]))
     # Imported rows are derived as they land (``room_appearances.import_keys``): the mark may then pass them.

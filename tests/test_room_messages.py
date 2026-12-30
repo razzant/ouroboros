@@ -539,6 +539,46 @@ def test_an_archive_import_dates_its_rooms_once(tmp_path):
     assert time_of(tmp_path, room) == T("05:00")
 
 
+@pytest.mark.parametrize("failed_batch", [False, True])
+def test_import_places_notices_by_page_without_walking_ordinary_speakers(tmp_path, monkeypatch, failed_batch):
+    from ouroboros import dialogue_import, store
+    from tests._dialogue import seed
+    from tests._store_shared import seed_result
+
+    room = registry.create_project(tmp_path, "notices", name="Notices")["chat_id"]
+    notices = [f"notice-{i}" for i in range(8)]
+    replies = [f"reply-{i}" for i in range(8)]
+    for tid in [*notices, *replies, "ordinary"]:
+        seed_result(tmp_path, tid, {"chat_id": room, "status": "running", "delegation_role": "root"})
+    rows = [{"ts": T(f"09:0{i}"), "direction": "out", "type": "main_notice", "chat_id": 1,
+             "task_id": tid, "text": tid} for i, tid in enumerate(notices)]
+    rows.append({"ts": T("08:00"), "direction": "out", "chat_id": room, "task_id": "ordinary", "text": "Hi"})
+    for i, tid in enumerate(replies):
+        ref = {"work_task_id": tid} if i % 2 else {"target_home": "work", "task_id": tid}
+        if i == 0:
+            ref = {"address": f"task:{tid}"}  # a card saved before the target_home stamp
+        rows.append({"ts": T(f"10:0{i}"), "direction": "out", "chat_id": room, "task_id": tid, "text": tid})
+        rows.append({"ts": T(f"11:0{i}"), "direction": "in", "chat_id": 1, "reply_to": ref, "text": "Reply"})
+    for flag in ({"unresolved": True}, {"telegram_room_chat_id": 0}):
+        rows.append({"ts": T("12:00"), "direction": "in", "chat_id": 1,
+                     "reply_to": {"work_task_id": "ordinary", **flag}, "text": "Fixed"})
+    seed(tmp_path, archives={"chat_20261001T000000.jsonl": rows})
+    reads, read = [], registry._read_lineage
+
+    def capture(root, ids, **kwargs):
+        reads.append(set(ids))
+        if failed_batch and len(reads) == 1:
+            raise store.StoreError("batch unavailable")
+        return read(root, ids, **kwargs)
+
+    monkeypatch.setattr(registry, "_read_lineage", capture)
+    dialogue_import.run_dialogue_import(tmp_path)
+    assert reads[0] == set(notices + replies)
+    assert reads[1:] == ([{tid} for tid in notices + replies] if failed_batch else [])
+    with ds.transaction(tmp_path, write=False) as conn:
+        assert conn.execute("SELECT at FROM room_messages WHERE chat_id=?", (room,)).fetchone()[0] == T("11:07")
+
+
 def test_the_feed_and_the_complete_list_take_the_newest_message_beyond_fifty_technical_rooms(bus):
     """Opus o1: fifty-five rooms made technically newer after a room's real message never push it out."""
     root = bus.root
@@ -896,18 +936,150 @@ def test_reupdate_dates_old_body_appends_without_another_message(bus, monkeypatc
 
 
 def test_a_busy_lineage_read_defers_dating_without_losing_the_message(bus, monkeypatch):
+    import pathlib
+    import sqlite3
+
+    from ouroboros import store
+    from tests._dialogue import rows
     from tests._store_shared import seed_result
 
     root, room = bus.root, registry.create_project(bus.root, "busy-lineage", name="Busy")["chat_id"]
     dated(root)
-    seed_result(root, "legacy", {"chat_id": room, "delegation_role": "subagent"})
+    assert (covered := ds.meta(root, room_messages.THROUGH_KEY)) == ds.stream_end(root, "chat")
+    for tid, extra in (("root-work", {}), ("legacy", {"delegation_role": "subagent"}),
+                       ("meta-child", {"metadata": {"delegation_role": "subagent"}})):
+        seed_result(root, tid, {"chat_id": room, "status": "running", **extra})
+    target, real_conn, waits = store.store_path(root).resolve(), store.connection, []
+
+    def busy_current(path, *args, **kwargs):
+        if pathlib.Path(path).resolve() == target:
+            waits.append(kwargs.get("wait_sec"))
+            raise sqlite3.OperationalError("database is locked")
+        return real_conn(path, *args, **kwargs)
+
     with monkeypatch.context() as held:
-        held.setattr(registry.RoomResolver, "warm", lambda *_: False)
-        ds.append(root, "chat", {"ts": PAST("08:00"), "chat_id": room, "direction": "out",
-                                 "task_id": "legacy", "text": "Child words"}, appearances=[])
+        held.setattr(store, "connection", busy_current)
+        for stamp, tid, text in (("08:00", "root-work", "Root words"), ("09:00", "legacy", "Child words"),
+                                 ("09:30", "meta-child", "Legacy child words")):
+            ds.append(root, "chat", {"ts": PAST(stamp), "chat_id": room, "direction": "out",
+                                     "task_id": tid, "text": text}, appearances=[])
+        assert waits == [0, 0, 0]
+        with pytest.raises(store.StoreBusy):
+            child = {"direction": "out", "chat_id": room, "task_id": "legacy", "text": "Child words"}
+            room_messages.classified([child], registry.RoomResolver(root, strict=True))
+    assert ds.meta(root, room_messages.THROUGH_KEY) == covered < ds.stream_end(root, "chat")
+    assert [row["text"] for row in rows(root)] == ["Root words", "Child words", "Legacy child words"]
     assert time_of(root, room) == ""
     dated(root)
-    assert time_of(root, room) == ""
+    assert ds.meta(root, room_messages.THROUGH_KEY) == ds.stream_end(root, "chat")
+    assert time_of(root, room) == PAST("08:00")
+
+
+def test_classified_reads_only_task_roles_without_ancestors_bindings_or_chat_id(tmp_path, monkeypatch):
+    from ouroboros import store
+    from tests._bindings import _traced, break_bindings, save_bindings
+    from tests._store_shared import seed_old_task, seed_result
+
+    room = registry.create_project(tmp_path, "role-only", name="Role")["chat_id"]
+    parent = {"parent_task_id": "bad-anc", "root_task_id": "bad-anc"}
+    for tid, extra in (("warm-child", {"delegation_role": "subagent"}), ("untyped-root", {}),
+                       ("meta-child", {"metadata": {"delegation_role": "subagent"}})):
+        seed_result(tmp_path, tid, {"chat_id": room, "status": "running", **parent, **extra})
+    with store.open_store(tmp_path, write=True) as txn:
+        for tid, role in (("bad-anc", None), ("typed-child", "subagent"), ("typed-root", "root")):
+            seed_old_task(txn, tid, **({} if role is None else {"delegation_role": role, **parent}))
+            txn.conn.execute("UPDATE task_bodies SET body='not-json' WHERE task_id=?", (tid,))
+    binding = {"task_id": "bad-anc", "project_id": "role-only", "project_chat_id": room}
+    save_bindings(tmp_path, {"bindings": {"bad-anc": binding}})
+    assert registry.RoomResolver(tmp_path).lineage("warm-child")["delegation_role"] == "subagent"
+    break_bindings(tmp_path)
+
+    def out(tid):
+        return {"direction": "out", "chat_id": room, "task_id": tid, "text": tid}
+
+    def stop(tid):
+        return {**out(tid), "direction": "system", "type": "cancel_receipt", "delivery_id": f"final:{tid}:done"}
+
+    relay = {"direction": "out", "type": "relay_reply", "chat_id": room, "task_id": "meta-child", "text": "Relay"}
+    typed = [out("typed-root"), out("typed-child"), out("warm-child"), stop("typed-root"), stop("typed-child"), relay]
+    mixed = [out("untyped-root"), out("meta-child"), stop("untyped-root"), stop("meta-child")]
+    forbidden = ("parent_task_id", "root_task_id", "chat_id", "task_bindings", "binding_texts",
+                 "task_binding_keys", "bindings_")
+    seen = _traced(monkeypatch)
+    monkeypatch.setattr(registry.RoomResolver, "warm", lambda *_a, **_k: pytest.fail("classified called warm"))
+    assert room_messages.classified([relay], registry.RoomResolver(tmp_path, strict=True)) == [relay] and not seen
+    for batch, expected, needs_legacy in ((typed, [typed[0], typed[3], relay], False), (mixed, [mixed[0], mixed[2]], True)):
+        shared = registry.RoomResolver(tmp_path, strict=True)
+        for rooms in (shared, shared, registry.RoomResolver(tmp_path, strict=True)):
+            seen.clear()
+            assert room_messages.classified(batch, rooms) == expected
+            queries = "\n".join(seen).lower()
+            assert all(name not in queries for name in forbidden)
+            assert "tasks" in queries and "delegation_role" in queries
+            assert ("task_bodies" in queries) == needs_legacy
+    with pytest.raises(store.StoreError):
+        room_messages.classified([out("bad-anc")], registry.RoomResolver(tmp_path, strict=True))
+
+
+def test_place_delivery_needs_a_role_but_no_placement_walk(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tests._store_shared import seed_result
+
+    seed_result(tmp_path, "delivered", {"status": "running", "delegation_role": "root", "parent_task_id": "ancestor"})
+    entry = SimpleNamespace(row={"direction": "out", "type": "presence_delivery", "task_id": "delivered",
+                                 "chat_id": 123, "text": "Sent", "ts": T("12:00")})
+    monkeypatch.setattr(registry.RoomResolver, "warm", lambda *_: pytest.fail("place walked work ancestry"))
+    assert room_messages.shown([entry], {123}, registry.RoomResolver(tmp_path, strict=True)) == [(123, T("12:00"))]
+
+
+def test_classification_cost_after_analyze_is_driven_by_speakers(tmp_path, monkeypatch):
+    from ouroboros import store
+    from tests._bindings import _traced
+    from tests._store_shared import seed_old_task
+
+    batch = [{"direction": "out", "text": "words", "task_id": f"speaker-{i}"} for i in range(32)]
+    with store.open_store(tmp_path, write=True) as txn:
+        for i, row in enumerate(batch):
+            role = {"delegation_role": "subagent" if i % 2 else "root"}
+            seed_old_task(txn, row["task_id"], **(role if i % 4 < 2 else {"metadata": role}))
+    costs = []
+    for count in (10, 2000):
+        with store.open_store(tmp_path, write=True) as txn:
+            for i in range(count):
+                seed_old_task(txn, f"other-{i}")
+            txn.conn.execute("ANALYZE")
+        with monkeypatch.context() as trace:
+            steps = []
+            _traced(trace, steps=steps)
+            assert room_messages.classified(batch, registry.RoomResolver(tmp_path, strict=True)) == batch[::2]
+            costs.append(len(steps))
+    assert 0 < costs[1] <= 2 * costs[0], costs
+
+
+def test_classified_batches_padded_and_nul_task_ids_without_truncation(tmp_path, monkeypatch):
+    from tests._bindings import _traced
+    from tests._store_shared import seed_result
+
+    sub, meta_sub = {"delegation_role": "subagent"}, {"metadata": {"delegation_role": "subagent"}}
+    root = {"delegation_role": "root"}
+    for tid, extra in (("pfx", root), ("pfx\x00child", sub), ("pfx\x00mixed", root), (" pfx\x00mixed ", meta_sub),
+                       (" raw", {}), ("raw\x00child", {}), (" raw\x00child ", meta_sub), ("strip\x00only", meta_sub),
+                       (" raw\x00typed ", sub), ("pad-39", sub), ("z-typed-tail", sub), ("z-legacy-tail", meta_sub)):
+        seed_result(tmp_path, tid, {"chat_id": 7, "status": "running", **extra})
+
+    def row(tid):
+        return {"direction": "out", "chat_id": 7, "task_id": tid, "text": tid}
+
+    special = [row(tid) for tid in (" pfx ", " pfx\x00child ", " pfx\x00mixed ", " raw\x00child ", "raw\x00child",
+                                    " strip\x00only ", " raw\x00typed ")]
+    batch = [*special, *(row(f"batch-{i:04d}") for i in range(1000)), *(row(f" pad-{i:02d} ") for i in range(40)),
+             row("z-typed-tail"), row("z-legacy-tail")]
+    hidden = {" pfx\x00child ", " raw\x00child ", " pad-39 ", "z-typed-tail", "z-legacy-tail"}
+    expected = [entry for entry in batch if entry["task_id"] not in hidden]
+    seen = _traced(monkeypatch)
+    assert room_messages.classified(batch, registry.RoomResolver(tmp_path, strict=True)) == expected
+    assert 2 <= len([sql for sql in seen if "from meta" not in sql.lower()]) <= 24
+    assert room_messages.classified(special, registry.RoomResolver(tmp_path, strict=True)) == expected[:5]
 
 
 def test_binding_delta_includes_descendant_deliveries_and_replies_to_their_work(bus):

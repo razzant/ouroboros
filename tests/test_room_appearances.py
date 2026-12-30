@@ -1760,6 +1760,50 @@ def test_an_older_bodys_archive_import_below_the_mark_is_derived_by_its_segment(
     assert {room["chat_id"]: room["revision"] for room in ds.rooms(tmp_path)} == revisions
 
 
+def test_older_import_batches_role_reads_but_dates_each_row_and_settles_the_whole_segment(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import, room_appearances as ra, room_messages, store
+    from tests._bindings import _traced
+    from tests._dialogue import seed
+    from tests._store_shared import seed_result
+
+    room = _project(tmp_path, "nova")
+    child = {"delegation_role": "subagent"}
+    for tid in ("typed", "legacy", "tail"):
+        seed_result(tmp_path, tid, {"status": "running", "chat_id": room,
+                                   **(child if tid == "typed" else {"metadata": child})})
+    rows = [{"ts": f"2026-10-01T00:00:{i:02d}Z", "chat_id": room, "direction": "out", "task_id": tid, "text": tid}
+            for i, tid in enumerate(["typed", "legacy"] * 8 + ["tail"])]
+    rows[0].update(chat_id=1, type="main_notice", delegation_role="root")
+    monkeypatch.setattr(ra, "_BATCH", len(rows) - 1)
+    seed(tmp_path, archives={"chat_20261001T000000.jsonl": rows})
+    with monkeypatch.context() as older:
+        older.setattr(dialogue_import, "import_keys", lambda *_: None)
+        dialogue_import.run_dialogue_import(tmp_path)
+    debt = ds.meta(tmp_path, ds.APPEARANCES_AWAITING)
+    assert debt and ra.mark(tmp_path) == ds.stream_end(tmp_path, "chat")
+    seq = ds.rows_by_identity(tmp_path, 1, rows[0]["ts"])[0].seq
+    # The regular import shares the recovered child role even with the stamped row.
+    assert not ds.meta(tmp_path, room_messages.REVISION_KEY)
+
+    with store.open_store(tmp_path, write=True) as txn:
+        saved = txn.body_text("tail")
+        txn.conn.execute("UPDATE task_bodies SET body='not-json' WHERE task_id='tail'")
+    with pytest.raises(store.StoreError):
+        ra.run(tmp_path, lambda: False)
+    assert ds.meta(tmp_path, ds.APPEARANCES_AWAITING) == debt
+    assert not _index_keys(tmp_path, seq) and not ds.meta(tmp_path, room_messages.REVISION_KEY)
+
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='tail'", (saved,))
+    seen = _traced(monkeypatch)
+    assert ra.run(tmp_path, lambda: False)["state"] == "done"
+    reads = [sql for sql in seen if "delegation_role" in sql and "parent_task_id" not in sql]
+    assert 0 < len(reads) <= 4  # two pages, at most one typed and one metadata lookup each
+    assert not ds.meta(tmp_path, ds.APPEARANCES_AWAITING) and _index_keys(tmp_path, seq) == {f"room:{room}"}
+    with ds.transaction(tmp_path, write=False) as conn:
+        assert conn.execute("SELECT at FROM room_messages WHERE chat_id=?", (room,)).fetchone()[0] == rows[0]["ts"]
+
+
 def _legacy_reply(target, ts, client_id, *, chat_id=1):
     """A Reply an older body saved: its reference resolved then, without ``target_home``."""
     from ouroboros.chat_references import reference_from_row
