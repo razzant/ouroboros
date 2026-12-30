@@ -270,6 +270,44 @@ def test_pending_job_settles_after_foreground_repair(root):
     assert maintenance.run_job(root, "binding_keys") is None
 
 
+@pytest.mark.parametrize("prior", [None, "done"])
+def test_interrupted_job_reports_committed_binding_damage_once(root, prior):
+    from ouroboros.server_liveness import job_facts
+
+    if prior == "done":
+        with store.open_store(root, write=True) as txn:
+            _old_put(txn, "t", _row("t"))
+        assert maintenance.run_job(root, "binding_keys")["state"] == "done"
+    else:
+        sb.bind(root, _row("t"), {})
+    assert "binding_keys" not in maintenance.due(root, lane="ordinary")
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bindings SET facts='{' WHERE task_id='t'")
+
+    # Leave the last page committed without letting maintenance._resumable record its result.
+    assert sb.fill_index(root, lambda: False) == {"state": "failed", "items": 1}
+    store.close_connections(store.store_path(root))
+    assert job_facts(root).get("binding_keys", {}).get("state") == prior
+    assert "binding_keys" in maintenance.due(root, lane="ordinary")
+    with pytest.raises(index.UnreadableBinding):
+        sb.select_bindings(root, project_ids=["missing"])
+
+    assert maintenance.run_job(root, "binding_keys") == {"state": "failed", "items": 0}
+    assert job_facts(root)["binding_keys"]["state"] == "failed"
+    assert "binding_keys" not in maintenance.due(root, lane="ordinary")
+    assert maintenance.run_job(root, "binding_keys") is None
+
+    with store.open_store(root, write=True) as txn:
+        _old_put(txn, "t", _row("t"), update=True)
+    assert sb.fill_index(root, lambda: False) == {"state": "done", "items": 1}
+    assert list(sb.select_bindings(root, project_ids=["alpha"]).rows) == ["t"]
+    assert job_facts(root)["binding_keys"]["state"] == "failed"
+    assert "binding_keys" in maintenance.due(root, lane="ordinary")
+    assert maintenance.run_job(root, "binding_keys") == {"state": "done", "items": 0}
+    assert job_facts(root)["binding_keys"]["state"] == "done"
+    assert "binding_keys" not in maintenance.due(root, lane="ordinary")
+
+
 def _fill_first_page(root, monkeypatch, before):
     monkeypatch.setattr(index, "_PAGE", 1)
 

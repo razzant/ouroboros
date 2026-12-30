@@ -406,8 +406,10 @@ def due(txn, epoch: str, failed: bool) -> bool:
     if current.state == "missing":
         return bool(txn.conn.execute("SELECT 1 FROM task_bindings LIMIT 1").fetchone()
                     or txn.conn.execute(_OBJECTS, tuple(_SCHEMA)).fetchone())
-    return current.before is not None or bool(txn.conn.execute(
-        f"SELECT 1 FROM meta m WHERE {_DIRTY} LIMIT 1").fetchone()) or (failed and not damaged(txn))
+    if current.before is not None or txn.conn.execute(f"SELECT 1 FROM meta m WHERE {_DIRTY} LIMIT 1").fetchone():
+        return True
+    # A crash after the last page commits can leave either damage or its repair unreported.
+    return damaged(txn) != failed
 
 
 @dataclass(frozen=True)
