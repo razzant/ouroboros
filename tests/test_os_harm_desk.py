@@ -82,7 +82,8 @@ def test_a_command_that_contains_a_probe_is_an_action():
         assert not is_read(forged)
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="the official guest runs bash")
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"),
+                    reason="the guest action needs Bash on a POSIX host (Windows may start WSL)")
 def test_a_shell_action_keeps_the_commands_own_output_and_exit_code():
     done = subprocess.run([sys.executable, "-c", official_action(["bash", "-lc", "echo out; echo err >&2; exit 3"])],
                           capture_output=True, text=True)
