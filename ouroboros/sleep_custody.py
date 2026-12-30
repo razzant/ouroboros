@@ -6,8 +6,10 @@ exact run identities before the actor releases its process; its identity is
 provenance, not a lease or a Resume grant. Discovery uses current actor/queue
 carriers, never task history. Notifications are optional hints. A sleep binds
 its sleep identity and may wake; an authority park binds by its pause identity
-alone and never wakes by itself: only an explicit Resume returns its author.
+alone and returns once that authority reads again, or by an explicit Resume.
 A started review panel's run keeps its own controller and is not transferred.
+A warm sleep saved only as its worker stopped asked for no receipt: an explicit
+Resume proves the runs it returns to (``observe_warm_return``).
 """
 from __future__ import annotations
 
@@ -310,8 +312,59 @@ def observe_return(root: Any, task_id: str, external: dict) -> dict:
     return {"binding": receipt["binding"], "active": True, "runs": receipt["runs"]}
 
 
+def observe_warm_return(root: Any, task: dict, external: dict) -> dict:
+    """The same, for one explicit Resume of a warm sleep saved only as its worker stopped.
+
+    No receipt names its runs, so each one this Resume found open must be the task's own by the binding its start
+    recorded; an unknown start, a panel's run or another authority returns none of them. A review that cannot change
+    the work is left to its controller. My human's Restart and a Panic end delegated runs: they give none back live.
+    """
+    from ouroboros.budget_pause import saved_budget_pause
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.delegate_custody_current import task_snapshot
+    from ouroboros.delegate_recovery import _successor_binding_mismatch
+    from ouroboros.external_runs import EXTERNAL_STOP_UNKNOWN
+    from ouroboros.presence_message_facts import with_told_objective
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import current_stop, retained_warm_sleep
+
+    task_id, stop = str(task.get("id") or ""), current_stop(task)
+    held = [run for run in external.get("runs") or [] if run.get("independent_review") is not True]
+    if not held or stop.get("cause") == "panic" or stop.get("door") == "owner_restart":
+        return {}
+    try:
+        result = load_task_result(root, task_id, strict=True) or {}
+        row = saved_budget_pause(result)
+        if row.get("external_custody") or not retained_warm_sleep(row, result.get("owner_wait")):
+            return {}
+        # The task as its worker's context bound each start (``authority_fingerprint_from_context``): no constraint is
+        # ``{}`` there and None in a root's queue row, one authority with two digests.
+        author = with_told_objective({**task, "drive_root": task.get("drive_root") or str(root),
+                                      "task_constraint": task.get("task_constraint") or {},
+                                      "task_contract": build_task_contract(task)})
+        runs = task_snapshot(root, task_id)["runs"]
+        for run in held:
+            bound = runs.get(run["run_id"])
+            if (bound is None or bound.invocation_id != run["invocation_id"] or bound.review_owned
+                    or run["state"] == EXTERNAL_STOP_UNKNOWN or _successor_binding_mismatch(
+                        {**vars(bound), "actor_binding_source": "current_custody_holder"}, author)):
+                return {}
+        pairs = [[run["run_id"], run["invocation_id"]] for run in held]
+        runtime = _runtime(root)
+        if runtime is None or not runtime.ensure_runs(pairs, task_id=task_id):
+            return {}
+    except Exception:
+        log.debug("Warm-return observation unavailable for %s", task_id, exc_info=True)
+        return {}
+    return {"binding": _binding(task_id, row), "active": True, "runs": pairs}
+
+
 def return_allowed(task_id: str, row: dict, external: dict) -> bool:
+    from ouroboros.work_stop import saved_warm_sleep
+
     receipt, observed = accepted_receipt(task_id, row), external.get("body_custody") or {}
+    if not row.get("external_custody") and saved_warm_sleep(row):  # only this Resume's own observation answers
+        receipt = {"binding": _binding(task_id, row), "runs": observed.get("runs") or []}
     return bool(receipt and observed.get("active") and observed.get("binding") == receipt["binding"]
                 and observed.get("runs") == receipt.get("runs") and external.get("custody_read") == "ok"
                 and all([str(run.get("run_id") or ""), str(run.get("invocation_id") or "")] in receipt["runs"]

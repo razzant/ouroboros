@@ -244,6 +244,15 @@ def saved_warm_sleep(pause: dict) -> bool:
             and sleep.get("mode") == "warm" and bool(sleep.get("sleep_id")))
 
 
+def retained_warm_sleep(pause: dict, wait: Any) -> bool:
+    """That sleep beside the wait it was saved from: one write left both, for the same attempt and sleep."""
+    return (saved_warm_sleep(pause) and isinstance(wait, dict) and wait.get("state") == "retained"
+            and wait.get("reason") == "sleep" and bool(pause.get("retained_owner_wait_id"))
+            and wait.get("wait_id") == pause["retained_owner_wait_id"]
+            and wait.get("task_attempt") == pause.get("task_attempt")
+            and (wait.get("sleep") or {}).get("sleep_id") == pause["sleep"]["sleep_id"])
+
+
 def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
     """Only this root's saved child work or retained warm sleep can take the app-stop selection path."""
     hold = hold_fact(task) or {}

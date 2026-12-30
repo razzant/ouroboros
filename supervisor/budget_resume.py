@@ -20,7 +20,7 @@ from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.usage_origin import payer_root
 from ouroboros.work_stop import (
     SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, hold_fact, release_refusal,
-    retain_consumed_selection, saved_warm_sleep,
+    retain_consumed_selection, retained_warm_sleep,
 )
 from ouroboros.utils import utc_now_iso
 
@@ -75,7 +75,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps, fence=None):
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
-    external = observe_resume_task_runs(result_root, task_id, tree=tree, fence=fence,
+    external = observe_resume_task_runs(result_root, task_id, task=task, tree=tree, fence=fence,
         reason="budget_resume_uncovered_cost", request_stop=not (owner_paused or reason in RETAINED_REASONS))
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
@@ -270,7 +270,8 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
                  if isinstance(run, dict) and str(run.get("state") or "") != EXTERNAL_STOP_CONFIRMED
                  and not (panel_owned and run.get("review_owned")) and run.get("independent_review") is not True]
     if unsettled and reason in RETAINED_REASONS:
-        if return_allowed(task_id, row, external if reason == "sleep" else {**external, "runs": unsettled}):
+        cold_sleep = reason == "sleep" and row.get("external_custody")  # its receipt answers for every open run
+        if return_allowed(task_id, row, external if cold_sleep else {**external, "runs": unsettled}):
             unsettled = []  # same author's retained dependency, not a stop receipt
     if unsettled:
         try:
@@ -927,11 +928,8 @@ def _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state, r
     task_id = task["id"]
     root_id = task.get("root_task_id")
     requester, phase = child_request_dispatch(task_id)
-    if not (requester == selected_by and phase and app_stop_child_hold(task, root_id) and saved_warm_sleep(row)
-            and isinstance(retained_wait, dict) and retained_wait.get("state") == "retained"
-            and retained_wait.get("reason") == "sleep" and row.get("retained_owner_wait_id")
-            and retained_wait.get("wait_id") == row["retained_owner_wait_id"]
-            and retained_wait.get("task_attempt") == row.get("task_attempt")):
+    if not (requester == selected_by and phase and app_stop_child_hold(task, root_id)
+            and retained_warm_sleep(row, retained_wait)):
         return missing_root_resume_grant(q, task, root_id, root_state["basis"]["actor_id"])
     meta = q.RUNNING.get(requester) or {}
     if not child_resume_dispatch_matches(meta, phase):

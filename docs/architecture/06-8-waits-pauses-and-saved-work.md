@@ -51,7 +51,7 @@ Code: `llm_stream.py` (putting replies together), `llm_observability.py` (their 
 
 ### Exact budget pause and Resume
 
-**A limit pauses work and loses none of it.** When a money limit blocks a call after work has begun, the host saves the task's exact state, puts it back into the queue under the same id and buys no last answer. A limit of the tree or of the whole work closes new calls for the whole tree; the total budget holds only the task that met it. The paused task's delegated runs are asked to stop, and while one may still be writing, Resume answers `external_runs_unsettled`. A live call and a turn of an outside chat that was not moved into a Project cannot be paused (`exact_pause_unavailable`): they end without their unsaved state. As a rule so does a wake of my own clock (§6.13).
+**A limit pauses work and loses none of it.** When a money limit blocks a call after work has begun, the host saves the task's exact state, requeues it under the same id and buys no last answer. A limit of the tree or of the whole work closes new calls for the whole tree; the total budget holds only the task that met it. The task's delegated runs are asked to stop, and Resume answers `external_runs_unsettled` while one may still write. A live call and a turn of an outside chat not moved into a Project cannot be paused (`exact_pause_unavailable`): they end without their unsaved state. As a rule so does a wake of my own clock (§6.13).
 
 **A record that cannot be read is not a spent limit.** It causes a technical pause of the one task that met it, and its delegated runs go on. For most such causes the host checks again and grants one Resume by itself, if no Stop, Pause, Panic or limit forbids it. The others wait for a Resume, as all do after my human's Restart; after a Panic all wait for my human.
 
@@ -75,7 +75,7 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 **A configured API helper's lost reply** (§6.3) wakes its parent's `delegate_wait` and, for the parent or verified Continue successor, any other wait naming the helper, even beside its end. Once shown, it wakes no other wait of that reader, even after Resume.
 
-**A warm sleep** keeps the browser and services but costs no worker slot. A root keeps its folder's writing turn. Conversation turns hold none. The host refuses warm sleep if another tree I await needs that folder to start.
+**A warm sleep** keeps the browser and services but costs no worker slot. A root keeps its folder's writing turn. Conversation turns hold none. The host refuses it if another tree I await needs that folder to start.
 
 **A cold sleep** closes the browser and frees the worker. The host watches ordinary delegated runs and stops none on wake. Live services or local reviews rule out cold to protect unsent requests, even a skill review starting after install or update. A root usually yields its folder (§6.15), so I commit first or sleep warm.
 

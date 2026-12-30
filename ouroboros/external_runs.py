@@ -479,6 +479,24 @@ def passed_reviews_notice(observation: Any) -> str:
             "change this work. Its outcome and cost were unresolved at that grant.") if rows else ""
 
 
+def returned_runs_notice(observation: Any, *, receipt: Any = None) -> str:
+    """A sleep's return to its author's own runs: with the body's cold ``receipt``, every run it kept; without it,
+    those an explicit Resume proved for a sleep saved only as its worker stopped (``sleep_custody.observe_warm_return``;
+    a review that cannot change the work is not among them). ``""`` for any other return."""
+    observation, author = observation or {}, "You remain their author and may inspect, answer, message or cancel them"
+    if receipt:
+        return (f"[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. {author}; "
+                f"{ANY_MAY_STILL_RUN}. Retained output is not consumed or accepted. Current observations: "
+                + json.dumps(observation.get("runs") or [], ensure_ascii=False))
+    if not observation.get("body_custody"):
+        return ""
+    own = [row for row in observation["runs"] if row.get("independent_review") is not True]
+    return ("[SYSTEM NOTICE]\nThis Resume returned you to your own delegated runs and started none of them again. "
+            f"{author}. The stop that saved this sleep may already have asked one to end: that request stands, so it "
+            "may end at any moment. Retained output is not consumed or accepted. As this Resume observed them:"
+            + held_run_lines({"runs": own}))
+
+
 def held_run_lines(observation: Dict[str, Any]) -> str:
     """A return's list of the delegated runs its task holds, each line on a new one: a start without a run id by its
     invocation; a review that cannot change the work said as that; any other run without a confirmed end as a writer to

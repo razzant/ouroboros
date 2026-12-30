@@ -6,6 +6,7 @@ sleep and the supervisor-side context and parked row (``test_budget_pause_exact`
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from types import SimpleNamespace
@@ -123,6 +124,25 @@ def _save_warm_sleep(root, task_id, *, attempt=1):
                         "wake_at": "2099-01-01T00:00:00+00:00"}
     wait = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, loop.accumulated_usage, 4, [], set())
     return owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+
+
+def _own_start(root, task):
+    """The binding ``delegate_start`` records of a task's own run: leaf, order and the task as its worker's context
+    states it, never as its queue row does."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.contracts.task_contract import attach_task_contract
+    from ouroboros.presence_message_facts import with_told_objective
+    from ouroboros.subagent_work_order import start_binding_fingerprints
+
+    held = with_told_objective(attach_task_contract(copy.deepcopy(
+        {**task, "drive_root": task.get("drive_root") or str(root)})))
+    ctx = SimpleNamespace(task_id=held["id"], task_metadata=held["metadata"], task_contract=held["task_contract"],
+                          task_constraint=normalize_task_constraint(held.get("task_constraint")), **{
+                              name: held.get(name) for name in ("drive_root", "workspace_root", "workspace_mode",
+                                                                "executor_ref")})
+    order, authority = start_binding_fingerprints(ctx, "the order")
+    return {"selected_subagent_id": "writer", "config_fingerprint": "c" * 64, "work_order_fingerprint": order,
+            "authority_fingerprint": authority}
 
 
 def _fast_hold(monkeypatch, budget_pause):

@@ -356,9 +356,10 @@ def pending_tool_call_ids(messages: List[Dict[str, Any]]) -> List[str]:
 # --- external custody (owner Q8): ``external_runs`` owns the one observer ------------
 
 from ouroboros.external_runs import (  # noqa: E402,F401 -- the pause's historical import surface
-    ANY_MAY_STILL_RUN, EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
+    EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
     STOP_POLICIES, STOP_POLICY_ALL, STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED,
-    episode_fields, held_run_lines, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
+    episode_fields, held_run_lines, observe_task_runs, owner_pause_runs, passed_reviews_notice, returned_runs_notice,
+    task_owned_runs_open,
 )
 from ouroboros.review_operation import drain_local_review_attempts  # noqa: E402
 
@@ -1348,12 +1349,8 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
         messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
                         ctx=ctx, by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
-        if row.get("external_custody"):
-            messages.append({"role": "user", "content": (
-                "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
-                f"You remain their author and may inspect, answer, message or cancel them; {ANY_MAY_STILL_RUN}. "
-                "Retained output is not consumed or accepted. Current observations: "
-                + json.dumps(external, ensure_ascii=False))})
+        if returned := returned_runs_notice(external_observation, receipt=row.get("external_custody")):
+            messages.append({"role": "user", "content": returned})
         model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
                                            shown=external if row.get("external_custody") else ())
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept

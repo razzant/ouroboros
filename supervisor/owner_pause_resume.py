@@ -49,12 +49,18 @@ def settle_resume_claims(root, tree, fence):
                 settle_saved(root, gateway, {**row, "invocation_id": key}, resume_fence=fence)
 
 
-def observe_resume_task_runs(root, task_id, *, tree, fence, **kwargs):
+def observe_resume_task_runs(root, task_id, *, task, tree, fence, **kwargs):
     from ouroboros.budget_pause import observe_task_runs
+    from ouroboros.owner_pause import fence_closed
+    from ouroboros.sleep_custody import observe_warm_return
 
     if task_id == tree:  # a child door is not a grant over its siblings
         settle_resume_claims(root, tree, fence)
-    return observe_task_runs(root, task_id, **kwargs)
+    external = observe_task_runs(root, task_id, **kwargs)
+    # A closed Pause waits for the runs it stopped; an automatic wake never comes through this door.
+    if not fence_closed(fence) and (body := observe_warm_return(root, task, external)):
+        external["body_custody"] = body
+    return external
 
 
 def resume_writers(q, tree, *, drive_root, owner_pause_fence_id, gaps, selected=None):

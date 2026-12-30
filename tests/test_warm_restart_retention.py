@@ -5,7 +5,9 @@ provider or application process. Legacy carriers model the pre-fix stop output.
 """
 from __future__ import annotations
 
+import copy
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +22,7 @@ from tests.test_restart_retention import _pool_events
 
 
 
-def _park(root, workers, reason, *, direct=False, attempt=1):
+def _park(root, workers, reason, *, direct=False, attempt=1, answered=False):
     tid = "saved-warm"
     write_task_result(root, tid, STATUS_RUNNING, chat_id=0, task_attempt=attempt,
                       root_task_id=tid, _is_direct_chat=direct,
@@ -44,7 +46,9 @@ def _park(root, workers, reason, *, direct=False, attempt=1):
                             "wake_at": "2099-01-01T00:00:00+00:00", "senders": []}
     elif reason == "review":
         extra["review_binding"] = "paid-review"
-    # call_a completed; call_b was sent without a result. Neither may replay.
+    # call_a completed; call_b was sent without a result, unless ``answered``. Neither may replay.
+    if answered:
+        limit.messages.append({"role": "tool", "tool_call_id": "call_b", "content": "done b"})
     wait = owner_wait.checkpoint_owner_wait(ctx, limit.messages, {}, limit.accumulated_usage,
                                             4, [], {"seen-owner"}, **extra)
     owner_wait.set_owner_wait(root, tid, {**wait, "state": "waiting"})
@@ -181,6 +185,70 @@ def test_retained_warm_pause_resumes_without_replaying_effects(tmp_path, monkeyp
     assert budget_pause.budget_pause_row(tmp_path, "saved-warm")["grant"]["consumed_at"]
     with pytest.raises(ValueError):
         budget_pause.load_budget_pause(ctx, task["_budget_pause_resume"])
+
+
+@pytest.mark.parametrize("opening", ["typed", "forwarded"])
+def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once(tmp_path, monkeypatch, opening):
+    """A session asked its author while a stop ended the author's worker. The binding taken from that worker's real
+    context proves the session, so one Resume lets the author read the question it has not seen. A reviewer's question
+    beside it stays with its controller, and the engine is asked nothing."""
+    from ouroboros import sleep_custody
+    from ouroboros.agent import Env, OuroborosAgent
+    from ouroboros.contracts.task_contract import attach_task_contract
+    from ouroboros.delegate_collection import BodyRuntime
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.gateways import claudexor
+    from ouroboros.subagent_work_order import start_binding_fingerprints
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._run_wait_shared import held_run
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    words, forward = "Compare the two trail maps", "[Forwarded; its text is the next line]\nCompare the two trail maps"
+    opened = {"origin_message_ref": {"chat_id": 0, "client_message_id": "original"}, "origin_message_text": words}
+    if opening == "forwarded":
+        opened["origin_message_snapshot"] = {"input": {"source": "owner_forward", "content": forward}}
+    admitted = attach_task_contract({"id": "saved-warm", "type": "task", "chat_id": 0, "root_task_id": "saved-warm",
+                                     "_attempt": 1, "text": words, "metadata": opened})
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kw: ([], {}))
+    worker = OuroborosAgent(Env(repo_dir=tmp_path, drive_root=tmp_path))
+    author = worker._prepare_task_context(copy.deepcopy(admitted))[0]
+    assert author.task_contract["objective"] == (forward if opening == "forwarded" else words)
+    order, authority = start_binding_fingerprints(author, "the order")
+    ctx, limit, _wait, task = _park(tmp_path, workers, "sleep", answered=True)
+    task.update(admitted)
+    held_run(tmp_path, "own-session", "saved-warm", asks="own-question", access="workspace_write",
+             selected_subagent_id="writer", config_fingerprint="c" * 64, work_order_fingerprint=order,
+             authority_fingerprint=authority)
+    held_run(tmp_path, "panel-run", "saved-warm", asks="panel-question", source="review_substrate",
+             authority_source="readonly")
+    saved = _stop_boot(queue, workers, set())
+    assert budget_hold_fact(saved)["reason"] == "saved_sleep_recovery"
+
+    # The body's own check and record of the runs it answers for, without its threads.
+    body = SimpleNamespace(root=tmp_path, active=True, lock=threading.Lock(), changed=threading.Event(),
+                           requested=set())
+    body.ensure_runs = lambda pairs, *, task_id="": BodyRuntime.ensure_runs(body, pairs, task_id=task_id)
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: body)
+    monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *_a, **_k: pytest.fail("a return asks no engine"))
+    assert not any(woken["ok"] for woken in wake_ready_sleepers(queue)) and not body.requested
+    returned = queue.resume_budget_paused_task("saved-warm")
+    assert returned["ok"] and body.requested == {"own-session"}, returned
+    ctx.budget_pause_resume = saved["_budget_pause_resume"]
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    messages = []
+    budget_pause.resume_paused_loop(SimpleNamespace(_ctx=ctx), budget_pause.load_budget_pause(ctx), messages, {}, {},
+                                    set(), budget_remaining_usd=5.0)
+    assert messages[:len(limit.messages)] == limit.messages
+    told = [str(message["content"]) for message in messages[len(limit.messages):]]
+    assert sum("own-question" in text for text in told) == 1 and "panel-question" not in "".join(told), told
+    assert any("returned you to your own delegated runs" in text and "run own-session" in text for text in told), told
+    assert ctx._sleep_interaction_seen == {"own-session": ["own-question"]}
+    assert not run(tmp_path, "own-session").settled
+    with pytest.raises(ValueError):
+        budget_pause.load_budget_pause(ctx, saved["_budget_pause_resume"])
 
 
 @pytest.mark.parametrize(("reason", "ack"), [("owner_pause", False), ("sleep", True)])

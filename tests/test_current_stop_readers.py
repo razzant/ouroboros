@@ -1142,6 +1142,45 @@ def test_running_root_selects_only_its_app_stop_helper(tmp_path, monkeypatch, al
             assert bool(sent[0].get("_working_recovery")) == (target == "helper-a")
 
 
+@pytest.mark.parametrize(("door", "own"), [("parent", True), ("owner", True), ("parent", False)])
+def test_either_explicit_door_returns_a_helper_once_to_its_own_open_session(tmp_path, monkeypatch, door, own):
+    """The application stop saved the helper's warm sleep and its session went on. Its running root's selection and my
+    human's press each return that helper with that session; one bound to another authority returns nothing."""
+    from ouroboros import sleep_custody
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb
+    from tests._budget_pause_exact_helpers import _own_start
+    from tests._run_wait_shared import held_run
+
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=True, warm_child=True)
+    dispatched = _wake_app_stop_root(tree, tmp_path, monkeypatch)
+    [helper] = [row for row in tree.workers.PENDING if row["id"] == "helper-a"]
+    held_run(tmp_path, "helper-session", "helper-a", root_task_id="root-1", access="workspace_write", **{
+        **_own_start(tmp_path, helper), **({} if own else {"authority_fingerprint": "f" * 64})})
+    session, asked, outcomes = [["helper-session", "invoke-helper-session"]], [], []
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+        ensure_runs=lambda pairs, *, task_id="": asked.append((pairs, task_id)) or True))
+    if door == "owner":
+        outcomes.append(_press_resume(tree.queue, "helper-a"))
+    else:
+        root, events = _root_ctx(tmp_path), []
+        root.model_wait_context.task, root.event_queue = dispatched, SimpleNamespace(put_nowait=events.append)
+        monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+        join_ledger._resume_child_task(root, "helper-a", reason="its session is still open")
+        eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
+    [outcome], before = outcomes, len(tree.sent)
+    assert outcome["ok"] is own and asked == ([(session, "helper-a")] if own else []), outcome
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()  # another tick must not repeat an accepted launch
+    sent = tree.sent[before:]
+    if own:
+        assert [row["id"] for row in sent] == ["helper-a"]
+        assert sent[0]["_budget_pause_resume"]["external_runs"]["body_custody"]["runs"] == session
+    else:
+        assert outcome["error"] == "external_runs_unsettled" and eb.budget_hold_fact(helper) and not sent, outcome
+
+
 @pytest.mark.parametrize("limit,expected,explicit_grant", [
     ("deadline", "deadline_passed", False), ("lifetime", "lifetime_exhausted", False),
     ("split_paid", "budget_still_exhausted", False), ("split_zero", None, False),

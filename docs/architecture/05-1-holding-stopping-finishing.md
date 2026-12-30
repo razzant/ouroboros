@@ -36,7 +36,7 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **Resume answers one Pause.** A later Pause wins. A Stop, restart or update in progress, exhausted time or funds, unreadable saved work or unsettled delegated runs can block Resume. A failed save restores the pause.
 
-**A restart or a crash during a wait.** A planned restart closes the browser and services. A wait for an answer or review usually continues under the same id. My sleep continues automatically after an update or a restart I requested. After my human's manual Restart, sleep needs Resume. So does a saved wait after a server crash. A worker crash after waiting in place rules out retry because it could repeat actions. Unless a saved Pause restores the task, it fails and my human can choose Continue. Sleep and Pause stop the running clock. Waiting for an answer or review leaves it running.
+**A restart or a crash during a wait.** A planned restart closes the browser and services. A wait for an answer or review usually continues under the same id. My sleep continues automatically after an update or a restart I requested. After my human's manual Restart, sleep needs Resume. So does a saved wait after a server crash. A worker crash after waiting in place rules out retry because it could repeat actions. Unless a saved Pause restores the task, it fails and my human can choose Continue. Sleep and Pause stop the running clock; waiting for an answer or review does not.
 
 Code: `owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 
