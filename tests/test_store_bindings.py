@@ -14,7 +14,7 @@ import pytest
 
 from ouroboros import projects_registry as registry, store, store_bindings as sb
 from ouroboros.store import StoreMigrating, StoreRetired
-from tests._bindings import load_bindings
+from tests._bindings import _traced, load_bindings
 
 
 def _row(task_id, project="room-a", chat=101, *, text=None, ref=None, **extra):
@@ -414,29 +414,6 @@ def test_a_sealed_page_never_silently_omits_a_founding_message_while_the_binding
     heal_bindings(root)
 
 
-def _traced(monkeypatch, *, steps=None):
-    """Every statement the store's transactions run while patched (``store.open_store``)."""
-    import contextlib
-
-    seen, real = [], store.open_store
-
-    @contextlib.contextmanager
-    def traced(*args, **kwargs):
-        with real(*args, **kwargs) as txn:
-            txn.conn.set_trace_callback(seen.append)
-            if steps is not None:
-                txn.conn.set_progress_handler(lambda: steps.append(1) or 0, 1)
-            try:
-                yield txn
-            finally:
-                if steps is not None:
-                    txn.conn.set_progress_handler(None, 0)
-                txn.conn.set_trace_callback(None)
-
-    monkeypatch.setattr(store, "open_store", traced)
-    return seen
-
-
 def test_one_bind_runs_the_same_statements_over_ten_rows_as_over_thousands(tmp_path, monkeypatch):
     """The bind's cost is flat in the bindings it does not touch: one keyed read, one write, the two meta keys,
     whatever the table holds (never a whole-map read or rewrite)."""
@@ -662,6 +639,43 @@ def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
     assert row["project_id"] == "room-a" and row["import_conflict"]["project_id"] == "room-b"
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [event["kept"]["project_id"] for event in events if event["type"] == "binding_import_conflict"] == ["room-a"]
+
+
+@pytest.mark.parametrize("damage", [
+    None,
+    "DELETE FROM binding_texts WHERE digest=?",
+    "UPDATE binding_texts SET text=x'ff' WHERE digest=?",
+], ids=["intact", "missing", "damaged"])
+def test_an_import_conflict_adds_its_note_and_leaves_the_rows_copy_alone(root, damage):
+    """Only the facts gain the note. The digest stays even when its copy cannot be read, so a content reader still
+    names the gap and the export still lists the task. An enrichment later in the same file works as before."""
+    digest = sb.text_digest("kept words")
+    _bind(root, _row("t1", ref=_ref(client="c1"), text="kept words"))
+    _bind(root, _row("t2", origin_absent="system"))
+    if damage:
+        with store.open_store(root, write=True) as txn:
+            assert txn.conn.execute(damage, (digest,)).rowcount == 1
+    before = sb.task_row(root, "t1")[1]
+    assert (sb.COPY_UNREADABLE in before) is bool(damage)
+    _legacy(root, {"t1": _row("t1", project="room-b", chat=202, ref=_ref(client="c2"), text="words of the file"),
+                   "t2": _row("t2", ref=_ref(client="c3"), text="opening of t2")})
+    outcome = sb.import_legacy(root)
+    assert (outcome["conflicts"], outcome["enriched"], outcome["texts"]) == (1, 1, 1), "the file's words reach t2 alone"
+    after = dict(sb.task_row(root, "t1")[1])
+    assert after.pop("import_conflict")["project_id"] == "room-b"
+    assert after == before, "a content reader meets the same opening or the same gap"
+    assert sb.task_row(root, "t2")[1]["source_text"] == "opening of t2"
+    with store.open_store(root, write=False) as txn:
+        assert txn.conn.execute("SELECT first_seq, seq, project_chat_id, text_digest FROM task_bindings "
+                                "WHERE task_id='t1'").fetchone()[:] == (1, 3, 101, digest)
+        assert txn.meta("binding_dirty:t1") is None, "the reverse keys were written with the note"
+    assert list(sb.select_bindings(root, project_ids=["room-a"]).rows) == ["t1", "t2"]
+    assert sb.COPY_UNREADABLE not in sb.projection(root)["t1"], "the mark is the reader's, never stored"
+    receipt = sb.export_for_older_body(root)
+    exported = json.loads(sb.legacy_path(root).read_text(encoding="utf-8"))["bindings"]["t1"]
+    assert receipt.get("texts_missing", []) == (["t1"] if damage else [])
+    assert exported.get("source_text") == (None if damage else "kept words")
+    assert sb.COPY_UNREADABLE not in exported
 
 
 def test_an_older_bodys_file_beside_an_empty_table_or_a_pending_import_is_kept_and_the_export_proceeds(tmp_path):

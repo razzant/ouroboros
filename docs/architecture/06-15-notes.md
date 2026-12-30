@@ -26,7 +26,9 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Bindings** in `state/current.sqlite` place a task by its own entry, then ancestors, then its admitted Project chat. Grouping can borrow a missing child's parent from another row. Indexed reads use each row's own links, with one map for selection and membership. With `strict=True`, failed reads keep answers owed rather than routing to Main, delay deletion, refuse starts and implicit chronicle writes, and leave a gap in plans. Retries keep the admitted row because folders can change.
 
-Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`.
+One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text. `select_in` shares the caller's snapshot; finish after closing it. Neither supplies a whole map. A historical room number can be a string; placement needs an integer. The dialogue reader alone resolves partial addresses. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
+
+Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `binding_keys.py`, `store_binding_index.py`.
 
 ### Work of a Project after a restart
 

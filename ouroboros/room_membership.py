@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any, Callable, FrozenSet, List, Mapping, Optional
 
+from ouroboros.binding_keys import lens_chat as opening_address
 from ouroboros.store_binding_rows import binding_address, room_address
 
 # ``chat_references.reference_from_row`` stamps what decides a Reply target's room, read at
@@ -131,14 +132,6 @@ def history_reservations(root, reserved=None, strict=False):
     if strict:
         return HistoryReservations(reserved_rooms(root))
     return history_index(root, lambda: HistoryReservations.display(_registry_snapshot(root, allow_missing=True)[0]["projects"]))
-
-
-def opening_address(value):
-    """A history-only chat number. Conversion does not authorize a task move."""
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError, OverflowError):
-        return None
 
 
 def history_address(row, reserved, *, opening=False, direct_only=False):

@@ -19,6 +19,9 @@ from ouroboros.answer_facts import (
     press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
     unavailable_submission, unrecorded_entry_input,
 )
+from ouroboros.binding_keys import (
+    owner_message_ref_is_valid, projectable_ref, source_ref_identity as _source_ref_identity,
+)
 from ouroboros.outcome_ending import DISPLAY_PHASE, FELL_SHORT, outcome_ending, recorded_phase
 from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
@@ -191,23 +194,6 @@ def build_owner_message_ref(*, chat_id: int, client_message_id: str, ts: str, te
     }
 
 
-def owner_message_ref_is_valid(ref: Any) -> bool:
-    """Whether a source ref has the complete host-minted owner-row identity."""
-    if not isinstance(ref, dict) or not {
-        "chat_id", "client_message_id", "ts", "text_sha256",
-    }.issubset(ref):
-        return False
-    digests = [ref["text_sha256"]] + ([ref["row_sha256"]] if "row_sha256" in ref else [])
-    return bool(
-        isinstance(ref.get("chat_id"), int)
-        and not isinstance(ref.get("chat_id"), bool)
-        and isinstance(ref.get("client_message_id"), str)
-        and isinstance(ref.get("ts"), str) and ref.get("ts")
-        and all(isinstance(digest, str) and len(digest) == 64 and
-                all(char in "0123456789abcdef" for char in digest) for digest in digests)
-    )
-
-
 def lens_bindings(bindings: Dict[Any, Any] | HistoryBindings, project_chat_id: Any) -> List[Dict[str, Any]]:
     """Indexed reads already placed each opening by reservation. A raw historical lens still
     admits numeric strings and skips unreadable rows, in binding order."""
@@ -218,17 +204,14 @@ def lens_bindings(bindings: Dict[Any, Any] | HistoryBindings, project_chat_id: A
             and opening_address(row.get("project_chat_id")) == chat]
 
 
-def projectable_ref(binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The binding's ``source_ref`` while its opening may show in the Project (``source_projectable``), else None."""
-    return ref if isinstance(ref := binding.get("source_ref"), dict) and binding.get("source_projectable", True) is True else None
-
-
 def source_refs_for_project(drive_root: Any, project_chat_id: int, *, bindings=None) -> List[Dict[str, Any]]:
-    """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``)."""
-    from ouroboros.projects_registry import project_task_bindings
+    """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``): of the map its caller
+    holds, else of that lens's rows alone, read now (``store_bindings.select_bindings``; typed errors when it cannot)."""
+    if bindings is None:
+        from ouroboros.store_bindings import select_bindings
 
-    same = lens_bindings(project_task_bindings(drive_root) if bindings is None else bindings, project_chat_id)
-    return [dict(ref) for ref in physical_origin_refs(drive_root, same) if ref]
+        bindings = select_bindings(drive_root, project_chats=(project_chat_id,)).rows
+    return [dict(ref) for ref in physical_origin_refs(drive_root, lens_bindings(bindings, project_chat_id)) if ref]
 
 
 def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Optional[Dict[str, Any]]]:
@@ -421,18 +404,6 @@ def bound_room_chat(rooms: Callable[..., int], row: Dict[str, Any]) -> int:
     ``projects_registry.RoomResolver``), 0 when it lives in none: a row that
     carries only its task id resolves through the task's own recorded lineage."""
     return int(rooms(row.get("task_id"), row.get("parent_task_id"), row.get("root_task_id")) or 0)
-
-
-def _source_ref_identity(ref: Dict[str, Any]) -> Optional[tuple]:
-    try:
-        chat_id = int(ref.get("chat_id") or 0)
-    except (TypeError, ValueError):
-        return None
-    key = (chat_id, str(ref.get("client_message_id") or ""), str(ref.get("ts") or ""),
-           str(ref.get("text_sha256") or ""))
-    if "row_sha256" in ref:
-        return (*key, ref["row_sha256"]) if owner_message_ref_is_valid(ref) else None
-    return key
 
 
 def _entry_source_identities(entry: Dict[str, Any]) -> set:
