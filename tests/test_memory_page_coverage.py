@@ -759,6 +759,36 @@ def test_a_late_period_reads_main_stamps_in_stored_order(tmp_path, decodes, stam
         assert len(decodes) == len(expected) and not stamp_lookups, period
 
 
+def test_a_period_in_main_walks_only_the_coordinates_that_hold_it(tmp_path, monkeypatch):
+    """#3742: the index of chats and times names the first and the last row the period can take, and the walk stays between
+    them: a late day costs its own page, a day nobody spoke none. The outermost rows here are stamped in a zone where it is
+    another date, carry no chat, or write their time in a way only the parser reads. Each is found as the whole read finds it."""
+    noon = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)  # days after the 1200 minutes of 29 November
+
+    def said(text, hours, zone=0, before="", **chat):
+        return {"ts": before + (noon + timedelta(hours=hours)).astimezone(timezone(timedelta(hours=zone))).isoformat(),
+                "direction": "in", "text": text, **chat}
+    rows = [said("still the 3rd there", -7, -12, chat_id=1), said("stored late", -9, 3, chat_id=1), said("another day", 72, chat_id=1),
+            said("already the 5th there", 8, 14, chat_id=1)]
+    day = {"from": "2026-12-04T00:00Z", "to": "2026-12-04T23:59:59Z"}
+    long = [row for row in _long_main(1200) if row["ts"] != "not a time"]
+    for name, last in (("dated", []), ("no chat", [said("no chat", 1)]), ("another chat", [said("another chat", 1, chat_id=2)]),
+                       ("written oddly", [said("written oddly", 1, before=" ", chat_id=1)])):
+        root = tmp_path / name
+        _dialogue.seed(root, live={"chat": [*long, *rows, *last]})
+        _dialogue.import_all(root)
+        whole = _whole(root, 1)
+        with monkeypatch.context() as patch:
+            statements = _stamp_statements(patch)
+            for period, walked in ((day, 1), ({"from": "2026-12-06"}, 1), ({"to": "2026-11-30"}, _pages(len(long))),
+                                   ({"from": "2026-11-20", "to": "2026-11-22"}, 0), ({"from": "2027-01-05"}, 0)):
+                statements.clear()
+                assert list(cc.iter_room_rows(root, "1", period=period)) == _in(period, whole), (name, period)
+                assert name == "written oddly" or statements == [cc._ORDERED_STAMPS] * walked, (name, period)
+        assert [row["text"] for _a, row, _p in _in(day, whole)] == [
+            "still the 3rd there", "stored late", "already the 5th there", *(row["text"] for row in last)]
+
+
 def test_a_period_whose_rows_come_early_answers_its_first_row_from_few_bodies(tmp_path, monkeypatch, decodes):
     """The first body page does not wait for the full scalar walk or decode that scalar page's worth of bodies."""
     _dialogue.seed(tmp_path, live={"chat": _long_main(1200)})
@@ -935,7 +965,8 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
     statements = _stamp_statements(monkeypatch)
     decodes.clear()
     assert list(cc.iter_room_rows(tmp_path, "1", period=period, upper=upper)) == expected
-    assert statements == [cc._ORDERED_STAMPS] * _pages(len(rows)) and len(statements) == 6
+    walked = _pages(len(rows) - 2880)  # the period's days and the one before, of the four these minutes span
+    assert statements == [cc._ORDERED_STAMPS] * walked and walked == 4
     assert bridge_keys == [16]  # the reserved chats of the period's own 80 rows; no other page is asked about its rooms
     assert len(decodes) == len(expected)
 

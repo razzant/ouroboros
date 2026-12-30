@@ -17394,3 +17394,126 @@ def test_wait_entry_notification_failure_preserves_canonical_cleanup(live_wait, 
     assert canonical["state"] == "resolved"
     assert next(iter(owner.waits.values()))["state"] == "resolved"
     assert owner.quota_clock_snapshot()["active"] is False
+
+
+def test_replacement_account_validates_fallback_slot_even_when_route_differs_from_active(live_wait, monkeypatch):
+    """replacement_account must still run check_fallback_slot when route != call.active_model unless waiter.overrides
+    explicitly authorizes the new route (wait-card Switch)."""
+    from ouroboros import failure_classification, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openrouter::small")
+    slot = SimpleNamespace(task_id="t-rep-fb", task_metadata={}, route_choice=route_choice.explicit("fallback"))
+    owner.tool_context = slot
+    call = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=slot), active_model="openrouter::small", active_use_local=False,
+        checked_account=None, accumulated_usage={}, round_idx=1,
+    )
+    with model_wait.operation_wait_scope(owner):
+        # Blocked direction: unoverridden replaced fallback destination raises ROUTE_MOVED_WAKE even when route != active_model.
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+            failure_classification.replacement_account(call, "fallback:0", None, ("openrouter::other", False))
+        assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Working direction: explicit wait-card Switch override authorizes the different route.
+        owner.overrides["fallback:0"] = {"model": "openrouter::other", "use_local": False}
+        assert failure_classification.replacement_account(call, "fallback:0", None, ("openrouter::other", False)) is None
+
+
+def test_safety_fallback_with_model_role_route_validates_replaced_slot_while_unseeded_wait_skips(live_wait, monkeypatch):
+    """Safety fallback retries carry plain account strings (no _settings_binding) plus error.model_role_route from
+    begin_wait: validate_wait_entry_fallback must reject a replaced fallback slot, accept a matching one, and still
+    skip unseeded direct controller.wait calls that have neither _settings_binding nor model_role_route."""
+    from ouroboros import llm_claudexor, llm_helper_window, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement = "claudexor::codex=replacement-fb"
+    ctx = SimpleNamespace(task_id="t-safety-fb", task_metadata={}, route_choice=route_choice.following("main"))
+    owner.tool_context = ctx
+    kwargs = {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": "account-a"}
+    watch_state = route_choice.wait_watch_entry(owner, "fallback:0", MODEL, False, round_wake=False)
+
+    # Blocked direction: Safety fallback retry (plain account + error.model_role_route) aborts when fallback:0 moved.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement)
+    safety_err = llm_claudexor.ClaudexorModelError({"code": "subscription_window_exhausted", "message": "quota"})
+    safety_err.model_role_route = {"role": "fallback:0", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+        llm_helper_window.validate_wait_entry_fallback(
+            owner, "fallback:0", "fallback:0", kwargs, watch_state, False, "account-a", (), safety_err,
+            round_wake=False, fresh=False)
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # Working direction 1: Safety fallback retry passes when fallback:0 still points at MODEL.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    llm_helper_window.validate_wait_entry_fallback(
+        owner, "fallback:0", "fallback:0", kwargs, watch_state, False, "account-a", (), safety_err,
+        round_wake=False, fresh=False)
+
+    # Working direction 2: direct unseeded controller.wait without model_role_route or _settings_binding still skips.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement)
+    raw_err = llm_claudexor.ClaudexorModelError({"code": "subscription_window_exhausted", "message": "quota"})
+    llm_helper_window.validate_wait_entry_fallback(
+        owner, "fallback:0", "fallback:0", {"model": MODEL, "use_local": False, "model_role": "fallback:0"},
+        watch_state, False, "", (), raw_err, round_wake=False, fresh=False)
+
+
+def test_publish_wait_entry_cleans_tracking_and_canonical_published_ids(live_wait, monkeypatch):
+    """_canonical_published_ids is bounded strictly to publish_wait_entry's call scope: direct _publish never grows it,
+    and both normal and failing publish_wait_entry calls clean up _tracking_publish_ids and _canonical_published_ids."""
+    from ouroboros import compatible_profiles
+
+    _root, _gateway, _client, owner, events, _decide = live_wait
+    # 1. Direct _publish outside publish_wait_entry leaves both tracking sets empty.
+    direct_row = {"wait_id": "w-direct", "revision": 0, "task_attempt": 1, "state": "waiting", "role": "main"}
+    owner._publish(direct_row)
+    assert not getattr(owner, "_tracking_publish_ids", None)
+    assert not getattr(owner, "_canonical_published_ids", None)
+
+    # 2. Normal publish_wait_entry cleans both sets after success.
+    ok_row = {"wait_id": "w-ok", "revision": 0, "task_attempt": 1, "state": "waiting", "role": "main"}
+    compatible_profiles.publish_wait_entry(owner, ok_row, lambda: None)
+    assert ok_row["state"] == "waiting"
+    assert not getattr(owner, "_tracking_publish_ids", None)
+    assert not getattr(owner, "_canonical_published_ids", None)
+
+    # 3. Failure AFTER durable commit (event_queue.put raises) keeps row['state']=='waiting' AND cleans both sets.
+    orig_put = events.put
+    monkeypatch.setattr(events, "put", lambda _ev: (_ for _ in ()).throw(RuntimeError("notify-fail")))
+    notify_row = {"wait_id": "w-notify", "revision": 0, "task_attempt": 1, "state": "waiting", "role": "main"}
+    with pytest.raises(RuntimeError, match="notify-fail"):
+        compatible_profiles.publish_wait_entry(owner, notify_row, lambda: None)
+    assert notify_row["state"] == "waiting"
+    assert not getattr(owner, "_tracking_publish_ids", None)
+    assert not getattr(owner, "_canonical_published_ids", None)
+
+    # 4. Failure BEFORE durable commit resolves row locally AND cleans both sets.
+    monkeypatch.setattr(events, "put", orig_put)
+    monkeypatch.setattr(owner, "_publish", lambda _r: (_ for _ in ()).throw(RuntimeError("pre-commit-fail")))
+    fail_row = {"wait_id": "w-fail", "revision": 0, "task_attempt": 1, "state": "waiting", "role": "main"}
+    with pytest.raises(RuntimeError, match="pre-commit-fail"):
+        compatible_profiles.publish_wait_entry(owner, fail_row, lambda: None)
+    assert fail_row["state"] == "resolved"
+    assert not getattr(owner, "_tracking_publish_ids", None)
+    assert not getattr(owner, "_canonical_published_ids", None)
+
+
+def test_direct_context_fit_plan_defaults_account_pin_bound_true():
+    """Directly constructed ContextFitPlan defaults account_pin_bound=True so Auto '' enforces pin drift checks;
+    explicit account_pin_bound=False (mocked route missing 'account_pin') still opts out cleanly."""
+    from dataclasses import replace
+    from ouroboros import compatible_profiles
+    from tests._context_fit_fixtures import _plan
+
+    base = _plan()
+    bound_auto = replace(base, model=MODEL, provider="claudexor", model_role="main", account_pin="")
+    assert bound_auto.account_pin_bound is True
+    assert compatible_profiles._plan_pin_bound(bound_auto) is True
+    ctx_bound = SimpleNamespace(context_fit_plan=bound_auto)
+    assert compatible_profiles._fitted_plan_pin(ctx_bound, "main", (MODEL, False)) == ""
+    assert compatible_profiles._plan_pin_matches(bound_auto, "account-a") is False
+    assert compatible_profiles._plan_pin_matches(bound_auto, "") is True
+
+    unbound = replace(bound_auto, account_pin_bound=False)
+    assert compatible_profiles._plan_pin_bound(unbound) is False
+    ctx_unbound = SimpleNamespace(context_fit_plan=unbound)
+    assert compatible_profiles._fitted_plan_pin(ctx_unbound, "main", (MODEL, False)) is None
+    assert compatible_profiles._plan_pin_matches(unbound, "account-a") is True

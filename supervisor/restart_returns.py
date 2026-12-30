@@ -14,6 +14,7 @@ import os
 import pathlib
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import partial
 from typing import Any
 
@@ -208,33 +209,193 @@ def prepared_stop_policy(hold: dict | None, successor: str, *, projected: bool =
     return {}
 
 
-def restore_prepared_stop(task: dict, prior: dict | None, card: dict | None) -> None:
-    """A stop card may have landed after the saved wait. A fresh boot projection can miss the store."""
-    if (not task.get("_continuation_prepared") or not prior or not card
-            or "resource_limit" not in card or "continuation_admission" in card):
+def projected_stop(card, successor):
+    """Read a complete scheduled stop or the writer wait the admission recorded."""
+    from ouroboros.work_stop import record_policy, writer_wait
+    from supervisor.continuation_admission import ContinueRefusal
+
+    hold = card.get("resource_limit")
+    if (not isinstance(hold, dict) or card.get("task_id") != successor or card.get("status") != "scheduled"
+            or hold.get("root_task_id") != successor or hold.get("status") != "budget_hold"
+            or hold.get("auto_resume") is not False or hold.get("exact_continuation") is not False):
+        raise ContinueRefusal("continuation_identity_conflict")
+    receipt = card.get("continuation_admission")
+    if receipt and writer_wait({"_budget_pause_hold": hold}):
+        if (receipt.get("held") is not True or card.get("reason_code") != record_policy(hold)["ui_code"]
+                or hold.get("release") != "none" or "resume_policy" in hold or not hold.get("held_at")
+                or hold.get("predecessor_task_id") != receipt["binding"]["predecessor_task_id"]):
+            raise ContinueRefusal("continuation_identity_conflict")
+    else:
+        policy = prepared_stop_policy(hold, successor, projected=True)
+        if (not policy or card.get("reason_code") != policy["ui_code"]
+                or hold.get("resume_policy") != "explicit_selection_same_seam"):
+            raise ContinueRefusal("continuation_identity_conflict")
+    return {k: v for k, v in hold.items() if k not in {"status", "auto_resume", "exact_continuation", "resume_policy"}}
+
+
+def prepared_stop_matches(task, stop, *, paused, seed):
+    """Compare verified stops after reconciliation. Only the queue refreshes the writer list."""
+    from ouroboros.work_stop import writer_wait
+
+    if not task.get("_continuation_prepared"):
+        return False
+    held = task.get("_budget_pause_hold")
+    if stop["release"] == "none" and writer_wait(task):  # projected_stop required a receipt
+        for rows in (stop.get("blockers"), held.get("blockers")):
+            if not isinstance(rows, list) or not rows or not all(
+                    isinstance(b, dict) and isinstance(b.get("kind"), str) and b["kind"] for b in rows):
+                return False
+        stop = {**stop, "blockers": held["blockers"]}
+    if held == stop:
+        return True
+    if stop["release"] == "owner":
+        return False
+    # A Pause or application stop can replace a writer wait. A Panic wins over an ordinary stop.
+    if held is None:
+        return bool(paused)
+    policy = prepared_stop_policy(held, task["id"])
+    return bool(seed and policy and (stop["release"] == "none" or policy["cause"] == "panic"))
+
+
+def pending_stop_projection(task, card):
+    """Only the current hold can be owed after the admission receipt itself has landed."""
+    from supervisor.events_budget import hold_result_fields
+
+    hold = task.get("_budget_pause_hold")
+    if task.get("_continuation_prepared") and (policy := prepared_stop_policy(hold, task["id"])):
+        fields = hold_result_fields(hold, policy["ui_code"])
+        if any(card.get(key) != value for key, value in fields.items()):
+            return fields
+    return {}
+
+
+def pending_boot_stop(task) -> bool:
+    marker = task.get("_continuation_prepared")
+    return isinstance(marker, dict) and "unverified_boot_stop" in marker
+
+
+def _pause_id(latch, successor):
+    if (isinstance(latch, dict) and latch.get("cause") == "owner_pause" and latch.get("status") == "paused"
+            and latch.get("scope") == "root" and latch.get("root_task_id") == successor):
+        return latch.get("fence_id")
+
+
+def prepared_pause(card, successor, latch):
+    """A closed Pause may precede its queue latch. A restored latch must name that same Pause."""
+    from ouroboros.owner_pause import fence_closed
+    from supervisor.continuation_admission import ContinueRefusal
+
+    owner = card.get("owner_pause")
+    if "owner_pause" in card and (not isinstance(owner, dict) or not fence_closed(owner)
+                                  or owner.get("root_task_id") != successor or not owner.get("fence_id")):
+        raise ContinueRefusal("continuation_identity_conflict")
+    if latch and (owner or latch.get("cause") == "owner_pause"):
+        if not owner:
+            raise ContinueRefusal("continuation_unconfirmed")  # Pause may have landed after the card read
+        if _pause_id(latch, successor) != owner["fence_id"]:
+            raise ContinueRefusal("continuation_identity_conflict")
+        return owner["fence_id"]
+
+
+def _same_boot_stop(task, latch) -> bool:
+    marker = task.get("_continuation_prepared")
+    pending = marker.get("unverified_boot_stop") if isinstance(marker, dict) else None
+    held = task.get("_budget_pause_hold")
+    release = prepared_stop_policy(pending, task["id"]).get("release")
+    # Only a Pause of this tree can have removed an ordinary hold while the card was unreadable.
+    paused = held is None and release == "resume" and _pause_id(latch, task["id"])
+    return bool(release and (pending == held or paused))
+
+
+def _stronger_card_stop(task, card, latch) -> bool:
+    """Older boots left no read marker. Panic can tighten a Restart or the Pause
+    that replaced it. The join verifies the closed Pause and both copies of the attempt."""
+    limit = (card or {}).get("resource_limit")
+    held = task.get("_budget_pause_hold")
+    return bool(isinstance(limit, dict) and limit.get("release") == "owner" and (
+        prepared_stop_policy(held, task["id"]).get("release") == "resume"
+        or held is None and _pause_id(latch, task["id"])))
+
+
+def restore_prepared_stop(task: dict, prior: dict | None, card: dict | None, fences, *, read_error=None) -> None:
+    """A stop card may have landed after the saved wait. Remember which hold boot made over
+    that wait if the card cannot be read. An older tie without that proof stays disputed."""
+    marker = task.get("_continuation_prepared")
+    if not marker or not prior or prior.get("_continuation_prepared") != marker:
+        return
+    from ouroboros.work_stop import writer_wait
+
+    # The saved map and parked root fences are back now. Check the saved pair before accepting a new door.
+    latch = fences.get(task["id"])
+    if pending_boot_stop(prior) and not _same_boot_stop(prior, latch):
+        return
+    fresh = prior.get("_budget_pause_hold") is None or writer_wait(prior)
+    if read_error is not None:
+        from ouroboros.store import StoreLost
+
+        held = task.get("_budget_pause_hold")
+        if (fresh and prepared_stop_policy(held, task["id"]) and return_read_gap(read_error)
+                and not isinstance(read_error, (ValueError, StoreLost))):
+            proof = marker if isinstance(marker, dict) else {"binding_sha256": marker}
+            task["_continuation_prepared"] = {**proof, "unverified_boot_stop": deepcopy(held)}
+        return
+    if fresh or _same_boot_stop(task, latch) or _stronger_card_stop(task, card, latch):
+        try:
+            _join_prepared_stop(task, prior, card, latch)
+        except (KeyError, TypeError, ValueError):
+            return  # keep the evidence for replay to refuse
+        if isinstance(marker, dict):
+            marker.pop("unverified_boot_stop", None)
+
+
+def _join_prepared_stop(task, source, card, latch):
+    if not card or "resource_limit" not in card:
         return
     from ouroboros.work_stop import writer_wait
     from supervisor.continuation_admission import card_stop
 
-    if prior.get("_continuation_prepared") != task["_continuation_prepared"]:
+    paused = prepared_pause(card, task["id"], latch)
+    stop = card_stop(card, task["id"], prepared=source)
+    if stop["release"] == "none":  # a receipted writer wait yields to the boot stop
         return
-    if prior.get("_budget_pause_hold") is not None and not writer_wait(prior):
-        return
-    try:
-        stop = card_stop(card, task["id"], prepared=prior)
-    except (KeyError, TypeError, ValueError):
-        return  # replay will refuse the conflicting evidence
-    # Only this boot could have made the queue stop. Keep a proved stop of equal authority
-    # if its replacement missed the card. Panic wins either way, even under a Pause.
+    # Keep the card's original stop at equal authority. Panic wins either way, even under a Pause.
     held = task.get("_budget_pause_hold")
     if held is None:
-        if card.get("owner_pause") and stop["release"] != "owner":
+        if paused and stop["release"] != "owner":
             return  # Pause removed the ordinary member hold
     elif not writer_wait(task):
         release = prepared_stop_policy(held, task["id"]).get("release")
         if not release or release == "owner" and stop["release"] != "owner":
             return  # the receipt can bring the older card up to the queue's Panic
     task["_budget_pause_hold"] = stop
+
+
+@contextmanager
+def retry_prepared_stop(q, row, snapshot, card, latch):
+    """Reconcile on a copy. Only publish the checked pair if no new stop or Pause took its place."""
+    from supervisor.continuation_admission import ContinueRefusal
+    from supervisor.queue_publication import mark_dirty_locked
+
+    marker = snapshot["_continuation_prepared"]
+    if pending_boot_stop(snapshot):
+        if not _same_boot_stop(snapshot, latch):
+            raise ContinueRefusal("continuation_identity_conflict")
+    elif not _stronger_card_stop(snapshot, card, latch):
+        yield
+        return
+    # The snapshot shares nested objects with the live row. Keep an independent copy for the comparison.
+    held = deepcopy(snapshot.get("_budget_pause_hold"))
+    _join_prepared_stop(snapshot, snapshot, card, latch)
+    yield
+    with q._queue_lock:
+        if (row.get("_continuation_prepared") is not marker or row.get("_budget_pause_hold") != held
+                or q.BUDGET_ROOT_FENCES.get(row["id"]) != latch):
+            raise ContinueRefusal("continuation_unconfirmed")
+        if snapshot.get("_budget_pause_hold") != held:
+            row["_budget_pause_hold"] = snapshot["_budget_pause_hold"]
+        if isinstance(marker, dict):
+            marker.pop("unverified_boot_stop", None)
+        mark_dirty_locked("owner_continue_held")
 
 
 def hold_revoked_return(task: dict, root: Any) -> bool:

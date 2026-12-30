@@ -547,8 +547,8 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
 
     Queue admission supplies its committed registry row under Q (``admitted=True``, None for Main)
     and the settings it read before Q (``settings``: the Main chat's choice is read from them), so
-    this stamp performs no IO under Q. Conversation admission reads the canonical root and the
-    settings document before Q (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
+    this stamp performs no IO under Q. Conversation admission can supply the same strict room
+    read before Q while taking live settings (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
     step only where that stamped nothing). An existing carrier wins, including a recorded follow;
     a room whose choice is the routing rules adds their intent (``route_rules.admission_carriers``).
     Unreadable rooms leave no carrier and follow Main with a warning, so a later door can still
@@ -602,7 +602,7 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         return
     copied, bound = False, {}
     try:
-        room = project if admitted else read_room(canonical_root, project_id)
+        room = project if admitted or project is not None else read_room(canonical_root, project_id)
         if room is not None:
             choice, own = project_model_choice(room), project_processing_choice(room)
             copied = room.get("model_choice_copied") is True
@@ -856,11 +856,12 @@ def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
 
 
 def _fallback_watch_state() -> tuple:
-    from ouroboros.model_slots import kept_route_binding, parse_fallback_chain
+    from ouroboros import config
+    from ouroboros.model_slots import kept_route_binding
 
     local = _local_flag("USE_LOCAL_FALLBACK")
-    return tuple((kept_route_binding(model, local, f"fallback:{i}"), api_connection_watch_state(model, local))
-                 for i, model in enumerate(parse_fallback_chain()))
+    return tuple((kept_route_binding(t.model_id, local, f"fallback:{i}"), api_connection_watch_state(t.model_id, local))
+                 for i, t in enumerate(config.fallback_candidate_targets(preserve_slots=True)))
 
 
 local_flag = _local_flag

@@ -185,7 +185,7 @@ export async function readProjectWindow({ readPage, readList, signal, query, sco
                     answer: { projects: [...rows.values()], complete, profile_scope: profile },
                     page: { ...version, query, key, ranked, kept, total: complete ? data.total : null,
                         remaining: complete ? data.remaining : null },
-                    checked, confirm: complete && previews ? previews.confirm.bind(previews, proof) : null,
+                    checked, confirm: complete && previews ? previews.applyCatalogProof.bind(previews, proof) : null,
                 };
             }
             keys.add(key);

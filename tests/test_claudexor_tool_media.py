@@ -221,6 +221,97 @@ def test_a_standard_repair_keeps_the_admitted_account_when_the_sound_drops_and_s
     assert named == {"model": MODEL, "key": pin["key"]}
 
 
+def test_a_standard_repair_aborts_on_destination_move_late_exclusion_or_helper_exclusion(
+        main_call, tmp_path, monkeypatch):
+    """Standard tier repair keeps admitted inline-input account on same-destination account edits, but preserves
+    Settings provenance so model/engine moves, late post-build exclusions, and helper-role exclusions abort."""
+    from ouroboros import compatible_profiles, llm_claudexor_inputs as inputs, model_wait, route_choice
+
+    ctx, gateway, controller, _events, _decide, _observations = main_call
+    other_model = "claudexor::codex=other-model"
+    # 1. End-to-end Main destination move during economy -> standard repair must abort before upload.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    ctx.tools._ctx.route_choice = route_choice.following("main")
+
+    def move_main_model():
+        monkeypatch.setenv("OUROBOROS_MODEL", other_model)
+
+    _refused_economy(ctx, gateway, tmp_path, monkeypatch, {"main": "account-a"}, move_main_model)
+    with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+        _main_round(ctx)
+    assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert len(gateway.uploads) == 1
+
+    # 2. Direct seam: repair_admitted_account + request_account keep _SettingsBindingPin(admitted_repair=True);
+    # same-destination account edit stays allowed, while late exclusion or destination move before upload aborts.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    binding = inputs.ModelInputBinding(
+        route=inputs.InputRoute(connection="", source="codex", model="exact-model", account="account-a"),
+        modalities=("audio",), engine=("", "store-a"), classes=(), profile="account-a",
+        fingerprint="fingerprint-a", observed_at="2026-12-29T00:00:00Z",
+    )
+    target = {
+        "usage_model": MODEL, "source": "codex", "resolved_model": "exact-model",
+        inputs.INPUT_BINDING_KEY: binding,
+    }
+    orig_main = compatible_profiles.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, follow_settings=True, acting_pin=True)
+    with model_wait.operation_wait_scope(controller):
+        repaired_params = inputs.repair_admitted_account(
+            target, {"model_role": "main", "model_account_override": orig_main, "_processing_submission": "standard"})
+        repaired_pin = repaired_params["model_account_override"]
+        assert isinstance(repaired_pin, compatible_profiles._SettingsBindingPin)
+        assert repaired_pin.admitted_repair is True and str(repaired_pin) == "account-a"
+        acct = inputs.request_account(target, [], repaired_params)
+        assert acct == {"mode": "pin", "profileId": "account-a"}
+        assert isinstance(repaired_params["model_account_override"], compatible_profiles._SettingsBindingPin)
+        assert repaired_params["model_account_override"].admitted_repair is True
+        payload = {"account": acct}
+        # Positive direction: same-destination account edit passes pre-upload revalidation.
+        inputs.revalidate_input_account(target, payload, "main", repaired_params["model_account_override"])
+        # Negative direction A: late destination move before upload aborts.
+        monkeypatch.setenv("OUROBOROS_MODEL", other_model)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as late_move:
+            inputs.revalidate_input_account(target, payload, "main", repaired_params["model_account_override"])
+        assert late_move.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        # Negative direction B: late post-build exclusion before upload aborts.
+        ex_pin = compatible_profiles.settings_pin(
+            "account-b", (MODEL, False, "account-b"), ignored_slot=(("main", MODEL, False, "account-a"),), acting_pin=True)
+        compatible_profiles.carry_excluded_pin(ctx.tools._ctx, "main", (MODEL, False), ex_pin, acting=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as late_excl:
+            inputs.revalidate_input_account(target, payload, "main", repaired_params["model_account_override"])
+        assert late_excl.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # 3. Helper role (vision, acting=False): same-destination account edit stays allowed, while helper
+    # destination move (with helper_rebind) or helper-scoped exclusion aborts.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    orig_vision = compatible_profiles.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, follow_settings=True, acting_pin=False)
+    with model_wait.operation_wait_scope(controller):
+        v_params = inputs.repair_admitted_account(
+            target, {"model_role": "vision", "model_account_override": orig_vision, "_processing_submission": "standard"})
+        v_acct = inputs.request_account(target, [], v_params)
+        assert v_acct == {"mode": "pin", "profileId": "account-a"}
+        inputs.revalidate_input_account(target, {"account": v_acct}, "vision", v_params["model_account_override"])
+        # Helper destination move aborts with helper_rebind.
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", other_model)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as v_moved:
+            inputs.revalidate_input_account(target, {"account": v_acct}, "vision", v_params["model_account_override"])
+        assert v_moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert getattr(v_moved.value, "helper_rebind", None) == (other_model, False, "account-b")
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+        # Helper-scoped exclusion (stored under helper:vision, acting=False) aborts!
+        v_ex = compatible_profiles.settings_pin(
+            "account-b", (MODEL, False, "account-b"), ignored_slot=(("vision", MODEL, False, "account-a"),), acting_pin=False)
+        compatible_profiles.carry_excluded_pin(ctx.tools._ctx, "vision", (MODEL, False), v_ex, acting=False)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as v_excl:
+            inputs.revalidate_input_account(target, {"account": v_acct}, "vision", v_params["model_account_override"])
+        assert v_excl.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
 @pytest.mark.parametrize("policy, moved, why", [
     ({"main": "account-a"}, {"accountFingerprint": "fingerprint-b"},
      "profile account-a now answers for another account"),

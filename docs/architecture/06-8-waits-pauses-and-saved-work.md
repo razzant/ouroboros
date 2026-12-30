@@ -131,7 +131,7 @@ Only my human or I may Continue an unfinished root, once. My task retries its no
 
 **Tier restores after work ends** change only inheritance under the claim lock. A prepared row can return, so restores await release or withdrawal, then follow the successor or update a verified card with no tier choice.
 
-**Two writers never share a folder.** Continue waits for the bound predecessor's writers (`continuation_writer_unsettled`, with `blockers`). Only proof that processes and outside work ended clears the wait automatically. Stop cancels it for good. Pause, Restart or Panic require Resume. If the card and queue were saved apart, a verified Panic wins on retry.
+**One writer per folder.** Continue waits (`continuation_writer_unsettled`, `blockers`). Only proof that the predecessor's processes and outside work ended clears that wait automatically. Stop cancels it for good. Pause, Restart and Panic need Resume. Until publication, even after receipt, verified Panic on either copy wins for that attempt. Unresolved conflicts between stops of equal authority block Continue.
 
 **Unknown outcomes.** Resume of one unstarted Continue accepts `accept_unknown` with a reason for named tool calls, model calls to local receivers, ended merge requests and delegated starts proved read-only through their entire chain. None is repeated. Unconfirmed stops and what a live worker holds still block Resume.
 
@@ -141,7 +141,7 @@ Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admi
 
 **One saved state for each attempt.** While a task runs, its loop saves the transcript and my context before the next request, around each batch of tools and before review or delivery. A crash leaves the old state or the new one whole; a power failure is not covered. If the save before a batch fails, none of its tools starts and the task is held (`working_checkpoint_unwritable`). Mail is confirmed only after the state that holds it is saved, so a crash loses none but may deliver one again.
 
-**Which state counts.** A returning task takes the state of its wait first, then of its exact pause, then its working state. If the one that counts cannot be verified, no older state takes its place, and the task is held. Two cases start again from the original request, and earlier effects may then exist: a crash left neither a usable state nor an earlier copy, or the worker cannot open the working state.
+**Which state counts.** Return uses the wait state first, then an exact pause, then working state. Failed verification holds the task without falling back. Two cases restart from the original request, possibly after earlier effects: a crash left neither usable state nor an earlier copy, or the worker cannot open the working state.
 
 **What a recovery can repeat.** A round saved before its answer arrived asks the model again, so it may be paid twice. The host runs no tool call again, even one without a result. A complete answer goes to review and delivery, as a rule without a new draft; if it was already owed or sent, the work is not continued. A task past its deadline or time limit gets no second attempt. What a Restart brings back, and how long copies stay, is in §5.1 "Saved states after a crash or a restart".
 

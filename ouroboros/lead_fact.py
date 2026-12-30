@@ -97,8 +97,9 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
                 if bound is not None:
                     account = bound.strip()
                 if account is not None and role not in (overrides or {}) and not role.startswith("fallback:"):
-                    followed = route_choice.follows(getattr(tool_ctx, "route_choice", None))
-                    if not followed:
+                    rc = getattr(tool_ctx, "route_choice", None)
+                    followed = route_choice.follows(rc)
+                    if not followed and isinstance(rc, Mapping) and rc.get("kind") == "explicit" and rc.get("source") in ("fallback", "switch_model", "wait_card"):
                         open_role = route_choice.follows(route_choice.opening_choice(tool_ctx))
                         prim_role = str((getattr(tool_ctx, "primary_route", None) or {}).get("role") or "")
                         if open_role and role in {open_role, prim_role, followed_billing_role(tool_ctx, open_role)}:
@@ -121,10 +122,14 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
 
 
 def _configured_following_primary(open_role: str) -> tuple[str, bool] | None:
-    """Live route for a Settings-following primary role when Settings explicitly configures it."""
+    """Live route for a Settings-following primary role when Settings exists or env explicitly configures it."""
     from ouroboros.config import runtime_setting
 
-    if open_role != "main" or str(runtime_setting("OUROBOROS_MODEL", "") or "").strip() or route_choice.box_checked(runtime_setting("USE_LOCAL_MAIN", ""), typed=True):
+    if route_choice.route_settings_view() is not route_choice._ABSENT:
+        return route_choice.following_route(open_role)
+    if open_role != "main" and route_choice.model_role_slot_override({"model_role": open_role}) is not None:
+        return route_choice.following_route(open_role)
+    if str(runtime_setting("OUROBOROS_MODEL", "") or "").strip() or route_choice.box_checked(runtime_setting("USE_LOCAL_MAIN", ""), typed=True):
         return route_choice.following_route(open_role)
     return None
 
@@ -137,7 +142,8 @@ def live_primary_candidate(tool_ctx: Any, primary: dict, overrides: dict | None 
     if prim_role not in (overrides or {}):
         if (kept_p := carried_fallback_route(tool_ctx, prim_role)) is not None:
             return kept_p[0], prim_role, kept_p[1], True
-        if (not route_choice.follows(getattr(tool_ctx, "route_choice", None))
+        rc = getattr(tool_ctx, "route_choice", None)
+        if (isinstance(rc, Mapping) and rc.get("kind") == "explicit" and rc.get("source") in ("fallback", "switch_model", "wait_card")
                 and (open_role := route_choice.follows(route_choice.opening_choice(tool_ctx)))
                 and not route_choice_excluded(tool_ctx, open_role)):
             with route_choice.live_route_scope():

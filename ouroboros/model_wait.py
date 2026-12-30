@@ -987,7 +987,8 @@ class TaskModelWait:
             for transient in ("pending_action", "_main_settings_save_request_id", "_main_settings_save_binding"):
                 if transient not in stored:
                     row.pop(transient, None)
-            row.update(stored, _canonical_published=True)
+            row.update(stored)
+            if wait_id in (getattr(self, "_tracking_publish_ids", None) or ()): self.__dict__.setdefault("_canonical_published_ids", set()).add(wait_id)
             if (hook := _SWITCH_PUBLISH_HOOK.get()) is not None and resolution == "model_switched" and stored.get("resolution") == "model_switched" and stored.get("wait_id") == hook[0] and applied_request_id and stored.get("applied_request_id") == applied_request_id == hook[1]: hook[2](stored)
             event = {"type": "task_model_wait", "ts": utc_now_iso(), "task_id": self.task_id,
                      **{key: copy.deepcopy(value) for key, value in row.items() if not key.startswith("_")},
@@ -1490,7 +1491,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         result[1]["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *result[1].get("ledger_attempt_ids", [])]))
         return result
     def route_projection(context, values):
-        from ouroboros.compatible_profiles import _slots_differ
+        from ouroboros.compatible_profiles import _slots_differ; from ouroboros.provider_models import provider_for_model
         from ouroboros.llm_route_options import is_acting_round_call, route_projection_pin, settings_pin
         role, prev, follow = str(values.get("model_role") or ""), values.get("model_account_override"), bool(values.get("follow_settings_slot", True) and getattr(values.get("model_account_override"), "follow_settings", True))
         pin, origin = route_projection_pin(context, role, values["model"], bool(values.get("use_local")), prev, round_wake=is_acting_round_call(role), follow_settings=follow)
@@ -1498,7 +1499,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             if getattr(prev, "unsettled_provisional", False) and not getattr(pin, "unsettled_provisional", False) and getattr(pin, "settings_binding", None) is None and origin is not None:
                 pin = settings_pin(pin, origin, restore_none=bool(getattr(prev, "restore_none", False)), ignored_slot=getattr(pin, "ignored_slot", ()) or getattr(prev, "ignored_slot", ()), follow_settings=follow, acting_pin=getattr(prev, "acting_pin", is_acting_round_call(role)))
             values = {**values, "model_account_override": pin}
-        elif prev is None and origin is not None:
+        elif prev is None and origin is not None and (pin or provider_for_model(values["model"], use_local=bool(values.get("use_local"))) == "claudexor"):
             values = {**values, "model_account_override": settings_pin(pin, origin, restore_none=True, follow_settings=follow, acting_pin=is_acting_round_call(role))}
         elif getattr(prev, "verified_retry", False) and getattr(prev, "settings_binding", None) is not None and not getattr(pin, "verified_retry", False):
             values = {**values, "model_account_override": settings_pin(pin, origin or (values["model"], bool(values.get("use_local")), str(pin)), restore_none=bool(getattr(prev, "restore_none", False)), ignored_slot=getattr(prev, "ignored_slot", ()), follow_settings=follow, acting_pin=getattr(prev, "acting_pin", is_acting_round_call(role)))}

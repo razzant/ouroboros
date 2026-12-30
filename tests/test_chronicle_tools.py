@@ -554,6 +554,40 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
         assert kept.endswith("\nperiod ignored: only rows=true takes them") and "; rows" not in kept.split("\n")[0]
 
 
+def test_an_untold_read_leaves_out_what_is_told_before_it_fills_its_page(tmp_path):
+    """A day whose works I told: the read shows the rest alone, however long the told run between, goes on by the same
+    filter, and a withdrawn telling gives its rows back. The ordinary read still shows them all."""
+    rows = chat(tmp_path, [{"chat_id": 1, "direction": "out", "ts": ts(n), "task_id": f"work{n:04d}", "text": f"row {n:03d} " + "w" * 1900}
+                           for n in range(1, 521)])
+    told = write(ctx_for(tmp_path), kind="telling", room_id="1", text="What came of them.", over=[{"from": addr(rows[1]), "to": addr(rows[449])}])
+    write(ctx_for(tmp_path), kind="page", text="And of these.", covers={"from": addr(rows[500]), "to": addr(rows[501])})
+    ctx, period, shown, start, pages = ctx_for(tmp_path), {"from": ts(1), "to": ts(519)}, [], {}, 0
+    while start is not None:
+        pages += 1
+        text = _memory_read(ctx, untold=True, period=period, **start)  # it asks for rows by itself, as a period does
+        assert "; untold only: " in text.split("\n")[0] and len(text) <= LIMIT
+        shown += re.findall(r"row (\d{3}) ", text)
+        start = {"from": found[1]} if (found := re.search(r"next: from=(\S+) ", text)) else None
+    assert [int(n) for n in shown] == [1, *range(451, 501), *range(503, 520)] and pages == 2
+    assert len(re.findall(r"row \d{3} ", _memory_read(ctx, rows=True, period={"from": ts(1), "to": ts(5)}))) == 5
+    assert write(ctx_for(tmp_path), kind="decision", target_ids=[told["node_id"]], accepted=False, reason="told too early")["ok"]
+    assert "row 002 " in _memory_read(ctx, rows=True, untold=True, period={"from": ts(1), "to": ts(5)})
+    assert _memory_read(ctx, room_id="*", untold=True).endswith("\nuntold ignored: only rows=true takes them")
+
+
+def test_an_untold_read_shows_the_rows_the_store_calls_open(tmp_path):
+    """Behind the frontier of the imported old memory, which told what stands before it, in every room."""
+    from ouroboros import memory_inventory
+    from tests import _memory_inventory_shared as shared
+
+    rooms = shared.world(tmp_path)
+    for room in ("1", *map(str, rooms.values())):
+        plain, untold = (re.findall(r"; (row:\S+?)\]", _memory_read(ctx_for(tmp_path), room_id=room, rows=True, untold=only)) for only in (False, True))
+        opened = {chat_chain.format_address(entry[0]) for entry in memory_inventory.open_room_rows(tmp_path, room)}
+        assert opened and untold == [address for address in plain if address in opened], room
+    assert len(untold) < len(plain)
+
+
 @pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
 def test_addressed_read_recovers_only_the_recorded_choice_and_comment(tmp_path, host_card):
     # The canonical answer row outlives the asking task's bounded card projection.

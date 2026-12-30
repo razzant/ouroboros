@@ -23,3 +23,19 @@ def block_network_except_socketpair(monkeypatch, refusal):
     monkeypatch.setattr(socket, "socketpair", own_socketpair)
     monkeypatch.setattr(socket.socket, "connect", sealed_connect)
     monkeypatch.setattr(socket.socket, "connect_ex", refusal)
+
+
+def guard_review_network(monkeypatch):
+    """Record even swallowed connection attempts so simulated reviews can assert none occurred."""
+    import http.client
+
+    attempts = []
+
+    def denied(*args, **_kwargs):
+        attempts.append(repr(args[1:]))
+        raise AssertionError("a simulated review attempted real HTTP/socket I/O")
+
+    for connection in (http.client.HTTPConnection, http.client.HTTPSConnection):
+        monkeypatch.setattr(connection, "connect", denied)
+    block_network_except_socketpair(monkeypatch, denied)
+    return attempts
