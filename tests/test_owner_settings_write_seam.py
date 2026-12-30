@@ -1931,6 +1931,29 @@ def test_editor_revision_binds_the_latent_legacy_pair_without_moving_dispatch(ro
     assert refused.status_code == 409 and refused.json()["saved"] is False
     assert path.read_bytes() == before
 
+    for change in ({"OPENAI_COMPATIBLE_API_KEY": "synthetic-active-second"}, {url: ""}, {url: initial[url]}):
+        response = client.post("/api/settings", json=change)
+        assert response.status_code == 200, response.text
+        next_row = compatible()
+        assert next_row["revision"] and next_row["revision"] not in (shown["revision"], current["revision"])
+        current = next_row
+
+
+@pytest.mark.parametrize("address", ["   ", " https://dedicated.invalid/v1 "])
+def test_compatible_payer_tracks_the_legacy_launch_pair_only_without_a_saved_address(address):
+    from ouroboros import provider_connections as pc
+    from ouroboros.provider_models import compatible_endpoint
+
+    document = {"OPENAI_COMPATIBLE_BASE_URL": address}
+    launch = {"OPENAI_BASE_URL": "https://legacy.invalid/v1", "OPENAI_API_KEY": "synthetic-launch-key"}
+    effective = {**launch, **document}
+    _, endpoint = compatible_endpoint(lambda key: effective.get(key, "").strip())
+    proof = pc.fast_payer(("openai-compatible::test-model", False), revisions={"openai-compatible": "1" * 32},
+                          document=document, settings=effective, environ=launch)
+    assert f"api:openai-compatible#{'1' * 32}" in proof
+    launch_proof = [item for item in proof if item.startswith("proc:")]
+    assert len(launch_proof) == (endpoint == launch["OPENAI_BASE_URL"])
+
 
 def test_settings_tier_map_witness_distinguishes_launch_migration_and_empty_saved_map(row_client, monkeypatch):
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy

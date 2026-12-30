@@ -1441,7 +1441,7 @@ def test_queued_agent_payment_source_reaches_the_physical_request(
             bind_agent_fast(document, "reader", plan, confirmed_connection=provider_connections.api_connection_for_model(HOME, False))
             settings[AGENT_FAST] = document[AGENT_FAST]
             settings["OUROBOROS_SUBAGENTS"] = document["OUROBOROS_SUBAGENTS"]
-        config.SETTINGS_PATH.write_text(config.serialize_settings(document), encoding="utf-8")
+        config.SETTINGS_PATH.write_bytes(config.serialize_settings(document).encode("utf-8"))
         provider_connections.record_connection_revisions(document, plan["after"])
         return provider_connections.live_processing_revision(HOME)
 

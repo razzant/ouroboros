@@ -894,8 +894,8 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
     # (module, function) -> why it may write settings.json without the prologue
     exempt = {
         ("ouroboros/safety_config.py", "_migrate_consciousness_safety"):
-            "locked startup upgrades of the raw document: seed own-life Safety and encode existing "
-            "accelerations for rollback. Merging defaults would author unrelated settings.",
+            "locked startup upgrades of the raw document: seed own-life Safety, preserving tier spelling "
+            "for rollback. Merging defaults would author unrelated settings.",
         ("ouroboros/utils.py", "atomic_write_json"):
             "generic atomic serializer: the settings filename selects indentation only; "
             "semantic settings writers enforce the prologue before calling this primitive.",
@@ -925,6 +925,9 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
             "`config.prepare_settings_for_persist` (with Main's Ultrafast judge) under the same settings "
             "lock before defining it. The scan walks nested functions on their own and cannot see that "
             "the prologue ran in the parent, so the closure is declared here instead of being routed twice.",
+        ("ouroboros/gateway/owner_settings.py", "spelled"):
+            "the closure `_owner_update_settings` spells a prepared document with: it returns the serialized text and "
+            "the kept tiers and writes nothing. `commit` above lands that text; the enclosing writer runs the prologue.",
         ("ouroboros/colab_bootstrap.py", "write_colab_settings"):
             "writes the generated document for ANOTHER root (the Colab Drive data dir) in "
             "serialize_settings bytes. The prologue proves its ratchets against the value on "

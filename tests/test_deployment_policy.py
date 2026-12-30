@@ -594,7 +594,7 @@ def test_queue_peers_do_not_change_a_connection_revision_or_a_named_checker(inst
     name = "openai-compatible@safety"
     checker = {"kind": "openai-compatible", "name": "safety", "base_url": "http://127.0.0.1:8080/v1"}
     document = {"OUROBOROS_CONNECTIONS": [checker], "TOTAL_BUDGET": 50}
-    install.path.write_text(config.serialize_settings(document), encoding="utf-8")
+    install.path.write_bytes(config.serialize_settings(document).encode("utf-8"))
     pc.record_connection_revisions(document, pc.plan_connection_revisions(None, {}, document)["after"])
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": name + "::organization-checker"}}})
