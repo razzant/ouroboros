@@ -997,9 +997,40 @@ def test_the_admitted_chat_answers_from_its_column_as_the_body_read_did(tmp_path
     assert _lineage_chats(tmp_path, ids) == expected
 
 
+@pytest.mark.parametrize("before_chat_column", [False, True])
+def test_only_a_tasks_own_legacy_body_can_supply_its_chat(tmp_path, before_chat_column):
+    from ouroboros import projects_registry as registry
+
+    damaged = {
+        "foreign": {"task_id": "healthy"},
+        "missing": {},
+        "padded": {"task_id": " padded "},
+        "1": {"task_id": True},  # SQLite's scalar json_extract would compare this equal to "1".
+        "bad-status": {"task_id": "bad-status", "status": []},
+    }
+    with store.open_store(tmp_path, write=True) as txn:
+        for tid, fields in damaged.items():
+            _old_task(txn, tid, parent_task_id="parent")
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id=?",
+                             (json.dumps({**fields, "chat_id": 42}), tid))
+        _old_task(txn, "healthy", chat_id=42)
+        _old_task(txn, "absent")
+        _old_task(txn, "null", chat_id=None)
+    if before_chat_column:
+        schema_ten(tmp_path)
+
+    facts = registry._read_lineage(tmp_path, [*damaged, "healthy", "absent", "null"])
+    for tid in damaged:
+        assert facts[tid]["chat_unavailable"] and facts[tid]["chat_id"] is None
+        assert facts[tid]["parent_task_id"] == "parent" and (str(tmp_path), tid) not in registry._TASK_LINEAGE
+    for tid, chat in (("healthy", 42), ("absent", None), ("null", None)):
+        assert facts[tid]["chat_id"] == chat and "chat_unavailable" not in facts[tid]
+        assert registry._TASK_LINEAGE[(str(tmp_path), tid)] == facts[tid]
+
+
 def test_a_derived_rows_lineage_reads_no_body_and_an_underived_row_still_does(tmp_path):
-    """Every body malformed: a read that parses one (``json_type``) fails. The derived rows' lineage answers from
-    their columns alone; an older writer's underived row still pays its body read, so its read fails as before."""
+    """Every body malformed: derived rows still answer from their columns. The old row alone
+    lacks a readable chat; neither a known empty chat nor a cacheable answer may stand for it."""
     with store.open_store(tmp_path, write=True) as txn:
         _task(txn, "kid", chat_id=7, parent_task_id="mid", root_task_id="top", delegation_role="subagent")
         _task(txn, "mid", chat_id="")
@@ -1010,7 +1041,10 @@ def test_a_derived_rows_lineage_reads_no_body_and_an_underived_row_still_does(tm
     assert _lineage_chats(tmp_path, ["kid", "mid"]) == {"kid": 7, "mid": None}
     assert registry._TASK_LINEAGE[(str(tmp_path), "kid")] == {"parent_task_id": "mid", "root_task_id": "top",
                                                              "delegation_role": "subagent", "chat_id": 7}
-    assert _lineage_chats(tmp_path, ["kid", "older"]) is None  # the store cannot answer the older row's chat now
+    assert _lineage_chats(tmp_path, ["kid", "older"]) == {"kid": 7, "older": None}
+    assert (str(tmp_path), "older") not in registry._TASK_LINEAGE
+    facts = registry._read_lineage(tmp_path, ["mid", "older"])
+    assert facts["older"]["chat_unavailable"] and "chat_unavailable" not in facts["mid"]
 
 
 def test_a_store_before_the_chat_step_reads_bodies_and_upgrades_without_a_body_decode(tmp_path, monkeypatch):

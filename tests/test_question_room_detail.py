@@ -133,6 +133,228 @@ def test_the_detail_names_each_current_questions_own_card_once_its_room_is_known
         assert client.get(f'/api/tasks/asker?quiz_id={quiz}').json()['question_rooms'] == {quiz: entry}
 
 
+@pytest.mark.parametrize('damage', ['epoch', 'table'])
+def test_a_lost_binding_store_cannot_move_a_question_back_to_main(tmp_path, damage):
+    from ouroboros import store, store_bindings
+
+    _, project = question_world(tmp_path)
+    client = detail_client(tmp_path)
+    path = '/api/tasks/converted?quiz_id=q'
+    assert client.get(path).json()['question_rooms']['q']['project_id'] == project['id']
+    with store.open_store(tmp_path, write=True) as txn:
+        if damage == 'epoch':
+            txn.conn.execute('DELETE FROM meta WHERE key=?', (store_bindings.EPOCH,))
+        else:
+            txn.conn.execute('DROP TABLE task_bindings')
+    with store.open_store(tmp_path, write=False) as txn, pytest.raises(store.StoreMigrating):
+        store_bindings.slim_rows_in(txn, ['mid'])
+    for tid in ('mid', 'plain-main'):
+        assert store_bindings.observe_result_project(tmp_path, tid) == ('', 'StoreMigrating')
+    detail = client.get(path)
+    assert detail.status_code == 200 and detail.json()['question_rooms']['q'] == {'state': 'unknown'}
+
+
+def test_one_question_checks_only_its_room_in_the_captured_ancestry(tmp_path, monkeypatch):
+    from ouroboros import project_admission, projects_registry, store_bindings
+
+    a, b = question_world(tmp_path)
+    registry = projects_registry._registry_path(tmp_path)
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    next(p for p in data["projects"] if p["id"] == a["id"])["lifecycle"] = False
+    registry.write_text(json.dumps(data), encoding="utf-8")
+    captured, registries = [], []
+    read = store_bindings.slim_rows_in
+    snapshot = project_admission._registry_snapshot
+
+    def selected(txn, ids):
+        captured.append(set(ids))
+        return read(txn, captured[-1])
+
+    def counted(*args, **kwargs):
+        registries.append(1)
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(store_bindings, "slim_rows_in", selected)
+    monkeypatch.setattr(store_bindings, "projection", lambda *a, **k: pytest.fail("read all bindings"))
+    monkeypatch.setattr(project_admission, "_registry_snapshot", counted)
+    client = detail_client(tmp_path)
+    moved = client.get("/api/tasks/converted?quiz_id=q")
+    assert moved.status_code == 200 and moved.json()["question_rooms"]["q"] == {
+        "state": "known", "chat_id": b["chat_id"], "project_id": b["id"]}
+    assert captured == [{"converted", "mid", "root"}] and registries == [1]
+    damaged = client.get("/api/tasks/project-local?quiz_id=q")
+    assert damaged.status_code == 200 and damaged.json()["question_rooms"]["q"] == {"state": "unknown"}
+    assert captured[-1] == {"project-local"} and len(registries) == 2
+
+
+def _edit_registry(root, change):
+    from ouroboros import projects_registry
+
+    path = projects_registry._registry_path(root)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    change(data['projects'])
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+
+def _count_registry_reads(monkeypatch):
+    from ouroboros import project_admission
+
+    reads, snapshot = [], project_admission._registry_snapshot
+
+    def counted(*args, **kwargs):
+        reads.append(1)
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(project_admission, '_registry_snapshot', counted)
+    return reads
+
+
+def _contact(task_id):
+    return {'task_id': task_id, 'binding_id': 'place', 'source_event_id': 'event'}
+
+
+def test_a_retrys_own_questions_take_the_retrys_room_contact_and_card(tmp_path, monkeypatch):
+    """A detail asked by an interrupted attempt's id answers with the physical retry and its questions. Their Project,
+    private contact and card go by the retry's id; the one-question read keeps the exact id it was asked by."""
+    from ouroboros import dialogue_import, task_results, task_store
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.task_status import load_effective_task_result
+
+    project = create_project(tmp_path, 'survey', name='Survey notes')
+    write_task_result(tmp_path, 'first', 'interrupted', chat_id=1, superseded_by='retry', retry_task_id='retry')
+    write_task_result(tmp_path, 'retry', 'completed', result='Retained question', chat_id=1)
+    bind_task_to_project(tmp_path, 'retry', project['id'], origin={'absent': 'system'})  # moved after the retry began
+    for quiz_id, contact in (('q', None), ('private', _contact('retry'))):
+        record_asked(tmp_path, 'retry', quiz_id=quiz_id, question='Which source?', options=['Notes'],
+                     presence_contact=contact)
+        record_publication(tmp_path, 'retry', quiz_id, 1)
+    card = ds.append(tmp_path, 'chat', {
+        'chat_id': 1, 'ts': '2026-11-30T09:00:00+00:00', 'direction': 'out', 'type': 'quiz', 'task_id': 'retry',
+        'text': 'Which source?', 'quiz': {'quiz_id': 'q', 'state': 'open'}, 'client_message_id': 'quiz_publication:retry:q'})
+    expected = {
+        'q': {'state': 'known', 'chat_id': project['chat_id'], 'project_id': project['id'],
+              'row_address': format_address(row_address(card.row))},
+        'private': {'state': 'known', 'chat_id': 1, 'project_id': '', 'also_project_ids': [project['id']]}}
+    client = detail_client(tmp_path)
+    detail = client.get('/api/tasks/first').json()
+    assert (detail['task_id'], detail['question_rooms']) == ('retry', expected)
+
+    from ouroboros.gateway.main_decisions import effective_question_rooms
+
+    data = load_effective_task_result(tmp_path, 'first')
+    with monkeypatch.context() as patch:
+        for module in (task_store, task_results):
+            patch.setattr(module, 'read_document', lambda *_a, **_k: pytest.fail('loaded a result again'))
+        assert effective_question_rooms(tmp_path, 'first', data, data['owner_quiz']) == expected
+        for unproven in (None, '', '../retry', 'first'):  # no id, no valid one, or not the one the retry was read by
+            assert effective_question_rooms(tmp_path, 'first', {**data, 'task_id': unproven}, data['owner_quiz']) == {
+                'q': {'state': 'unknown'}, 'private': {'state': 'unknown'}}, unproven
+
+    monkeypatch.setattr(dialogue_import, 'coverage', lambda *_args, **_kwargs: {'imported': True})
+    assert client.get('/api/tasks/retry?quiz_id=q').json()['question_rooms'] == {'q': expected['q']}
+    assert client.get('/api/tasks/first?quiz_id=q').status_code == 404
+
+
+def test_a_hidden_authors_question_in_main_belongs_to_the_legacy_project_reserving_it(tmp_path, monkeypatch):
+    """As history shows it: an ordinary question published in a chat 1 that a Project reserves is that Project's, by
+    one registry read however many there are. A private one stays Main's, an unpublished one has no room, and a
+    Project whose own routing is damaged is no proof."""
+    from ouroboros.gateway.main_decisions import question_display_rooms
+    from ouroboros.owner_quiz import quiz_states
+    from ouroboros.projects_registry import RoomResolver, reserved_rooms
+
+    question_world(tmp_path)
+    for quiz_id, contact in (('second', None), ('unpublished', None), ('private', _contact('hidden-main'))):
+        record_asked(tmp_path, 'hidden-main', quiz_id=quiz_id, question='Which source?', options=['Notes'],
+                     presence_contact=contact)
+        if quiz_id != 'unpublished':
+            record_publication(tmp_path, 'hidden-main', quiz_id, 1)
+    client, quizzes = detail_client(tmp_path), quiz_states(tmp_path, 'hidden-main')
+    main, unknown = {'state': 'known', 'chat_id': 1, 'project_id': ''}, {'state': 'unknown'}
+    legacy = {**main, 'project_id': 'legacy'}
+
+    def shown(ordinary):
+        return {'q': ordinary, 'second': ordinary, 'unpublished': unknown, 'private': main}
+
+    assert client.get('/api/tasks/hidden-main').json()['question_rooms'] == shown(main), 'nothing reserves Main'
+    _edit_registry(tmp_path, lambda projects: projects.append({'id': 'legacy', 'chat_id': 1}))
+    assert client.get('/api/tasks/hidden-main').json()['question_rooms'] == shown(legacy)
+    assert client.get('/api/tasks/hidden-main?quiz_id=q').json()['question_rooms'] == {'q': legacy}
+
+    reserved = {row['id']: row for row in reserved_rooms(tmp_path)}
+    reads = _count_registry_reads(monkeypatch)
+    assert question_display_rooms(tmp_path, 'hidden-main', quizzes) == shown(legacy) and reads == [1]
+    census = RoomResolver(tmp_path, strict=True, reserved=reserved)
+    assert question_display_rooms(tmp_path, 'hidden-main', quizzes, rooms=census, project_ids={
+        row['chat_id']: row['id'] for row in reserved.values()}) == shown(legacy)
+    hidden = quiz_states(tmp_path, 'unpublished-hidden')
+    assert question_display_rooms(tmp_path, 'unpublished-hidden', hidden) == {'q': unknown}
+    assert reads == [1], 'neither prepared rooms nor an unpublished question read the registry'
+
+    _edit_registry(tmp_path, lambda projects: projects[-1].update(lifecycle=False))
+    for quiz_id, room in (('q', unknown), ('private', main)):
+        assert client.get(f'/api/tasks/hidden-main?quiz_id={quiz_id}').json()['question_rooms'] == {quiz_id: room}
+
+
+def test_rooms_prepared_without_reservations_never_prove_that_main_is_free(tmp_path, monkeypatch):
+    """A hidden author's walk needs no registry, so ``for_tasks`` leaves it unread. Lent with or without a chat map,
+    such rooms cannot say that nobody reserves Main: the ordinary question published there is unknown, the private one
+    keeps Main, and nothing is read to settle it. Reservations read on request, or proved empty, do settle it."""
+    from ouroboros.gateway.main_decisions import question_display_rooms
+    from ouroboros.owner_quiz import quiz_states
+    from ouroboros.projects_registry import RoomResolver, reserved_rooms
+
+    question_world(tmp_path)
+    record_asked(tmp_path, 'hidden-main', quiz_id='private', question='Which source?', options=['Notes'],
+                 presence_contact=_contact('hidden-main'))
+    record_publication(tmp_path, 'hidden-main', 'private', 1)
+    _edit_registry(tmp_path, lambda projects: projects.append({'id': 'legacy', 'chat_id': 1}))
+    quizzes = quiz_states(tmp_path, 'hidden-main')
+    main, unknown = {'state': 'known', 'chat_id': 1, 'project_id': ''}, {'state': 'unknown'}
+
+    def prepared(task_id='hidden-main', **reservations):
+        return RoomResolver.for_tasks(tmp_path, [task_id], **reservations)
+
+    asked = prepared(read_reserved=lambda root: {row['id']: row for row in reserved_rooms(root)})
+    reads = _count_registry_reads(monkeypatch)
+    for rooms, project_ids, ordinary in (
+            (prepared(), None, unknown), (prepared(), {}, unknown), (prepared(), {1: 'legacy'}, unknown),
+            (asked, None, {**main, 'project_id': 'legacy'}), (asked, {1: 'legacy'}, {**main, 'project_id': 'legacy'}),
+            (prepared(reserved={}), None, main), (prepared(reserved={}), {}, main)):
+        assert question_display_rooms(tmp_path, 'hidden-main', quizzes, rooms=rooms, project_ids=project_ids) == {
+            'q': ordinary, 'private': main}, (rooms.reserved, project_ids)
+
+    monkeypatch.setattr(RoomResolver, 'home_reservations', lambda *_: pytest.fail('asked who reserves Main'))
+    hidden = quiz_states(tmp_path, 'unpublished-hidden')
+    for rooms in (None, prepared('unpublished-hidden')):
+        assert question_display_rooms(tmp_path, 'unpublished-hidden', hidden, rooms=rooms) == {'q': unknown}
+    assert reads == [], 'neither lent rooms nor an unpublished question read the registry'
+
+
+def test_prepared_rooms_place_a_question_without_a_chat_map_and_check_its_route(tmp_path, monkeypatch):
+    """Rooms lent without ``project_ids`` answer from their own reservations. Those were admitted by identity alone,
+    so with or without the map the chosen Project's routing is checked and a damaged one proves no room."""
+    from ouroboros.gateway.main_decisions import question_display_rooms
+    from ouroboros.owner_quiz import quiz_states
+    from ouroboros.projects_registry import RoomResolver
+
+    a, b = question_world(tmp_path)
+    _edit_registry(tmp_path, lambda projects: next(p for p in projects if p['id'] == a['id']).update(lifecycle=False))
+    rooms = RoomResolver.for_tasks(tmp_path, ['converted', 'project-local', 'plain-main'])
+    assert question_display_rooms(tmp_path, 'converted', quiz_states(tmp_path, 'converted'),
+                                  rooms=RoomResolver(tmp_path, strict=True))['q']['project_id'] == b['id']
+    reads = _count_registry_reads(monkeypatch)
+    for project_ids in (None, {project['chat_id']: project['id'] for project in (a, b)}):
+        shown = {task_id: question_display_rooms(tmp_path, task_id, quiz_states(tmp_path, task_id), rooms=rooms,
+                                                 project_ids=project_ids)['q']
+                 for task_id in ('converted', 'project-local', 'plain-main')}
+        assert shown == {'converted': {'state': 'known', 'chat_id': b['chat_id'], 'project_id': b['id']},
+                         'project-local': {'state': 'unknown'},
+                         'plain-main': {'state': 'known', 'chat_id': 1, 'project_id': ''}}
+    assert reads == []
+
+
 def test_one_question_reads_as_its_task_detail_states_it_without_that_details_work(tmp_path, monkeypatch):
     """``?quiz_id=`` answers exactly the detail's block, room and wait of one question, whatever its room, while nothing
     of the task's effective result, reviews, files or cost is worked out: a slow task detail cannot hold it (#5275).

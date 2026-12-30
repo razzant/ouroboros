@@ -302,6 +302,14 @@ _RESULT = ("hit", "id", "ordinal", "facts")
 _ROWS = "SELECT 0 AS hit, b.task_id AS id, b.first_seq AS ordinal, b.facts AS facts"
 
 
+def task_batches(task_ids: Iterable[str]) -> Iterable[tuple[str, ...]]:
+    """Bind exact keys directly. Older JSON1 truncates strings at NUL. Stay below SQLite's
+    old 999-parameter limit even when the first batch also carries the reverse probes."""
+    ids = tuple(task_ids)
+    for start in range(0, max(1, len(ids)), 500):  # run the reverse probes even without direct keys
+        yield ids[start:start + 500]
+
+
 def _read(conn, request: BindingRequest, current: Progress) -> Iterable[Captured]:
     """Keep the unclassified range out of the union. _items deduplicates overlaps after the read."""
     if request.reverse and current.state == "missing":
@@ -323,10 +331,7 @@ def _read(conn, request: BindingRequest, current: Progress) -> Iterable[Captured
             hits = " UNION ALL " + _probe("project" if request.activity else "placement", exists=True)
             args = [_key(v) for v in request.project_ids] if request.activity else list(request.placement_chats)
             params.append(json.dumps(args))
-    ids = list(request.task_ids)
-    # Direct binds preserve even an embedded NUL in a historical table key on older JSON1.
-    for start in range(0, max(1, len(ids)), 500):
-        batch = ids[start:start + 500]
+    for batch in task_batches(request.task_ids):
         if batch:
             branches.insert(0, "SELECT column1 AS tid FROM (VALUES " + ",".join(["(?)"] * len(batch)) + ")")
         if branches:

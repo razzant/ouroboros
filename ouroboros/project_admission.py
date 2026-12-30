@@ -361,6 +361,13 @@ def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[l
     return next((_routing_row(row) for row in rows if row["chat_id"] == chat_id), {})
 
 
+def routed_reservation(root, chat, *, rows):
+    """A strict walk only uses prepared rows. None would silently start a second read."""
+    if rows is None:
+        raise RuntimeError("Room reservations were not prepared")
+    return reserved_project_for_chat(root, chat, rows=rows) or None
+
+
 def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False, sidebar: bool = False,
                               require_known_absence: bool = False, prove_absence: bool = False) -> dict:
     """Identity/history projection, never execution authority or a repair writer.
@@ -473,6 +480,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     task's room. Its children and the owner's related work read their lineage like any work.
     """
     from ouroboros.dialogue_provenance import presence_metadata_binding, presence_record_metadata
+    from ouroboros.store_binding_rows import checked_binding
     from ouroboros.store_bindings import projection
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -489,10 +497,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     for identity in identities:
         if not identity or identity not in bindings:
             continue
-        row = bindings[identity]
-        bound = row.get("project_id") if isinstance(row, dict) else None
-        if not isinstance(bound, str) or not bound or sanitize_project_id(bound) != bound:
-            raise ValueError("Project binding is unavailable")
+        bound = checked_binding(bindings[identity], identity)["project_id"]
         if not pid:
             pid = bound
         known = known or bound == pid

@@ -24,11 +24,11 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
-**Bindings** in `state/current.sqlite` place a task by its own entry, then ancestors, then its admitted Project chat. Grouping can borrow a missing child's parent from another row. Indexed reads use each row's own links, with one map for selection and membership. With `strict=True`, failed reads keep answers owed rather than routing to Main, delay deletion, refuse starts and implicit chronicle writes, and leave a gap in plans. Retries keep the admitted row because folders can change.
+**Bindings** in `state/current.sqlite` place a task by its entry, ancestors, then admitted Project chat. For question detail `RoomResolver.for_tasks` reads just those links and bindings together, then checks the selected route. Grouping can borrow a missing child's parent; indexed reads use each row's own links and one map for selection and membership. Strict read failures keep answers owed, never reroute to Main, delay deletion, bar starts and implicit chronicle writes and leave plan gaps. Retries keep the admitted row as folders can change.
 
-One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text. `select_in` shares the caller's snapshot; finish after closing it. Neither supplies a whole map. A historical room number can be a string; placement needs an integer. The dialogue reader alone resolves partial addresses. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
+One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text; `select_in` shares a snapshot, closed before decoding. Neither returns a whole map. Only dialogue resolves partial addresses. History accepts string room numbers; placement needs integers. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
 
-Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `binding_keys.py`, `store_binding_index.py`.
+Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `store_binding_rows.py`, `binding_keys.py`, `store_binding_index.py`.
 
 ### Work of a Project after a restart
 

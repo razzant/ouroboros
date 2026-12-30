@@ -25,7 +25,11 @@ from ouroboros.project_closure import apply_closed, closed_identity, select_proj
 from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.room_membership import HistoryReservations, history_address, history_reservations
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
-from ouroboros.store_binding_rows import binding_address, capture_lineage, lineage_facts
+from ouroboros.store_binding_rows import (
+    InvalidBinding, binding_address, binding_chat as _binding_chat, binding_in, capture_lineage,
+    checked_binding as _checked, lineage_facts, lineage_in,
+)
+from ouroboros.store_bindings import project_binding_for_task, project_chat_for_task, project_id_for_task
 from ouroboros import project_registry_recovery as recovery, store_bindings, utils
 from ouroboros.project_registry_recovery import (
     PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_LIFECYCLES as PROJECT_LIFECYCLES, PROJECT_TOMBSTONED,
@@ -62,7 +66,8 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 from ouroboros.project_admission import (  # noqa: E402, F401
     ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot, require_project_name,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, read_mark_rooms, reserved_rooms, task_project_membership, validate_project_admission,
+    project_scope_admission, read_mark_rooms, reserved_rooms, routed_reservation, task_project_membership,
+    validate_project_admission,
 )
 
 
@@ -269,13 +274,6 @@ def bind_task_to_project(
     return dict(row)
 
 
-def _checked(row: Any) -> Any:
-    """A binding a strict reader may rely on: a row naming an exact valid Project id, else ``ValueError``."""
-    if not binding_address(row)[0]:
-        raise ValueError("Project binding is unavailable")
-    return row
-
-
 def _map(drive_root: Any, strict: bool) -> Dict[str, Any]:
     """The whole slim map: read now (``strict``: the store's typed error when it cannot answer), else a display's
     (``store_bindings.display``: no wait; the map this process last read while the store cannot answer)."""
@@ -324,12 +322,9 @@ _PROCESS_STAMP = uuid.uuid4().hex[:8]  # this process's code shapes the map it a
 
 
 def bindings_revision(drive_root: Any) -> str:
-    """An opaque stamp of what ``all_task_project_bindings`` reads in this process: the bindings' revision (the
-    store's ``(epoch, seq)``, ``store_bindings.revision``), the identity of the registry naming their projects, and
-    whether its commit witness exists (one indication of loss; reconcile touches it each tick, so its times are no
-    part of the stamp). ``""`` when either cannot be read now or the registry changed within a clock tick
-    (``utils._RACY_NS``). It keys the state publication (a touched registry is a new production); the revision a
-    reader holds the map by is the map's own digest (``gateway.state_publication.map_revision``)."""
+    """Key state production by process, bindings (epoch, seq), registry identity and witness presence.
+    Reconciliation touches the witness every tick, so ignore its times. Failed or racy reads give "".
+    Clients reuse the map by its own digest (``gateway.state_publication.map_revision``)."""
     started = time.time_ns()
     try:
         stamps: List[Any] = [_PROCESS_STAMP, list(store_bindings.revision(drive_root))]
@@ -350,66 +345,9 @@ def bindings_revision(drive_root: Any) -> str:
     return hashlib.sha256(repr(stamps).encode("utf-8")).hexdigest()[:16]
 
 
-def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = False,
-                             bindings_snapshot: Optional[dict] = None) -> Optional[Dict[str, Any]]:
-    """The task's binding: from a caller's ``bindings_snapshot`` (a slim map), else the whole row with its retained
-    opening (``store_bindings.task_row``: Continue forwards it). ``strict`` raises when the store cannot answer
-    now and on a damaged row; any other reader is a display that takes the last map its process read, else None."""
-    tid = str(task_id or "").strip()
-    if not tid:
-        return None
-    if bindings_snapshot is not None:
-        held, row = tid in bindings_snapshot, bindings_snapshot.get(tid)
-    else:
-        try:
-            with nullcontext() if strict else acquisition_budget(0):  # a display never waits
-                held, row = store_bindings.task_row(drive_root, tid)
-        except StoreError as exc:
-            if strict or isinstance(exc, store_bindings.UnreadableBinding):
-                raise
-            log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
-            held, row = False, store_bindings.last_known(drive_root).get(tid)
-    if strict and held:  # a held malformed value (a legacy null too) is unavailable, never unbound
-        _checked(row)
-    return dict(row) if isinstance(row, dict) else None
-
-
-def _binding_chat(row: Any, strict: bool = False) -> int:
-    """The Project chat a binding row names (``store_bindings.room_address``); 0 when it names none. ``strict``: a
-    held row naming no room address is unavailable (``ValueError``), never unbound."""
-    chat = store_bindings.room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
-    if strict and row is not None and not chat:
-        raise ValueError("Project binding is unavailable")
-    return chat
-
-
-def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
-    """The binding alone, including a held null for strict validation."""
-    rows = store_bindings.slim_rows(drive_root, [task_id], strict=strict)
-    return _checked(rows.get(task_id)) if strict and task_id in rows else rows.get(task_id)
-
-
-def project_chat_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> int:
-    return _binding_chat(_slim(drive_root, str(task_id or "").strip(), strict), strict)
-
-
-def project_id_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> str:
-    """A move outranks the worker's original scope. Outside a snapshot read only this key.
-    Use strict=True for decisions so only confirmed absence answers an empty id."""
-    tid = str(task_id or "").strip()
-    row = _slim(drive_root, tid, strict) if tid else None
-    return str(row.get("project_id") or "").strip() if isinstance(row, dict) else ""
-
-
 def origin_key(ref: Any) -> Optional[tuple]:
-    """Identity of an owner message BY VALUE: ``(chat_id, client_message_id)``.
-
-    ``ts``/``text_sha256`` are deliberately NOT part of the key. The binding
-    validated them once at write time (``_validated_origin``), and a later
-    reader must never re-derive identity from content (DEVELOPMENT.md
-    anti-pattern). ``None`` for a missing/malformed ref, so a caller can skip
-    the lookup entirely instead of matching on an empty key.
-    """
+    """Return (chat_id, client_message_id), or None to skip a missing or malformed ref.
+    Only ``_validated_origin`` checks time and text digest, at write time."""
     if not isinstance(ref, dict):
         return None
     message = str(ref.get("client_message_id") or "").strip()
@@ -425,11 +363,8 @@ _ORIGIN_CLAIM_LOCK = threading.RLock()
 
 
 def origin_claim_lock() -> Any:
-    """Serialize mind/button placement from the task binding read through commit.
-
-    Naming stays outside the lock. Shared message origin is provenance only;
-    independent works never acquire each other's room through this serializer.
-    """
+    """Serialize mind/button placement from binding read through commit. Naming stays outside.
+    A shared origin identifies no work and transfers no room."""
     return _ORIGIN_CLAIM_LOCK
 
 
@@ -440,13 +375,13 @@ _ROOM_ANSWERS: Dict[str, tuple] = {}
 
 def _read_lineage(drive_root: Any, task_ids: Any, *, strict: bool = False,
                   local: Optional[dict] = None) -> Optional[Dict[str, Dict[str, Any]]]:
-    """One generation by task id. Only admitted lineage is shared. A requested record can
-    still gain its parent, role and chat. Missing and provisional facts last one observation.
-    None means unavailable. Strict readers propagate contention and migration."""
+    """One generation by task id. Only complete admitted lineage is shared. A requested record can
+    still gain its parent, role and chat. A missing legacy body leaves the typed links readable
+    for this observation. None means a failed read. Strict readers propagate contention and migration."""
     try:
         with open_store(drive_root, write=False) as txn:
             captured = capture_lineage(txn, task_ids)
-        records = captured.tuples()
+        records = [lineage_facts(record) for record in captured.tuples()]
     except Exception as exc:
         if strict and isinstance(exc, (StoreBusy, StoreMigrating)):
             raise
@@ -456,10 +391,9 @@ def _read_lineage(drive_root: Any, task_ids: Any, *, strict: bool = False,
         _TASK_LINEAGE.clear()
         _ROOM_ANSWERS.clear()
     facts = {}
-    for record in records:
-        tid, row, admitted = lineage_facts(record)
+    for tid, row, admitted in records:
         facts[tid] = row
-        if admitted:
+        if admitted and not row.get("chat_unavailable"):
             _TASK_LINEAGE[(str(drive_root), tid)] = row
         elif local is not None:
             local[tid] = row
@@ -485,20 +419,15 @@ def _reply_registry_identity(root: Any) -> Optional[tuple]:
 
 
 class RoomResolver:
-    """Live, history and cognition follow the nearest binding up the parents, then the root,
-    then the task's admitted registered chat. Zero keeps the caller's address. Only displays
-    share positive answers at one binding revision. A move invalidates them, a task
-    commit does not. Candidates and membership always use the same whole map.
-    Whole-history grouping can lend a missing child's stamp while it is still missing.
-    Indexed reads use only the row's own links: the other row may be outside their probes.
-    Requested facts are local. Unreadable ancestry retries without warming an answer.
-
-    Effects (``current``) need readable bindings and lineage. Strict publication also verifies
-    the bound Project, optionally against one supplied registry (``reserved``, by id);
-    ``prove_absence`` refuses an unreadable registry for an unbound Main admission too."""
+    """Walk nearest binding, parents, root, then admitted registered chat; 0 keeps the caller's address.
+    History shares one map for candidates and membership; only whole-history grouping can borrow
+    missing tasks' stamps. Indexed reads use the row's own links. Only displays share positive
+    answers until a move, never failed reads or provisional lineage. Effects need fresh bindings
+    and readable lineage. Strict publication checks the reserved Project by id; ``prove_absence``
+    requires a readable registry even for unbound Main. ``for_tasks`` prepares a strict subset."""
 
     __slots__ = ("root", "_bindings", "_answers", "_local", "_projects", "strict", "current", "reserved", "index",
-                 "prove_absence", "_reply_homes", "_pending_answers", "_stamps", "_borrow", "complete")
+                 "prove_absence", "_reply_homes", "_pending_answers", "_stamps", "_borrow", "complete", "_selected")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: dict | HistoryReservations | None = None,
                  current: bool = False, indexed: bool = False, prove_absence: bool = False) -> None:
@@ -510,11 +439,66 @@ class RoomResolver:
         self.complete = True
         self._bindings = self._answers = None  # even a prepared history lens reads bindings only at the first question
         self._reply_homes = self.index.by_chat if indexed else None
+        self._selected = None
         self._stamps: Dict[str, tuple] = {}
         self._pending_answers: Optional[Dict[str, int | tuple]] = None
         self._local: dict = {}
         self._projects: Optional[AbstractSet[int]] = self._reply_homes.keys() if indexed else (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
+
+    @classmethod
+    def for_tasks(cls, root, task_ids, *, reserved=None, read_reserved=None):
+        """Strict snapshot for named tasks (include parent and root hints) and their ancestors.
+        Prepare before Q. Walks do no I/O and reject unprepared keys. Read reservations only
+        after the store closes, optionally through the caller's reader for the whole registry.
+        Those no walk here needs stay unread: ``home_reservations`` is None, never proof of a free chat."""
+        store_bindings.require_independent_read()
+        wanted = {str(tid or "").strip() for tid in task_ids} - {""}
+        facts, rows = {}, {}
+        if wanted:
+            with open_store(root, write=False) as txn:
+                facts = lineage_in(txn, wanted)
+                selected = store_bindings.slim_rows_in(txn, {tid.strip() for tid in facts} - {""})
+            rows = selected.slim(isolate_errors=True)
+        needed = True
+        if reserved is None and read_reserved is not None:
+            reserved = read_reserved(root)
+        elif reserved is None:
+            needed = any(binding_address(row)[1] for row in rows.values()) or any(
+                (row.get("chat_id") or 0) > 0 for tid, row in facts.items() if tid.strip() not in rows)
+            reserved = {p["id"]: p for p in reserved_rooms(root)} if needed else {}
+        rooms = cls.from_selection(root, lineage=facts, bindings=rows, reserved=reserved)
+        if not needed:
+            rooms.reserved = rooms._reply_homes = None
+        return rooms
+
+    @classmethod
+    def from_selection(cls, root, *, lineage, bindings, reserved):
+        """Borrow lineage_in (including misses), its normalized bindings from the same transaction
+        (omit only unbound keys) and reservations by Project id. None may change during the walk.
+        Supply missing ids to both lookups without changing the caller's reservations."""
+        if lineage is None or bindings is None or reserved is None:
+            raise TypeError("Task rooms need lineage, bindings and reservations")
+        rooms = cls(root, strict=True)
+        rooms._answers, rooms._local, rooms._selected, rooms.reserved = {}, lineage, bindings, reserved
+        rooms._reply_homes = {}
+        for pid, project in reserved.items():
+            if "id" not in project:
+                if rooms.reserved is reserved:
+                    rooms.reserved = dict(reserved)
+                project = {"id": pid, **project}
+                rooms.reserved[pid] = project
+            rooms._reply_homes[project["chat_id"]] = project
+        rooms._projects = rooms._reply_homes.keys()
+        return rooms
+
+    def _key(self, task_id, *, binding=False):
+        raw = str(task_id or "")
+        tid = raw.strip()
+        # A stored link prepares its exact task row and its normalized binding key.
+        if tid and self._selected is not None and tid not in self._local and not (binding and raw in self._local):
+            raise KeyError(tid)
+        return tid
 
     @classmethod
     def read_source_reply(cls, root, visibility, read):
@@ -542,7 +526,8 @@ class RoomResolver:
         return read(rooms, rooms._projects)
 
     def home_reservations(self, chat_id: int) -> Optional[list]:
-        """Candidates for a strict home lookup, or None to read the registry now."""
+        """Candidates for a strict home lookup, or None when none are held: a live reader may read the
+        registry now, a prepared walk may not (``routed_reservation`` refuses)."""
         if self._reply_homes is not None:
             row = self._reply_homes.get(chat_id)
             return [row] if row is not None else []
@@ -551,6 +536,8 @@ class RoomResolver:
     @property
     def bindings(self) -> Dict[str, Any]:
         """One revision from the first lookup. History reports a fallback as incomplete."""
+        if self._selected is not None:
+            raise RuntimeError("A task selection has no whole bindings map")
         if self._bindings is None:
             self._bindings, self.complete = (_map(self.root, True), True) if self.current else store_bindings.display_read(self.root)
             # An indexed answer also depends on this read's reservations. Never lend it to a live frame or vice versa.
@@ -565,7 +552,8 @@ class RoomResolver:
 
     @property
     def answers(self) -> Dict[str, int | tuple]:
-        self.bindings  # the map first: the answers are keyed by it
+        if self._answers is None:
+            self.bindings  # the map first: the answers are keyed by it
         return self._answers
 
     @contextmanager
@@ -593,9 +581,14 @@ class RoomResolver:
             else:
                 self._answers[tid] = answer
 
+    def _remembered(self, task_id: str) -> Optional[dict]:
+        return self._local.get(task_id, _TASK_LINEAGE.get((str(self.root), task_id)))
+
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
-        facts = self._local.get(task_id, _TASK_LINEAGE.get((str(self.root), task_id)))
+        if self._selected is not None:
+            return self._local[task_id]
+        facts = self._remembered(task_id)
         if facts is None:
             read = _read_lineage(self.root, [task_id], strict=self.current, local=self._local)
             if read is None:
@@ -610,20 +603,30 @@ class RoomResolver:
 
     def lineage(self, task_id: Any) -> Dict[str, Any]:
         """The task's facts (``{}`` when unknown or unavailable now): what a reader anchors by."""
-        tid = str(task_id or "").strip()
+        tid = self._key(task_id)
         return (self._facts(tid) if tid else None) or {}
+
+    def recorded_binding(self, task_id: str) -> Optional[dict]:
+        """The explicit binding at this id, before the registry supplies its current chat."""
+        rows = self.bindings if self._selected is None else self._selected
+        key = self._key(task_id, binding=True)
+        if self.index is not None:
+            return binding_in(rows, key, strict=self.current, indexed=True)
+        return project_binding_for_task(self.root, key, strict=self.current, bindings_snapshot=rows)
 
     def binding_chat(self, task_id: str) -> int:
         """Explicit binding at this id, without ancestry, under this resolver's snapshot and rules."""
         if self.index is not None and not self.strict:
+            # Indexed history finds descendants by exact stored links. A broader match here could hide a row
+            # from its original chat without making it a candidate in the Project (history_paging, chat_chain).
             return history_address(self.bindings.get(task_id), self.reserved, direct_only=self.index.direct_only)
-        row = project_binding_for_task(self.root, task_id, strict=self.current, bindings_snapshot=self.bindings)
+        row = self.recorded_binding(task_id)
         chat = _binding_chat(row, self.current)
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
             if self._reply_homes is not None and project is not None:
-                project = _routing_row(project)
+                project = routed_reservation(self.root, project["chat_id"], rows=[project])
             registered = store_bindings.room_address(project.get("chat_id") if project else None)
             if not registered:
                 raise ValueError("project_source_unknown")
@@ -638,14 +641,13 @@ class RoomResolver:
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "", *,
                  history: bool = True) -> int:
-        tid = str(task_id or "").strip()
+        tid, parent, root = map(self._key, (task_id, parent_task_id, root_task_id))
         if not tid:
             return 0
         answers, pending = self.answers, self._pending_answers
         answer = pending.get(tid) if pending is not None else None
         if answer is None:
             answer = self._stamps.get(tid, answers.get(tid))
-        parent, root = str(parent_task_id or "").strip(), str(root_task_id or "").strip()
         # A saved row can supply links missing from the task even after a bare
         # row warmed its answer. Only a missing task can borrow another row's links.
         if isinstance(answer, int) and not (parent or root):
@@ -666,7 +668,8 @@ class RoomResolver:
             if not parent:
                 facts = self._facts(cur)
                 # A hint saves only the stamp. A later read walks even a missing middle link again.
-                if facts is None or (cur in self._local and hint is None):
+                if facts is None or facts.get("chat_unavailable") or (
+                        self._selected is None and cur in self._local and hint is None):
                     stable = False
                 parent = (facts or {}).get("parent_task_id", "")
             cur, parent = parent, ""
@@ -674,6 +677,13 @@ class RoomResolver:
             own = self._facts(tid) or {}
             root = root or own.get("root_task_id", "")
             chat = self.binding_chat(root) if root and root not in chain else 0
+            if not chat and own.get("chat_unavailable"):
+                if self.strict:
+                    raise InvalidBinding("project_source_unknown")
+                if self.current:
+                    raise StoreError("task chat cannot be read now")
+                self.complete = False
+                return 0
             admitted = own.get("chat_id")
             if not chat and admitted is not None and admitted > 0:
                 if self._projects is None:
@@ -694,20 +704,24 @@ class RoomResolver:
         return chat
 
     def warm(self, task_ids: Any) -> bool:
-        """Read, ONE transaction per generation, the lineage the rule then walks one id at a time (a page
-        names dozens): every unseen id and the parents and roots of the rows read now, and from a
-        remembered task its parent while the walk goes on there (neither is bound to a Project; a root
-        is only asked for its binding); ``False`` when the store could not answer them all now."""
+        """Read one generation per transaction so a page can walk dozens of tasks without a read per id.
+        Fetch every unseen task, then the parents and roots of those just read. From a remembered task
+        follow its parent only while neither is bound. The walk asks a remembered task's root only for
+        its binding. Return False on a failed read. A prepared selection needs only a key check."""
+        if self._selected is not None:
+            for task_id in task_ids:
+                self._key(task_id)
+            return True
         wanted, seen = {str(tid) for tid in task_ids if tid}, set()
         while wanted:
             seen |= wanted
-            unseen = {tid for tid in wanted if (str(self.root), tid) not in _TASK_LINEAGE and tid not in self._local}
+            unseen = {tid for tid in wanted if self._remembered(tid) is None}
             read = _read_lineage(self.root, unseen, strict=self.current, local=self._local) if unseen else {}
             if read is None:
                 return False
             fresh = {row[key] for row in read.values() for key in ("parent_task_id", "root_task_id") if row[key]}
             walked = {row["parent_task_id"] for tid in wanted - unseen if not self._ends_walk(tid)
-                      and (row := _TASK_LINEAGE.get((str(self.root), tid))) and row["parent_task_id"]}
+                      and (row := self._remembered(tid)) and row["parent_task_id"]}
             wanted = (fresh | {tid for tid in walked if not self._ends_walk(tid)}) - seen
         return True
 
@@ -722,9 +736,8 @@ class RoomResolver:
 def project_chat_for_task_tree(
     drive_root: Any, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "", *, strict: bool = False
 ) -> int:
-    """The room rule (``RoomResolver``) under its live-addressing name: 0 when none. Never raises (live display and
-    telemetry: what cannot be read now answers 0, the caller's own address), unless ``strict``: an effect that must
-    not reach a guessed room gets the store's typed error instead (``RoomResolver(current=True)``)."""
+    """Live addressing returns 0 to keep the caller's address on absence or read failure.
+    Strict effects propagate the store's typed error on failure."""
     if strict:
         return RoomResolver(drive_root, current=True)(task_id, parent_task_id, root_task_id)
     try:
@@ -800,11 +813,9 @@ def warn_unreadable_rooms(error: Exception) -> None:
 
 
 def readable_rooms(drive_root: Any) -> Optional[set]:
-    """The chat ids the registry's readable rows reserve (a healthy row survives an invalid neighbour). ``None``
-    when the registry names no room it can vouch for: it cannot be read, is missing with surviving evidence, or
-    holds rows none of which is readable. That is an unknown set, never "no Projects". A missing file is "no
-    Projects" only on the root's first use, the rule Main's history decides its readiness by
-    (``room_archive.registry_reservations``): task bindings or another trace surviving it make it unknown."""
+    """Keep every readable room. An unreadable registry or one with only bad rows yields None.
+    As in ``room_archive.registry_reservations``, a missing file proves emptiness only on first
+    use, without surviving bindings or other evidence."""
     try:
         snapshot = display_registry_snapshot(drive_root, require_readable=True, require_known_absence=True)
         return {project["chat_id"] for project in snapshot["projects"]}
