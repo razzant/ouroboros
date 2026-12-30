@@ -46,12 +46,16 @@ def test_automatic_recovery(main_loop, monkeypatch, retained):
         assert ids == [row["tool_call_id"] for row in rows if row["role"] == "tool"]
         if retained:
             assert ids == [f"prior-{i}" for i in range(16)] + ["read", "focus-17"]
-            assert "R18-R21: 7 successful update_focus calls in 4 rounds" in str(rows)
-            assert "stage 21.1" in str(rows) and "R21 results unread" in str(rows)
+            notice = next(str(row.get("content") or "") for row in rows
+                          if "[Host focus recovery]" in str(row.get("content") or ""))
+            assert "R18-R21: 7 successful update_focus calls in 4 rounds" in notice
+            assert '"stage 18"' in notice and '"stage 19"' in notice and '"stage 21.1"' in notice
+            assert "All 7 calls returned ok (R21 results shown here)." in notice
+            assert "unread" not in notice
+            assert "Previous non-focus tool: read_file" in notice
             ref = load_task_result(f.ctx.drive_root, "authored-main")["focus_recovery"]["checkpoint_ref"]
             original = json.loads(read_actor_source_bytes(f.ctx.drive_root, "authored-main", ref))["messages"]
             assert len([r for r in original if r["role"] == "tool"]) == offset + 9
-            assert "Previous non-focus tool: read_file" in str(rows)
             assert original[-1]["tool_call_id"] == "focus-21-1"
             from ouroboros.working_checkpoint import read_working
             _, saved = read_working(f.ctx.drive_root, "authored-main", 1)
@@ -233,3 +237,33 @@ def test_task_bound_reentry_and_guards(main_loop, monkeypatch):
     fact_row[FACTS_DELTA_KEY] = {"mode": "mode max", "over_target_active": True, "over_target_cue_shown": "cue"}
     assert facts_delta_baseline([fact_row]) == ({"mode": "mode max"}, True, "cue")
     assert facts_delta_baseline([fact_row, bound_host_row("focus_recovery", "[Host focus recovery]")]) == ({}, False, "")
+
+
+def test_middle_focus_dedup_and_nonstandard_ok(main_loop, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "30")
+    f = main_loop
+    f.ctx.task_metadata = {"root_task_id": "authored-main", "delegation_role": "root"}
+    write_task_result(f.ctx.drive_root, "authored-main", "running")
+    mixed = call("read_file", {"path": "evidence.txt"}, "read")
+    mixed["tool_calls"] += call("update_focus", {"text": "init"}, "focus-17")["tool_calls"]
+    prefix = [call("read_file", {"path": "evidence.txt"}, f"prior-{i}") for i in range(16)]
+    r18 = call("update_focus", {"text": "waiting for build"}, "focus-18")
+    r19 = call("update_focus", {"text": "waiting for build"}, "focus-19")
+    r20 = call("update_focus", {"text": "stopped build"}, "focus-20")
+    r21 = call("update_focus", {"text": "waiting for build", "work_name": "ignored-name"}, "focus-21")
+    seen_notice = {}
+
+    def inspect(request):
+        notice = next(str(row.get("content") or "") for row in request["messages"]
+                      if "[Host focus recovery]" in str(row.get("content") or ""))
+        seen_notice["text"] = notice
+        return {"content": "done"}
+
+    f.run([*prefix, mixed, r18, r19, r20, r21, inspect])
+    notice = seen_notice["text"]
+    assert '- R18-R19 (2x): "waiting for build"' in notice
+    assert '- R20: "stopped build"' in notice
+    assert '- R21: "waiting for build"' in notice
+    assert "All 4 calls returned ok (R21 results shown here). Non-standard ok results (data):" in notice
+    assert "- R21:" in notice and "work_name ignored" in notice
+    assert "unread" not in notice

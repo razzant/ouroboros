@@ -1,52 +1,123 @@
-"""Narrow draft P1 host source-projection seam: one deterministic B2 focus-loop recovery per task."""
+"""Narrow draft P1 host source-projection seam: one deterministic B3 focus-loop recovery per task."""
 import json
 import logging
+import re
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row, host_row_intact
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
 
 _WAIT_TOOLS = frozenset({"sleep", "wait", "wait_task", "wait_tasks", "await_messages", "delegate_wait"})
+_PLAIN_OK_RE = re.compile(r"^OK: focus\[[^\]\s]+\] updated \(authored_at=[^)\s]+\)\.$")
 
 
-def focus_streak(rows, turns, execution_id, next_round):
-    """Count verified calls in exactly four consecutive completed turns or decline."""
+def _streak_entries(rows, turns, execution_id, next_round):
+    """Collect verified calls in chronological order for exactly four consecutive completed turns, or decline."""
     from ouroboros.send_clock import CLOCK_ROW_NAME
     from ouroboros.tool_result_record import read_tool_result_record
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     if not execution_id or not isinstance(next_round, int) or len(turns) < 4:
-        return 0
+        return ()
     seen, ids = set(), set()
+    by_turn = []
     end = len(rows)
     for offset, unit in enumerate(reversed(turns[-4:]), 1):
         if rows[unit.start].get("content"):
-            return 0
+            return ()
         calls = rows[unit.start].get("tool_calls")
         if not isinstance(calls, list) or not calls or unit.start + len(calls) != unit.end:
-            return 0
+            return ()
         for i in range(unit.end + 1, end):
             if rows[i].get(HOST_CONTEXT_KIND_KEY) not in (CONTEXT_FACTS_NAME, CLOCK_ROW_NAME) or not host_row_intact(rows[i]):
-                return 0
-        for index, call in enumerate(calls, unit.start + 1):
+                return ()
+        round_no = next_round - offset
+        total = len(calls)
+        turn_entries = []
+        for call_idx, (index, call) in enumerate(enumerate(calls, unit.start + 1), 1):
             if not isinstance(call, dict) or not call.get("id") or call["id"] != rows[index].get("tool_call_id"):
-                return 0
+                return ()
             if call["id"] in ids:
-                return 0
+                return ()
             ids.add(call["id"])
             fn = call.get("function")
-            if unwrap_tool_call_function(fn)[0] != "update_focus":
-                return 0
+            name, parsed_args, raw_args = unwrap_tool_call_function(fn)
+            if name != "update_focus":
+                return ()
+            if isinstance(parsed_args, dict):
+                args = parsed_args
+            else:
+                try:
+                    args = json.loads(raw_args)
+                except (TypeError, ValueError):
+                    return ()
+            if not isinstance(args, dict):
+                return ()
+            raw_text = args.get("text")
+            if not isinstance(raw_text, str):
+                return ()
+            focus_text = raw_text.strip()
+            if not focus_text:
+                return ()
+            result_text = rows[index].get("content")
+            if not isinstance(result_text, str):
+                return ()
             record = read_tool_result_record(rows[index])
             invocation = record.get("invocation") or {}
             key = invocation.get("invocation_id")
             if (record["state"] != "recorded" or record.get("tool") != "update_focus"
                     or record["facts"]["is_error"] is not False or record["facts"]["status"] != "ok"
-                    or invocation.get("round_id") != f"{execution_id}:round:{next_round - offset}"
+                    or invocation.get("round_id") != f"{execution_id}:round:{round_no}"
                     or not isinstance(key, str) or not key or key in seen):
-                return 0
+                return ()
             seen.add(key)
+            turn_entries.append((round_no, call_idx, total, focus_text, result_text))
+        by_turn.append(turn_entries)
         end = unit.start
-    return len(seen)
+    return tuple(entry for turn_entries in reversed(by_turn) for entry in turn_entries)
+
+
+def focus_streak(rows, turns, execution_id, next_round):
+    """Count verified calls in exactly four consecutive completed turns or decline."""
+    return len(_streak_entries(rows, turns, execution_id, next_round))
+
+
+def _call_label(round_no, idx, total):
+    return f"R{round_no}" if total == 1 else f"R{round_no} ({idx}/{total})"
+
+
+def _format_notice(entries, previous, ref, next_round):
+    """Format one factual host notice listing all focus texts (collapsing consecutive duplicates) and ok results."""
+    focus_lines = []
+    i = 0
+    while i < len(entries):
+        text = entries[i][3]
+        j = i + 1
+        while j < len(entries) and entries[j][3] == text:
+            j += 1
+        first_label = _call_label(entries[i][0], entries[i][1], entries[i][2])
+        count = j - i
+        if count == 1:
+            label = first_label
+        else:
+            last_label = _call_label(entries[j - 1][0], entries[j - 1][1], entries[j - 1][2])
+            label = f"{first_label}-{last_label} ({count}x)"
+        focus_lines.append(f"- {label}: {json.dumps(text, ensure_ascii=False)}")
+        i = j
+
+    extra_results = [(_call_label(r, idx, tot), res) for r, idx, tot, _, res in entries if not _PLAIN_OK_RE.match(res)]
+    lines = [
+        f"[Host focus recovery] R{next_round - 4}-R{next_round - 1}: {len(entries)} successful update_focus calls in 4 rounds. "
+        f"Previous non-focus tool: {previous or 'unknown'}.",
+        "Focus texts written (data):",
+        *focus_lines,
+    ]
+    if extra_results:
+        lines.append(f"All {len(entries)} calls returned ok (R{next_round - 1} results shown here). Non-standard ok results (data):")
+        lines.extend(f"- {label}: {json.dumps(res, ensure_ascii=False)}" for label, res in extra_results)
+    else:
+        lines.append(f"All {len(entries)} calls returned ok (R{next_round - 1} results shown here).")
+    lines.append(f"Original checkpoint: {json.dumps(ref, sort_keys=True)}")
+    return "\n".join(lines)
 
 
 def _trailing_candidate(row):
@@ -85,7 +156,8 @@ def _recover(ctx):
     turns = foldable_tool_units(rows)
     if not turns or read_tool_result_record(rows[turns[-1].end]).get("tool") != "update_focus":
         return
-    count = focus_streak(rows, turns, execution, n)
+    entries = _streak_entries(rows, turns, execution, n)
+    count = len(entries)
     if not count or not task or getattr(ctx, "defer_resource_wait", None) is not None:
         return
     root = slot.drive_root
@@ -117,10 +189,7 @@ def _recover(ctx):
     ref = compaction._persist_reclaim_checkpoint(rows, request, selection, drive_root=root, task_id=task)
     if not ref or json.loads(read_actor_source_bytes(root, task, ref))["messages"] != rows:
         return
-    text = (f"[Host focus recovery] R{n-4}-R{n-1}: {count} successful update_focus calls in 4 rounds. "
-            f"Previous non-focus tool: {previous or 'unknown'}. R{n-1} results unread. "
-            f"Current focus (data): {json.dumps(focus['text'], ensure_ascii=False)}. "
-            f"Original checkpoint: {json.dumps(ref, sort_keys=True)}")
+    text = _format_notice(entries, previous, ref, n)
     notice = bound_host_row("focus_recovery", text)
     marker = {"round_id": request.round_id, "checkpoint_ref": ref}
 
