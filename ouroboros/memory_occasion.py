@@ -72,13 +72,15 @@ def _on_mains_model(metadata: Mapping[str, Any], plan: Any, facts: Mapping[str, 
 
 
 def outgrown(ctx: Any) -> Optional[dict]:
-    """``{"since", "at", "newest", "tokens", "before", "room"}`` when what is new to my memory exceeds the room the start
-    of ``ctx``'s work had for all of it (``at``: when the last line was written; ``before``: what stands untold from
-    earlier). Else None: it fits; the start is a helper's or runs on another room's own model; or it is a work's, which
+    """``{"since", "at", "newest", "tokens", "before", "room", "marks"}`` when what is new to my memory exceeds the room the
+    start of ``ctx``'s work had for all of it (``at``: when the last line was written; ``before``: what stands untold from
+    earlier; ``marks``: how many of mine stood in it and their tokens, as its facts row prices them). Else None: it fits; the start is a helper's or runs on another room's own model; or it is a work's, which
     keeps one more part of its window for itself, so little of it is left in Low or a small window that its room says
     nothing of my memory. None too when my view or the table could not be read. Never raises: a start does not fail for
     this."""
+    from ouroboros import memory_view as mv
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+    from ouroboros.section_floor import tokens_of
     from supervisor.queue_schedules import load_schedule_store
 
     try:
@@ -89,8 +91,12 @@ def outgrown(ctx: Any) -> Optional[dict]:
             return None
         table = load_schedule_store(pathlib.Path(ctx.budget_drive_root or ctx.drive_root))
         since, (tokens, newest) = reached(table), new_talk(snapshot, reached(table))
+        if tokens <= room:
+            return None
+        marks = [mark for mark in snapshot.marks if not mark.get("late_review")]
         return {"since": since, "at": str((table.get(LOOK) or {}).get("at") or ""), "newest": newest, "tokens": tokens,
-                "before": new_talk(snapshot, -1)[0] - tokens, "room": room} if tokens > room else None
+                "before": new_talk(snapshot, -1)[0] - tokens, "room": room,
+                "marks": [len(marks), tokens_of(mv.json_chars(mv._marks_text(marks))) if marks else 0]}
     except Exception:
         log.warning("Whether my memory outgrew this start's room is unknown", exc_info=True)
         return None
@@ -191,10 +197,15 @@ def opening(look: Mapping[str, Any], task_id: str) -> str:
             f"opened ({look['at'][:16]}), and about {look['before']:,} more stand untold from before" if look["since"] >= 0 else
             f"about {look['tokens']:,} tokens of talk stand that no telling of mine holds, all that has gathered so far: this is "
             "the first such work")
+    count, weight = look.get("marks") or (0, 0)  # a start of an earlier body left none
+    marks = "" if not count else (
+        f" My marks never step down: {count:,} of them took {weight:,} of that room before any talk, and they take it in every "
+        "view that shows them. One whose end has come I release, several that say one thing I write as one, and a long one I "
+        "write anew as its rule and its address (memory_mark).")
     return (
         f"Nobody asked for this work and nobody waits for it: my memory is its whole matter. My body opened it after {task_id}: "
         f"{came}. A conversation like that one has room for {look['room']:,}. What does not fit stands for the next start as an "
-        "opening, an address or a count.\n\n"
+        f"opening, an address or a count.{marks}\n\n"
         "Where the weight lies, by room and kind, and here by day, with a reader for each: compact_context(inspect=true). "
         "memory_read calls can go together in one step. A telling weighs about the same whatever it stands over, so one over "
         "a whole closed stretch, or over several rooms that belong together, leaves more room than many small ones. In a "
