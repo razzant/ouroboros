@@ -521,9 +521,16 @@ def test_confirmed_main_fast_is_invisible_to_the_older_fallback_reader(role_clie
     # An old Settings save normalizes null to Default even if it keeps the unknown companion.
     disk[ROLES] = json.dumps(old)
     isolated_settings.write_text(json.dumps(disk), encoding="utf-8")
-    assert not send_processing_preference({}, SUBSCRIPTION, False, "main")
+    assert send_processing_preference({}, SUBSCRIPTION, False, "main") == ""
     assert json.loads(config.load_settings(migrate=True, strict=True)[ROLES]) == old
-    assert "_role_acceleration" not in json.loads(isolated_settings.read_bytes())
+    boot = json.loads(isolated_settings.read_bytes())
+    assert boot[ROLES] == disk[ROLES] and boot["_role_acceleration"] == {"main": "fast"}
+    assert send_processing_preference({}, SUBSCRIPTION, False, "main") == ""
+
+    config.save_settings({**boot, "TOTAL_BUDGET": 30})
+    saved = json.loads(isolated_settings.read_bytes())
+    assert "_role_acceleration" not in saved and json.loads(saved[ROLES]) == old
+    assert send_processing_preference({}, SUBSCRIPTION, False, "main") == ""
 
 
 def test_cli_warns_when_a_saved_fast_row_has_no_confirmation(role_client, isolated_settings, monkeypatch, capsys):
@@ -937,14 +944,25 @@ def test_boot_reencoding_keeps_a_witnessed_bind_and_its_token(old_fast_roles, is
                                   "revisions": {}, "role_fast": proof}), encoding="utf-8")
     before = read()
     assert before["fast_bind_ids"]["roles"] == {"light": ident}
+
+    def check_binding():
+        assert pc.recorded_role_fast(pc.settings_snapshot()) == proof
+        after = read()
+        assert after["tokens"][ROLES] == before["tokens"][ROLES]
+        assert after["fast_bind_ids"]["roles"] == {"light": ident}
+        assert send_processing_options({}, SUBSCRIPTION, False, "light")["processing_preference"] == "fast"
+        assert send_processing_options({}, SUBSCRIPTION, False, "safety")["processing_preference"] == ""
+
+    # Boot preserves the old spelling for rollback. The next settings save hides Fast from old readers.
     config.load_settings(migrate=True, strict=True)
-    assert json.loads(json.loads(isolated_settings.read_bytes())[ROLES])["light"] is None
-    assert pc.recorded_role_fast(pc.settings_snapshot()) == proof
-    after = read()
-    assert after["tokens"][ROLES] == before["tokens"][ROLES]
-    assert after["fast_bind_ids"]["roles"] == {"light": ident}
-    assert send_processing_options({}, SUBSCRIPTION, False, "light")["processing_preference"] == "fast"
-    assert not send_processing_options({}, SUBSCRIPTION, False, "safety")["processing_preference"]
+    boot = json.loads(isolated_settings.read_bytes())
+    assert json.loads(boot[ROLES])["light"] == "fast" and "_role_acceleration" not in boot
+    check_binding()
+
+    config.save_settings({**boot, "TOTAL_BUDGET": 30})
+    saved = json.loads(isolated_settings.read_bytes())
+    assert json.loads(saved[ROLES])["light"] is None and saved["_role_acceleration"]["light"] == "fast"
+    check_binding()
 
 
 @pytest.mark.parametrize("source", ["unconfirmed", "absent", "unreadable"])

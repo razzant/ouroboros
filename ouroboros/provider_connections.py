@@ -589,6 +589,10 @@ def _saved_fields(document: Mapping[str, Any], route: RouteParts) -> Any:
         return fields
     saved = {key: document[key] for key in PROVIDER_CREDENTIAL_GROUPS[route.kind]
              if document.get(key) not in (None, "")}
+    if route.kind == "openai-compatible" and _text(saved.get(_COMPATIBLE_ADDRESS)):
+        # The dedicated address never borrows the legacy pair. The editor still guards both.
+        for key in COMPATIBLE_LEGACY_PAIR.values():
+            saved.pop(key, None)
     return (saved, fields) if saved else None
 
 
@@ -601,6 +605,9 @@ def saved_credential_fields(document: Mapping) -> frozenset[str]:
     fields = config.coerce_settings_raw({k: document[k] for k in ALL_PROVIDER_CREDENTIAL_KEYS & document.keys()})
     strip_masked_secrets(fields, known_setting_keys=config.SETTINGS_DEFAULTS)
     saved = {key for key, value in fields.items() if value not in (None, "")}
+    # Pair selection strips this address; spaces alone must not hide the launch-backed legacy pair.
+    if not _text(fields.get(_COMPATIBLE_ADDRESS)):
+        saved.discard(_COMPATIBLE_ADDRESS)
     saved.update(launch_row_id(CONNECTIONS_KEY, row) for row in connection_rows(document.get(CONNECTIONS_KEY)))
     return frozenset(saved)
 

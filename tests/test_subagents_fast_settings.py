@@ -142,7 +142,7 @@ def test_first_agent_fast_save_and_dispatch_agree_on_the_payer(row_client, monke
     client, path, _ = row_client
     saved = json.loads(path.read_bytes())
     if stale:
-        path.write_text(config.serialize_settings(saved), encoding="utf-8")
+        path.write_bytes(config.serialize_settings(saved).encode("utf-8"))
         prior = connections.plan_connection_revisions(None, {}, saved)["after"]
         connections.record_connection_revisions(saved, prior)
         assert connections.recorded_revisions(connections.settings_snapshot()) == prior

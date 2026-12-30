@@ -510,16 +510,27 @@ def test_switch_reply_proof_uses_zero_input_reply_room(raised_switch, only, lowe
 ], ids=["return-standard", "wait-standard", "return-fast-real-loss", "options-only-acting-fast", "pending-return"])
 def test_switch_reply_proof_uses_the_returned_primary_tier(raised_switch, tmp_path, monkeypatch,
                                                           primary, tier, lowered, separate):
+    from ouroboros import config
+    from ouroboros.provider_connections import live_connection_account
     from ouroboros.serving_preferences import work_route_state
     from ouroboros.tools.control_runtime import _switch_model
     from tests._shared import saved_settings
+    from tests._task_settings_helpers import save_role_choices
 
     ctx, catalog = raised_switch
     model = ctx.primary_route["model"]
     ctx.active_model = "openrouter::vendor/fallback"
     ctx.context_fit_plan = SimpleNamespace(model_role="fallback:0")
-    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=model, OUROBOROS_MODEL_FALLBACKS=ctx.active_model,
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    saved_settings(monkeypatch, tmp_path, OPENROUTER_API_KEY="fixture", OUROBOROS_MODEL=model,
+                   OUROBOROS_MODEL_FALLBACKS=ctx.active_model,
                    OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": tier, "fallback": ["fast"]})
+    save_role_choices({"fallback:0": (ctx.active_model, False), **({"main": (model, False)} if tier == "fast" else {})})
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda m: {
+        "provider": "openrouter", "model": m.split("::")[-1], "base_url": "https://openrouter.ai/api/v1",
+        "provider_routing": {"require_parameters": True}, "dispatch_account": live_connection_account(m),
+    })
     for tag, limit in (("standard", 131_072), ("fast", 262_144)):
         catalog[tag] = _ep(tag, tag, max_completion_tokens=limit, context_length=1_048_576)
         catalog[tag].source["processing"] = tag
@@ -1143,8 +1154,11 @@ def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(
     floor = compose_openrouter_routing(model="openrouter::z-ai/glm-5.3:floor", work_options={"only": ["flex/fp4"]}, catalog=tier_cat)
     assert floor.provider["only"] == ["flex/fp4"]
 
-    # 4. Neon P1-2: Settings OUROBOROS_PROCESSING_PREFERENCE="economy" (Flex) enforces K8a & admits Flex endpoints.
-    monkeypatch.setattr("ouroboros.model_slots.resolve_processing_preference", lambda *a, **kw: "economy")
+    # 4. Neon P1-2: Settings main processing tier "economy" (Flex) enforces K8a & admits Flex endpoints.
+    from tests._shared import saved_settings
+
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="openrouter::z-ai/glm-5.3",
+                   OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "economy"})
     monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (tier_cat, "2026-12-05"))
     clear_serving_preference("openrouter::z-ai/glm-5.3", drive_root=tmp_path)
     ctx_flex = SimpleNamespace(
