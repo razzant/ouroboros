@@ -2,13 +2,63 @@
 
 Signatures and ctypes layouts share one identity; operations remain in the public
 platform layer, which re-exports the calls that live beside their declarations here
-(``restrict_to_owner``; ``hold_idle_sleep`` and ``on_mains`` for ``stay_awake.py``), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP table, a
+(``restrict_to_owner``; ``hold_idle_sleep`` and ``on_mains`` for ``stay_awake.py``;
+the Windows installation and volume checks for offline recovery), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP table, a
 socket's base handle).
 No other module builds its own DLL handle: an undeclared call passes a 64-bit pointer
 as a C int. Importing this module on another platform loads no native DLL.
 """
 
+import pathlib
 import sys
+
+
+def windows_recovery_host() -> str:
+    """Private comparison token for the Windows installation, or unknown.
+
+    A copied disk image can carry the same MachineGuid. Not hardware identity,
+    proof of a restart or evidence about execution on another host.
+    """
+    if sys.platform != "win32":
+        return ""
+    import hashlib
+    import uuid
+
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                            winreg.KEY_QUERY_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            value, kind = winreg.QueryValueEx(key, "MachineGuid")
+        if kind != winreg.REG_SZ or not isinstance(value, str) or len(value) != 36:
+            return ""
+        guid = uuid.UUID(value)
+        if str(guid) != value.lower() or guid.int in (0, (1 << 128) - 1):
+            return ""
+        return hashlib.sha256(b"ouroboros:windows-recovery:v1\0" + guid.bytes).hexdigest()
+    except (ImportError, OSError, ValueError):
+        return ""  # Never include even an ill-formed registry value in a diagnostic.
+
+
+def windows_recovery_fixed_drive(path: pathlib.Path) -> bool:
+    """Only an existing, absolute DOS path on a Windows fixed volume.
+
+    Ask about the containing mount, not just the drive letter. This does not
+    establish that a fixed volume is unshared, or lock the path against changes.
+    """
+    if sys.platform != "win32" or not path.is_absolute() or len(path.drive) != 2:
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+        if resolved != path:  # no redirection through links, SUBST or UNC aliases
+            return False
+        root = ctypes.create_unicode_buffer(32768)
+        if not _kernel32.GetVolumePathNameW(str(resolved), root, len(root)):
+            return False
+        return bool(root.value) and _kernel32.GetDriveTypeW(root.value) == 3  # DRIVE_FIXED
+    except (OSError, RuntimeError, ValueError):
+        return False
+
 
 if sys.platform == "win32":
     import ctypes
@@ -54,6 +104,9 @@ if sys.platform == "win32":
           ctypes.wintypes.DWORD, ctypes.POINTER(_OVERLAPPED))),
         ("GetConsoleProcessList", ctypes.wintypes.DWORD,
          (ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.wintypes.DWORD)),
+        ("GetVolumePathNameW", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPWSTR, ctypes.wintypes.DWORD)),
+        ("GetDriveTypeW", ctypes.wintypes.UINT, (ctypes.wintypes.LPCWSTR,)),
     ):
         _api = getattr(_kernel32, _api_name)
         _api.restype, _api.argtypes = _result_type, _argument_types

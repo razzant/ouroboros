@@ -13,8 +13,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
+import base64
+import hashlib
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -601,11 +604,56 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
         raise refused[0]
     return retired
 
+
+def _token(value: str, length: int = 4) -> str:
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+    return base64.b32encode(digest)[:length].decode('ascii').lower()
+
+
+def executor_record_id(binding: dict, payload: dict) -> str:
+    """Publish the invocation's coordinates WITH the file, before the separate ownership write.
+
+    Keep the flat directory, kind prefix and opaque id of schema 1. No task text goes into a path.
+    The root can hold a helper's claim when the helper has no task row (``retain_invocation``).
+    """
+    kind = payload.get("record_type") or "process"
+    task, root = binding.get("task_id"), binding.get("root_task_id")
+    if (kind == "foreground" and task and root and task == payload.get("task_id")
+            and root == payload.get("root_task_id")):
+        # Same length as UUID hex, including on case-insensitive Windows volumes. 't' is outside hex.
+        # 80 random bits per pair, plus a check on the whole address. Not a credential.
+        nonce = base64.b32encode(os.urandom(10)).decode('ascii').lower()
+        stem = f"foreground-t{_token(task)}{_token(root)}{nonce}"
+        return stem + _token(stem, 7)
+    nonce = uuid.uuid4().hex
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in f"{kind}-{nonce}")
+
+
+def foreground_task_tokens(record_id: str) -> tuple[str, str] | None:
+    """Checked negative selector only. A collision holds extra work. No proof of backend, exit or signal rights."""
+    stem, check = record_id[:-7], record_id[-7:]
+    match = re.fullmatch(r"foreground-t([a-z2-7]{4})([a-z2-7]{4})[a-z2-7]{16}", stem)
+    if match and check == _token(stem, 7):
+        return match[1], match[2]
+    return None
+
+
+def consistent_executor_name(path, record: dict) -> bool:
+    """Check a stamped file against a readable body (or the matching ownership copy)."""
+    if not path.name.startswith('foreground-t'):
+        return True
+    task, root = record.get('task_id'), record.get('root_task_id')
+    return (path.suffix == '.json' and record.get('record_type') == 'foreground' and record.get('id') == path.stem
+            and isinstance(task, str) and isinstance(root, str) and bool(task and root)
+            and foreground_task_tokens(path.stem) == (_token(task), _token(root)))
+
+
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
     Kill identity (the recorded birth) is not a completion predicate: a failed
     probe or a denied access must not hide a still-live process.
+    A damaged foreground file can exclude other tasks only by a checked name.
     Legacy unattributed records cannot prove a specific task's custody.
     """
     import pathlib
@@ -621,14 +669,24 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     except OSError as exc:
         raise ValueError("workspace_executor_custody_unreadable") from exc
     blockers = []
+    selected = None
     for path in paths:
         if path.suffix != ".json":
+            if not consistent_executor_name(path, {}):
+                raise ValueError("workspace_executor_custody_invalid")
             continue
         record = _load_process_record(path)
         if record is None:
+            if tokens := foreground_task_tokens(path.stem):
+                if selected is None:
+                    selected = {_token(owner) for owner in task_ids}
+                if selected.isdisjoint(tokens):
+                    continue
             raise ValueError("workspace_executor_custody_unreadable")
         task_id = str(record.get("task_id") or "")
-        if task_id not in task_ids:
+        if not consistent_executor_name(path, record):
+            raise ValueError("workspace_executor_custody_invalid")
+        if task_id not in task_ids:  # an intact record names the exact task (cold sleep can exclude live helpers)
             continue
         if not _valid_process_record(path, record, check_identity=False):
             raise ValueError("workspace_executor_custody_invalid")
