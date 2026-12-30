@@ -1392,9 +1392,10 @@ def test_explicit_continuation_storage_failure_reuses_the_same_reference(tmp_pat
 
 @pytest.fixture
 def offline(provider_catalog_offline):
-    from tests.launcher_network_guard import deny_real_network
+    from tests._socket_seal import guard_review_network
 
-    with deny_real_network() as attempts:
+    with pytest.MonkeyPatch.context() as patch:
+        attempts = guard_review_network(patch)
         yield
     assert not attempts
 

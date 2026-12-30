@@ -843,7 +843,7 @@ const askedFor = (kind) => ({ turn: [{ kind, task_id: 'mine', quiz_id: 'q-mine' 
 const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
 const atRest = (activity) => ({ activity, live: false });
 
-// ---- the first answer to his words grows out of the dots (chat_status.js); what is seen is tests/test_answer_grows_browser.py's
+// ---- the first answer to his words grows out of the dots (chat_status.js); what is seen is tests/test_status_marks_room_browser.py's
 
 /** An engine that animates. The feed is 600 px of a longer one, at its end; a new row is `row(at)`. */
 function living(t, chatId = 1, more = {}) {
@@ -858,6 +858,10 @@ function living(t, chatId = 1, more = {}) {
         cloneNode() { return Object.assign(new ElementStub(this.tagName, this.ownerDocument), { picture: true }); },
     });
     t.after(() => { Object.assign(ElementStub.prototype, { animate, cloneNode }); });
+    // Idle at once, so Main has read its history (chat_preview.js) before a test lays the feed out. An engine that cannot
+    // say so is asked 50 ms on: on Windows or a loaded machine that is the middle of a test, and its row measures anew.
+    globalThis.requestIdleCallback = (look) => queueMicrotask(look);
+    t.after(() => { delete globalThis.requestIdleCallback; });
     const fx = makeInstance({ chatId, asPanel: chatId !== 1, more }), { document, window } = globalThis;
     t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
     const css = { '--motion-open': '340ms', '--motion-close': '280ms', '--motion-fade': '180ms', '--ease-sheet': 'sheet' };

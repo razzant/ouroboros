@@ -4,11 +4,14 @@ test_batch4_launch_completion checks the offer after a failed snapshot. Here we 
 publication itself to race retries, controls and stops against each write and its rollback.
 """
 
+import sqlite3
+
 import pytest
 
 from ouroboros import owner_model, task_results
 from ouroboros.owner_continue import successor_id
-from ouroboros.store import StoreBusy
+from ouroboros.store import StoreBusy, StoreError, StoreLost
+from ouroboros.utils import JsonDamaged
 from supervisor import continuation_admission as admission
 from tests._budget_pause_exact_helpers import _install_queue
 from tests._owner_continue_helpers import NONCE, _interrupted
@@ -51,11 +54,11 @@ def _restore():
     })[0]
 
 
-def _running_writer(host):
-    task_results.write_task_result(host.DRIVE_ROOT, "pred-child", "running", chat_id=7)
-    host.RUNNING["pred-child"] = {"task": {"id": "pred-child", "chat_id": 7, "type": "task", "_attempt": 1,
-                                             "root_task_id": PRED, "parent_task_id": PRED},
-                                  "worker_id": 0, "attempt": 1}
+def _running_writer(host, task_id="pred-child"):
+    task_results.write_task_result(host.DRIVE_ROOT, task_id, "running", chat_id=7)
+    host.RUNNING[task_id] = {"task": {"id": task_id, "chat_id": 7, "type": "task", "_attempt": 1,
+                                      "root_task_id": PRED, "parent_task_id": PRED},
+                             "worker_id": len(host.RUNNING), "attempt": 1}
 
 
 @pytest.mark.parametrize("waiting", [True, False], ids=["writers_released", "new_pause"])
@@ -498,7 +501,68 @@ def _stop_before_receipt(host, monkeypatch, reason, *, control=False):
     return row, card
 
 
-def _restore_prepared_stop(host, monkeypatch):
+def _fail_after_receipt(host, monkeypatch):
+    publish = host.publish_queue_snapshot
+    with monkeypatch.context() as fault:
+        fault.setattr(host, "publish_queue_snapshot",
+                      lambda reason: reason != "owner_continue_committed" and publish(reason=reason))
+        assert _press()["error"] == "queue_snapshot_persist_failed"
+    [row] = host.PENDING
+    card = _result(host)
+    assert row["_continuation_prepared"] and card["continuation_admission"]
+    return row, card
+
+
+def test_replay_keeps_the_current_writers_of_the_receipted_wait(host, monkeypatch):
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import dispatch_choice
+
+    _running_writer(host)
+    _running_writer(host, "pred-other")
+    row, card = _fail_after_receipt(host, monkeypatch)
+    assert {b["task_id"] for b in card["resource_limit"]["blockers"]} == {"pred-child", "pred-other"}
+    host.RUNNING.pop("pred-other")
+    task_results.write_task_result(host.DRIVE_ROOT, "pred-other", "completed", result="done")
+    assert admission.recheck_held_continuations() == []
+    blockers = [{"kind": "running_member", "task_id": "pred-child"}]
+    assert row["_budget_pause_hold"]["blockers"] == blockers and _result(host) == card
+
+    answer = _press()
+    assert answer.get("ok") and answer["replay"] and not answer["recovered"], answer
+    assert answer["task_id"] == NEXT and answer["held"] and answer["blockers"] == blockers
+    assert _result(host) == card and _result(host, PRED)["continued_by"]["state"] == "admitted"
+    [event] = _admissions(host)
+    assert event["held"] and event["blockers"] == blockers
+    saved = load_queue_document(host.DRIVE_ROOT, fresh=True)["pending"][0]["task"]
+    assert not saved.get("_continuation_prepared") and saved["_budget_pause_hold"] == row["_budget_pause_hold"]
+    assert not admission.recheck_held_continuations() and not dispatch_choice.choose(host, 10)
+    host.RUNNING.pop("pred-child")
+    assert admission.recheck_held_continuations() == [NEXT]
+    assert dispatch_choice.choose(host, 10) == [row] and len(_admissions(host)) == 1
+
+
+@pytest.mark.parametrize("damage", [{"held_at": "another-wait"}, {"blockers": []}, {"blockers": [{}]}])
+def test_replay_refuses_a_damaged_writer_wait(host, monkeypatch, damage):
+    _running_writer(host)
+    row, card = _fail_after_receipt(host, monkeypatch)
+    row["_budget_pause_hold"].update(damage)
+    assert _press()["error"] == "continuation_identity_conflict"
+    assert row["_continuation_prepared"] and _result(host) == card and not _admissions(host)
+
+
+def _stop_after_receipt(host, monkeypatch, reason):
+    from supervisor.restart_retention import retained_pending
+
+    _running_writer(host)
+    row, card = _fail_after_receipt(host, monkeypatch)
+    receipt = card["continuation_admission"]
+    assert receipt["held"]
+    assert retained_pending(row, sleep_hold_reason=reason)
+    host.RUNNING.pop("pred-child")
+    assert _result(host)["reason_code"] == reason and _result(host)["continuation_admission"] == receipt
+
+
+def _restore_prepared_stop(host, monkeypatch, *, read_gap=False, after_projection=None):
     from supervisor import queue_snapshot, workers
 
     host.PENDING.clear()
@@ -510,15 +574,33 @@ def _restore_prepared_stop(host, monkeypatch):
     host.init(host.DRIVE_ROOT, restore_owed=True)
     host.init_queue_refs(workers.PENDING, workers.RUNNING, workers.QUEUE_SEQ_COUNTER_REF)
     assert queue_snapshot.saved_queue_undecided()
-    early = _press()
+    before, early = _result(host), _press()
     assert early.get("unconfirmed") and not early["ok"] and early["error"] == "continuation_unconfirmed", early
-    assert not host.PENDING and "continuation_admission" not in _result(host)
-    assert host.restore_pending_from_snapshot() == 1
+    assert not host.PENDING and _result(host) == before
+    load, unread = task_results.load_task_result, []
+
+    def fail_read_once(drive_root, task_id, **options):
+        if (task_id == NEXT and options.get("strict") and not unread
+                and (after_projection is None or after_projection)):
+            unread.append(task_id)
+            if read_gap is StoreError:
+                raise StoreError("read stop card") from sqlite3.OperationalError("disk I/O error")
+            if read_gap is not True:
+                raise read_gap("invalid stop card")
+            raise StoreBusy("read stop card", reason="contention")
+        return load(drive_root, task_id, **options)
+
+    with monkeypatch.context() as fault:
+        if read_gap:
+            fault.setattr(task_results, "load_task_result", fail_read_once)
+        assert host.restore_pending_from_snapshot() == 1
+    assert unread == ([NEXT] if read_gap else [])
     [row] = host.PENDING
     return row
 
 
-def _miss_boot_projection(host, monkeypatch, first="owner_restart_hold", door="panic", *, control=False, paused=False):
+def _miss_boot_projection(host, monkeypatch, first="owner_restart_hold", door="panic", *,
+                          control=False, paused=False, read_gap=False, receipted=False):
     from ouroboros import delegate_recovery, installation_stop
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.work_stop import writer_wait
@@ -528,7 +610,10 @@ def _miss_boot_projection(host, monkeypatch, first="owner_restart_hold", door="p
     root = host.DRIVE_ROOT
     with monkeypatch.context() as clock:
         clock.setattr(events_budget, "utc_now_iso", lambda: "2025-01-01T00:00:00+00:00")
-        _stop_before_receipt(host, monkeypatch, first, control=control)
+        if receipted:
+            _stop_after_receipt(host, monkeypatch, first)
+        else:
+            _stop_before_receipt(host, monkeypatch, first, control=control)
     task_results.write_task_result(root, "pred-child", "completed", result="done")
     if paused:
         assert request_owner_pause(NEXT, request_id="pause")["snapshot_persisted"]
@@ -548,7 +633,7 @@ def _miss_boot_projection(host, monkeypatch, first="owner_restart_hold", door="p
 
     with monkeypatch.context() as fault:
         fault.setattr(events_budget, "write_task_result", busy_once)
-        row = _restore_prepared_stop(host, monkeypatch)
+        row = _restore_prepared_stop(host, monkeypatch, read_gap=read_gap, after_projection=missed)
     if door == "panic":
         assert installation_stop.held_input(root)
         installation_stop.panic_input_path(root).unlink()
@@ -559,30 +644,42 @@ def _miss_boot_projection(host, monkeypatch, first="owner_restart_hold", door="p
     return row, old, projection
 
 
+@pytest.mark.parametrize("read_gap", [False, True, StoreError], ids=["readable", "busy-read", "disk-io"])
 @pytest.mark.parametrize("first,door,again,control,paused", [
     pytest.param("owner_restart_hold", "panic", False, False, False, id="panic"),
     pytest.param("owner_restart_hold", "panic", True, False, False, id="panic-next-boot"),
     pytest.param("owner_restart_hold", "panic", True, True, False, id="control-seed"),
     pytest.param("owner_restart_hold", "panic", True, False, True, id="pause-and-panic"),
+    pytest.param("owner_restart_hold", "owner_restart", False, True, True, id="pause-and-restart"),
     pytest.param("panic_hold", "owner_restart", True, False, False, id="no-downgrade"),
+    pytest.param("panic_hold", "owner_restart", False, True, False, id="no-downgrade-on-retry"),
     pytest.param("owner_restart_hold", "owner_restart", True, False, False, id="same-door"),
     pytest.param("panic_hold", "panic", False, False, False, id="panic-again"),
 ])
-def test_continue_reconciles_a_missed_boot_stop_on_the_same_receipt(host, monkeypatch, first, door, again, control, paused):
+def test_continue_reconciles_a_missed_boot_stop_on_the_same_receipt(
+        host, monkeypatch, first, door, again, control, paused, read_gap):
     from ouroboros.control_actor import owner_door
     from ouroboros.queue_observation import load_queue_document
     from supervisor import dispatch_choice
     from tests._store_shared import result_signature
 
-    row, old, missed = _miss_boot_projection(host, monkeypatch, first, door, control=control, paused=paused)
+    row, old, missed = _miss_boot_projection(host, monkeypatch, first, door, control=control, paused=paused,
+                                             read_gap=read_gap)
     code, limit = missed if first != "panic_hold" and door == "panic" else (first, old["resource_limit"])
     assert code == ("panic_hold" if first == "panic_hold" or door == "panic" else "owner_restart_hold")
     assert limit["release"] == ("owner" if code == "panic_hold" else "resume")
     assert limit["auto_resume"] is False and limit["resume_policy"] == "explicit_selection_same_seam"
-    hold = {k: v for k, v in limit.items() if k not in {"status", "auto_resume", "exact_continuation", "resume_policy"}}
+    flags = {"status", "auto_resume", "exact_continuation", "resume_policy"}
+    hold = {k: v for k, v in limit.items() if k not in flags}
+    initial = {k: v for k, v in missed[1].items() if k not in flags} if read_gap else hold
     saved = load_queue_document(host.DRIVE_ROOT, fresh=True)["pending"][0]["task"]
-    assert saved["_budget_pause_hold"] == row["_budget_pause_hold"] == hold
+    assert saved["_budget_pause_hold"] == row["_budget_pause_hold"] == initial
     assert saved["_continuation_prepared"] and not _admissions(host)
+    if read_gap:
+        assert saved["_continuation_prepared"]["unverified_boot_stop"] == initial
+    assert not dispatch_choice.choose(host, 10)
+    with owner_door("api_task_resume"):
+        assert host.resume_budget_paused_task(NEXT)["error"] == "continuation_publication_unconfirmed"
     if again:
         row = _restore_prepared_stop(host, monkeypatch)
         assert row["_budget_pause_hold"] == hold
@@ -607,9 +704,268 @@ def test_continue_reconciles_a_missed_boot_stop_on_the_same_receipt(host, monkey
     assert not admission.recheck_held_continuations() and not dispatch_choice.choose(host, 10)
     if code == "panic_hold":
         assert host.resume_budget_paused_task(NEXT)["error"] == "panic_requires_owner_resume"
+        assert not dispatch_choice.choose(host, 10)
+    with owner_door("api_task_resume"):
+        resumed = host.resume_budget_paused_task(NEXT)
+    assert resumed["ok"] and (not paused or resumed["owner_pause_released"]), resumed
+    assert dispatch_choice.choose(host, 10) == [row]
+
+
+@pytest.mark.parametrize("damage", [ValueError, JsonDamaged, StoreLost])
+def test_bad_stop_data_cannot_explain_a_different_restart(host, monkeypatch, damage):
+    row, card, _ = _miss_boot_projection(host, monkeypatch, door="owner_restart", read_gap=damage)
+    assert row["_continuation_prepared"] == card["metadata"]["continuation"]["prepared_stop"]["binding_sha256"]
+    assert _press()["error"] == "continuation_identity_conflict"
+    assert _result(host) == card and not _admissions(host)
+
+
+@pytest.mark.parametrize("first,door,read_gap,receipted,paused", [
+    ("panic_hold", "owner_restart", False, False, False), ("panic_hold", "owner_restart", True, True, False),
+    pytest.param("panic_hold", "owner_restart", True, True, True, id="pause-before-retry"),
+    ("owner_restart_hold", "owner_restart", False, False, False), ("panic_hold", "panic", True, False, False),
+])
+def test_older_boot_without_read_proof_can_only_tighten_a_stop(
+        host, monkeypatch, first, door, read_gap, receipted, paused):
+    from ouroboros.control_actor import owner_door
+    from supervisor import dispatch_choice
+    from supervisor.owner_pause_control import request_owner_pause
+
+    row, card, _ = _miss_boot_projection(host, monkeypatch, first, door, read_gap=True, receipted=receipted)
+    # Before read failures were recorded, boot saved the original digest beside its new hold.
+    row["_continuation_prepared"] = digest = row["_continuation_prepared"]["binding_sha256"]
+    held = row["_budget_pause_hold"]
+    assert host.publish_queue_snapshot(reason="older_boot")
+    row = _restore_prepared_stop(host, monkeypatch, read_gap=read_gap)
+    assert row["_continuation_prepared"] == digest and _result(host) == card
+    assert not dispatch_choice.choose(host, 10)
+    if held["release"] == card["resource_limit"]["release"]:
+        assert _press()["error"] == "continuation_identity_conflict"
+        assert row["_budget_pause_hold"] == held and _result(host) == card and not _admissions(host)
+        return
+    panic = admission.card_stop(card, NEXT)
+    assert row["_budget_pause_hold"] == (held if read_gap else panic)
+    if paused:
+        pause = request_owner_pause(NEXT, request_id="before-retry")
+        assert pause["snapshot_persisted"] and not row.get("_budget_pause_hold")
+    answer = _press()
+    assert answer.get("held") and answer["task_id"] == NEXT and not row.get("_continuation_prepared"), answer
+    assert _press()["held"] and len(_admissions(host)) == 1 and host.PENDING == [row]
+    stored = _result(host)
+    assert row["_budget_pause_hold"] == panic and stored["resource_limit"] == card["resource_limit"]
+    if receipted:
+        assert stored["continuation_admission"] == card["continuation_admission"] and not answer["recovered"]
+    assert host.resume_budget_paused_task(NEXT)["error"] == "panic_requires_owner_resume"
+    assert not dispatch_choice.choose(host, 10)
+    if paused:
+        assert host.BUDGET_ROOT_FENCES[NEXT]["fence_id"] == stored["owner_pause"]["fence_id"] == pause["fence_id"]
+        with owner_door("api_task_resume"):
+            assert host.resume_budget_paused_task(NEXT)["owner_pause_released"]
+        assert dispatch_choice.choose(host, 10) == [row]
+
+
+@pytest.mark.parametrize("first,second_boot", [
+    ("panic_hold", None), ("panic_hold", "readable"), ("panic_hold", "busy"),
+    ("panic_hold", "panic-busy"), ("owner_restart_hold", "panic-busy"), ("owner_restart_hold", "panic-readable"),
+])
+def test_pause_while_the_card_is_unread_cannot_replace_its_panic(host, monkeypatch, first, second_boot):
+    from ouroboros import installation_stop
+    from ouroboros.control_actor import owner_door
+    from supervisor import dispatch_choice
+    from supervisor.owner_pause_control import request_owner_pause
+
+    row, old, _ = _miss_boot_projection(host, monkeypatch, first, "owner_restart", read_gap=True)
+    pause = request_owner_pause(NEXT, request_id="before-retry")
+    assert pause["snapshot_persisted"] and not row.get("_budget_pause_hold")
+    flag = installation_stop.panic_input_path(host.DRIVE_ROOT)
+    if second_boot and second_boot.startswith("panic"):
+        flag.write_bytes(b"panic")
+    if second_boot:
+        row = _restore_prepared_stop(host, monkeypatch, read_gap=second_boot.endswith("busy"))
+    if flag.exists():
+        assert installation_stop.held_input(host.DRIVE_ROOT) and row["_budget_pause_hold"]["door"] == "panic"
+        flag.unlink()
+    answer, card = _press(), _result(host)
+    assert answer.get("held") and answer["recovered"] and card["reason_code"] == "panic_hold", answer
+    assert card["resource_limit"]["release"] == row["_budget_pause_hold"]["release"] == "owner"
+    if first == "panic_hold" and second_boot != "panic-busy":
+        assert card["resource_limit"] == old["resource_limit"]
+    assert host.BUDGET_ROOT_FENCES[NEXT]["fence_id"] == card["owner_pause"]["fence_id"] == pause["fence_id"]
+    assert not row.get("_continuation_prepared") and len(_admissions(host)) == 1
+    assert host.resume_budget_paused_task(NEXT)["error"] == "panic_requires_owner_resume"
+    assert not dispatch_choice.choose(host, 10)
+    with owner_door("api_task_resume"):
+        assert host.resume_budget_paused_task(NEXT)["owner_pause_released"]
+    assert dispatch_choice.choose(host, 10) == [row]
+
+
+@pytest.mark.parametrize("first,door,again", [
+    ("owner_restart_hold", "panic", False), ("owner_restart_hold", "panic", True),
+    ("panic_hold", "owner_restart", False), ("panic_hold", "owner_restart", True),
+])
+def test_replay_repairs_the_stop_without_replacing_the_receipt(host, monkeypatch, first, door, again):
+    from ouroboros.control_actor import owner_door
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import dispatch_choice, events_budget
+    from tests._store_shared import result_signature
+
+    row, old, missed = _miss_boot_projection(host, monkeypatch, first, door, read_gap=True, receipted=True)
+    limit = missed[1] if door == "panic" else old["resource_limit"]
+    if again:
+        # The control's card lands, but the last queue image is still the one kept by boot.
+        with monkeypatch.context() as fault:
+            fault.setattr(host, "persist_queue_snapshot", lambda reason: None)
+            owner_model.admit(NEXT, {"request_id": "later-model", "action": "set", "model": "openai::b"})
+        row = _restore_prepared_stop(host, monkeypatch)
+    assert not dispatch_choice.choose(host, 10) and not _admissions(host)
+    if door == "panic":
+        probes = []
+
+        def miss(*args, **kwargs):
+            probes.append(host._queue_lock._is_owned())
+            if again:
+                return old  # a declined write can return the unchanged, receipted card
+            raise StoreBusy("repair stop", reason="contention")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(task_results, "write_task_result", miss)
+            response = _continue_http(NONCE)
+        assert probes == [False] and response.status_code == 503 and response.json()["unconfirmed"]
+        assert row["_continuation_prepared"] and _result(host)["resource_limit"] == old["resource_limit"]
+        assert not _admissions(host) and not dispatch_choice.choose(host, 10)
+    owner_model.admit_processing(NEXT, {"request_id": "later", "action": "processing", "processing": "economy"})
+    choice, writes = _result(host), result_signature(host.DRIVE_ROOT, NEXT)[0]
+    answer = _press()
+    assert answer.get("held") and answer["replay"] and not answer["recovered"], answer
+    assert _press()["held"] and len(_admissions(host)) == 1 and host.PENDING == [row]
+    card = _result(host)
+    assert card["reason_code"] == "panic_hold" and card["resource_limit"] == limit
+    assert card["continuation_admission"] == old["continuation_admission"]
+    assert card["owner_processing"] == choice["owner_processing"] == row["owner_processing"]
+    assert card["metadata"]["processing"] == row["metadata"]["processing"] == {"source": "owner", "tier": "economy"}
+    if again:
+        assert card["owner_model"] == choice["owner_model"] == row["owner_model"]
+        assert card["metadata"]["lead"] == row["metadata"]["lead"] == choice["metadata"]["lead"]
+    assert result_signature(host.DRIVE_ROOT, NEXT)[0] == writes + int(door == "panic")
+    saved = load_queue_document(host.DRIVE_ROOT, fresh=True)["pending"][0]["task"]
+    assert not saved.get("_continuation_prepared") and saved["_budget_pause_hold"] == row["_budget_pause_hold"]
+    assert events_budget.hold_result_fields(row["_budget_pause_hold"], "panic_hold")["resource_limit"] == limit
+    assert not admission.recheck_held_continuations() and not dispatch_choice.choose(host, 10)
+    assert host.resume_budget_paused_task(NEXT)["error"] == "panic_requires_owner_resume"
     with owner_door("api_task_resume"):
         assert host.resume_budget_paused_task(NEXT)["ok"]
     assert dispatch_choice.choose(host, 10) == [row]
+
+
+def test_boot_cannot_project_restart_over_a_receipted_panic(host, monkeypatch):
+    from ouroboros import delegate_recovery
+
+    _stop_after_receipt(host, monkeypatch, "panic_hold")
+    task_results.write_task_result(host.DRIVE_ROOT, "pred-child", "completed", result="done")
+    before = _result(host)
+    delegate_recovery.prepare_owner_restart(host.DRIVE_ROOT, legacy=True)
+    row = _restore_prepared_stop(host, monkeypatch)
+    delegate_recovery.consume_owner_restart(host.DRIVE_ROOT, delegate_recovery.owner_restart_held(host.DRIVE_ROOT))
+    assert _result(host) == before and row["_budget_pause_hold"] == admission.card_stop(before, NEXT)
+    assert _press()["held"] and _result(host) == before
+    assert host.resume_budget_paused_task(NEXT)["error"] == "panic_requires_owner_resume"
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "cancelled"}, {"admitted_dispatch": "possible"}, {"continuation_admission": {"binding_sha256": "other"}},
+])
+def test_stop_repair_rechecks_the_receipted_card_at_write(host, monkeypatch, change):
+    from supervisor import dispatch_choice
+    from tests._store_shared import seed_result
+
+    row, card, _ = _miss_boot_projection(host, monkeypatch, read_gap=True, receipted=True)
+    write = task_results.write_task_result
+
+    def replace(root, task_id, status, **kwargs):
+        seed_result(root, task_id, {**card, **change})
+        return write(root, task_id, status, **kwargs)
+
+    monkeypatch.setattr(task_results, "write_task_result", replace)
+    answer = _press()
+    assert not answer["ok"] and row["_continuation_prepared"] and _result(host) == {**card, **change}
+    assert _result(host, PRED)["continued_by"]["state"] == "bound"
+    assert not _admissions(host) and not dispatch_choice.choose(host, 10)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["read-proof", "old-digest"])
+@pytest.mark.parametrize("damage", ["latch", "card", "released", "queue-token", "card-link"])
+def test_a_pause_must_explain_the_missing_boot_hold(host, monkeypatch, damage, legacy):
+    from supervisor import dispatch_choice
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests._store_shared import seed_result
+
+    row, _, _ = _miss_boot_projection(host, monkeypatch, "panic_hold", "owner_restart",
+                                      read_gap=True, receipted=legacy)
+    proof = row["_continuation_prepared"]
+    assert proof["unverified_boot_stop"]["release"] == "resume"
+    if legacy:
+        row["_continuation_prepared"] = proof["binding_sha256"]
+    assert request_owner_pause(NEXT, request_id="before-retry")["snapshot_persisted"]
+    assert not row.get("_budget_pause_hold")
+    card = _result(host)
+    if damage == "latch":
+        host.BUDGET_ROOT_FENCES.pop(NEXT)
+    elif damage == "queue-token":
+        row["_admission_owner_token"] = "other"
+    else:
+        if damage == "card-link":
+            card["metadata"]["continuation"]["predecessor_task_id"] = "other"
+        else:
+            card["owner_pause"].update({"state": "released"} if damage == "released" else {"fence_id": "other"})
+        seed_result(host.DRIVE_ROOT, NEXT, card)
+    assert _press()["error"] == "continuation_identity_conflict"
+    assert row["_continuation_prepared"] and not row.get("_budget_pause_hold")
+    if not legacy:
+        assert row["_continuation_prepared"]["unverified_boot_stop"]["release"] == "resume"
+    assert _result(host) == card and not _admissions(host) and not dispatch_choice.choose(host, 10)
+
+
+@pytest.mark.parametrize("writer", [False, True], ids=["missing", "writer-wait"])
+@pytest.mark.parametrize("read_gap", [False, True], ids=["readable", "busy-again"])
+def test_second_boot_cannot_forget_an_unverified_panic(host, monkeypatch, writer, read_gap):
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import dispatch_choice, events_budget
+
+    row, card, _ = _miss_boot_projection(host, monkeypatch, read_gap=True)
+    panic = row.pop("_budget_pause_hold")
+    assert panic["release"] == "owner"
+    if writer:
+        events_budget.hold_continuation_writers(row, PRED, [])
+    assert host.publish_queue_snapshot(reason="damaged")
+    row = _restore_prepared_stop(host, monkeypatch, read_gap=read_gap)
+    saved = load_queue_document(host.DRIVE_ROOT, fresh=True)["pending"][0]["task"]
+    assert saved["_continuation_prepared"]["unverified_boot_stop"] == panic
+    assert _press()["error"] == "continuation_identity_conflict"
+    assert _result(host) == card and _result(host, PRED)["continued_by"]["state"] == "bound"
+    assert row["_continuation_prepared"] and not _admissions(host) and not dispatch_choice.choose(host, 10)
+
+
+@pytest.mark.parametrize("damage", ["queue-binding", "card-binding", "different-stop", "lost-panic"])
+def test_an_unread_stop_cannot_reconcile_different_evidence(host, monkeypatch, damage):
+    from supervisor import dispatch_choice
+    from tests._store_shared import seed_result
+
+    first, door = ("owner_restart_hold", "panic") if damage == "lost-panic" else ("panic_hold", "owner_restart")
+    row, card, _ = _miss_boot_projection(host, monkeypatch, first, door, read_gap=True)
+    if damage == "lost-panic":
+        # Even matching the stale card cannot displace the Panic recorded during the failed read.
+        row["_budget_pause_hold"] = admission.card_stop(card, NEXT)
+    elif damage == "different-stop":
+        row["_budget_pause_hold"]["held_at"] = "another-stop"
+    else:
+        target = row if damage == "queue-binding" else card
+        target["metadata"]["continuation"]["predecessor_task_id"] = "another-root"
+        if target is card:
+            seed_result(host.DRIVE_ROOT, NEXT, card)
+    before = dict(row["_budget_pause_hold"])
+    assert _press()["error"] == "continuation_identity_conflict"
+    assert _result(host) == card and _result(host, PRED)["continued_by"]["state"] == "bound"
+    assert row["_budget_pause_hold"] == before and row["_continuation_prepared"]
+    assert not _admissions(host) and not dispatch_choice.choose(host, 10)
 
 
 @pytest.mark.parametrize("damage", ["queue-root", "queue-time", "queue-release", "queue-reason", "queue-flags",
@@ -1221,13 +1577,8 @@ def test_a_stop_during_the_receipt_write_cannot_leave_a_scheduled_card(host, mon
 
 @pytest.mark.parametrize("foreign", [False, True], ids=["dispatch", "other_admission"])
 def test_old_preparation_cannot_release_a_conflicting_receipt(host, monkeypatch, foreign):
-    publish = host.publish_queue_snapshot
-    with monkeypatch.context() as fault:
-        fault.setattr(host, "publish_queue_snapshot",
-                      lambda reason: reason != "owner_continue_committed" and publish(reason=reason))
-        assert _press()["error"] == "queue_snapshot_persist_failed"
-    [row] = host.PENDING
-    receipt = _result(host)["continuation_admission"]
+    row, card = _fail_after_receipt(host, monkeypatch)
+    receipt = card["continuation_admission"]
     if foreign:
         task_results.write_task_result(host.DRIVE_ROOT, NEXT, "scheduled", api_admission={"token": "other", "status": "accepted"})
         assert _press()["error"] == "continuation_identity_conflict"

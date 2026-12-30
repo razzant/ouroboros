@@ -136,6 +136,7 @@ class ContextFitPlan:
     route_base_url: str = ""
     density_scope: str = ""
     account_pin: str = ""  # the profile the role pins ("": Auto, where an answer naming no route names no account)
+    account_pin_bound: bool = True  # False only when a route mapping explicitly omitted account_pin
     account_pin_unverified: bool = False  # True when previewed under unreadable StoreBusy (never authorized Auto)
     account_pin_provisional: bool = False  # True when sized from an unsettled StoreBusy provisional pin
     window_evidence: Tuple[str, str] = ("", "")  # the start's ``capability_evidence.window_evidence``, for its receipt
@@ -1544,7 +1545,7 @@ def _fitted_start(
         model_role=str(route.get("model_role") or "main"),
         model_route=evidence_model_route(evidence, route["model"]) if route["provider"] == "claudexor" else {},
         evidence_source=window_record.source, window_record=window_record, window_witness_bound=bound,
-        route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""), account_pin_unverified=bool(route.get("account_pin_unverified", False)), account_pin_provisional=bool(route.get("account_pin_provisional", False)),
+        route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""), account_pin_bound=("account_pin" in route), account_pin_unverified=bool(route.get("account_pin_unverified", False)), account_pin_provisional=bool(route.get("account_pin_provisional", False)),
         route_api_surface=state.api_surface,
         window_evidence=window_evidence(evidence, window_record),
         requested_load_window=window_record.load,  # the load its record was resolved for, never another scope's
