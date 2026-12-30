@@ -1097,7 +1097,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
-        "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (chat_history by send time); from/to, task_id, period and untold filter it."},
+        "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (send order: chat_history); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},
         "to": {"type": "string", "description": "rows: the last row's address."},
         "task_id": {"type": "string", "description": "rows: of this task (its own, parent or root lineage)."},
