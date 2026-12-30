@@ -14,11 +14,12 @@ from types import SimpleNamespace
 import pytest
 
 import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
+from devtools.benchmarks.harbor_agent import agent as harbor_agent, container_profile
 from devtools.benchmarks.terminal_bench import harbor_vcpu_cpuset, run_tb
 from ouroboros.configured_subagents import REVIEW_DELIVERY_NATIVE as DEFAULT_DELIVERY
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
-RUNNER_PY = REPO / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py"
+RUNNER_PY = REPO / "devtools" / "benchmarks" / "harbor_agent" / "container_task_runner.py"
 FH_DATASET = "frontier-harness-eval/frontier-harness-v1.1"
 DIGEST = "6db99a33495fcd7489072a4753a365e0cb4db9ea64c2b3f85a8b44db984fd0d3"
 _FORWARDED = (
@@ -100,7 +101,7 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
     async def _noop(*_args, **_kwargs):
         return None
 
-    for name in ("_network_preflight", "_resolve_workspace_dir", "_ensure_workspace_git_root",
+    for name in ("_network_preflight", "_resolve_workspace_dir",
                  "_start_server", "_capture_current_task_summary", "_emit_trajectory", "_stop_server"):
         monkeypatch.setattr(agent, name, _noop)
     monkeypatch.setattr(agent, "_enforce_container_secret_policy", lambda _env: None)
@@ -271,9 +272,9 @@ def test_interrupted_cleanup_stops_server_before_trajectory_and_checks_pidfd(tmp
         return {}
 
     async def _deadline(*_a, **_k):
-        raise tb_agent._AgentTimeoutError("deadline")
+        raise harbor_agent._AgentTimeoutError("deadline")
 
-    for name in ("_network_preflight", "_resolve_workspace_dir", "_ensure_workspace_git_root", "_start_server"):
+    for name in ("_network_preflight", "_resolve_workspace_dir", "_start_server"):
         monkeypatch.setattr(agent, name, _noop)
     monkeypatch.setattr(agent, "_run_ouroboros_task", _deadline)
     monkeypatch.setattr(agent, "_capture_current_task_summary", lambda *_a, **_k: asyncio.sleep(0.05, result=steps.append("summary")))
@@ -419,6 +420,6 @@ def test_effort_bounds_review_cap_provenance_and_keenable_env(tmp_path, monkeypa
     assert override_agent._container_env()["OUROBOROS_FINALIZATION_GRACE_SEC"] == "45"
 
     secret = "secret-invalid-cap-value"
-    prov = tb_agent.review_cycles_provenance({}, {"OUROBOROS_REVIEW_MAX_CYCLES": secret})
+    prov = container_profile.review_cycles_provenance({}, {"OUROBOROS_REVIEW_MAX_CYCLES": secret})
     assert prov == {"review_max_cycles": "2", "review_max_cycles_source": "default", "review_max_cycles_invalid": "agent_env"}
     assert secret not in json.dumps(prov)

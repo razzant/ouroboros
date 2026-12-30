@@ -841,7 +841,7 @@ def test_telegram_tail_does_equal_sql_work_with_foreign_history(tmp_path, monkey
 
 @pytest.mark.parametrize("stream", ["chat", "progress"])
 def test_benchmark_dialogue_queries_do_equal_work_with_foreign_rooms(tmp_path, monkeypatch, stream):
-    from devtools.benchmarks.terminal_bench import atif
+    from devtools.benchmarks.harbor_agent import atif
 
     measurements = []
     for rooms in (1, 30):

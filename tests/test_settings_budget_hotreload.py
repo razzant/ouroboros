@@ -430,6 +430,7 @@ def test_auto_low_source_inventory_has_no_true_writer_or_ghost_reader():
         repo / "ouroboros",
         repo / "web" / "modules",
         repo / "devtools" / "benchmarks" / "common",
+        repo / "devtools" / "benchmarks" / "harbor_agent",
         repo / "devtools" / "benchmarks" / "terminal_bench",
         repo / "devtools" / "benchmarks" / "continual_learning",
     ]
@@ -453,8 +454,9 @@ def test_auto_low_source_inventory_has_no_true_writer_or_ghost_reader():
         "ouroboros/gateway/settings.py",
         "devtools/benchmarks/common/run_profile.py",  # a fresh profile's explicit Low, marked "false"
         "devtools/benchmarks/common/server_runner.py",
-        "devtools/benchmarks/terminal_bench/container_profile.py",  # names the key a launch may forward
-        "devtools/benchmarks/terminal_bench/harbor_installed_agent.py",
+        "devtools/benchmarks/harbor_agent/container_profile.py",  # names the key a launch may forward
+        "devtools/benchmarks/harbor_agent/container_env.py",
+        "devtools/benchmarks/harbor_agent/agent_kwargs.py",  # names the kwarg that owns the setting
         "devtools/benchmarks/continual_learning/run_clb.py",
     }
     response_paths = {
