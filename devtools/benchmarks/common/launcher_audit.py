@@ -99,6 +99,8 @@ MIGRATED_LAUNCHERS: tuple[str, ...] = (
     "terminal_bench/run_tb.py",
     "terminal_bench/run_harbor_smoke.py",
     "editbench/run_editbench.py",
+    "research_arena/run_monitor.py",
+    "research_arena/run_agent.py",
 )
 
 # GAIA and both Terminal-Bench launchers were the last pre-seam holdouts and migrated in

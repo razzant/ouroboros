@@ -40,6 +40,11 @@ runtime core and are not packaged as app runtime code.
 - `cowork_bench/` — pinned Cowork Bench task-container adapter, persistent MCP
   sessions, campaign spending and resource limits, plus an offline evidence audit;
   see [its methodology](cowork_bench/METHODOLOGY.md) for protocol differences.
+- `research_arena/` — [ResearchArena](research_arena/README.md), a control
+  evaluation, through its pinned Inspect port: Ouroboros as the monitor of 386
+  published runs (`run_monitor.py`, no GPU) and as the agent that may be asked to
+  do harm (`run_agent.py`, one GPU). The port's Claude Code or Codex agent on the
+  same model is the paired control; see [its methodology](research_arena/METHODOLOGY.md).
 - `common/` — shared manifests, result ledgers, safe run roots, secret hygiene,
   and official command builders.
 
@@ -126,7 +131,7 @@ separate, explicitly requested settings-and-counts projection. See the
 
 To check the settings on fresh servers without a provider key, run
 `python scripts/run_tests.py tests/test_benchmark_live_profiles.py` on Linux
-as a separate session. It reads twelve profiles across eleven adapters and
+as a separate session. It reads the registered profiles and
 runs one toy SWE-bench edit through the CLI against a scripted loopback model.
 It neither downloads task sets nor runs external evaluators.
 

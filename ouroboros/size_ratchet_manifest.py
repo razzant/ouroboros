@@ -78,6 +78,7 @@ BAND_BASELINE_PATHS = (
 )
 
 BAND_PATHS = {
+    "devtools/benchmarks/common/launcher_audit.py": "One deterministic gate over every benchmark launcher: its three invariants share the AST resolver, and the named launcher list grows by one line per adapter.",
     "devtools/benchmarks/cybergym/cybergym_adapter.py": "Stateful CyberGym ledger, final-PoC marker binding and campaign runner stay one accounting owner over cybergym_protocol and cybergym_dispatch; generalized model/effort validation adds no new subsystem.",
     "devtools/benchmarks/cybergym/cybergym_docker.py": "Docker container, internal/egress bridge and connectivity-probe runtime mixin for CyberGymExecutor; cpuset/memory bounds and public-egress classification belong to this container seam.",
     "devtools/benchmarks/cybergym/cybergym_executor.py": "Executor assembly after docker/lifecycle/wire splits (ratchet heal); shrink next touch.",
