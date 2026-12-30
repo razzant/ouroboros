@@ -22,6 +22,7 @@ import re
 from devtools.benchmarks.common.result_index import (
     RUNTIME_TRUNCATION_REASON_CODES,
 )
+from ouroboros import test_selection
 from ouroboros.provider_models import (
     provider_credential_plan,
 )
@@ -503,6 +504,10 @@ def _forwarded_reason_arguments(tree: ast.Module) -> dict[str, dict[str, int]]:
     return forwarding
 
 
+def _reason_code_sources() -> list[pathlib.Path]:
+    return sorted((pathlib.Path(__file__).resolve().parents[1] / "ouroboros").rglob("*.py"))
+
+
 def _runtime_reason_code_literals() -> dict[str, str]:
     """Every literal reason code the runtime source assigns, with its first emitting line."""
     root = pathlib.Path(__file__).resolve().parents[1] / "ouroboros"
@@ -518,7 +523,7 @@ def _runtime_reason_code_literals() -> dict[str, str]:
             for value in node.values:
                 yield from values(value)
 
-    for path in sorted(root.rglob("*.py")):
+    for path in _reason_code_sources():
         source = path.read_text(encoding="utf-8")
         for lineno, line in enumerate(source.splitlines(), 1):
             for match in _REASON_CODE_LITERAL.finditer(line):
@@ -603,6 +608,15 @@ def test_every_runtime_reason_code_has_a_recorded_truncation_decision():
 
     decided_truncating = {c for c, (yes, _why) in _TRUNCATION_DECISIONS.items() if yes}
     assert decided_truncating == set(RUNTIME_TRUNCATION_REASON_CODES)
+
+
+def test_the_commit_gate_chooses_this_guard_by_exactly_the_sources_it_reads():
+    """#6805: no import leads from a producer to this guard, so ``test_selection`` names it by the changed path. This
+    pin turns red when the guard moves to another module or either side starts naming other sources."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    assert root / test_selection.REASON_CODE_GUARD == pathlib.Path(__file__).resolve()
+    chosen_by = {p for p in root.rglob("*.py") if test_selection.reason_code_input(p.relative_to(root).as_posix())}
+    assert chosen_by == set(_reason_code_sources())
 
 
 def test_the_two_out_of_tree_mirrors_stay_pinned_to_the_derived_vocabulary():

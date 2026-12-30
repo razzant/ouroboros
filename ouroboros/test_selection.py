@@ -35,7 +35,8 @@ FLOOR_TESTS = {
 
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
-                  "changes + the voice census when a runtime Python source changes + authored widening; "
+                  "changes + the voice census when a runtime Python source changes + the reason-code guard when one "
+                  "under ouroboros/ changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
 NOT_CHOSEN = "the selection can miss tests that import a changed file indirectly or read it as text"
 OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
@@ -59,7 +60,7 @@ DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.p
 _DOMAINS = "ouroboros/domains.toml"
 # The voice census (tests/test_host_message_voice.py) reads the runtime Python roots the same way — source
 # text, never imports (#5639): a chat/send site or host row can appear wherever a producer is added, edited
-# or removed, so any changed Python source under those roots selects it, alone beside the ordinary scope.
+# or removed, so any changed Python source under those roots selects it beside the ordinary scope.
 # A tree without it (a synthetic one) skips it; the selection tests pin these roots to the corpus the
 # census itself scans, so a census that starts scanning other roots turns its selector red.
 VOICE_CENSUS = "tests/test_host_message_voice.py"
@@ -70,6 +71,19 @@ def voice_census_input(path: str) -> bool:
     posix = PurePosixPath(path)
     return posix.suffix == ".py" and (path == "server.py"
                                       or bool(posix.parts) and posix.parts[0] in ("ouroboros", "supervisor"))
+
+
+# The reason-code guard reads the Python of ouroboros/ as text too: a new reason code without a recorded truncation
+# decision was red only after the merge (#6805). A narrower corpus than the census's, pinned to the guard's own.
+REASON_CODE_GUARD = "tests/test_benchmark_provenance_v6810.py"
+
+
+def reason_code_input(path: str) -> bool:
+    """A changed Python source the reason-code guard reads."""
+    posix = PurePosixPath(path)
+    return posix.suffix == ".py" and posix.parts[:1] == ("ouroboros",)
+
+
 # The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
 # read files beyond the lane's inputs (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The
 # inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg and
@@ -442,6 +456,9 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
     if not full and VOICE_CENSUS in files and any(voice_census_input(p) for p in changed):
         selected.add(VOICE_CENSUS)
         reasons.append((VOICE_CENSUS, "voice census: a scanned runtime Python source changed"))
+    if not full and REASON_CODE_GUARD in files and any(reason_code_input(p) for p in changed):
+        selected.add(REASON_CODE_GUARD)
+        reasons.append((REASON_CODE_GUARD, "reason-code guard: a Python source it reads changed"))
     reasons.extend((p, "author widening: " + test_reason.strip()) for p in extra)
     selected.update(extra)
     from ouroboros.preflight_node import candidate_node_tests
