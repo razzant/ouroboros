@@ -39,7 +39,6 @@ from devtools.benchmarks.programbench.programbench_adapter import (
 )
 from devtools.benchmarks.swe_bench.presets import resolve_preset
 from tests._source_scan import parse as parse_source
-from tests._cases import chosen_rows
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
 
@@ -254,7 +253,7 @@ def test_executable_devtools_entrypoints_support_direct_help():
         "devtools/benchmarks/terminal_bench/run_tb.py",
         "devtools/benchmarks/swe_bench/swebench_predictions.py",
         "devtools/benchmarks/swe_bench_pro/grade_pro.py",
-        "devtools/benchmarks/swe_bench_pro/pro_predictions.py",
+        "devtools/benchmarks/swe_bench_pro/v2/run_v2.py",
         "devtools/benchmarks/swe_bench_pro/e1v2/auto_run.py",
         "devtools/benchmarks/swe_bench_pro/e1v2/build_predictions.py",
         "devtools/benchmarks/swe_bench_pro/e1v2/plot_e1v2_curves.py",
@@ -2298,103 +2297,6 @@ def test_swe_pro_grade_rejects_repo_internal_output(tmp_path, monkeypatch):
         shutil.rmtree(internal_out, ignore_errors=True)
 
 
-def test_swe_pro_prediction_capture_rejects_empty_patch(tmp_path, monkeypatch):
-    import devtools.benchmarks.swe_bench_pro.pro_predictions as pro_predictions
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    out = tmp_path / "empty.diff"
-
-    def fake_run(cmd, **kwargs):
-        out.write_text("", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(pro_predictions.subprocess, "run", fake_run)
-
-    with pytest.raises(RuntimeError, match="empty patch"):
-        pro_predictions._capture_patch(repo, "HEAD", out)
-
-
-def test_swe_pro_predictions_continue_on_error_writes_denominator_ledger(tmp_path, monkeypatch):
-    import devtools.benchmarks.swe_bench_pro.pro_predictions as pro_predictions
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    input_jsonl = tmp_path / "instances.jsonl"
-    output_jsonl = tmp_path / "predictions.jsonl"
-    input_jsonl.write_text(
-        json.dumps({"instance_id": "case1", "repo_dir": str(repo), "base_commit": "HEAD"}) + "\n",
-        encoding="utf-8",
-    )
-
-    def fake_capture(repo_dir, base_commit, out_path):
-        raise RuntimeError(f"capture_patch.sh produced an empty patch for {repo_dir}")
-
-    monkeypatch.setattr(pro_predictions, "_capture_patch", fake_capture)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "pro_predictions.py",
-            "--allow-dirty-seed",
-            "--input",
-            str(input_jsonl),
-            "--output",
-            str(output_jsonl),
-            "--continue-on-error",
-        ],
-    )
-
-    assert pro_predictions.main() == 0
-    assert output_jsonl.read_text(encoding="utf-8") == ""
-    ledger = [json.loads(line) for line in (tmp_path / "predictions.jsonl.ledger.jsonl").read_text(encoding="utf-8").splitlines()]
-    errors = [json.loads(line) for line in (tmp_path / "predictions.jsonl.errors.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert ledger[0]["instance_id"] == "case1"
-    assert ledger[0]["status"] == "empty_patch"
-    assert errors[0]["reason_code"] == "empty_patch"
-
-
-def test_swe_pro_predictions_fail_fast_marks_remaining_requested_tasks(tmp_path, monkeypatch):
-    import devtools.benchmarks.swe_bench_pro.pro_predictions as pro_predictions
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    input_jsonl = tmp_path / "instances.jsonl"
-    output_jsonl = tmp_path / "predictions.jsonl"
-    input_jsonl.write_text(
-        json.dumps({"instance_id": "case1", "repo_dir": str(repo), "base_commit": "HEAD"})
-        + "\n"
-        + json.dumps({"instance_id": "case2", "repo_dir": str(repo), "base_commit": "HEAD"})
-        + "\n",
-        encoding="utf-8",
-    )
-
-    def fake_capture(repo_dir, base_commit, out_path):
-        raise RuntimeError("capture failed")
-
-    monkeypatch.setattr(pro_predictions, "_capture_patch", fake_capture)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "pro_predictions.py",
-            "--allow-dirty-seed",
-            "--input",
-            str(input_jsonl),
-            "--output",
-            str(output_jsonl),
-        ],
-    )
-
-    with pytest.raises(RuntimeError, match="capture failed"):
-        pro_predictions.main()
-    rows = [json.loads(line) for line in (tmp_path / "predictions.jsonl.ledger.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["instance_id"] for row in rows] == ["case1", "case2"]
-    assert rows[0]["status"] == "failed"
-    assert rows[1]["status"] == "not_attempted"
-    assert rows[1]["reason_code"] == "aborted_after_prior_error"
-
-
 def test_swe_predictions_rejects_unsafe_instance_id_before_logs_escape(tmp_path, monkeypatch):
     import devtools.benchmarks.swe_bench.swebench_predictions as swe_predictions
 
@@ -2471,39 +2373,6 @@ def test_swe_predictions_fail_fast_still_writes_sidecars(tmp_path, monkeypatch):
     assert ledger_rows[1]["status"] == "not_attempted"
     assert ledger_rows[1]["reason_code"] == "aborted_after_prior_error"
     assert manifest["requested_task_ids"] == ["case1", "case2"]
-
-
-def test_swe_pro_predictions_rejects_unsafe_instance_id_before_patch_path(tmp_path, monkeypatch):
-    import devtools.benchmarks.swe_bench_pro.pro_predictions as pro_predictions
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    input_jsonl = tmp_path / "instances.jsonl"
-    output_jsonl = tmp_path / "predictions.jsonl"
-    patch_dir = tmp_path / "patches"
-    input_jsonl.write_text(
-        json.dumps({"instance_id": "../escape", "repo_dir": str(repo), "base_commit": "HEAD"}) + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(pro_predictions, "_capture_patch", lambda *a, **k: pytest.fail("unsafe id should fail before capture"))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "pro_predictions.py",
-            "--allow-dirty-seed",
-            "--input",
-            str(input_jsonl),
-            "--output",
-            str(output_jsonl),
-            "--patch-dir",
-            str(patch_dir),
-        ],
-    )
-
-    with pytest.raises(ValueError, match="single safe path component"):
-        pro_predictions.main()
-    assert not (tmp_path / "escape").exists()
 
 
 def test_benchmark_output_helpers_reject_repo_internal_outputs(tmp_path, monkeypatch):
@@ -4919,7 +4788,7 @@ def test_benchmark_manifests_module_stays_stdlib_only_at_import():
         "devtools.benchmarks.programbench.run_programbench",
         "devtools.benchmarks.programbench.run_programbench_e2e",
         "devtools.benchmarks.swe_bench.swebench_predictions",
-        "devtools.benchmarks.swe_bench_pro.pro_predictions",
+        "devtools.benchmarks.swe_bench_pro.v2.run_v2",
         "devtools.benchmarks.harness_bench_fast.run_harness_bench_fast",
     ):
         importlib.import_module(module)
@@ -5933,8 +5802,8 @@ def main():
 def test_the_launcher_gate_leaves_static_launchers_alone():
     """A launcher that attests a STATICALLY derived root and confines against that same root is
     CONSISTENT, and flagging it would push the gate straight back toward per-case exemptions.
-    The in-repo prediction writers (`swebench_predictions`, `pro_predictions`) are exactly this
-    shape, and there is no other checkout for them to be wrong about."""
+    An in-repo prediction writer (`swebench_predictions`) is exactly this shape, and there is no
+    other checkout for it to be wrong about."""
     from devtools.benchmarks.common import launcher_audit
 
     static_launcher = '''
@@ -6482,30 +6351,6 @@ def test_swebench_predictions_records_a_typed_outcome_when_it_stops_on_an_error(
     assert extra["prediction_count"] == 0
 
 
-def test_pro_predictions_records_a_typed_outcome_when_it_stops_on_an_error(tmp_path, monkeypatch):
-    """Failure path of the SWE-Pro prediction packer, driven by a REAL malformed input row."""
-    from devtools.benchmarks.swe_bench_pro import pro_predictions as pp
-
-    input_path = tmp_path / "rows.jsonl"
-    input_path.write_text(json.dumps({"instance_id": "a"}) + "\n", encoding="utf-8")
-    output = tmp_path / "preds.jsonl"
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        sys, "argv",
-        ["pro_predictions.py", "--input", str(input_path), "--output", str(output),
-         "--patch-dir", str(tmp_path / "patches"), "--settings-path", str(settings),
-         "--allow-dirty-seed"],
-    )
-    with pytest.raises(RuntimeError, match="each row must include"):
-        pp.main()
-
-    extra = json.loads(Path(str(output) + ".run_manifest.json").read_text(encoding="utf-8"))["extra"]
-    assert extra["outcome"] == "stopped_instance_error"
-    assert extra["exit_code"] == 1
-    assert extra["error"]["type"] == "RuntimeError"
-
-
 def test_harness_bench_fast_records_a_crash_instead_of_leaving_started(tmp_path, monkeypatch):
     """The exceptional path of `harness_bench_fast`: its `_finish` helper covered every INTENDED
     exit, so an unhandled failure (missing harness runner) left `outcome: started` forever."""
@@ -6697,23 +6542,6 @@ def _refusal_case_swebench_predictions(tmp_path, monkeypatch):
          "--settings-path", str(settings), "--allow-dirty-seed"],
     )
     return sp.main, Path(str(output) + ".run_manifest.json")
-
-
-def _refusal_case_pro_predictions(tmp_path, monkeypatch):
-    from devtools.benchmarks.swe_bench_pro import pro_predictions as pp
-
-    input_path = tmp_path / "rows.jsonl"
-    input_path.write_text(json.dumps({"instance_id": "a"}) + "\n", encoding="utf-8")
-    output = tmp_path / "preds.jsonl"
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        sys, "argv",
-        ["pro_predictions.py", "--input", str(input_path), "--output", str(output),
-         "--patch-dir", str(tmp_path / "patches"), "--settings-path", str(settings),
-         "--allow-dirty-seed"],
-    )
-    return pp.main, Path(str(output) + ".run_manifest.json")
 
 
 def _refusal_case_harness_bench_fast(tmp_path, monkeypatch):
@@ -6941,23 +6769,14 @@ def _refusal_case_osworld_adapter_skeleton(tmp_path, monkeypatch):
 
 _REFUSAL_CASES = (
     _refusal_case_programbench,
-    _refusal_case_programbench_e2e,
-    _refusal_case_swebench_predictions,
-    _refusal_case_pro_predictions,
-    _refusal_case_harness_bench_fast,
-    _refusal_case_run_pro,
     _refusal_case_auto_run,
-    _refusal_case_run_clb,
-    _refusal_case_run_step_agent,
-    _refusal_case_run_cu_bridge_agent,
-    _refusal_case_run_cu_bridge_agent_seed_gate,
     _refusal_case_osworld_adapter_skeleton,
 )
 
 
 @pytest.mark.parametrize(
-    "build_case", chosen_rows(_REFUSAL_CASES, 0, 6, 11),
-    ids=chosen_rows([case.__name__[len("_refusal_case_"):] for case in _REFUSAL_CASES], 0, 6, 11),
+    "build_case", _REFUSAL_CASES,
+    ids=lambda case: case.__name__.removeprefix("_refusal_case_"),
 )
 def test_migrated_launcher_exit_status_matches_the_recorded_exit_code(build_case, tmp_path, monkeypatch):
     """The manifest's `exit_code` must BE the status the process exits with, per launcher.

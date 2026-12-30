@@ -18,9 +18,9 @@ runtime core and are not packaged as app runtime code.
   capture) plus logs-only audit tooling; runnable against a local
   vmware/docker OSWorld checkout, cloud providers and checkpoint curves not
   implemented — see `osworld/METHODOLOGY.md`.
-- `swe_bench_pro/` — SWE-bench Pro patch capture/grading. Frozen prepared
-  repos use `pro_predictions.py`; persistent evolutionary runs use
-  `e1v2/run_pro.py` / `e1v2/auto_run.py`.
+- `swe_bench_pro/` — SWE-bench Pro V2 under its locked protocol: `v2/run_v2.py`, with the
+  paired Codex run. The v1 code that made our published pair stays beside it, and persistent
+  evolutionary runs on v1 use `e1v2/run_pro.py` / `e1v2/auto_run.py`.
 - `swe_bench/` — standard SWE-bench prediction helpers.
 - `editbench/` — isolated measurement of file-editing tools on a toy repository.
 - `gaia/` — Inspect solver, isolated attempts and scoring against the selected sample ids.
