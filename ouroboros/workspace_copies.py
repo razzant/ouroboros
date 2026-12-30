@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.workspace_patch_rules import _PATCH_MAX_UNTRACKED_FILE_BYTES
 
 
 def copy_binding(value: Any) -> dict:
@@ -140,10 +141,45 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
-            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages") if key in row},
+            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages",
+                                         "untracked_files") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")
+
+
+_LARGEST_NAMED = 5
+_UNTRACKED_NOTE = (
+    "Git neither tracks nor ignores these files (paths from the repository root), so the copy has them. The repository's "
+    "own Git store keeps each version a copy took, once, also after the copies are gone. A Git ignore rule keeps out a "
+    "file that no helper needs; a helper then neither gets such a file nor returns a new one with its result.")
+
+
+def weigh_untracked(sizes: Mapping[str, int], manifest: bytes) -> dict:
+    """The files a copy took along that Git does not track, as its record keeps them: how many and their bytes, with the
+    largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``).
+    ``manifest``, the snapshot's ``ls-tree -r -z``, leaves out a file that went before it was staged. A size is the
+    file's own as the snapshot read it: a filter such as Git LFS puts the bytes elsewhere in the same ``.git``."""
+    if not sizes:
+        return {}
+    held = {row.partition(b"\t")[2] for row in manifest.split(b"\0")}
+    taken = [(size, name) for path, size in sizes.items() if (name := path.encode("utf-8", "surrogateescape")) in held]
+    large = sorted((row for row in taken if row[0] > _PATCH_MAX_UNTRACKED_FILE_BYTES), key=lambda row: (-row[0], row[1]))
+    weighed: dict = {"count": len(taken), "bytes": sum(size for size, _ in taken)} if taken else {}
+    if large:  # a name that is no UTF-8 is spelled with escapes: every reader has to be able to keep it
+        weighed["largest"] = [{"path": name.decode("utf-8", "backslashreplace"), "bytes": size}
+                              for size, name in large[:_LARGEST_NAMED]]
+    if len(large) > _LARGEST_NAMED:
+        weighed["largest_omitted"] = len(large) - _LARGEST_NAMED
+    return weighed
+
+
+def untracked_facts(weighed: Any) -> dict:
+    """``weigh_untracked``'s record as whoever ordered the copy reads it, on a run's start receipt and beside a helper's
+    result: the measure whenever there is one, and for a named file what became of it and what an ignore rule would do.
+    Small new files are mostly the work itself, which such a rule would hide from the next helper (#6854)."""
+    return {"untracked_files": weighed,
+            **({"untracked_files_note": _UNTRACKED_NOTE} if weighed.get("largest") else {})} if weighed else {}
 
 
 # Records folder -> (its generation, the data root's folds, the drive layouts its records' sources lie in).

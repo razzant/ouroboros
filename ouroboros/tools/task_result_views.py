@@ -326,12 +326,12 @@ def _add_evidence_facts(payload: Dict[str, Any], summary: Mapping[str, Any]) -> 
 
 def render_result_view(
     data: Mapping[str, Any], *, task_id: str, view: str, known_result_sha256: Any,
-    child_result_sha256: str, outcome_summary: str, capability_delta: Mapping[str, Any],
-    effort: Mapping[str, str], presence_scope: str = "", holds: Mapping[str, Any] | None = None,
-    selection: Mapping[str, Any] | None = None,
+    child_result_sha256: str, outcome_summary: str, disclosures: Mapping[str, Any],
+    presence_scope: str = "", holds: Mapping[str, Any] | None = None, selection: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render a short view without projecting the stored envelope itself; ``selection`` is the exact
-    ``authority_fields`` reading asked for in the same call, carried last as ``authority_selection``.
+    """Render a short view without projecting the stored envelope itself; ``disclosures`` are the same handoff facts
+    as beside the full and the compact handoff (``control_task_results._handoff_disclosures``); ``selection`` is the
+    exact ``authority_fields`` reading asked for in the same call, carried last as ``authority_selection``.
 
     ``known_result_sha256`` is the child-result identity in every view.  Summary
     and evidence are always rebuilt because cost/custody/retry/authority facts
@@ -373,8 +373,7 @@ def render_result_view(
     notice = terminal_host_notice_text(dict(data))
     if notice:
         payload["nonclean_terminal_host_notice"] = notice
-    if capability_delta:
-        payload["capability_delta"] = dict(capability_delta)
+    payload.update(disclosures)
 
     from ouroboros.history_retention import raw_evidence_notice
     from ouroboros.task_custody import unread_mail_notice
@@ -394,12 +393,6 @@ def render_result_view(
 
     if released := released_notice(data):  # the owner's Storage release, typed, with where its bytes are now
         payload["released_payloads"] = released
-    if effort:
-        payload["effort"] = dict(effort)
-    from ouroboros.helper_receipt import task_result_line
-
-    if receipt := task_result_line(data):  # the same repeat as the full and the compact handoff, only when observed
-        payload["receipt"] = receipt
 
     reread_arguments = {"task_id": task_id, "view": "answer"}
     authority_arguments = {"task_id": task_id, "include_authority": True}
