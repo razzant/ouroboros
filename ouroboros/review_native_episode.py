@@ -730,19 +730,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             self._inspection_ctx.task_metadata["native_episode_scratch"] = str(scratch)
         return registry, schemas
 
-    def _reprepare_model_call(self, values: dict, *, messages: list) -> dict:
-        """Continue one frozen episode on a new route, with fresh window facts.
-
-        Only routing and provider-private continuation state change. The same
-        inspection schemas and completed tool results remain on the call.
+    def _reprepare_model_call(self, values: dict, *, messages: list, start=None) -> dict:
+        """Refresh route, tier, window and provider-private continuation state.
+        Keep this episode's inspection schemas and completed tool results.
         """
         from ouroboros.loop_routes import working_messages_on_model_switch
-        from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
-        updated = apply_review_model_override(slot, {slot.model_role: {
-            "model": values["model"], "use_local": values.get("use_local", False),
-            "model_account_override": values.get("model_account_override", slot.session_profile)}})
+        updated = self._prepare_api_slot(start or slot, values)
         messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
@@ -827,8 +822,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     chat_kwargs["timeout"] = transport
                 chat_kwargs.update(caller_deadline_arguments(deadline_at, logical_deadline,
                                    reserve_sec=get_finalization_grace_sec()))
-                preparation_scope = (self._waiter.register_reprepare(slot.model_role, functools.partial(self._reprepare_model_call, messages=messages))
-                                     if self._waiter else contextlib.nullcontext())
+                prepare = functools.partial(self._reprepare_model_call, messages=messages, start=slot)
+                preparation_scope = self._waiter.register_reprepare(slot.model_role, prepare) if self._waiter else contextlib.nullcontext()
                 with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation_scope, seated_review(selected_slot):
                     self._round_messages = []
                     try:
@@ -1104,11 +1099,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             "model": slot.model,
             "chat_conversation_id": self.assignment.call_id,
             "model_role": slot.model_role,
-            "model_account_override": slot.session_profile,
+            **self._api_binding(),
             "tools": schemas,
             "tool_choice": "auto",
             "reasoning_effort": slot.effort,
-            "processing_preference": slot.processing_preference,
             "max_tokens": max_tokens,
             "no_proxy": bool(request.no_proxy),
             "use_local": bool(slot.use_local),

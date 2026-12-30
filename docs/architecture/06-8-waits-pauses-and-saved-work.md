@@ -16,17 +16,18 @@ The queue and Stop are in §5.1, shutdown and Panic in §9. **Warm** means that 
 
 ### Quota and auth waits
 
-When a model refuses because quota is spent, a sign-in is needed or a connection is missing, the work does not fail but waits where it stands. In my own rounds the same holds, as a rule, for an API key that was refused or has no money. The work keeps its worker and its turn to write in a Project's folder, and its card says what is missing. The wait ends when the host sees the cause repaired, when my human presses Retry or chooses another model or account on the card, when the role gets another model in Settings (a choice on the card and a reviewer's panel stay), or with a Stop, a Pause or a deadline.
+Quota, sign-in or connection refusals leave work waiting in place. My rounds usually wait on rejected or unfunded API keys too. The card names the cause. Work keeps its worker and Project folder write turn. The wait ends on a detected repair, Retry, a model or account switch on the card, Stop, Pause or a deadline. A new model in Settings also wakes a following role, leaving card choices and review panels intact.
 
-**Who waits.** My own rounds, unless I chose to stay with my primary, and the Safety check first try the fallbacks my human set and wait when those fail. Light, Vision, a reviewer and a helper bound to one model wait at once. A turn of an outside chat and a request that may leave only once never wait for access, and a skill's review does not wait for a sign-in or a connection. A task that acts for such a chat waits for a sign-in, a key or a connection, but not for quota or money alone.
+**Who waits.** My rounds (unless held to my primary) and Safety try configured fallbacks first. Light, Vision, reviewers and single-model helpers wait immediately. Outside chat turns and send-once calls never wait for access. Skill reviews skip sign-in and connection waits. Work acting for an outside chat waits for sign-in, a key or connection, never for quota or money alone.
 
 **What holds.**
 
-- A wait opens only on a confirmed refusal, so nothing is paid twice.
-- A choice on the card serves this work alone, also after a Pause or a restart, and reaches Settings only if my human ticks the box for it. If their organization sets the role, the card offers no such choice and an earlier one is dropped.
-- If a choice for this work alone would send the text to another recipient than the one my human confirmed, it is withdrawn (`model_wait_recipient_changed`) and they choose again. A connector cannot confirm a recipient for them.
-- If my human clears the box for automatic return on the card, restored quota does not wake the role. A spent window of Kimi Code cannot be watched, so my human presses Retry or switches.
-- The wait lives in the process that made the call. After a restart the work sends its request again, and a new refusal opens a new card.
+- Only confirmed refusals open waits, to avoid double payment.
+- Card choices last for this work through Pause and restart. My human can also save them in Settings by checking the box. When an organization sets the role, the card offers no switch and drops earlier choices.
+- A changed recipient voids a work-only choice (`model_wait_recipient_changed`). My human must choose again. Connectors cannot confirm for them.
+- `model_slots.WaitTier` keeps interrupted acceleration in the retry loop for return to its payer (§6.2). Any refused API revision must still match. Following a changed role refreshes its options.
+- Clearing automatic return prevents quota wake-up. Kimi Code's spent window cannot be watched. Use Retry or switch.
+- Waits live in the calling process. Restart resends the request. A new refusal opens a new card.
 
 **Task time.** Usually the tighter limit wins: `execution_timeout_sec` or `OUROBOROS_TASK_ABS_CEILING_SEC`. Only proved quota exhaustion, Pause, sleep and the queue before first start stop this clock. Reading it takes no model-control lock, so a caller waiting for that lock can report the wait and check Stop. A task's own limit carries spent time across retries, Restart and Continue; helpers get the remainder. Under the ceiling alone, Continue and a retry without saved work count from zero. No wait moves a calendar deadline. A positive `timeout_sec` without `deadline_at` sets one.
 
@@ -129,7 +130,7 @@ Only my human or I may Continue an unfinished root, once. My task retries its no
 
 **What travels.** My human's exact words and files, even unread, except unread card answers. Schedules, programs and tasks never speak for them. Missing sources refuse (`owner_source_missing`). The successor keeps folder, room (including Project moves), outside chat link, deadline, money cap and spend, depth, tools, rights, model and tier (Default if absent). It gets a result brief and my notes without replaying saved state or inheriting plan approval or verdicts. It can continue stopped delegated runs (§6.9), never steer old helpers.
 
-**Tier restores after work ends** change only inheritance under the claim lock. A prepared row can return, so restores await release or withdrawal, then follow the successor or update a verified card with no tier choice.
+**Tier binds and restores after work ends** change only inheritance under the claim lock. A prepared row can return, so both await release or withdrawal, then follow the successor or update a verified card with no tier choice.
 
 **One writer per folder.** Continue waits (`continuation_writer_unsettled`, `blockers`). Only proof that the predecessor's processes and outside work ended clears that wait automatically. Stop cancels it for good. Pause, Restart and Panic need Resume. Until publication, even after receipt, verified Panic on either copy wins for that attempt. Unresolved conflicts between stops of equal authority block Continue.
 

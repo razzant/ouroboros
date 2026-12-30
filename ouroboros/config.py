@@ -65,6 +65,7 @@ from ouroboros.model_slots import (
     MODEL_CONTEXT_WINDOWS_KEY,
     MODEL_PROCESSING_PREFERENCES_KEY,
     normalize_model_role_options,
+    role_tier_document,
     _LEGACY_SLOT_RENAMES,  # noqa: F401
     ResolvedModelTarget,  # noqa: F401
     _main_model,  # noqa: F401
@@ -466,7 +467,7 @@ def _settings_file_value(key: str, default: str) -> str:
     is inherited and freely rewritten by any subprocess, so it can never be a ratchet's PREVIOUS value — reading it
     there turns ``max -> low`` into ``low -> low`` and the gate opens. Absent/corrupt = the fail-closed default."""
     try:
-        disk_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        disk_settings = role_tier_document(json.loads(SETTINGS_PATH.read_text(encoding="utf-8")))
     except (OSError, ValueError):  # ValueError: bytes that are not UTF-8, text that is not JSON
         return default
     value = disk_settings.get(key, default) if isinstance(disk_settings, dict) else default
@@ -508,13 +509,21 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
         judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
+        previous_out: Optional[dict] = None, previous_stored: Optional[dict] = None, agent_processing: tuple = (),
         drive_root: Any = None, whole_document: bool = False, explicit_role_options: Optional[Mapping[str, str]] = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
     before any write or receipt. Deployment policy and the writer's ``judge`` see the prepared document including
     intentional ``unset`` removals, before saving migration receipts or keeping the rooms' cognition."""
-    stored = _settings_integrity.read_settings_json_strict(SETTINGS_PATH)
+    stored = _settings_integrity.read_settings_json_strict(
+        SETTINGS_PATH, **({"as_stored": True} if previous_stored is not None else {}))
+    if previous_stored is not None and stored:
+        previous_stored.update(stored)
+        stored = role_tier_document(stored)
+    settings = role_tier_document(settings)  # whole-document callers can supply the on-disk form
+    if previous_out is not None and stored:
+        previous_out.update(stored)
     if whole_document and stored:
         settings = dict(settings)
         blanks = explicit_blank_choices(settings) | {key for key in explicit_blank_choices(stored)
@@ -546,9 +555,11 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     prepared = prune_silent_periods(prepared, stored, unset)
     if judge is not None:
         judge(prepared)
+    from ouroboros.remote_placement import revise_agent_processing
     from ouroboros.review_pool_receipts import persist_write_receipts
     from ouroboros.composer_cognition import preserve_project_cognition
 
+    revise_agent_processing(prepared, stored or {}, agent_processing, owner_write=allow_safety_lowering)
     persist_write_receipts(DATA_DIR, prepared, SETTINGS_PATH)
     preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {}, tier_chosen=tier_chosen,
                                data_dir=drive_root if drive_root is not None else DATA_DIR)
@@ -585,10 +596,10 @@ def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_
     prepared = {k: v for k, v in settings.items() if k not in unauthored and not (
         env_context and k in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
     ) and not (
-        k in _DISK_AUTHORED_SETTINGS and k not in authored and not _settings_file_value(k, "")
+        k in _DISK_AUTHORED_SETTINGS and k not in authored and not _disk_setting_present((stored or {}).get(k))
         and not (
             k == "OUROBOROS_CONTEXT_MODE_AUTO_LOW"
-            and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
+            and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _disk_setting_present((stored or {}).get("OUROBOROS_CONTEXT_MODE")))
         )
         and str(v) == str(doc_defaults.get(k, "")))}
     if stored is None:  # this write creates the document: once it exists, an absent owner key reads the existing
@@ -849,7 +860,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
 def coerce_settings_raw(raw: Any, *, clamp_wake_bounds: bool = True) -> dict:
     """Type known keys, leaving unknown ones alone; saved-spelling comparison skips the legacy wake-bound migration."""
     return {key: _coerce_setting_value(key, value, clamp_wake_bounds=clamp_wake_bounds)
-            if key in SETTINGS_DEFAULTS else value for key, value in dict(raw or {}).items()}
+            if key in SETTINGS_DEFAULTS else value for key, value in role_tier_document(dict(raw or {})).items()}
 
 
 def verify_settings_integrity() -> str | None:
@@ -953,23 +964,48 @@ def normalize_settings_raw(raw: dict) -> dict:
     return strip_masked_secrets(loaded, known_setting_keys=SETTINGS_DEFAULTS)
 
 
-def serialize_settings(settings: dict) -> str:
-    """THE bytes a settings document is persisted as, for every writer that persists one.
+def serialize_settings(settings: dict, *, preserve_tier_encoding: bool = False, legacy=None, keep=(),
+                       acceleration_confirmation: bool = False) -> str:
+    """Every writer commits exactly ``serialize_settings(document).encode("utf-8")``.
 
-    Every writer of this document under the scanned runtime roots (``ouroboros/**``,
-    ``supervisor/**``, ``server.py``, ``launcher.py``) puts exactly
-    ``serialize_settings(document).encode("utf-8")`` on disk on EVERY platform: each of
-    the five calls this function and commits through a
-    byte-exact helper (``ouroboros.utils.write_text_atomic``, or ``Path.write_bytes`` on
-    ``save_settings``'s rename-less fallback), which does not translate newlines. Both halves
-    are load-bearing: without one serializer the writers disagreed on ``ensure_ascii``, and
-    with one serializer but a text-mode ``Path.write_text`` two of them would still have
-    written CRLF on Windows for the LF the others wrote. Pinned by
-    tests/test_settings_read_seam.py on the bytes of all five, on the mechanism, and on the
-    spelling itself — the byte comparison alone cannot see a difference that only exists on
-    another platform, and once every writer calls this function it cannot see this function
-    change either."""
-    return json.dumps(settings, ensure_ascii=False, indent=2)
+    Keep the declaration in memory through authorization, receipts and dispatch. Only the file
+    uses the spelling an older reader can open without buying Fast. Raw Safety and context
+    upgrades keep the original tier spelling: a failed boot can return to their old reader.
+    Connection proofs compare these same bytes after publication. Write them through ``write_text_atomic`` or the direct
+    saver's ``Path.write_bytes`` fallback to avoid newline translation on Windows.
+    ``tests/test_settings_read_seam.py`` pins the writers, their helpers and the UTF-8 spelling."""
+    if legacy is not None and "legacy_fill" in keep:
+        from ouroboros.settings_tier_boot import before_tier_fill
+
+        settings = before_tier_fill(legacy, settings)
+    disk = settings if preserve_tier_encoding else role_tier_document(settings, for_disk=True, legacy=legacy, keep=keep)
+    if legacy is not None:
+        from ouroboros.settings_tier_boot import check_disk_change
+
+        check_disk_change(legacy, disk, confirmation=acceleration_confirmation)
+    return json.dumps(disk, ensure_ascii=False, indent=2)
+
+
+class SettingsConfirmationFailed(RuntimeError):
+    """The document is already on disk. Never repeat the save to recover its confirmation."""
+
+    saved = True
+    post_commit_failed = "Fast confirmation"
+
+
+def _carry_saved_connections(stamp: tuple | None, written: dict, *, before: dict | None = None,
+                             payload: bytes | None = None) -> None:
+    from ouroboros.provider_connections import carry_connection_revisions
+
+    try:
+        carry_connection_revisions(stamp, written, before=before, **({"payload": payload} if payload is not None else {}))
+    except Exception as exc:
+        if before is not None:
+            raise SettingsConfirmationFailed("Settings saved, but Fast confirmation failed afterwards.") from exc
+        # A compatibility upgrade must leave the readable settings available at boot. A missing
+        # companion withholds Fast. Do not retry against a later document or invent a replacement.
+        log.error("Settings upgrade saved, but Fast confirmation failed. Unconfirmed Fast choices stay inactive.",
+                  exc_info=True)
 
 
 def load_settings(*, migrate: bool = False, strict: bool = False) -> dict:
@@ -993,14 +1029,24 @@ def load_settings(*, migrate: bool = False, strict: bool = False) -> dict:
 
 
 def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = False,
-                            persist_upgrades: bool = True) -> dict:
+                            persist_upgrades: bool = True, snapshot_out: dict | None = None) -> dict:
     """The same read, for a caller that ALREADY holds the (not re-entrant) settings lock: a write
-    precondition needs the effective settings as of NOW. Locked reads may persist the raw mapping plus
-    the normalized pair, never a defaults-merged document. Pass ``persist_upgrades=False`` to judge an
-    uncommitted write: read without releasing or re-acquiring the lock, but persist nothing."""
+    precondition needs the effective settings as of NOW. Locked reads may upgrade the stored Safety
+    and context fields, never the tier encoding or a defaults-merged view. Pass ``persist_upgrades=False`` to judge an
+    uncommitted write: read without releasing or re-acquiring the lock, but persist nothing.
+    A strict read can record the file stamp it opened, before any migration, in ``snapshot_out``."""
+    may_persist = _settings_lock_held and persist_upgrades
+    if may_persist:
+        from ouroboros.provider_connections import settings_snapshot
+
+        stamp = settings_snapshot()
     try:
-        reader = _settings_integrity.read_settings_json_strict if strict else _settings_integrity.read_settings_json_verified
-        raw = reader(SETTINGS_PATH, behind_writer=not _settings_lock_held)
+        if strict:
+            raw = _settings_integrity.read_settings_json_strict(
+                SETTINGS_PATH, behind_writer=not _settings_lock_held, snapshot_out=snapshot_out, as_stored=may_persist)
+        else:
+            raw = _settings_integrity.read_settings_json_verified(SETTINGS_PATH, behind_writer=not _settings_lock_held,
+                                                                  as_stored=may_persist)
     except (SettingsIntegrityError, _settings_integrity.SettingsDocumentUnknown):
         raise
     except Exception:
@@ -1008,14 +1054,20 @@ def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = 
             raise _settings_integrity.SettingsDocumentUnknown("settings document could not be read")
         raw = None
     if isinstance(raw, dict):
-        may_persist = _settings_lock_held and persist_upgrades
-        raw = _migrate_consciousness_safety(raw, lock_held=may_persist)
+        if may_persist and stamp != settings_snapshot():
+            may_persist = False
+        upgraded = _migrate_consciousness_safety(raw, lock_held=may_persist)
+        if may_persist and upgraded is not raw:
+            _carry_saved_connections(stamp, upgraded)
+            stamp = settings_snapshot()
         raw = normalize_and_persist_context_mode_compat(
-            raw,
+            upgraded,
             settings_path=SETTINGS_PATH,
             lock_held=may_persist,
             guard_live_write=_guard_live_settings_write,
         )
+        if may_persist and raw != upgraded:
+            _carry_saved_connections(stamp, raw)
     # An existing (even unreadable) document keeps the optional bounds it ran under.
     return settings_of_document(raw, present=raw is not None or SETTINGS_PATH.exists())
 
@@ -1030,12 +1082,15 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     from ouroboros.model_slots import (MODEL_ROLE_OPTION_KEYS, PROCESSING_PREFERENCE_KEY, apply_retired_processing_for_env_slots,
                                        fill_retained_processing, retained_processing_pair)
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
+    from ouroboros.remote_placement import AGENT_REVISIONS
     from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
     from ouroboros.settings_launch_inputs import has_role_map_layer, merge_role_map, role_map_layer_key
+    raw = role_tier_document(raw)
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
     settings.pop(GITHUB_LOCAL_REVISION, None)  # metadata of the saved choice, never a control or receipt row
+    settings.pop(AGENT_REVISIONS, None)
     blanks = settings.pop(EXPLICIT_BLANKS_KEY, ())
     layers = {key for key in MODEL_ROLE_OPTION_KEYS if has_role_map_layer(loaded, key)}
     for key in MODEL_ROLE_OPTION_KEYS:
@@ -1141,13 +1196,18 @@ def save_settings(
     after initialization is refused (``allow_elevation`` then inert); production calls
     ``initialize_runtime_mode_baseline`` before agent code. Outside Cyber Pro, context lowering
     needs the owner path; the retired auto-Low flag stays false."""
+    from ouroboros.settings_tier_boot import preserving, unchanged_legacy_tiers
+
     _guard_live_settings_write()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    preserving(DATA_DIR)  # warm any historical reader proof outside the settings lock
     fd = _acquire_settings_lock()
     if fd is None:
         raise TimeoutError(f"Could not acquire settings lock {_settings_lock_path()} within 2 seconds")
     try:
-        settings = prepare_settings_for_persist(settings, whole_document=True)
+        from ouroboros.provider_connections import settings_snapshot
+        stamp, previous, disk = settings_snapshot(), {}, {} if preserving(DATA_DIR, allow_git=False) else None
+        settings = prepare_settings_for_persist(settings, whole_document=True, previous_out=previous, previous_stored=disk)
         # Baseline: the in-process pin, else the STRICTEST of the inherited env pin and disk. The env pin
         # exists only so a subprocess inherits the parent's ratchet, so it may only TIGHTEN — letting it
         # RAISE the baseline would be the caller-controlled "previous value" hole of _settings_file_value
@@ -1183,11 +1243,16 @@ def save_settings(
                 f"{baseline_mode!r} -> {new_mode!r}.{hint}"
             )
         from ouroboros.utils import write_text_atomic
+        keep = unchanged_legacy_tiers(disk, settings, choices=set(), environ=_settings_integrity.skill_environ()) if disk is not None else ()
+        text = serialize_settings(settings, legacy=disk, keep=keep)
         with _settings_integrity.settings_publication_boundary(DATA_DIR):
+            if settings_snapshot() != stamp:
+                stamp = None
             try:
-                write_text_atomic(SETTINGS_PATH, serialize_settings(settings), fsync=True)  # a power loss must not empty it
+                write_text_atomic(SETTINGS_PATH, text, fsync=True)
             except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
-                SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
+                SETTINGS_PATH.write_bytes(text.encode("utf-8"))
+        _carry_saved_connections(stamp, settings, before=previous, payload=text.encode("utf-8") if keep else None)
     finally:
         _release_settings_lock(fd)
 
@@ -1226,7 +1291,11 @@ def apply_settings_to_env(settings: dict, *, environ=None, keys=None) -> None:
         # forwarded value (harbor_installed_agent runs with NO settings.json; server_runner documents the same
         # "settings.json over env" clobber). Silence stays silent. ONE fail-closed exception: env may not author
         # the explicit-false owner-Low provenance claim, which would switch the BIBLE P3 scope gate off.
-        unauthored = {k for k in _DISK_AUTHORED_SETTINGS if not _settings_file_value(k, "")}
+        # One decoded document for both authorship and the launch mirrors. The Second check's
+        # physical null can represent the owner's saved Fast.
+        document = _settings_integrity.projection_document()
+        saved = document[0] if document and document[0] else {}
+        unauthored = {k for k in _DISK_AUTHORED_SETTINGS if not _disk_setting_present(saved.get(k))}
         before = dict(environ)
         for k in settings_env_keys():
             if selected is not None and k not in selected:
@@ -1243,7 +1312,7 @@ def apply_settings_to_env(settings: dict, *, environ=None, keys=None) -> None:
             environ["OUROBOROS_TASK_REVIEW_MODE"] = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
         # The note must see this tree's own injected default: labelled here, it drops with the mirror at a Reset;
         # unlabelled it would ride the drop as if the operator had supplied it.
-        _settings_integrity.note_proposal_projection(environ, before, settings, keys=selected)
+        _settings_integrity.note_proposal_projection(environ, before, settings, document=document, keys=selected)
     if environ is os.environ:
         from ouroboros.redaction import saved_key_values
 

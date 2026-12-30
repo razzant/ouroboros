@@ -210,6 +210,8 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
                 stage: String(body.post_commit_failed || body.stage || ''),
                 // What a server engine would receive, to confirm on the same Start (remote_recipients).
                 ...(body.recipients && typeof body.recipients === 'object' ? { recipients: body.recipients } : {}),
+                // A Start held back for an unfinished update: its code, sentence and token (processing_recovery.js).
+                ...(body.processing_recovery_token ? { body } : {}),
                 // The ticks whose source changed since the page showed them (409 `starter_source_changed`).
                 ...(Array.isArray(body.items) ? { items: body.items.filter((item) => typeof item === 'string') } : {}),
             },

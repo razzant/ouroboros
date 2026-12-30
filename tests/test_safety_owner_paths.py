@@ -9,6 +9,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tests._safety_fixtures import settings_install as install_fixture
+from tests._task_settings_helpers import save_role_choices
 from tests.test_packet_only_review_pool import READING, WARNING
 from tests.test_safety_second_check import catalog
 
@@ -147,6 +148,33 @@ def test_dedicated_safety_recheck_is_owner_guarded_refuses_remote_and_retires_le
         _dp._STATE = orig_state
 
 
+def test_second_check_storage_keeps_the_owner_guard_and_projection(settings_client):
+    from ouroboros import config
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS, SupervisorOwnerRefusal
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    client, path = settings_client
+    model, account, tier = SAFETY_RECHECK_KEYS
+    fields = {model: "openrouter::vendor/check", account: "", tier: "fast"}
+    tokens = client.get("/api/settings").json()["_meta"]
+    guard = {key: tokens["tokens"][key] for key in fields}
+    guard["connection"] = next(row["revision"] for row in tokens["connections"] if row["id"] == "openrouter")
+    chosen = client.post("/api/owner/safety-model", json={
+        "settings": fields, "role_options": "safety_recheck", "if_unchanged": guard})
+    assert chosen.status_code == 200, chosen.text
+    before = path.read_bytes()
+    assert json.loads(before)[tier] is None
+    saved = read_settings_json_strict(path)
+    assert saved[tier] == config._settings_file_value(tier, "") == "fast"
+    env = {}
+    config.apply_settings_to_env(config.load_settings(strict=True), environ=env)
+    assert env[tier] == "fast"
+    with pytest.raises(SupervisorOwnerRefusal):
+        config.save_settings({**saved, tier: ""})
+    assert path.read_bytes() == before
+    assert "safety_recheck" not in client.get("/api/settings").json()["_meta"]["role_fast_withheld"]
+
+
 def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):
     client, path = settings_client
     valid = catalog(review_eligible=True)
@@ -220,6 +248,96 @@ def test_role_route_and_options_are_one_guarded_owner_write(settings_client, slo
     assert model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=actual) == "studio-01"
     assert model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "light", settings=actual) == "standard"
     assert json.loads(path.read_text())["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] == "10m"
+
+
+TIERS = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
+
+
+def checker_on_one_key(path, tiers, confirmed=(), light="openai::light"):
+    """An empty Safety over Light and Main on one OpenAI key; ``confirmed``: the rows whose Fast the owner chose."""
+    path.write_text(json.dumps({"OPENAI_API_KEY": "fixture-openai", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
+                                "OUROBOROS_MODEL": "openai::main", "OUROBOROS_MODEL_LIGHT": light, TIERS: tiers}))
+    save_role_choices({role: ("openai::main" if role == "main" else light, False) for role in confirmed})
+
+
+def checker_tier(model="openai::light"):
+    from ouroboros.model_slots import resolve_processing_preference
+
+    return resolve_processing_preference("safety", model=model, use_local=False)
+
+
+@pytest.mark.parametrize(("light", "confirmed", "saved", "posted", "asks"), [
+    ("openai::light", "light", {"light": "fast", "safety": "fast"}, {"light": "fast"}, ("", "fast")),
+    ("openai::light", "light", {"light": "fast"}, {"light": "fast", "safety": "fast"}, ("fast", "")),
+    ("", "main", {"main": "fast", "light": "fast"}, {"main": "fast"}, ("", "fast")),
+    ("", "main", {"main": "fast"}, {"main": "fast", "light": "fast"}, ("fast", "")),
+], ids=["own_row_to_light", "light_to_own_row", "light_to_main", "main_to_light"])
+def test_only_the_owner_moves_the_checkers_fast_to_another_row(settings_client, light, confirmed, saved, posted, asks):
+    """The word stays ``fast``, but another row's Fast is another choice: one confirmed for its own payer, or none."""
+    client, path = settings_client
+    checker_on_one_key(path, saved, (confirmed,), light)
+    model = light or "openai::main"
+    assert client.post("/api/settings", json={"TOTAL_BUDGET": "25"}).status_code == 200 and checker_tier(model) == asks[0]
+    before = path.read_bytes()
+    refused = client.post("/api/settings", json={TIERS: posted})
+    assert refused.status_code == 400 and "owner-controlled" in refused.json()["error"]
+    assert path.read_bytes() == before and checker_tier(model) == asks[0]
+    moved = client.post("/api/owner/safety-model", json={"settings": {TIERS: posted}})
+    assert moved.status_code == 200, moved.json()
+    assert checker_tier(model) == asks[1]
+
+
+@pytest.mark.parametrize("tier", ["economy", "standard"])
+def test_a_portable_tier_reaches_the_checker_from_any_row(settings_client, tier):
+    client, path = settings_client
+    checker_on_one_key(path, {"light": tier, "safety": tier})
+    saved = client.post("/api/settings", json={TIERS: {"light": tier}})
+    assert saved.status_code == 200, saved.json()
+    assert checker_tier() == tier
+
+
+@pytest.mark.parametrize("confirmed", [(), ("light",)], ids=["held", "confirmed"])
+def test_unsetting_a_held_fast_does_not_hand_the_checker_to_the_launch(settings_client, monkeypatch, confirmed):
+    """An operator's launch Fast needs no choice, so dropping the unconfirmed saved row above it would start Fast."""
+    client, path = settings_client
+    checker_on_one_key(path, {"light": "fast"}, confirmed)
+    monkeypatch.setenv(TIERS, json.dumps({"light": "fast"}))
+    before = path.read_bytes()
+    answer = client.post("/api/settings", json={"unset": [TIERS]})
+    if confirmed:
+        assert answer.status_code == 200 and TIERS not in json.loads(path.read_text()), answer.json()
+    else:
+        assert answer.status_code == 400 and "owner-controlled" in answer.json()["error"]
+        assert path.read_bytes() == before
+    assert checker_tier() == ("fast" if confirmed else "")
+
+
+def test_a_provider_switch_leaves_a_proposed_checkers_fast_behind(settings_client):
+    """Light is only proposed, so the switch moves it to the new key's model. Its Fast was chosen for the old payer."""
+    from ouroboros import config
+
+    client, path = settings_client
+    path.write_text(json.dumps({**json.loads(path.read_text()), TIERS: {"light": "fast", "vision": "economy"}}))
+    save_role_choices({"light": (config.load_settings()["OUROBOROS_MODEL_LIGHT"], False)})
+    saved = client.post("/api/settings", json={"OPENROUTER_API_KEY": "", "OPENAI_API_KEY": "fixture-openai"})
+    assert saved.status_code == 200, saved.json()
+    tiers = json.loads(json.loads(path.read_text())[TIERS])
+    assert (tiers.get("light") or "", tiers["vision"]) == ("", "economy")
+
+
+def test_replacing_the_key_or_keeping_the_checker_is_no_edit_of_its_fast(settings_client):
+    """A replaced key leaves the declared tier with its row. Naming the model Safety already follows
+    (``remote_recipients._keep_checker``) gives the checker its own row; that row without the name is an edit."""
+    from ouroboros.safety_config import SupervisorOwnerRefusal, _guard_safety_configuration
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    checker_on_one_key(settings_client[1], {"light": "fast"}, ("light",))
+    saved = read_settings_json_strict(settings_client[1])
+    own_row = {TIERS: {"light": "fast", "safety": "fast"}}
+    for edit in ({"OPENAI_API_KEY": "fixture-replaced"}, {**own_row, "OUROBOROS_MODEL_SAFETY": "openai::light"}):
+        _guard_safety_configuration({**saved, **edit}, stored=saved)
+    with pytest.raises(SupervisorOwnerRefusal):
+        _guard_safety_configuration({**saved, **own_row}, stored=saved)
 
 
 @pytest.mark.parametrize("unconfirmed", [None, False, "true"])
@@ -432,3 +550,334 @@ def test_removing_a_builtin_key_beside_named_connections_treats_env_main_like_di
     edited = safety_configuration_requires_owner(env_prev, {"OUROBOROS_MODEL_LIGHT": "openrouter@b::other/model"},
                                                  before=before, after={**after, "OUROBOROS_MODEL_LIGHT": "openrouter@b::other/model"})
     assert edited is True
+
+
+@pytest.mark.parametrize("with_legacy_mark", [False, True], ids=["empty_roster", "marked_roster"])
+def test_scoped_second_check_fast_saves_with_matching_guards(settings_client, monkeypatch, with_legacy_mark):
+    """A scoped Second check Fast write saves with only the three dedicated tokens when the saved catalog is empty,
+    preserves a legacy mark across unrelated checker writes, and retires a legacy mark atomically when the current
+    roster token is supplied alongside the dedicated triple."""
+    from ouroboros.gateway import settings as gw_settings
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS, SAFETY_RECHECK_PROCESSING_KEY, resolve_safety_second_check
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    monkeypatch.setattr(gw_settings, "_unrecognised_review_models", lambda *_: [])
+    monkeypatch.setattr("ouroboros.pricing.spend_coverage", lambda *_a, **_k: ([], []))
+    client, path = settings_client
+    empty_catalog = {"enabled": True, "items": []}
+    dedicated_fast = {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "claudexor::codex=gpt-6.3-astra",
+        "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "work",
+        "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast",
+    }
+
+    if with_legacy_mark:
+        installed = client.post("/api/owner/safety-model", json={
+            "settings": {"OUROBOROS_SUBAGENTS": catalog(review_eligible=True)},
+        })
+        assert installed.status_code == 200, installed.text
+        primary_save = client.post("/api/owner/safety-model", json={
+            "settings": {"OUROBOROS_MODEL_SAFETY": EXPLICIT_CHECKER},
+        })
+        assert primary_save.status_code == 200, primary_save.text
+        after_primary = read_settings_json_strict(path)
+        assert any(item.get("rechecks_flags") for item in json.loads(after_primary["OUROBOROS_SUBAGENTS"])["items"])
+        guard_keys = (*SAFETY_RECHECK_KEYS, "OUROBOROS_SUBAGENTS")
+    else:
+        path.write_text(json.dumps({
+            **read_settings_json_strict(path),
+            "OUROBOROS_SUBAGENTS": json.dumps(empty_catalog),
+        }), encoding="utf-8")
+        guard_keys = SAFETY_RECHECK_KEYS
+
+    shown_resp = client.get("/api/settings")
+    assert shown_resp.status_code == 200, shown_resp.text
+    shown = shown_resp.json()
+    if not with_legacy_mark:
+        assert json.loads(shown["OUROBOROS_SUBAGENTS"]) == empty_catalog
+        assert shown["_meta"]["available_subagents"]["automatic"] is False
+    guard = {key: shown["_meta"]["tokens"][key] for key in guard_keys}
+
+    saved = client.post("/api/owner/safety-model", json={
+        "settings": dedicated_fast, "role_options": "safety_recheck", "if_unchanged": guard,
+    })
+    assert saved.status_code == 200, saved.text
+    assert json.loads(path.read_bytes())[SAFETY_RECHECK_PROCESSING_KEY] is None
+    stored = read_settings_json_strict(path)
+    assert {key: stored[key] for key in SAFETY_RECHECK_KEYS} == dedicated_fast
+    items = json.loads(stored["OUROBOROS_SUBAGENTS"])["items"]
+    assert len(items) == (1 if with_legacy_mark else 0)
+    assert not any(item.get("rechecks_flags") for item in items)
+    assert "safety_recheck" not in client.get("/api/settings").json()["_meta"]["role_fast_withheld"]
+    resolved = resolve_safety_second_check(stored)
+    assert resolved["processing"] == "fast" and "processing_held" not in resolved
+
+
+@pytest.mark.parametrize("send_stale_roster_token", [False, True], ids=["missing_roster_token", "stale_empty_roster_token"])
+def test_scoped_second_check_fast_refuses_when_legacy_mark_added_after_empty_read(
+        settings_client, monkeypatch, send_stale_roster_token):
+    """If an editor reads an authored empty catalog and another client installs a legacy rechecks_flags mark before
+    the scoped Second check Fast save arrives, the server refuses with 409 whether the request omits the roster token
+    or sends the earlier empty-catalog token."""
+    from ouroboros.gateway import settings as gw_settings
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    monkeypatch.setattr(gw_settings, "_unrecognised_review_models", lambda *_: [])
+    monkeypatch.setattr("ouroboros.pricing.spend_coverage", lambda *_a, **_k: ([], []))
+    client, path = settings_client
+    empty_catalog = {"enabled": True, "items": []}
+    path.write_text(json.dumps({
+        **read_settings_json_strict(path),
+        "OUROBOROS_SUBAGENTS": json.dumps(empty_catalog),
+    }), encoding="utf-8")
+
+    before_resp = client.get("/api/settings")
+    assert before_resp.status_code == 200, before_resp.text
+    before = before_resp.json()
+    assert json.loads(before["OUROBOROS_SUBAGENTS"]) == empty_catalog
+    assert before["_meta"]["available_subagents"]["automatic"] is False
+    before_tokens = before["_meta"]["tokens"]
+    stale_guard = {key: before_tokens[key] for key in SAFETY_RECHECK_KEYS}
+    if send_stale_roster_token:
+        stale_guard["OUROBOROS_SUBAGENTS"] = before_tokens["OUROBOROS_SUBAGENTS"]
+
+    install_mark = client.post("/api/owner/safety-model", json={
+        "settings": {"OUROBOROS_SUBAGENTS": catalog(review_eligible=True)},
+    })
+    assert install_mark.status_code == 200, install_mark.text
+    after_tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    assert {key: after_tokens[key] for key in SAFETY_RECHECK_KEYS} == {
+        key: before_tokens[key] for key in SAFETY_RECHECK_KEYS
+    }
+    marked_bytes = path.read_bytes()
+
+    refused = client.post("/api/owner/safety-model", json={
+        "settings": {
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "claudexor::codex=gpt-6.3-astra",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "work",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast",
+        },
+        "role_options": "safety_recheck",
+        "if_unchanged": stale_guard,
+    })
+    assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (
+        409, "settings_changed_elsewhere", False,
+    )
+    assert path.read_bytes() == marked_bytes
+    stored = read_settings_json_strict(path)
+    assert "OUROBOROS_MODEL_SAFETY_RECHECK" not in stored
+    assert any(item.get("rechecks_flags") for item in json.loads(stored["OUROBOROS_SUBAGENTS"])["items"])
+
+
+@pytest.mark.parametrize(
+    ("initial_dedicated", "save_payload"),
+    [
+        ({}, {
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::gpt-5.6",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "standard",
+        }),
+        ({
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::gpt-5.6",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "standard",
+        }, {
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::gpt-5.6",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "",
+        }),
+        ({
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::gpt-5.6",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast",
+        }, {
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::gpt-5.7",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast",
+        }),
+        ({}, {
+            "OUROBOROS_MODEL_SAFETY_RECHECK": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+            "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "",
+        }),
+    ],
+    ids=["non_fast_standard", "default_tier_reset", "model_edit_keeping_fast", "turn_off_reset"],
+)
+def test_conditional_dedicated_second_check_saves_refuse_concurrent_legacy_mark(
+        settings_client, monkeypatch, initial_dedicated, save_payload):
+    """Conditional dedicated Second check saves (including combined unmarked roster submissions) refuse to retire a
+    concurrently added legacy rechecks_flags mark without the current roster token; unmarked roster edits avoid false
+    409 rejections, and token-verified or unconditioned saves still retire the legacy mark."""
+    from ouroboros.gateway import settings as gw_settings
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    monkeypatch.setattr(gw_settings, "_unrecognised_review_models", lambda *_: [])
+    monkeypatch.setattr("ouroboros.pricing.spend_coverage", lambda *_a, **_k: ([], []))
+    client, path = settings_client
+    unmarked_catalog = catalog(rechecks_flags=False, review_eligible=True)
+    path.write_text(json.dumps({
+        **read_settings_json_strict(path),
+        "OPENAI_API_KEY": "fixture-openai",
+        "OUROBOROS_SUBAGENTS": json.dumps(unmarked_catalog),
+        **initial_dedicated,
+    }), encoding="utf-8")
+    initial_bytes = path.read_bytes()
+
+    before_tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    dedicated_guard = {key: before_tokens[key] for key in SAFETY_RECHECK_KEYS}
+
+    # Unmarked roster edits do not trigger false 409 rejections when Web sends only the 3 dedicated tokens.
+    extra_unmarked = copy.deepcopy(unmarked_catalog)
+    extra_unmarked["items"].append({
+        **extra_unmarked["items"][0],
+        "subagent_id": "reviewer_two",
+        "route": {"kind": "api_model", "target_id": "openrouter::vendor/reviewer-two"},
+    })
+    assert client.post("/api/owner/safety-model", json={"settings": {"OUROBOROS_SUBAGENTS": extra_unmarked}}).status_code == 200
+    allowed = client.post("/api/owner/safety-model", json={"settings": save_payload, "if_unchanged": dedicated_guard})
+    assert allowed.status_code == 200, allowed.text
+
+    # Restore baseline and install a concurrent legacy mark while the 3 dedicated tokens remain unchanged.
+    path.write_bytes(initial_bytes)
+    re_read = client.get("/api/settings").json()["_meta"]["tokens"]
+    dedicated_guard = {key: re_read[key] for key in SAFETY_RECHECK_KEYS}
+    stale_guard = {**dedicated_guard, "OUROBOROS_SUBAGENTS": re_read["OUROBOROS_SUBAGENTS"]}
+    assert client.post("/api/owner/safety-model", json={
+        "settings": {"OUROBOROS_SUBAGENTS": catalog(rechecks_flags=True, review_eligible=True)},
+    }).status_code == 200
+    after_mark_tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    assert {key: after_mark_tokens[key] for key in SAFETY_RECHECK_KEYS} == dedicated_guard
+    marked_bytes = path.read_bytes()
+
+    combined_unmarked = {**save_payload, "OUROBOROS_SUBAGENTS": unmarked_catalog}
+    for payload_variant in (save_payload, combined_unmarked):
+        for bad_guard in (dedicated_guard, stale_guard):
+            refused = client.post("/api/owner/safety-model", json={"settings": payload_variant, "if_unchanged": bad_guard})
+            assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (
+                409, "settings_changed_elsewhere", False,
+            )
+            assert path.read_bytes() == marked_bytes
+
+    verified = client.post("/api/owner/safety-model", json={
+        "settings": combined_unmarked,
+        "if_unchanged": {**dedicated_guard, "OUROBOROS_SUBAGENTS": after_mark_tokens["OUROBOROS_SUBAGENTS"]},
+    })
+    assert verified.status_code == 200, verified.text
+    assert not any(i.get("rechecks_flags") for i in json.loads(read_settings_json_strict(path)["OUROBOROS_SUBAGENTS"])["items"])
+
+    path.write_bytes(marked_bytes)
+    unconditioned = client.post("/api/owner/safety-model", json={"settings": combined_unmarked})
+    assert unconditioned.status_code == 200, unconditioned.text
+    assert not any(i.get("rechecks_flags") for i in json.loads(read_settings_json_strict(path)["OUROBOROS_SUBAGENTS"])["items"])
+
+
+@pytest.mark.parametrize("surface", ["safety_recheck", "main", "light", "fallback", "websearch"])
+def test_fast_save_minting_first_connection_revision_returns_old_to_new_receipt(
+        settings_client, monkeypatch, surface):
+    """When a Settings role or Second check Fast save mints the first saved connection revision for settings.json,
+    the write receipt carries the verified old -> new connection_revisions transition and matching tier proof token,
+    and a failed Fast confirmation post-commit step never emits connection_revisions."""
+    from ouroboros import provider_connections as pc
+    from ouroboros.gateway import settings as gw_settings
+    from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as ROLES, MODEL_ROLE_OPTION_KEYS
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS
+
+    monkeypatch.setattr(gw_settings, "_unrecognised_review_models", lambda *_: [])
+    monkeypatch.setattr("ouroboros.pricing.spend_coverage", lambda *_a, **_k: ([], []))
+    client, path = settings_client
+    path.write_text(json.dumps({
+        "OPENAI_API_KEY": "fixture-openai",
+        "OPENROUTER_API_KEY": "fixture-router",
+        "OUROBOROS_MODEL": "openai::gpt-main",
+        "USE_LOCAL_MAIN": False,
+        "OUROBOROS_MODEL_LIGHT": "openai::gpt-light",
+        "USE_LOCAL_LIGHT": False,
+        "OUROBOROS_MODEL_FALLBACKS": "openrouter::vendor/a, openai::gpt-b",
+        "USE_LOCAL_FALLBACK": False,
+        "OUROBOROS_WEBSEARCH_BACKEND": "auto",
+        "OUROBOROS_WEBSEARCH_MODEL": "openai::gpt-search",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
+    }), encoding="utf-8")
+    assert pc.recorded_revisions(pc.settings_snapshot()) is None
+
+    before = client.get("/api/settings").json()["_meta"]
+    old_revs = {row["id"]: row["revision"] for row in before["connections"]}
+    old_tokens = before["tokens"]
+
+    if surface == "safety_recheck":
+        model_k, account_k, tier_k = SAFETY_RECHECK_KEYS
+        url = "/api/owner/safety-model"
+        body = {
+            "settings": {model_k: "openai::gpt-check", account_k: "", tier_k: "fast"},
+            "role_options": "safety_recheck",
+            "if_unchanged": {**{k: old_tokens[k] for k in SAFETY_RECHECK_KEYS}, "connection": old_revs["openai"]},
+        }
+    elif surface == "main":
+        url = "/api/owner/safety-model"
+        body = {
+            "settings": {ROLES: {"main": "fast"}},
+            "role_options": "main",
+            "role_fast": "main",
+            "if_unchanged": {**{k: old_tokens[k] for k in MAIN_BINDING_KEYS}, "connection": old_revs["openai"]},
+        }
+    elif surface == "light":
+        url = "/api/owner/safety-model"
+        guard_keys = ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT", ROLES)
+        body = {
+            "settings": {ROLES: {"light": "fast"}},
+            "role_options": "light",
+            "role_fast": "light",
+            "if_unchanged": {**{k: old_tokens[k] for k in guard_keys}, "connection": old_revs["openai"]},
+        }
+    elif surface == "fallback":
+        url = "/api/settings"
+        guard_keys = ("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK", *MODEL_ROLE_OPTION_KEYS)
+        body = {
+            ROLES: {"fallback": ["fast", ""]},
+            "role_options": "fallback",
+            "role_fast": "fallback:0",
+            "if_unchanged": {**{k: old_tokens[k] for k in guard_keys}, "connection": old_revs["openrouter"]},
+        }
+    else:
+        url = "/api/settings"
+        guard_keys = ("OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL", ROLES)
+        body = {
+            ROLES: {"websearch": "fast"},
+            "role_options": "websearch",
+            "role_fast": "websearch",
+            "if_unchanged": {**{k: old_tokens[k] for k in guard_keys}, "connection": old_revs["openai"]},
+        }
+
+    with monkeypatch.context() as fail_publish:
+        fail_publish.setattr(pc, "record_connection_revisions", lambda *_a, **_kw: None)
+        failed = client.post(url, json=body)
+    assert failed.status_code == 500 and failed.json()["saved"] is True
+    assert failed.json()["post_commit_failed"] == "Fast confirmation"
+    assert "connection_revisions" not in failed.json()
+
+    assert pc.recorded_revisions(pc.settings_snapshot()) is None
+    retry_meta = client.get("/api/settings").json()["_meta"]
+    retry_revs = {row["id"]: row["revision"] for row in retry_meta["connections"]}
+    retry_tokens = retry_meta["tokens"]
+    retry_guard = {k: (retry_revs[v.partition("#")[0]] if k == "connection" else retry_tokens[k])
+                   for k, v in body["if_unchanged"].items()}
+    reply = client.post(url, json={**body, "if_unchanged": retry_guard})
+    assert reply.status_code == 200, reply.text
+    receipt = reply.json()
+
+    after = client.get("/api/settings").json()["_meta"]
+    new_revs = {row["id"]: row["revision"] for row in after["connections"]}
+    tier_key = SAFETY_RECHECK_KEYS[2] if surface == "safety_recheck" else ROLES
+    assert new_revs["openai"] != retry_revs["openai"]
+    assert new_revs["openrouter"] != retry_revs["openrouter"]
+    assert after["tokens"]["OUROBOROS_MODEL_FALLBACKS"] != retry_tokens["OUROBOROS_MODEL_FALLBACKS"]
+    assert receipt["changes"][tier_key]["token"] != retry_tokens[tier_key]
+    assert receipt["changes"][tier_key]["token"] == after["tokens"][tier_key]
+    assert receipt["connection_revisions"]["openai"] == {"old": retry_revs["openai"], "new": new_revs["openai"]}
+    assert receipt["connection_revisions"]["openrouter"] == {
+        "old": retry_revs["openrouter"],
+        "new": new_revs["openrouter"],
+    }

@@ -1454,7 +1454,7 @@ test('a tier press is this work\'s own act from its next call: the sheet stays o
     assert.ok(c.popup(), 'a tier is no pick: the sheet stays open');
     assert.deepEqual(c.toasts, [['Fast for this work. Switches at the next step; the running call finishes.', 'ok']]);
     assert.deepEqual([c.tierView().checked, c.tierView().ring, c.tierView().busy, c.tierView().reset, c.tierView().scope],
-        [['fast'], [], false, true, 'Fast · for this work from its next call and its new subagents without a tier of their own; the running call and started subagents keep theirs']);
+        [['fast'], [], false, true, 'Fast · for this work from its next call and its new subagents without their own tier, only on this connection']);
     assert.equal(c.popup().hasAttribute('aria-busy'), false);
     assert.deepEqual([c.said('pillTier'), c.said('tier'), c.said('name')], ['· Fast', '', 'glm-5.3'], 'the answer\'s own tier stands inside the pill; its model is untouched');
     c.reply.value = { ok: true, task_id: 't1', applied: 'at_start', processing: { choice: '', source: 'owner' } };
@@ -1832,6 +1832,187 @@ test('a refused tier is said in the sheet; one the server saved offers Retry wit
     closeCardModel();
 });
 
+test('a reopened sheet waits for the card’s tier write before accepting Standard', async (t) => {
+    t.after(closeCardModel);
+    let finish;
+    const c = card({ answer: new Promise((resolve) => { finish = resolve; }) });
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD, processing: { choice: '', processing_target: 'shown' } });
+    c.fact().click();
+    await flush();
+    await c.chooseTier('fast');
+    closeCardModel();
+    c.fact().click();
+    await flush();
+    assert.deepEqual([c.tierView().busy, c.popup().getAttribute('aria-busy')], [true, 'true']);
+    await c.chooseTier('standard');
+    assert.deepEqual(c.calls, [['t1', { action: 'processing', processing: 'fast', if_target: 'shown' }]]);
+    finish({ ok: true, task_id: 't1', applied: 'next_step', processing: { choice: 'fast', source: 'owner' } });
+    await flush();
+    assert.deepEqual([c.tierView().busy, c.popup().hasAttribute('aria-busy'), c.tierView().checked], [false, false, ['fast']]);
+    c.reply.value = null;
+    await c.chooseTier('standard');
+    await flush();
+    assert.deepEqual(c.calls[1], ['t1', { action: 'processing', processing: 'standard' }]);
+    assert.deepEqual(c.tierView().checked, ['standard']);
+});
+
+test('Retry after another window restored Flex reads the card again instead of publishing historical Fast', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ answer: new TypeError('Failed to fetch') });
+    const flex = () => c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD,
+        processing: { choice: 'economy', source: 'owner', resolved: 'economy', processing_target: 'same' } });
+    const reads = [];
+    c.record.refreshState = () => reads.push(c.said('pillTier'));
+    flex();
+    c.fact().click();
+    await flush();
+    await c.chooseTier('fast');
+    await flush();
+    flex();  // another window restored the very same projection
+    c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', processing: { choice: 'fast', source: 'owner', resolved: 'fast' } };
+    c.popup().querySelector('.card-model-retry').click();
+    await flush();
+    assert.deepEqual(c.calls, Array(2).fill(['t1', { action: 'processing', processing: 'fast', if_target: 'same' }]));
+    assert.equal(c.ids[0], c.ids[1]);
+    assert.deepEqual([reads, c.said('pillTier'), c.tierView().checked], [['· Flex', '· Flex'], '· Flex', ['economy']]);
+    assert.deepEqual(c.toasts, [['Choice saved. Check the current tier for this work.', 'info']]);
+});
+
+test('a 409 retires the card’s target but keeps portable choices and Default', async (t) => {
+    t.after(closeCardModel);
+    for (const choice of ['economy', 'standard', 'ultrafast']) {
+        const c = card({ answer: Object.assign(new Error(), { status: 409, body: { reason_code: 'model_choice_changed' } }) });
+        c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice, source: 'room', processing_target: 'old' } });
+        c.fact().click();
+        await flush();
+        await c.chooseTier('fast');
+        await flush();
+        assert.deepEqual([c.tierView().checked, c.tierView().reset], [choice === 'ultrafast' ? [] : [choice], true]);
+        c.reply.value = null;
+        await c.chooseTier('fast');
+        await c.chooseTier('');
+        await flush();
+        assert.deepEqual(c.calls.map(([, body]) => body), [{ action: 'processing', processing: 'fast', if_target: 'old' },
+            { action: 'processing', processing: '' }]);
+        assert.equal(c.tierView().reset, false);
+    }
+});
+
+test('a model receipt cannot move Fast to its new connection or substitute for the refreshed target', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    let reads = 0;
+    c.record.refreshState = () => { reads++; };
+    const last = { requested: 'fast', submitted: 'fast', observed: 'standard' };
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD,
+        processing: { choice: 'fast', processing_target: 'first', last } });
+    c.fact().click();
+    await flush();
+    await c.take(`route|${GLM}`);
+    await flush();
+    assert.deepEqual([reads, c.said('name'), c.said('pillTier')], [1, 'glm-5.3', '']);
+    c.fact().click();
+    await flush();
+    await c.chooseTier('fast');
+    assert.equal(c.calls.length, 1, 'no new target in a model receipt');
+    c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD,
+        processing: { choice: '', withheld: 'fast', resolved: 'economy', processing_target: 'second', last } });
+    assert.deepEqual([c.said('pillTier'), c.tierView().checked, c.tierView().ring, c.tierView().reset],
+        ['· Flex', [], ['economy'], true]);
+    assert.match(c.tierView().scope, /Saved Fast is unconfirmed.*Choose Fast here.*Default to clear it/);
+    assert.equal(c.popup().querySelector('.card-model-served').textContent, 'asked Fast · sent Fast · served Standard');
+    await c.chooseTier('fast');
+    await flush();
+    assert.deepEqual(c.calls.at(-1), ['t1', { action: 'processing', processing: 'fast', if_target: 'second' }]);
+    assert.deepEqual([reads, c.said('pillTier'), c.tierView().checked], [2, '· Fast', ['fast']]);
+    assert.equal(c.record.processingDetail, 'Fast · last call: asked Fast · sent Fast · served Standard');
+});
+
+test('an old tier receipt cannot replace the new attempt on the same model and connection', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    const show = (task_attempt) => c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD,
+        processing: { choice: '', processing_target: 'same', task_attempt } });
+    show(0);
+    c.fact().click();
+    await flush();
+    let answer;
+    c.reply.value = new Promise((resolve) => { answer = resolve; });
+    await c.chooseTier('fast');
+    show(1);
+    answer({ ok: true, task_id: 't1', applied: 'next_step', processing: { choice: 'fast' } });
+    await flush();
+    assert.deepEqual([c.record.cardModel.view.processing.task_attempt, c.tierView().checked], [1, []]);
+});
+
+test('a saved acceleration without a confirmed target can be cleared directly on the card', async (t) => {
+    t.after(closeCardModel);
+    const c = card();
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD,
+        processing: { choice: '', withheld: 'fast', processing_target: '' } });
+    c.fact().click();
+    await flush();
+    await c.chooseTier('fast');
+    assert.deepEqual(c.calls, []);
+    assert.match(c.tierView().scope, /Saved Fast cannot be confirmed here/);
+    await c.chooseTier('');
+    await flush();
+    assert.deepEqual(c.calls, [['t1', { action: 'processing', processing: '' }]]);
+    assert.equal(c.tierView().reset, false);
+});
+
+test('a conflicting tier press refreshes the open card without replaying against a new target', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ answer: Object.assign(new Error(), { status: 409, body: { reason_code: 'model_choice_changed' } }) });
+    let reads = 0;
+    c.record.refreshState = () => { reads++; };
+    const show = (target) => c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD,
+        processing: { choice: '', withheld: 'fast', processing_target: target } });
+    show('first');
+    c.fact().click();
+    await flush();
+    const sheet = c.popup();
+    await c.chooseTier('fast');
+    await flush();
+    assert.equal(c.popup(), sheet);
+    assert.equal(sheet.querySelector('.card-model-retry').hidden, true);
+    assert.deepEqual([reads, c.tierView().reset], [1, true]);
+    await c.chooseTier('fast');
+    show('second');
+    await flush();
+    assert.deepEqual(c.calls.map(([, act]) => act.if_target), ['first']);
+    c.reply.value = null;
+    await c.chooseTier('fast');
+    await flush();
+    assert.deepEqual(c.calls.map(([, act]) => act.if_target), ['first', 'second']);
+});
+
+test('a retry keeps the original token and a newer pending model keeps its own tier and receipt', async (t) => {
+    t.after(closeCardModel);
+    const c = card({ answer: Object.assign(new Error(), { status: 503, body: { reason_code: 'model_control_unavailable' } }) });
+    c.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD, processing: { choice: '', processing_target: 'original' } });
+    c.fact().click();
+    await flush();
+    await c.chooseTier('fast');
+    await flush();
+    c.paint({ lead: lead(ASTRA, 'owner', { pending: lead(GLM, 'owner') }), tiers: STANDARD,
+        processing: { choice: '', withheld: 'fast', processing_target: 'pending', resolved: 'economy',
+            last: { requested: 'standard', submitted: 'standard', observed: 'fast' } } });
+    const status = c.popup().querySelector('.card-model-refusal');
+    c.reply.value = null;
+    await c.fire(status.children[1], 'click', {});
+    await flush();
+    assert.deepEqual(c.calls.map(([, act]) => act.if_target), ['original', 'original']);
+    assert.equal(c.ids[0], c.ids[1]);
+    assert.deepEqual([c.said('pillTier'), c.said('pending'), c.tierView().checked],
+        ['', '→ glm-5.3 at the next step · Flex', []]);
+    assert.equal(c.record.processingDetail, 'Default · Flex · last call: asked Standard · sent Standard · served Fast');
+    await c.chooseTier('fast');
+    await flush();
+    assert.equal(c.calls.at(-1)[1].if_target, 'pending');
+    assert.equal(c.said('pending'), '→ glm-5.3 at the next step · Fast');
+});
+
 test('a tier act\'s answer lands on the card as it stands now: a newer body\'s model, receipt, tier and control stay', async () => {
     const KIMI = 'moonshotai/kimi-k3';
     const older = { requested: 'economy', submitted: 'economy', observed: 'standard' };
@@ -1839,7 +2020,7 @@ test('a tier act\'s answer lands on the card as it stands now: a newer body\'s m
     const pending = (c) => { let answer; c.reply.value = new Promise((resolve) => { answer = resolve; }); return (tier) => answer({ ok: true,
         task_id: 't1', applied: 'next_step', processing: { choice: tier, source: 'owner' } }); };
 
-    // A body with another model and a newer receipt arrives while the press is on its way: both stay, the tier lands.
+    // A body with another model and a newer receipt supersedes the press.
     let c = card();
     c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '', last: older } });
     c.fact().click();
@@ -1851,8 +2032,8 @@ test('a tier act\'s answer lands on the card as it stands now: a newer body\'s m
     await flush();
     // The newer receipt stays the card's: the whole of it in Details, none of it on the face.
     assert.deepEqual([c.said('name'), c.said('pillTier'), c.said('tier'), c.record.processingDetail],
-        ['kimi-k3', '· Fast', '', 'Fast · last call: asked Standard · sent Standard · served Fast']);
-    assert.deepEqual([Boolean(c.popup()), c.tierView().checked], [true, ['fast']]);
+        ['kimi-k3', '', '', 'Default · Standard · last call: asked Standard · sent Standard · served Fast']);
+    assert.deepEqual([Boolean(c.popup()), c.tierView().checked], [true, []]);
     closeCardModel();
 
     // The control is withdrawn meanwhile: the answer brings back neither it nor the view the press was made in.
@@ -1868,7 +2049,7 @@ test('a tier act\'s answer lands on the card as it stands now: a newer body\'s m
     await flush();
     assert.deepEqual([c.fact().tagName, c.fact().hasAttribute('aria-expanded'), c.said('name'), c.said('tier'), c.record.processingDetail],
         ['SPAN', false, 'kimi-k3', '', 'Default · Standard · last call: asked Standard · sent Standard · served Fast']);
-    assert.deepEqual(c.toasts, [['Fast for this work. Switches at the next step; the running call finishes.', 'ok']], 'the server took it');
+    assert.deepEqual(c.toasts, [['Choice saved. Check the current tier for this work.', 'info']]);
 
     // Another window set this work's tier meanwhile: the newer body's tier stands until the next body.
     c = card();
@@ -1900,7 +2081,7 @@ test('a model act\'s answer lands on the card as it stands now: its model only w
     answer();
     await flush();
     assert.deepEqual([c.said('name'), c.said('why'), c.said('pillTier'), c.said('tier'), c.record.processingDetail],
-        ['glm-5.3', 'you chose it', '· Fast', '', 'Fast · last call: asked Fast · sent Fast · served Standard']);
+        ['glm-5.3', 'you chose it', '', '', 'Default · Standard · last call: asked Fast · sent Fast · served Standard']);
     assert.equal(c.popup(), null);
 
     // A body that already names another model (the mind switched meanwhile): the answer's older model is not put back.
@@ -2057,13 +2238,14 @@ test('a tier confirmed for another model or account than the work is on reads De
     c.fact().click();
     await flush();
     assert.deepEqual([c.tierView().checked, c.tierView().ring], [[], ['fast']], 'no tier of its own stands here');
-    assert.equal(c.tierView().scope, 'Default · Fast · Ultrafast from the Main chat is not confirmed now for the model, profile and connection this work is on, so its calls take Default; a tier chosen here is this work’s own');
+    assert.match(c.tierView().scope, /^Default · Fast\. Saved Ultrafast .*Default to clear it/);
+    assert.equal(c.tierView().reset, true);
     // Back on the confirmed model and account it is the work's tier again, for those calls alone (`bound`): its
     // subagents and its calls elsewhere take Default, and the strip says that instead of the ordinary words.
     c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' }, processing: { choice: 'ultrafast', source: 'room', bound: true, resolved: 'ultrafast' } });
     assert.equal(c.said('pillTier'), '· Ultrafast');
     assert.equal(c.tierView().scope, 'Ultrafast · from the Main chat, for this work’s own calls where it was confirmed (that model, profile or connection); its subagents and calls elsewhere take Default, and a tier chosen here is this work’s own');
-    // The owner's own Ultrafast on the card is this work's everywhere, with the ordinary words.
+    // An explicit press on the card applies on its own connection.
     c.paint({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' }, processing: { choice: 'ultrafast', source: 'owner', resolved: 'ultrafast' } });
     assert.match(c.tierView().scope, /^Ultrafast · for this work from its next call and its new subagents/);
     closeCardModel();

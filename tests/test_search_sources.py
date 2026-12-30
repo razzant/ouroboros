@@ -28,6 +28,7 @@ from ouroboros.utils import atomic_write_json
 from tests._extension_loader_shared import _clear_loader_state, _write_ext_skill  # noqa: F401 (autouse isolation)
 from tests._presence_authority_fixtures import _ceiling
 from tests._settings_http import settings_app
+from tests._task_settings_helpers import assisted_update as assisted_update
 
 SKILL, SOURCE = "finder", "plugin:finder"
 ADAPTER, OWN_TOOL = (extension_loader.extension_surface_name(SKILL, name) for name in ("web_search_provider", "finder_search"))
@@ -741,3 +742,30 @@ def test_a_stale_confirmation_cannot_reselect_a_ready_old_recipient(stand, page)
     assert page.post("/api/settings", json={BACKEND: SOURCE}).status_code == 200
     assert stand.search(**FOUND)[0].status == "ok"
     assert [send["to"] for send in stand.sent] == [SAVED["FINDER_URL"]]
+
+
+def test_a_provider_for_an_unfinished_update_still_needs_the_sources_own_confirmation(stand, page, assisted_update):
+    from ouroboros.settings_tier_boot import RECOVERY_CODE, RECOVERY_FIELD
+
+    stand.install()
+    before = stand.settings.read_bytes()
+    edit = {BACKEND: SOURCE, "OPENROUTER_API_KEY": "synthetic-restored"}
+
+    def refused(**answers):
+        reply = page.post("/api/settings", json={**edit, **answers})
+        assert (reply.status_code, reply.json()["saved"]) == (409, False), reply.text
+        assert stand.settings.read_bytes() == before
+        return reply.json()
+
+    assert refused()["code"] == "websearch_confirmation_required"
+    search = {TOKEN: _preview(page)["confirmation_token"]}
+    offer = refused(**search)
+    assert offer["code"] == RECOVERY_CODE and "OpenRouter" in offer["message"]
+    recovery = {RECOVERY_FIELD: offer[RECOVERY_FIELD]}
+    assert refused(**recovery)["code"] == "websearch_confirmation_required"  # one answer never stands for the other
+
+    saved = page.post("/api/settings", json={**edit, **search, **recovery})
+    assert saved.status_code == 200, saved.text
+    document = json.loads(stand.settings.read_text(encoding="utf-8"))
+    assert document["OPENROUTER_API_KEY"] == edit["OPENROUTER_API_KEY"] and RECOVERY_FIELD not in document
+    assert (document[BACKEND], document[APPROVAL]) == (SOURCE, {SOURCE: search[TOKEN]})

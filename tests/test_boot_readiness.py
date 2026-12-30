@@ -2032,6 +2032,115 @@ def test_a_lifespan_entered_again_waits_for_its_own_supervisor_before_its_update
                 thread.join(10)
 
 
+def test_settings_and_chat_survive_a_pending_update_smoke(boot_app, native_boot_update, monkeypatch):
+    import json
+    from contextlib import nullcontext
+
+    from starlette.testclient import TestClient
+
+    from ouroboros import config, server_process, settings_tier_boot
+    from ouroboros.composer_cognition import model_choice_token
+    from ouroboros.gateway import settings as settings_gateway, update_progress
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as roles
+    from supervisor import git_ops, git_ops_updates, update_merge
+    from tests._dialogue import chat_rows
+
+    srv, root = boot_app
+    path = root / "settings.json"
+    source = "a" * 40
+    tx = {"phase": "pending_boot_smoke", "attempt_id": "synthetic-update", "merge_commit": source}
+    entered, release, cleared = threading.Event(), threading.Event(), threading.Event()
+    path.write_text(json.dumps({"OUROBOROS_RUNTIME_MODE": "cyber_pro", "TOTAL_BUDGET": 200,
+                                "OUROBOROS_MODEL": "claudexor::codex=gpt-6.1-sol",
+                                "OUROBOROS_MAIN_CHAT_PROCESSING": "standard",
+                                roles: json.dumps({"main": "fast"})}), encoding="utf-8")
+    monkeypatch.setattr(settings_tier_boot, "_pending", None)
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr(srv, "DATA_DIR", root)
+    monkeypatch.setattr(srv, "load_settings", config.load_settings)
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: source)
+    monkeypatch.setattr(update_merge, "read_update_tx_strict",
+                        lambda **_: ("absent", {}) if cleared.is_set() else ("valid", tx))
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: tx)
+    monkeypatch.setattr(srv.server_boot, "pending_transition", lambda: "update")
+    monkeypatch.setattr(srv.store_switch, "capture_history_handoff", nullcontext)
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _: True)
+
+    def start_supervisor(_settings):
+        srv._bootstrap_ok = True
+        return _ready_supervisor(srv)
+
+    monkeypatch.setattr(srv, "_start_supervisor_if_needed", start_supervisor)
+    monkeypatch.setattr(settings_gateway, "_start_supervisor_if_needed_for_request", lambda *a, **k: False)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", native_boot_update)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda _: "")
+    monkeypatch.setattr(srv.body_adoption, "settle_on_boot", lambda *a, **k: None)
+    monkeypatch.setattr(git_ops, "advance_recovery_point", lambda *a, **k: None)
+    monkeypatch.setattr(srv.server_boot, "run_boot_update_check", lambda *a, **k: None)
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
+
+    async def no_peer(*_args, **_kwargs):
+        pass
+
+    def pending(*, supervisor_ready):
+        assert supervisor_ready is True
+        entered.set()
+        assert release.wait(30)
+        cleared.set()
+        return {"finalized": True, "observed": {"outcome": "applied", "attempt_id": tx["attempt_id"],
+                                                "commit": source}}
+
+    monkeypatch.setattr(srv.server_boot, "serve_peer_door", no_peer)
+    monkeypatch.setattr(srv.server_boot, "serve_host_service", no_peer)
+    monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot", pending)
+
+    def save(client, budget):
+        response = client.post("/api/settings", json={"TOTAL_BUDGET": budget})
+        assert response.is_success, response.text
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        assert disk["TOTAL_BUDGET"] == budget
+        return disk
+
+    try:
+        with TestClient(srv.app) as client:
+            try:
+                assert entered.wait(12), _health(client)["boot"]
+                _wait(lambda: _health(client)["boot"]["dialogue_ready"], what="dialogue during Update smoke")
+                early = save(client, 201)
+                assert settings_tier_boot.preserving(root)
+                assert json.loads(early[roles])["main"] == "fast" and "_role_acceleration" not in early
+                shown = client.get("/api/state").json()["main_chat"]
+                choice = {"scope": "main_chat", "processing": "fast", "if_target": shown["processing_target"]}
+                before = path.read_bytes()
+                refused = client.post("/api/owner/chat-processing", json=choice)
+                assert refused.status_code == 409 and refused.json()["code"] == "processing_update_pending", refused.text
+                assert path.read_bytes() == before
+                shown = client.get("/api/state").json()["main_chat"]
+                with client.websocket_connect("/ws") as ws:
+                    ws.send_json({"type": "chat", "content": "keep this text", "chat_id": 1,
+                                  "client_message_id": "early-t-1", "sender_session_id": "s1",
+                                  "new_work": model_choice_token("", shown["model_choice"])})
+                    echo = ws.receive_json()
+                    if echo.get("type") == "connection_profile":
+                        echo = ws.receive_json()
+                rows = [r for r in chat_rows(root) if r.get("client_message_id") == "early-t-1"]
+                assert echo["ingress_accepted"] and len(rows) == 1 and rows[0]["text"] == "keep this text"
+                assert rows[0]["new_work"]["processing_choice"] == "standard"
+            finally:
+                release.set()
+            _wait(lambda: not settings_tier_boot.preserving(root), what="confirmed Update boot")
+            picked = client.post("/api/owner/chat-processing", json=choice)
+            assert picked.is_success and picked.json()["processing_choice"] == "fast", picked.text
+            late = save(client, 202)
+            assert json.loads(late[roles])["main"] is None and late["_role_acceleration"]
+    finally:
+        release.set()
+        for worker in threading.enumerate():
+            if worker.name == "boot-managed-update":
+                worker.join(5)
+
+
 def test_only_the_boot_that_loaded_the_pending_updates_commit_can_defer_its_checks(monkeypatch):
     from ouroboros import server_boot, server_process
     from ouroboros.gateway import update_progress

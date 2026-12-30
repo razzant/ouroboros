@@ -876,6 +876,7 @@ def record_main_response(
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
     processing receipt too (``lead_fact.PROCESSING_LAST_KEY``: the newest own one, an ended card's Details)."""
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
+    from ouroboros.model_slots import ACCELERATED_TIERS
     from ouroboros.transport_custody import attempt_end_known
 
     accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
@@ -932,6 +933,9 @@ def record_main_response(
                 "dispatch_account": getattr(physical.physical_context, "dispatch_account", ""),
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
+                **({"processing_account": payer}  # who paid for this acceleration: a letter's return asks only there
+                   if getattr(physical, "processing_preference", "") in ACCELERATED_TIERS
+                   and (payer := getattr(physical.physical_context, "processing_account", "")) else {}),
             } if bound and physical.state == "settled" else {}),
             **({"media_recipient": dict(recipient)}  # the settled physical reply's own receipt (``accepted_recipient``)
                if bound and physical.state == "settled" and isinstance(recipient, dict) and recipient.get("key") else {}),

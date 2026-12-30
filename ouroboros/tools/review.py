@@ -807,10 +807,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
     _assemble_prompt.reset = _reset
 
-    # P3 stays one-pass. The api pack, its fit ladder and the fixed_overflow
-    # gate exist ONLY for the api rows (5.2/5.7): a retrieving row reads with
-    # its own tools, so it neither constrains the fit limit nor is blocked by
-    # it, and a panel with no api rows skips pack assembly entirely.
+    # One pass (P3). Only packet seats need the pack, set its fit limit or meet fixed_overflow.
+    # Retrieving seats read with their own tools and can proceed independently.
     prompt, stable_prefix_len = "", 0
     if api_models:
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
@@ -822,6 +820,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         )
         for i, slot in zip(api_indices, api_slots):
             models[i], row_plan["session_profiles"][i], row_plan["use_local"][i] = slot.model, slot.session_profile, slot.use_local
+            row_plan["processing_preferences"][i] = slot.processing_preference
+            row_plan["held_processing"][i] = slot.held_processing
         ctx._last_triad_models = list(models)
         if fit_error:
             session_count, required = counted_retrieving_seats(row_plan, api_indices)

@@ -11,6 +11,7 @@ from ouroboros.gateway._helpers import json_error, request_drive_root, request_j
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.gateway.work_contracts import TaskFallbackCondition, TaskModelCondition, TaskModelRequest, WorkRetryRoute
 from ouroboros.owner_model import ModelActRefused, has_saved_receipt, request as request_model
+from ouroboros.settings_tier_boot import CODE as PROCESSING_PENDING, ProcessingUpdatePending
 
 
 def _validate_conditions(body: dict) -> None:
@@ -33,6 +34,22 @@ def _validate_conditions(body: dict) -> None:
                 or any(value is not None and (not value.strip() or len(value) > 128)
                        for value in (expected["model_request_id"], expected["processing_request_id"]))):
             raise ValueError("Expected the work's current primary, attempt and recorded processing choice")
+        place = expected.get("chosen_on")
+        if place is not None and place != [] and not (
+                len(place) == 2 and isinstance(place[0], str) and place[0].strip()
+                and isinstance(place[1], bool)):
+            raise ValueError("chosen_on must be null, [] or [model, use_local]")
+    if "if_target" in body and (body["action"] != "processing" or not body["if_target"].strip()
+                                or expected is not None and body["processing"] not in {"fast", "ultrafast"}):
+        raise ValueError("if_target identifies the destination of a new processing choice")
+    if "bind_existing" in body:
+        from ouroboros.provider_models import parse_claudexor_model
+
+        if (body["bind_existing"] is not True or body["action"] != "processing" or body["processing"] != "fast"
+                or expected is None or "chosen_on" not in expected or expected["tier"] != "fast"
+                or expected["source"] not in {"owner", "room"} or "restore_source" in body or "if_target" in body):
+            raise ValueError("Binding requires a complete Fast choice on this computer's subscription")
+        parse_claudexor_model(expected["model"])  # an Auto program alone does not identify a model
     if "restore_source" in body and (
             expected is None or body["action"] != "processing"
             or body["processing"] not in {"", "standard", "economy"}
@@ -100,6 +117,8 @@ async def api_task_model(request: Request) -> JSONResponse:
         result = await asyncio.to_thread(request_model, task_id, body)
     except (recipients.RecipientsUnconfirmed, recipients.RecipientPreview) as exc:  # nothing accepted
         return json_error(str(exc), 409, task_id=task_id, reason_code=exc.code, recipients=exc.view)
+    except ProcessingUpdatePending as exc:
+        return json_error(str(exc), 409, task_id=task_id, reason_code=PROCESSING_PENDING, saved=False)
     except ModelActRefused as exc:
         return json_error(str(exc), exc.status, task_id=task_id, reason_code=exc.code,
                           **({"successor_task_id": exc.successor} if exc.successor else {}))

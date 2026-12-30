@@ -30,6 +30,14 @@ export const PROCESSING_CHOICES = ['standard', 'fast', 'economy'];
 /** Fast, Ultrafast and Flex (`economy`) send another processing tier, which its own endpoint prices: a catalog's row is not that call's price. */
 export const tierPriced = (preference) => preference === 'fast' || preference === 'economy' || preference === 'ultrafast';
 
+/** Keep a draft's Fast on the source where it was picked. A new tier pick replaces that draft. */
+export function moveDraftFast(row, from, to) {
+    if (from === to) return;
+    if (row.processing_preference === 'fast') row._uiFastSource = from;
+    if (row._uiFastSource !== undefined) row.processing_preference = to && row._uiFastSource === to ? 'fast' : '';
+}
+export const FAST_RESET_NOTE = 'Fast was reset because the connection changed.';
+
 export function processingLabel(value) {
     return { standard: 'Standard', fast: 'Fast', ultrafast: 'Ultrafast', economy: 'Flex', mixed: 'Mixed', unknown: 'Unknown' }[value] || 'Route default';
 }
@@ -55,26 +63,29 @@ export function sourceCeiling(entry) {
 }
 
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
-export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
+export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '', withheld = false,
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
     const emptyLabel = inheritedLabel || (global ? 'Keep route defaults' : helper ? 'The work\'s tier, else route default' : 'Route default');
     return selectHtml(attrs, [{ options: [
         { value: '', label: emptyLabel },
+        ...(withheld ? [{ value: 'withheld', label: withheld === 'saved' ? 'Fast · saved' : 'Fast · inactive', disabled: true }] : []),
         ...choices,
-    ] }], selected || '');
+    ] }], withheld ? 'withheld' : selected || '');
 }
 
-/** Intent controls never change model/effort or claim the route served this mode. `source`: the descriptor of the
- *  row's model source; one that says it sends no tier offers Standard alone, and a stored tier stays, said so. */
-export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false, source = null } = {}) {
+/** A source that sends no tier offers Standard alone. Keep an unlisted choice readable. */
+export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false, source = null,
+    withheld = false, summary = '', note = '', noteId = '' } = {}) {
     const choices = sourceCeiling(source)?.length !== 0 ? undefined
-        : PROCESSING_CHOICES.filter((tier) => tier === 'standard' || tier === selected).map((tier) => (tier === 'standard'
+        : PROCESSING_CHOICES.filter((tier) => tier === 'standard' || (!withheld && tier === selected)).map((tier) => (tier === 'standard'
             ? { value: tier, label: processingLabel(tier) }
             : { value: tier, label: `${processingLabel(tier)} · ${tr('processing.option.unlisted', 'not listed')}`, disabled: true }));
-    return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
-        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper, choices })}</label>
-        <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
-            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
+    const title = summary || processingIntentLabel(selected, inherited, { helper });
+    return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(title)}</span></span></summary>
+        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper, choices, withheld })}</label>
+        ${note ? `<div class="ui-field-help" id="${escapeHtml(noteId)}" data-agent-processing-note data-i18n-fmt="agent processing" role="status">${escapeHtml(note)}</div>` : ''}
+        <div class="ui-field-help">An explicit native service choice takes precedence.${helper
+            ? ' Without its own tier, an agent uses the work’s tier where it applies. Reviewers use the route default.' : ''}</div></details>`;
 }
 
 /** Display only an existing execution receipt, keeping requested and observed separate. */
@@ -138,16 +149,17 @@ export function catalogEntryIdentity(entry) {
     return parseModelSource(typeof entry === 'string' ? entry : String(entry?.value || entry?.id || ''));
 }
 
-export function composeModelSource(source, model, anchor = '') {
+export function composeModelSource(source, model, anchor = null) {
     const value = String(model || '').trim();
     if (!value) return '';
-    const managed = isSubscriptionSource(source);
-    // In a managed source an unknown head can be part of the native id, and so can a known head that the id of the row's
-    // `anchor` carries (its route before the first edit, a pick from its list or a route spelled in full): editing,
-    // emptying or retyping that id never reads its head anew (#3404). Any other known head is an explicit route.
-    const own = parseModelSource(anchor);
-    if (value.includes('::') && (!managed || !(apiRouteParts(value).opaque
-        || (own.source === source && own.model.startsWith(value.slice(0, value.indexOf('::') + 2)))))) return value;
+    if (value.includes('::') && anchor === null && !isSubscriptionSource(source)) return value;
+    // An opaque head, or one the id already carried on this source, belongs to the model (#3404).
+    // A different known head names an explicit route. Even OpenRouter needs a prefix to keep such an id.
+    if (value.includes('::') && !apiRouteParts(value).opaque) {
+        const own = parseModelSource(anchor);
+        if (own.source !== source || !own.model.startsWith(value.slice(0, value.indexOf('::') + 2))) return value;
+        if (source === DEFAULT_API_PROVIDER) return `${source}::${value}`;
+    }
     if (source.startsWith('subscription:')) return `claudexor::${source.slice(13)}=${value}`;
     if (source.startsWith('remote:')) {
         const [, engine, harness] = source.split(':');

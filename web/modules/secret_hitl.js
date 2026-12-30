@@ -46,6 +46,7 @@ const REFUSAL = {
     secret_allow_stale: ['secret.error_allow_stale', "The skill's files or installation changed after the form read them, so nothing was saved or allowed. Review the form and choose again."],
     settings_busy: ['secret.error_busy', 'Settings are being saved elsewhere; nothing was saved. Try again.'],
     settings_locked: ['secret.error_busy', 'Settings are being saved elsewhere; nothing was saved. Try again.'],
+    processing_update_pending: ['secret.error_update_pending', 'This attempt saved no keys and granted no access. Try again after Update succeeds.'],
     secret_save_failed: ['secret.error_failed', 'Settings could not be written; nothing was saved. Try again.'],
     settings_unreadable: ['secret.error_unreadable', 'Settings exist but could not be read, so nothing was saved or overwritten. Repair the settings file, then check status.'],
     secret_request_settled: ['secret.error_settled', 'This request was already saved or cancelled; nothing was saved now.'],

@@ -402,6 +402,7 @@ ATTEMPTS = [
 def test_a_managed_change_is_refused_before_any_effect_and_free_without_a_policy(install, monkeypatch, managed, key, value):
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.gateway.owner_settings import _owner_write_settings
+    from ouroboros.model_slots import role_tier_document
 
     document = {**EMPLOYEE, "OUROBOROS_RUNTIME_MODE": "advanced", "OUROBOROS_SAFETY_MODE": "full",
                 "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full", "OUROBOROS_MODEL_SAFETY": CHECKER,
@@ -422,7 +423,11 @@ def test_a_managed_change_is_refused_before_any_effect_and_free_without_a_policy
         assert install.path.read_bytes() == before and receipts == [], "refused before receipts or bytes"
     else:
         write()
-        saved = stored(install)[key]
+        raw = stored(install)
+        if key == "OUROBOROS_MODEL_PROCESSING_PREFERENCES":
+            legacy_tiers = json.loads(raw[key]) if isinstance(raw[key], str) else raw[key]
+            assert legacy_tiers == {"safety": None}, "an older reader must not activate the saved Fast tier"
+        saved = role_tier_document(raw)[key]
         assert (json.loads(saved) if isinstance(saved, str) and isinstance(value, dict) else saved) == value
 
 
@@ -583,12 +588,14 @@ LOCAL = "organization-checker (local)"
 
 @pytest.mark.parametrize("managed", [True, False])
 def test_queue_peers_do_not_change_a_connection_revision_or_a_named_checker(install, monkeypatch, managed):
+    from ouroboros import config, provider_connections as pc
     from ouroboros.gateway.owner_settings import connection_revision
 
     name = "openai-compatible@safety"
     checker = {"kind": "openai-compatible", "name": "safety", "base_url": "http://127.0.0.1:8080/v1"}
     document = {"OUROBOROS_CONNECTIONS": [checker], "TOTAL_BUDGET": 50}
-    write_document(install, document)
+    install.path.write_text(config.serialize_settings(document), encoding="utf-8")
+    pc.record_connection_revisions(document, pc.plan_connection_revisions(None, {}, document)["after"])
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": name + "::organization-checker"}}})
     peers = [checker, dict(checker, name="mine")]

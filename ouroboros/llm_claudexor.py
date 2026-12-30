@@ -852,10 +852,12 @@ class _ModelInvocation:
     def admit_role(self) -> None:
         """On a server engine, what this call carries must be consented for the recipient its gateway actually reached
         (``remote_recipients.admit_send``), refused typed before upload. A confirmed placement also binds the engine."""
-        from ouroboros.delegate_start_claims import check_computer_model_gateway
+        from ouroboros.delegate_start_claims import check_computer_gateway, check_computer_model_gateway
         from ouroboros.remote_recipients import admit_send
 
         check_computer_model_gateway(self.gateway, self.role, current_model_wait())
+        if "_processing_recipient" in self.target:
+            check_computer_gateway(self.gateway, {"recipient_digest": self.target["_processing_recipient"]})
         admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
 
     def bind_engine_identity(self) -> None:
@@ -891,7 +893,6 @@ class _ModelInvocation:
         binding = self.engine_binding().get("engine_ref")
         if binding:
             from ouroboros.remote_engines import bound_gateway
-
             return bound_gateway(binding)
         return read_owned_gateway()
 
@@ -1158,7 +1159,6 @@ class _ModelInvocation:
             usage["claudexor"] = {"served_other_model": True}
         elif result_rejection(result, self.detail.get("state")) is None and isinstance(result.get("route"), dict):
             from ouroboros.density_identity import engine_reply_facts
-
             usage.update(engine_reply_facts(result, self.target, getattr(self.gateway, "engine_ref", None)))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
@@ -1270,7 +1270,6 @@ class _ModelInvocation:
 
 def _reset_native(payload: dict, error: ClaudexorModelNotDispatched, invocation: _ModelInvocation) -> dict | None:
     from ouroboros.llm_messages import reset_native_payload
-
     capture = getattr(error, "physical_attempt_capture", None)
     if error.code != "invalid_continuation" or getattr(capture, "state", None) != "released":
         return None
@@ -1297,7 +1296,6 @@ def _accounted_request(invocation: _ModelInvocation):
         invocation.payload = stamp_clock_note(invocation.payload)
     # The engine relays to the vendor: its loopback address is not where the model runs (a not-started receipt is a remote-hop fact).
     from ouroboros.physical_attempt_context import with_dispatch_account
-
     account = invocation.payload.get("account") or {}
     request = timed("candidate.measure", _attempt_request, invocation.target, invocation.payload)
     pin = account.get("profileId") if account.get("mode") == "pin" else ""
@@ -1493,8 +1491,13 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     messages, invocation.target = bind_rebuilt(invocation, prepared)
                     target = invocation.target
-                    if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
-                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]})
+                    if "processing_preference" in prepared:
+                        from ouroboros.model_slots import processing_on_target
+                        tier = processing_on_target(target, prepared["processing_preference"],
+                                                    prepared.get("processing_connection"), host_target=target)
+                        if tier != target.get("processing_preference"):
+                            invocation.target = target = prepare_processing_target(
+                                {**target, "processing_preference": tier})
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
                     invocation.output_reserve, invocation.account_override = int(prepared.get("max_tokens") or invocation.output_reserve), prepared.get("model_account_override")
                 request, before = _accounted_request(invocation)

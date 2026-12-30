@@ -799,14 +799,21 @@ def check_active_forced_retry_after(role: str, model: str, use_local: bool, pin:
 
 
 def reconcile_ultrafast_processing(target: dict, parameters: dict, account: dict, work: Any) -> Any:
+    """Check the request's pin or Auto before pricing it. A preferred Auto profile is still Auto."""
     processing = parameters.get("_processing_submission", target.get("processing_preference"))
-    if processing == "ultrafast" and work is not None:
-        from ouroboros.model_slots import task_processing_preference; from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
-        carrier = processing_snapshot((getattr(work, "task_metadata", None) or {}).get(PROCESSING_KEY))
-        actual_pin = str(account.get("profileId") or "") if account.get("mode") == "pin" else ""
-        if carrier and "route" in carrier and list(carrier["route"]) != [target["usage_model"], False, actual_pin]:
-            processing = target["processing_preference"] = task_processing_preference({"task_metadata": work.task_metadata}, model_role=parameters.get("model_role", ""))
-    return processing
+    if processing != "ultrafast":
+        return processing
+    from ouroboros.compatible_profiles import same_route_binding
+    from ouroboros.model_slots import ProfileUltrafast, task_processing_preference
+    role = str(parameters.get("model_role") or "")
+    metadata = {} if role.startswith("reviewer:") or role == "safety" else getattr(work, "task_metadata", None)
+    chosen = ProfileUltrafast.destination(processing, metadata)
+    actual = (target.get("usage_model"), False, account.get("profileId") if account.get("mode") == "pin" else "")
+    if not chosen or same_route_binding(chosen, actual):
+        return "ultrafast"
+    alternative = "" if role.startswith("reviewer:") else task_processing_preference({"metadata": metadata}, model_role=role, route=actual)
+    target["processing_preference"] = "" if alternative == "ultrafast" else alternative
+    return target["processing_preference"]
 
 
 def forced_acting_account(ctx: Any, model: str, use_local: bool, role: str, account: str | None) -> str | None:

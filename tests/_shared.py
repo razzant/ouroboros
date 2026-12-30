@@ -355,7 +355,7 @@ def wait_test_child_stop(pid: int, *, timeout_sec: float = 3.0) -> dict:
 
 # Every function in the tree that persists a settings document, as (repo-relative POSIX
 # path, function name). Three route through `config.prepare_settings_for_persist`; the
-# context-pair migration and the Colab generator (for a foreign root) are exempt from it by
+# locked raw upgrades and the Colab generator (for a foreign root) are exempt from it by
 # design and carry their reason in the prologue tripwire's exempt table. Two pins read this one list: the
 # tripwire in tests/test_runtime_mode_elevation.py proves the scanned roots hold exactly
 # these writers (plus its declared non-writer matches), and the byte pin in
@@ -365,6 +365,7 @@ SETTINGS_WRITERS = (
     # The owner endpoints' write lives in the locked read-modify-write primitive.
     ("ouroboros/gateway/owner_settings.py", "_owner_update_settings"),
     ("ouroboros/packaged_cli.py", "_save_settings"),
+    ("ouroboros/safety_config.py", "_migrate_consciousness_safety"),
     ("ouroboros/context_mode_compat.py", "normalize_and_persist_context_mode_compat"),
     ("ouroboros/colab_bootstrap.py", "write_colab_settings"),
 )

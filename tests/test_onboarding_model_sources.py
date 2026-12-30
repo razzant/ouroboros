@@ -380,8 +380,10 @@ def test_a_first_accepted_main_is_the_one_its_reviewers_and_limits_are_made_for(
             if row.get("review_eligible") is True] == [sol]
 
 
-@pytest.mark.parametrize("main_tier", ["standard", "ultrafast"])
-def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft(onboarding, main_tier):
+@pytest.mark.parametrize("main_tier, proposed", [
+    ("standard", "standard"), ("economy", "economy"), ("fast", ""), ("ultrafast", ""),
+])
+def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft(onboarding, main_tier, proposed):
     """A broken CLI inventory does not replace a working Main with keyless API defaults:
     every reviewer row the preview proposes runs on Main, and the visible draft is saved
     as shown, not recomputed."""
@@ -404,7 +406,7 @@ def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft
     reviewers = [row for row in visible["items"] if row.get("review_eligible")]
     assert len(reviewers) == 1 and reviewers[0]["effort"] == "high"
     assert reviewers[0]["route"] == {"kind": "api_model", "target_id": model, "credential_profile_id": "chosen-account"}
-    assert reviewers[0].get("processing_preference", "") == ("" if main_tier == "ultrafast" else main_tier)
+    assert reviewers[0].get("processing_preference", "") == proposed
 
     # A later owner edit to the displayed proposal is saved as shown, not recomputed.
     reviewers[0]["recommended_use"] = "Owner refinement."
@@ -420,11 +422,40 @@ def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft
     assert completed.status_code == 200, completed.text
     assert onboarding.calls["snapshot"] == (3 if main_tier == "ultrafast" else 2), "and once by each Start"
     saved = onboarding.saved()
-    assert json.loads(saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"])["main"] == "standard"
+    assert json.loads(saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"])["main"] == (
+        "standard" if main_tier == "ultrafast" else main_tier)
     assert json.loads(saved["OUROBOROS_SUBAGENTS"])["items"] == visible["items"]
     assert not saved.get(PRESET_MARKER_KEY)
     assert saved[ONBOARDING_COMPLETED_KEY]
     assert onboarding.calls["supervisor"] == 1
+
+
+def test_generated_recovery_rejects_stale_fast_and_records_the_fresh_catalog(onboarding):
+    from hashlib import sha256
+
+    from ouroboros.configured_subagents import SUBAGENTS_RECEIPT_KEY, SUBAGENTS_SETTING, resolve_configured_subagents
+
+    draft = {"OPENAI_API_KEY": "fixture-key", "OUROBOROS_MODEL": "openai::gpt-api",
+             "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
+             "skipSubscriptionPresets": True, "subscriptionsConnected": True}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
+    assert preview.status_code == 200, preview.text
+    shown = preview.json()["available_subagents"]
+    assert [row["subagent_id"] for row in shown["items"]] == ["primary-builder", "review-1"]
+    stale = {**shown, "items": [dict(row, processing_preference="fast") for row in shown["items"]]}
+    start = {**draft, "generatedSubagents": True,
+             "assignments_if_unchanged": preview.json()["assignments_if_unchanged"]}
+    url = "/api/onboarding/complete"
+    refused = onboarding.client.post(url, json={**start, SUBAGENTS_SETTING: stale})
+    assert refused.status_code == 400 and refused.json()["saved"] is False
+    assert not onboarding.settings_path.exists()
+    accepted = onboarding.client.post(url, json={**start, SUBAGENTS_SETTING: shown})
+    assert accepted.status_code == 200, accepted.text
+    saved = onboarding.saved()
+    receipt = json.loads(saved[SUBAGENTS_RECEIPT_KEY])
+    assert receipt["available_subagents"] == json.loads(saved[SUBAGENTS_SETTING]) == shown
+    assert receipt["available_subagents_fingerprint"] == sha256(saved[SUBAGENTS_SETTING].encode()).hexdigest()
+    assert resolve_configured_subagents(saved).source == "onboarding_default"
 
 
 @pytest.mark.parametrize("model", ["", "openai/no-key-model"])

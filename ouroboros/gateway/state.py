@@ -243,7 +243,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from ouroboros.config import load_settings
     from ouroboros.composer_cognition import main_chat_choice, main_cognition
     from ouroboros.model_slots import processing_tiers
-    from ouroboros.route_choice import configured_references
+    from ouroboros.route_choice import configured_references, live_route_scope
     from ouroboros.routing_policy import public_settings as model_routing_settings
     from ouroboros.subagent_runtime import subagents_availability
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
@@ -252,6 +252,11 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from supervisor.workers import PENDING, RUNNING
 
     settings = load_settings()
+    with live_route_scope():
+        main_route = configured_references()["main"]
+        main_pair = main_route["model"], main_route["use_local"]
+        main_chat = main_chat_choice(settings, withheld=True, main=main_pair)
+        tiers = processing_tiers(settings, main_pair)
     st = load_state()
     bg_known, bg_value = control_value(st, "bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if bg_known else None  # unknown is never shown as off (#1307)
@@ -316,7 +321,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         # the owner can reach, however long ago its work ended (after the recent slice, in the same message order).
         waiting = {int(chat) for chat, room in (works.get("rooms") or {}).items()
                    if room.get("amber") and str(chat).isdigit()}
-        projects = projects_summary(root, include_pinned=True, sidebar_rows=listable, by_message=True, keep=waiting)
+        projects = projects_summary(root, include_pinned=True, sidebar_rows=listable, by_message=True, keep=waiting,
+                                    main_route=main_pair)
         project_listable_count = len(listable)
     except Exception:
         projects, messages_revision = [], None
@@ -337,9 +343,6 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
-    main_route = configured_references()["main"]
-    main_chat = {key: value for key, value in main_chat_choice(settings, withheld=True).items()
-                 if key not in ("processing_route", "processing_connection")}
     return {
         "st": st,
         "runtime_identity": _runtime_repo_identity(st, core),
@@ -365,8 +368,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "subagents_availability": subagents_availability(settings),
         "main_route": main_route,
         "computers": _computers(),
-        "processing_tiers": processing_tiers(settings),
-        # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
+        "processing_tiers": tiers,
+        # The page reads the choice and whether a saved tier is withheld; the destination stays with the host.
         "main_chat": main_chat,
         "model_routing": model_routing_settings(settings, catalog=model_catalog),
         # The recipient each shown route's original goes to, as an opaque word the page returns at Send
@@ -450,9 +453,17 @@ def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:
 
         registry = get_direct_activity_registry()
         rows = registry.snapshot() if availability is None else registry.snapshot(availability=availability)
-        listed = {row.get("activity_id") for row in rows}
+        listed = {row.get("activity_id"): row for row in rows}
         lane = lane_turn_rows() if lane_rows is None else lane_rows
-        return rows + [row for row in lane if row.get("activity_id") not in listed]
+        for row in lane:
+            actor = listed.get(row.get("activity_id"))
+            if actor is None:
+                rows.append(row)
+            elif (row.get("processing") and actor.get("task_attempt", row.get("task_attempt")) == row.get("task_attempt")
+                  and (not actor.get("lead") or actor["lead"] == row["lead"])):
+                # The registry supplies the inline phase and waits. Only the lane has the card's payer token.
+                actor.update(lead=row["lead"], processing=row["processing"])
+        return rows
     except Exception:
         _gap(availability)
         return []
@@ -825,6 +836,7 @@ def _owner_inputs(row):
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
                          authors=None, folder_waits=None):
     """Copy census inputs. ``owners_only`` (a history page's) samples Q first and opens stores after its release."""
+    from ouroboros.lead_fact import running_route_inputs
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
     from supervisor.owner_pause_control import warm_paused_member
@@ -855,8 +867,7 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                     or (meta.get("task") or {}).get("_attempt") or 1),
                     "model_activity": (meta.get("active_llm_call") or {}).get("model_activity"),
                     "_queue_attempt": meta.get("attempt"),  # unlike _attempt above, never defaulted
-                    "context_attempt": meta.get("context_attempt"), "lead": meta.get("lead"),
-                    "_lead_request_id": meta.get("_lead_request_id"), "processing_last": meta.get("processing_last"),
+                    "context_attempt": meta.get("context_attempt"), **running_route_inputs(meta),
                     "turn_phase": meta.get("turn_phase"), "_census_carrier": "worker" if meta.get(
                         "worker_id") is not None else "",
                     "_placement_folder_wait": (dict(meta.get("_placement_folder_wait") or {}) if folder_waits is None
@@ -1144,7 +1155,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                     log.debug("Parked deadline control unavailable for %s", task_id, exc_info=True)
             return {
                 "activity_id": task_id,
-                **(lead_processing_fields(row.get("lead"), row, queued=phase == "queued") if root else {}),
+                **(lead_processing_fields(row.get("lead"), row, queued=phase == "queued") if root and not owners_only else {}),
                 "detached": card_facts(row)["detached"],
                 "chat_id": int(row.get("chat_id") or 0),
                 "project_id": str(row.get("project_id") or ""),

@@ -678,6 +678,49 @@ def test_two_waits_can_receive_same_request_id_without_control_collision(live_wa
     assert controller.auto_continue == {"main": False, "light": False}
 
 
+@pytest.mark.parametrize("role", ["main", "light", "reviewer:one"])
+def test_update_pending_wait_keeps_application_separate_from_settings(live_wait, monkeypatch, role):
+    from ouroboros import config, review_operation, settings_tier_boot as boot
+
+    root, _, _, controller, events, decide = live_wait
+    path = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    seat = {"subagent_id": "one", "recommended_use": "Reviews.", "review_eligible": True,
+            "route": {"kind": "api_model", "target_id": MODEL}}
+    path.write_text(json.dumps({"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_SAFETY": "fixed/checker",
+                                "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": [seat]})}))
+    before = path.read_bytes()
+    row = {"wait_id": "wait-one", "revision": 1, "task_attempt": 1, "state": "waiting", "role": role}
+    direct = role == "reviewer:one"
+    if direct:
+        controller = review_operation._OperationWait(task=controller.task, drive_root=root, event_queue=events,
+                                                     worker_slot_held=False)
+        controller.owner_id = "fixture-review"
+        row.update(model_wait_owner_id=controller.owner_id, review_operation={"owner_id": controller.owner_id})
+        monkeypatch.setattr(review_operation, "review_operation_controller", lambda *_: controller)
+    controller.mutate_row("wait-one", lambda _: row)
+    action = _action_for({**row, "task_id": "task-one"}, "switch", model="openai::fixture",
+                         credential_profile_id="", use_local=False, persist_role=True)
+
+    def pending(*args, **kwargs):
+        if direct:  # A review can apply the published claim while the Settings writer is still running.
+            controller._publish(dict(row), applied_request_id=action["request_id"], resolution="model_switched")
+        raise boot.ProcessingUpdatePending()
+
+    monkeypatch.setattr(config, "serialize_settings", pending)
+    response = decide(action)
+    reply = json.loads(response.body)
+    assert (response.status_code, reply["reason_code"]) == (409, boot.CODE)
+    assert reply["applied"] is direct and reply["saved"] is False
+    assert "pending_action" not in reply["wait"] and "Update" in reply["error"]
+    assert ("uncheck" in reply["error"]) is (not direct)
+    assert not mailbox._mailbox_path(root, "task-one").exists()
+    if not direct:
+        assert decide({**action, "persist_role": False, "request_id": "temporary",
+                       "revision": reply["wait"]["revision"]}).status_code == 202
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("role", ["main", "reviewer:main"])
 def test_main_wait_confirms_settings_before_exposing_switch(live_wait, monkeypatch, role):
     from ouroboros import config

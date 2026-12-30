@@ -885,8 +885,7 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
     in the tree that writes a settings document (``tests._shared.settings_writers``, the one
     predicate the byte pin's inventory is closed over too) so a NEW writer cannot quietly
     reintroduce the shape: it must route through the prologue or be exempted here with a reason,
-    AND it must join ``SETTINGS_WRITERS`` so the byte pin drives it — a routed sixth writer is
-    still a sixth writer, and one outside this closed set is exactly what the scan exists to see.
+    AND it must join ``SETTINGS_WRITERS`` so the byte pin drives even a new prologue-routed writer.
     """
     import pathlib
 
@@ -895,8 +894,8 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
     # (module, function) -> why it may write settings.json without the prologue
     exempt = {
         ("ouroboros/safety_config.py", "_migrate_consciousness_safety"):
-            "one-time startup migration under the settings lock: copies only the existing "
-            "owner level to the new consciousness key; merging defaults would author unrelated settings.",
+            "locked startup upgrades of the raw document: seed own-life Safety and encode existing "
+            "accelerations for rollback. Merging defaults would author unrelated settings.",
         ("ouroboros/utils.py", "atomic_write_json"):
             "generic atomic serializer: the settings filename selects indentation only; "
             "semantic settings writers enforce the prologue before calling this primitive.",

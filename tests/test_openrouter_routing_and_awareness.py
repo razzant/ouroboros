@@ -25,6 +25,7 @@ from ouroboros.serving_preferences import (
     list_serving_preferences,
     save_serving_preference,
 )
+from tests._safety_fixtures import settings_install as settings_install
 
 
 def _ep(
@@ -679,6 +680,62 @@ def test_awareness_prefix_tariff_errors_usage_index_cost_period_and_consciousnes
     empty_dir = tmp_path / "empty_local"
     empty_dir.mkdir()
     assert "install uncached input" not in cache_writes_text(empty_dir)
+
+
+def test_inspect_route_filters_the_fallback_catalog_by_its_effective_fast(settings_install, monkeypatch):
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.route_inspection import inspect_route
+    from tests._task_settings_helpers import save_role_choices
+
+    model = "openrouter::vendor/model"
+    settings_install.write_text(json.dumps({
+        "OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL_FALLBACKS": model,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["fast"]}}))
+    catalog = {tag: _ep(tag, tag) for tag in ("standard", "fast")}
+    for tag, endpoint in catalog.items():
+        endpoint.source["processing"] = tag
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (catalog, ""))
+
+    def admitted(role):
+        view = inspect_route(role=role, drive_root=settings_install.parent)
+        return {ep["tag"] for ep in view["catalog_claims"]["endpoints"] if ep["admitted_now"]}
+
+    assert resolve_processing_preference("fallback:0") == "fast"
+    assert admitted("fallback:0") == {"standard"}
+    save_role_choices({"fallback:0": (model, False)})
+    assert admitted("fallback") == {"standard", "fast"}
+
+
+def test_inspect_route_filters_by_the_selected_agents_confirmed_tier(settings_install, monkeypatch):
+    from ouroboros.remote_placement import bind_agent_fast
+    from ouroboros.route_inspection import inspect_route
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+    from tests._helper_owner_words_shared import _api_row, _settings
+
+    model = "openrouter::vendor/model"
+    settings = _settings({**_api_row("reader", model), "processing_preference": "fast"})
+    settings_install.write_text(json.dumps({"OPENROUTER_API_KEY": "fixture"}))
+    revision = "a" * 32
+    monkeypatch.setattr("ouroboros.route_health.live_connection_revision_key",
+                        lambda *a, **kw: "api:openrouter#" + revision)
+    catalog = {tag: _ep(tag, tag) for tag in ("standard", "fast")}
+    for tag, endpoint in catalog.items():
+        endpoint.source["processing"] = tag
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (catalog, ""))
+
+    def admitted(**kwargs):
+        view = inspect_route(subagent_id="reader", drive_root=settings_install.parent, **kwargs)
+        return {ep["tag"] for ep in view["catalog_claims"]["endpoints"] if ep["admitted_now"]}
+
+    with task_settings_scope(task_settings_snapshot(settings, {})):
+        assert admitted() == {"standard"}  # an old Fast without a payer
+    bind_agent_fast(settings, "reader", {"before": {}, "after": {"openrouter": revision}},
+                    confirmed_connection="openrouter")
+    with task_settings_scope(task_settings_snapshot(settings, {})):
+        assert admitted() == {"standard", "fast"}
+        assert admitted(role="main") == {"standard", "fast"}
+        revision = "b" * 32
+        assert admitted() == {"standard"}
 
 
 def test_inspect_route_cross_lane_and_gateway_api(tmp_path, monkeypatch):

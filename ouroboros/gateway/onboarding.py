@@ -14,8 +14,8 @@ could not atomically include subscription presets.
 5. validate an owner-edited ``OUROBOROS_SUBAGENTS`` object without replacing
    its rows; a generated catalog nobody marked gains the factory reviewer rows;
 6. persist settings + runtime mode + safety default + actor fingerprint/source
-   receipt in a single write whose eligibility, and the saved agents and engines
-   its draft was read against, are re-proved under the settings lock;
+   receipt in one write. Recheck eligibility, saved agents, engines and
+   the draft's tier read under the settings lock;
 7. only then start the supervisor.
 
 A failed read saves nothing. After a verified account read the owner can retry or
@@ -67,6 +67,7 @@ from ouroboros.gateway.owner_settings import (
     SettingsDocumentBusy,
     settings_document_mutation,
     month_refusal,
+    setting_token_matches,
     settings_in_place_of,
     settings_write_refusal,
     settle_month,
@@ -77,6 +78,7 @@ from ouroboros.gateway.claudexor_passive import ACCOUNT_MODEL_UNSUPPORTED
 from ouroboros.gateway.onboarding_host import offer_first_restart, recorded_attempt
 from ouroboros.gateway.secret_rows import LaunchRowsChanged, authored_list, typed_connection_secret_fields
 from ouroboros.provider_models import CONNECTIONS_KEY
+from ouroboros.remote_placement import AGENT_FAST, AGENT_REVISIONS, PLACEMENT_KEYS, agent_catalog_view
 from ouroboros.server_runtime import (
     apply_runtime_provider_defaults, has_startup_ready_provider, local_fallback_only, provider_slot_proposals,
     subscription_slot_defaults,
@@ -692,12 +694,12 @@ _CLAIMED_CARD = ("Ouroboros already started this Reset's default skills while se
                  "token, so enter it again there. Set up skills and the connection later in Extensions › Skills.")
 STARTER_SOURCE_CHANGED = "Nothing was saved. Review the skills whose source changed, then finish setup."
 ASSIGNMENTS_FIELD = "assignments_if_unchanged"
+ASSIGNMENT_KEYS = (SUBAGENTS_SETTING, *PLACEMENT_KEYS)
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
 TIERS_CODE = "tiers_changed_elsewhere"
-TIERS_CHANGED = ("Processing tiers changed on another device after setup read them, so nothing was saved. "
-                 "Reload this page to see them, then start again.")  # setup keeps its read until then
+TIERS_CHANGED = "Speed settings changed during setup. Nothing was saved. Reload this page and start again."
 # A preview's own field: the model settings its proposals may fill (absent: any the catalog proposes; ``[]``: none,
 # the draft is compiled exactly as sent). The wizard names the slots nobody chose.
 PROPOSE_MODELS_FIELD = "propose_models"
@@ -711,37 +713,26 @@ def _declared_left_out(body: Mapping[str, Any]) -> Tuple[Tuple[str, ...], str]:
     return tuple(names), ""
 
 
-def _assignment_keys(body: Mapping[str, Any]) -> Tuple[str, ...]:
-    """The saved facts that decide where each agent runs and which agents are copies: the roster and both engine
-    settings."""
-    from ouroboros.remote_placement import PLACEMENT_KEYS
-
-    return (SUBAGENTS_SETTING, *PLACEMENT_KEYS)
-
-
 def _assignment_tokens(body: Mapping[str, Any], document: Mapping[str, Any]) -> Optional[Dict[str, str]]:
-    """The preview's read of those facts in ``document`` (its one read, ``_setup_read``), as ``if_unchanged`` carries
-    them. ``None`` where the body brings its own roster: a draft keeps the read it descends from, so a later answer
-    cannot vouch for a selection made before it."""
+    """Issue a guard only on a fresh read. A posted roster keeps the guard from its original preview."""
     if SUBAGENTS_SETTING in body:
         return None
     from ouroboros.gateway.owner_settings import setting_tokens
 
-    return setting_tokens(dict(document), _assignment_keys(body))
+    return setting_tokens(dict(document), ASSIGNMENT_KEYS)
 
 
 def _assignments_refusal(
     body: Mapping[str, Any], document: Optional[Mapping[str, Any]] = None,
 ) -> Optional[JSONResponse]:
-    """Before a draft is judged: 400 for a malformed ``assignments_if_unchanged``, 409 when what it read has moved
-    (so a stale draft meets the reload answer, never a validation of its old placements). ``document`` is the
-    preview's one read (``_setup_read``); completion reads its own, strictly, so a document that cannot be read
-    answers ``settings_unreadable`` rather than looking moved. The write repeats the comparison under the settings
-    lock; this one only answers first."""
+    """Check the draft's guard before judging its placements. Preview supplies its one read; Start takes a strict
+    read here and repeats the comparison under the write lock. An unreadable document has its own refusal."""
+    if {AGENT_FAST, AGENT_REVISIONS, "fast_bind_id", "agent_fast", "agent_processing", "role_fast"} & body.keys():
+        return unsaved_error("Choose processing tiers in Settings.", 400)
     if ASSIGNMENTS_FIELD not in body:
         return None
     sent = body[ASSIGNMENTS_FIELD]
-    if not (isinstance(sent, dict) and set(sent) == set(_assignment_keys(body))
+    if not (isinstance(sent, dict) and set(sent) == set(ASSIGNMENT_KEYS)
             and all(isinstance(value, str) for value in sent.values())):
         return unsaved_error(f"{ASSIGNMENTS_FIELD} must be the object the setup preview answered; nothing was saved.", 400)
     from ouroboros.gateway.owner_settings import check_setting_tokens
@@ -809,10 +800,8 @@ def _role_keys() -> Tuple[str, ...]:
 
 
 def _start_leaves_open(body: Mapping[str, Any], authored: set[str]) -> set[str]:
-    """The model settings a Start body leaves to proposals. The wizard posts every slot it shows, its proposals already
-    adopted, so only a partial (headless, older) body omits one; an empty Main asks for the first-run catalog, with the
-    empty Light, Vision and Consciousness beside it. A slot saved or set by an operator's variable (``authored``) keeps
-    its value either way; any other value a body sends, even one equal to a shipped default, is the owner's."""
+    """An omitted role keeps its saved or operator choice, else it is open to proposals. With an empty Main the
+    first-run catalog may also fill empty Light, Vision and Consciousness. Other posted values are explicit."""
     first_run = not body.get(_MAIN_KEY)
     return {key for key in _role_keys() if key not in authored and (
         key not in body or (first_run and key in _FIRST_RUN_KEYS and not body[key]))}
@@ -929,7 +918,7 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
         _FALLBACKS_KEY not in body or _FALLBACKS_KEY in (_declared_proposals(body)[0] or ()))
     if untouched:
         body = {key: value for key, value in body.items() if key != _FALLBACKS_KEY}
-    draft, saved = _as_written(body, old_settings), _as_written(old_settings, old_settings)
+    draft, saved = _as_written(body, old_settings), _as_written(agent_catalog_view(old_settings), old_settings)
     error = roster_save_error(draft.get(SUBAGENTS_SETTING), saved, draft)  # twins: only a roster change is judged
     connected, skipped = parse_subscription_intent(body)
     pending = connected and not skipped
@@ -992,20 +981,17 @@ def _tiers_chosen(body: Mapping[str, Any], current: Mapping[str, Any], read: Map
     return normalize_model_role_options(tiers, current.get(tiers))[1] != normalize_model_role_options(tiers, read.get(tiers))[1]
 
 
-def _tiers_refusal(body: Mapping[str, Any], settings: Mapping[str, Any], stored: Mapping[str, Any]) -> Optional[JSONResponse]:
-    """409 when the draft's tier read no longer describes Start's deciding read, which the write also binds."""
-    if TIERS_READ_FIELD in body and body[TIERS_READ_FIELD] != setup_tier_read_token(settings, stored):
+def _tiers_refusal(body: Mapping[str, Any], settings: Mapping[str, Any], stored: Mapping[str, Any],
+                   *, fast: Optional[dict] = None) -> Optional[JSONResponse]:
+    if TIERS_READ_FIELD in body and body[TIERS_READ_FIELD] != setup_tier_read_token(settings, stored, fast=fast):
         return unsaved_error(TIERS_CHANGED, 409, code=TIERS_CODE)
     return None
 
 
 def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """``(settings, document)``: ONE read of the saved settings, as a skill reads them (operator variables,
-    never our mirrors) and as authored, from the same bytes (``settings_read_view``). The preview takes its guard, the
-    install's own catalog, where each agent runs and the settings it judges a draft on from it; completion takes its
-    deciding read. So no second, lenient read can show a saved roster as the automatic one or drop its computers while
-    the guard still vouches for them. Only an absent document is new: one that cannot be read raises
-    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``)."""
+    """Read effective settings and their source together. The roster, engines, guard and draft
+    must agree even if the file changes afterwards. Only absence admits defaults. An unreadable
+    file raises ``SettingsDocumentUnreadable`` (409 settings_unreadable)."""
     from ouroboros.gateway.owner_settings import settings_read_view
     from ouroboros.settings_integrity import settings_read_environ
 
@@ -1025,16 +1011,14 @@ def install_catalog_kept(document: Mapping[str, Any]) -> bool:
 def _configured_owner_draft(
     body: Mapping[str, Any], *, saved: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Optional[ConfiguredSubagents], str]:
-    """Validate an owner-edited canonical object without reading live status. ``saved`` (the preview: the settings of
-    its one read, given when ``install_catalog_kept``): without one in the body, the catalog that read shows (saved,
-    Off and empty included, or an operator's) is the draft as the Settings read shows it, so the wizard shows and
-    posts it; only an automatic one is generated (#2969)."""
+    """Parse the posted catalog or show the saved or operator roster from this one read.
+    Only an automatic roster gets generated. Keep payment evidence out of the draft."""
     if SUBAGENTS_SETTING not in body:
         from ouroboros.server_runtime import settings_read_catalog
 
         if saved is None:
             return None, ""
-        body = {SUBAGENTS_SETTING: settings_read_catalog(dict(saved))}
+        body = {SUBAGENTS_SETTING: settings_read_catalog(dict(agent_catalog_view(saved)))}
         if body[SUBAGENTS_SETTING] is None:
             return None, ""
     try:
@@ -1122,7 +1106,6 @@ async def api_onboarding_model_catalog(request: Request) -> JSONResponse:
     """List models for draft access (keys, connections and local model) while Main is still unchosen."""
     from ouroboros.gateway.models import draft_catalog
     from ouroboros.gateway.onboarding_host import read_onboarding_draft
-    from ouroboros.provider_models import CONNECTIONS_KEY
     from ouroboros.settings_setup_contract import draft_access
 
     body = await read_onboarding_draft(request)
@@ -1208,6 +1191,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     from ouroboros.remote_placement import new_sessions_computer, stored_places, writer_computers
 
     shown = configured_subagents_dict(available)
+    # Pricing a draft: no live Fast proof is borrowed for a roster that has not been saved.
     gaps, partly_counted = spend_coverage(current, shown)
     # Where each agent runs is what the save keeps beside the roster for its stable id (a PR-era engine saved in the
     # roster included) in the read the guard vouches for, never what this draft's copy of the row says: an edited or
@@ -1247,7 +1231,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 def _persist(request: Request, old_settings: Dict[str, Any], choices: DecidedSettings,
              install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
-             *, consent: Any = None, explicit_choice: bool = False) -> dict:
+             *, consent: Any = None, explicit_choice: bool = False, recovery: Any = None) -> dict:
     """The ONE write, plus the established post-save seams.
 
     ``boundary`` is committed the instant the bytes land, so the endpoint can
@@ -1260,20 +1244,29 @@ def _persist(request: Request, old_settings: Dict[str, Any], choices: DecidedSet
         _start_supervisor_if_needed_for_request,
     )
 
+    def carded(commit) -> bool:
+        consent.record()
+        commit()
+        return True
+
     # Consent and disk publication are ordered with ordinary Settings writes. A failed Start leaves the consent unsaved.
     with settings_document_mutation():
+        # While an unfinished Update may stop this Start to ask, its cards are recorded once every check has passed.
+        late = bool(consent and recovery and recovery.may_stop())
         try:
             _owner_write_settings(
                 choices,
                 allow_safety_lowering=True,  # the owner's own setup: the models it saves move the Safety checker
                 precondition=_write_precondition(
-                    install_preset_applied, read_fingerprint, old_settings, consent.record if consent else None,
+                    install_preset_applied, read_fingerprint, old_settings, consent.record if consent and not late else None,
                     lambda: reset_claim_refusal(request_drive_root(request),
                                                 str(choices.get(RESET_SELECTION_SETTING) or ""), old_settings,
                                                 explicit=explicit_choice),
                 ),
                 boundary=boundary,
                 if_unchanged=condition,
+                recovery=recovery,
+                **({"commit_if_current": carded} if late else {}),
             )
         finally:
             if consent and not boundary.committed:
@@ -1306,11 +1299,14 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     """POST /api/onboarding/complete — finish onboarding in ONE transaction."""
     from ouroboros.config import get_runtime_mode, normalize_runtime_mode
     from ouroboros.gateway.onboarding_host import read_onboarding_draft
+    from ouroboros.settings_tier_boot import RECOVERY_FIELD, RecoveryRequest
     from supervisor.state_initialization import first_state_pending as first_state_due
 
     body = await read_onboarding_draft(request)
     if isinstance(body, JSONResponse):
         return body
+    recovery = RecoveryRequest("onboarding", body)  # this Start exactly, and its answer while an Update is unfinished
+    body.pop(RECOVERY_FIELD, None)
     attempt_id, attempt_error = parse_completion_attempt(body)
     declared, declared_error = _declared_proposals(body)
     left_out, left_error = _declared_left_out(body)
@@ -1321,7 +1317,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     allow_empty_pool = body.get(ALLOW_EMPTY_REVIEW_POOL) is True
     if (refusal := _assignments_refusal(body)) is not None:
         return refusal
-    condition = dict(body[ASSIGNMENTS_FIELD]) if ASSIGNMENTS_FIELD in body else None
+    condition = dict(body.get(ASSIGNMENTS_FIELD, {}))
     owner_draft, draft_error = _configured_owner_draft(body)
     if draft_error:
         return unsaved_error(draft_error, 400, code="invalid_available_subagents")
@@ -1342,11 +1338,13 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             if row.enabled:
                 targets.setdefault(harness, set()).add(model)
 
-    # Complete startup migrations before capturing freshness; our own migration is not a concurrent edit.
+    # Complete startup migrations before capturing freshness; our own migration is not a concurrent edit. A Start that
+    # can still end in a question saves nothing first: its read migrates in memory and the write it is allowed lands that.
     from ouroboros.config import load_settings
-    migration = await _run_settings_writer(lambda *_: load_settings(migrate=True), request, None)
-    if isinstance(migration, JSONResponse):
-        return migration
+    if not recovery.may_stop():
+        migration = await _run_settings_writer(lambda *_: load_settings(migrate=True), request, None)
+        if isinstance(migration, JSONResponse):
+            return migration
     # The fingerprint still precedes the deciding read: concurrent owner changes must refuse the save.
     read_fingerprint = settings_document_digest()
     try:  # strict: a read that fails never becomes the defaults this save would write over the saved document
@@ -1359,10 +1357,21 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         return unsaved_error(str(exc), 409, code="launch_rows_changed")
     if error:
         return unsaved_error(error, 400)
-    if (refusal := _tiers_refusal(body, saved_settings, stored)) is not None:
-        return refusal
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
+
+    if TIERS_READ_FIELD in body:
+        # Setup can change who pays or reset Main to Default. Only Settings can confirm Fast.
+        # Bind the very choices we checked through the locked write, even for identical map bytes.
+        from ouroboros.provider_connections import recorded_role_fast, settings_snapshot
+
+        fast = recorded_role_fast(settings_snapshot())
+        if (refusal := _tiers_refusal(body, saved_settings, stored, fast=fast)) is not None:
+            return refusal
+        condition.update(setting_tokens(stored, [MODEL_PROCESSING_PREFERENCES_KEY], effective=saved_settings, fast=fast))
 
     tiers_chosen = _tiers_chosen(body, current, old_settings)
+    recovery.setup_chose_tiers = tiers_chosen and TIERS_READ_FIELD in body
     project_tiers = partial(read_retained_tiers, document=stored, chosen=tiers_chosen)
     eligible = preset_eligible(old_settings)
     kept = install_catalog_kept(stored)
@@ -1385,8 +1394,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     if replay and bool(targets) != (subscriptions_connected and not skip_presets):
         return unsaved_error(f"The list does not match the chosen programs. {refresh}", 400, code="invalid_onboarding_settings")
     recover = skip_presets and owner_draft is None and not kept and _setup_pending(old_settings)
-    if recover and condition is None:
-        condition = _assignment_tokens(body, stored)  # recheck the automatic roster under the write lock
+    if recover and ASSIGNMENTS_FIELD not in body:
+        condition.update(_assignment_tokens(body, stored) or {})  # guard the automatic roster alongside any tiers
     preset: Optional[SubscriptionInstallPreset] = None
     preset_reason = "skipped_by_owner" if eligible or recover else "not_install_time"
     if apply_defaults or recover or owner_draft is not None:
@@ -1425,7 +1434,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         if recover:
             preset = None  # Preserve the skipped subscription preset's response.
 
-    pool_error = review_pool_save_judgement(current.get(SUBAGENTS_SETTING), old_settings, allow_empty=allow_empty_pool)
+    roster = agent_catalog_view(current).get(SUBAGENTS_SETTING)
+    pool_error = review_pool_save_judgement(roster, old_settings, allow_empty=allow_empty_pool)
     if pool_error:
         return unsaved_error(pool_error, 400, code="empty_review_pool")
     if disk.get(SUBAGENTS_SETTING):  # the older review lanes give way to a roster this save brings, as in Settings
@@ -1477,28 +1487,18 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
     from ouroboros.settings_launch_inputs import has_role_map_layer
 
-    if TIERS_READ_FIELD in body:  # the current wizard echoes these maps even without an option edit
+    if TIERS_READ_FIELD in body:  # an unchanged echo keeps the saved option layer
         excluded.update(key for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY)
                         if has_role_map_layer(stored, key) and key in disk
                         and normalize_model_role_options(key, disk[key])[1] == saved_settings[key])
     if not tiers_chosen:
-        from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
-
         excluded.add(MODEL_PROCESSING_PREFERENCES_KEY)  # an echoed tier map keeps the old source
     written = {key: value for key, value in disk.items() if value is not None and key not in excluded}
     dropped = {key for key, value in disk.items() if value is None}
 
     def _complete_locked(request: Request, _body: Any) -> JSONResponse:
-        # ONE synchronous body — the persist, its exception mapping and the
-        # success audit — run through the shared bounded writer seam
-        # (``settings._run_settings_writer``), so this save inherits the
-        # initiating-writer cap (twice the document-lock bound) and the typed
-        # 503 ``settings_save_timeout`` with ``saved: null`` when the body
-        # wedges in its post-commit effects. A bare ``to_thread`` here used to
-        # be the one settings write with no cap at all: the wizard sat on
-        # "Saving..." for as long as the hot-reload took. ``SettingsDocumentBusy``
-        # is left to the seam, which answers the same 503 ``settings_busy``
-        # this endpoint used to map itself (issue #464's second half).
+        # Persist, error mapping and audit share settings._run_settings_writer's deadline. It reports
+        # settings_busy on lock timeout and saved: null if the write or its post-commit effects outlive the wait.
         if MONTHLY_BUDGET_KEY in written:
             # The money part's own two steps, as a Settings save takes them: the count of the month comes before the
             # settings lock. The zone is the page's, which Start names of itself (``client_surface``).
@@ -1510,8 +1510,9 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         try:
             installed = _persist(
                 request, old_settings, DecidedSettings(written, dropped),
-                apply_defaults or (eligible and recover), boundary, read_fingerprint, condition, consent=consent,
+                apply_defaults or (eligible and recover), boundary, read_fingerprint, condition or None, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
+                recovery=recovery,
             )
             # The committed completion is audited before any post-commit effect that could still fail.
             _owner_audit(request, "onboarding_complete", {
@@ -1538,8 +1539,17 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 # the owner writer's typed mapping (reset_interrupted / its own cause),
                 # never an untyped 500 and never a post-save step.
                 return settings_write_refusal(exc)
-            if isinstance(exc, SettingsChangedElsewhere):
-                return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
+            if isinstance(exc, SettingsChangedElsewhere) and condition:
+                # Only ask to reload helpers if their guard moved. A connection can have its own refusal.
+                try:
+                    live, document = _setup_read()
+                except SettingsDocumentUnreadable as unreadable:
+                    return unsaved_error(str(unreadable), 409, code="settings_unreadable")
+                now = setting_tokens(document, tuple(condition), effective=live)
+                if now.get(MODEL_PROCESSING_PREFERENCES_KEY) != condition.get(MODEL_PROCESSING_PREFERENCES_KEY):
+                    return unsaved_error(TIERS_CHANGED, 409, code=TIERS_CODE)
+                if any(not setting_token_matches(key, now.get(key), condition) for key in ASSIGNMENT_KEYS):
+                    return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
             if isinstance(exc, SettingsPreconditionFailed):
                 return unsaved_error(str(exc), 409, code="onboarding_state_changed")
             from ouroboros.onboarding_connections import ConsentNotRecorded

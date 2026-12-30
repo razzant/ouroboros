@@ -173,18 +173,27 @@ def test_terminal_arriving_at_enqueue_cannot_reissue_an_owner_stopped_resolver(a
         assert current["original_root_task_id"] == "resolver"
 
 
-def test_waiting_resolver_updates_the_real_status_endpoint_without_an_attempt(assisted_boot, monkeypatch):
-    from ouroboros import update_letter
+@pytest.mark.parametrize("phase", ["assisted_resolution", "committing_assisted"])
+def test_waiting_resolver_updates_the_real_status_endpoint_without_an_attempt(assisted_boot, monkeypatch, tmp_path, phase):
+    from ouroboros import server_process, settings_tier_boot as tier_boot, update_letter
     from ouroboros.gateway import update_progress
+    from ouroboros.gateway.owner_settings import _owner_update_settings
 
     system, tx, _, settings, host = assisted_boot
-    tx["m0_tree"] = "saved-tree"
+    tx.update(phase=phase, m0_tree="saved-tree")
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: tx["pre_update_sha"])
+    monkeypatch.setattr(tier_boot, "_previous_reader_binds_tiers", lambda _repo, _revision, **_kw: True)
     update_merge.write_update_tx(tx)
     marker = update_merge._update_tx_marker_path()
     original = marker.read_bytes()
     for field, value in (("_current", {}), ("_boot_owner", None), ("_boot_settled", threading.Event()),
                          ("_boot_deferred", [])):
         monkeypatch.setattr(update_progress, field, value)
+    path = tmp_path / "settings.json"
+    path.write_text('{"TOTAL_BUDGET": 23}', encoding="utf-8")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr(tier_boot, "_pending", None)
     monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
     monkeypatch.setattr(update_progress, "_read_saved", lambda: ("absent", {}))
     monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: {"managed": True})
@@ -210,7 +219,11 @@ def test_waiting_resolver_updates_the_real_status_endpoint_without_an_attempt(as
                 with monkeypatch.context() as mismatch:
                     mismatch.setattr(update_merge, "active_update_tx", lambda: {**tx, "task_id": "another-resolver"})
                     assert "boot_waiting" not in get_status()
-                settings["OPENROUTER_API_KEY"] = "synthetic-key"
+                _owner_update_settings(lambda current: {**current, "OPENROUTER_API_KEY": "synthetic-key"},
+                                       authored_keys=("OPENROUTER_API_KEY",))
+                written = json.loads(path.read_bytes())
+                assert written["OPENROUTER_API_KEY"] == "synthetic-key" and written["TOTAL_BUDGET"] == 23
+                settings.update(written)
             elif len(waiting) == 2:
                 assert waiting[-1] == "assisted_dispatch"
                 _pool_started(system, host)
@@ -220,6 +233,7 @@ def test_waiting_resolver_updates_the_real_status_endpoint_without_an_attempt(as
             return False
 
     stop = Stop()
+    server_boot.begin_settings_tier_boot(tmp_path, stop)
     update_progress.finalizer_started(stop)
     update_merge.set_assisted_admission_generation(serving=True, body_stop=stop)
     assert _finalize(host, stop)["resumed"] is True

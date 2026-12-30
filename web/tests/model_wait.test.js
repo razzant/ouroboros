@@ -569,15 +569,16 @@ test('the sign-in card matches the page that opened, whatever the row became whi
     assert.deepEqual([opened, logins], [['accounts/codex', 'accounts/claude'], [['codex', 'personal']]]);
 });
 
-test('saving a new Main model from its wait card says once, before Apply, that Main\'s current tier stays on it, whatever another tab set', async (t) => {
+test('saving Main from a wait card explains the Fast reset and Ultrafast confirmation before Apply', async (t) => {
     const env = installDom();
     t.after(() => restoreDom(env.prior));
     const root = document.createElement('div');
     const timelineEl = document.createElement('div');
     root.append(timelineEl);
     (document.getElementById('content') || document.body).appendChild(root);
-    // The card read Main at Standard; another tab may set Ultrafast before Apply: the sentence holds either way.
-    const answers = { '/api/settings': { OUROBOROS_MODEL_PROCESSING_PREFERENCES: {}, _meta: { connections: [] } },
+    // Another tab can change Main's tier before Apply. The hint must cover both choices.
+    const answers = { '/api/settings': { OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' },
+        _meta: { connections: [], role_fast_withheld: ['main'] } },
         '/api/model-catalog': { items: [], errors: [], model_sources: [] } };
     const store = { snapshot: {}, accountsKnown: true, subscribe: () => () => {} };
     const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }), store,
@@ -592,10 +593,17 @@ test('saving a new Main model from its wait card says once, before Apply, that M
     root.querySelector('[data-wait-persist]').checked = true;
     main(2);
     assert.equal(scope(), MAIN_KEEPS_TIER);
-    assert.match(MAIN_KEEPS_TIER, /confirm it in Settings/);
-    // Another role saved in Settings takes nothing of Main's tier.
-    main(3, 'light');
-    assert.doesNotMatch(scope(), /tier/);
+    assert.ok(!root.querySelector('[data-model-role-processing]'), 'a wait edits the model and cannot confirm a withheld tier');
+    assert.match(scope(), /Changing connections clears Main's Fast setting/);
+    assert.match(scope(), /Ultrafast.*confirm it in Settings/);
+    const waiting = row({ wait_id: 'wait-main', role: 'main', revision: 3 });
+    const accepted = modelWaitAction('task', waiting, 'switch', { ...waiting, persist_role: true }, 'main-save');
+    controller.observe('task', { model_waits: { 'wait-main': { ...waiting, pending_action: accepted,
+        saved_request_id: accepted.request_id } } });
+    assert.equal(scope(), '', 'the accepted request has its own status; hide prospective scope copy while it is pending');
+    // Light has no warning about saving Main.
+    main(4, 'light');
+    assert.doesNotMatch(scope(), /tier|Fast|Ultrafast/);
 });
 
 test('the wait picker retries a Settings document flagged unreadable rather than mounting from defaults', async (t) => {
@@ -1173,7 +1181,7 @@ for (const stateFirst of [false, true]) {
     test(`a rival's acceptance and replay keep the specific 400 or 403 refusal (${stateFirst ? 'state' : 'reply'} first)`, async (t) => {
         installWaitDom(t);
         for (const [status, reason, message, saved] of [
-            [400, 'main_binding_invalid', 'Main keeps its tier. Uncheck the option to switch only this task.', false],
+            [400, 'main_binding_invalid', 'Confirm Ultrafast for this model and account in Settings → Models, or choose Standard or Default for Main first. To switch only this task, uncheck ‘Also save this role in Settings’.', false],
             [403, 'managed_by_deployment', 'Your organization sets this model.', null],
         ]) {
             const { notices, sent, get, show, winner, reject, resolve } =

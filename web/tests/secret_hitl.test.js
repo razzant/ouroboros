@@ -208,6 +208,21 @@ test('a lost reply whose save landed settles from status', async () => {
     } finally { fx.restore(); }
 });
 
+test('a pending update keeps the secret draft and shows only the local retry message', async () => {
+    const fx = setup({ save: () => reply(409, { ...status(false), ok: false, saved: false,
+        reason_code: 'processing_update_pending', error: CANARY }) });
+    try {
+        await opened(fx);
+        type(input(fx), CANARY);
+        ok(fx).click();
+        await turn();
+        assert.equal(q(fx.host, 'secret-request-error').textContent,
+            'This attempt saved no keys and granted no access. Try again after Update succeeds.');
+        assert.equal(input(fx).value, CANARY);
+        assert.equal(ok(fx).disabled, false);
+    } finally { fx.restore(); }
+});
+
 test('written but unconfirmed replies stay unknown, refusals that saved nothing keep the draft', async () => {
     for (const [code, saved_, unknown] of [['secret_save_unverified', true, true], ['secret_completion_unrecorded', true, true],
         ['secret_save_unconfirmed', null, true], ['settings_busy', false, false], ['secret_value_placeholder', false, false]]) {

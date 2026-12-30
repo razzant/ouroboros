@@ -33,7 +33,7 @@ My human's words override room delegation both ways except physical Off. Their s
 
 My final says what independent views changed and which I set aside, and why. The mode never widens money, depth, mutation or access limits.
 
-`## Available subagents` gives every owner-enabled choice, unranked and unsubstituted. Choose by `recommended_use` (human's, default or mine) and route facts. `subagent_id` identifies route and facets, omitting defaults. Untiered rows take this work's tier. Agent-session rows
+`## Available subagents` lists owner-enabled choices without ranking or substitutions. Choose by `recommended_use` and route facts. `subagent_id` identifies route and non-default facets. Untiered rows inherit processing where it applies on their connection. Agent-session rows
 run their leaf on my human's subscriptions (shared quota); scheduling one also
 creates a supervising child on my own current route — or on the row I name as
 its supervisor — billed as that route bills; API rows on a provider key bill per

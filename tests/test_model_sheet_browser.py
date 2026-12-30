@@ -18,6 +18,7 @@ import traceback
 
 import pytest
 
+from ouroboros.settings_integrity import read_settings_json_strict
 from tests import fixtures_mock_llm
 from tests._model_choice_browser import (
     _CAPSULE,
@@ -81,16 +82,18 @@ def _route(model: str) -> dict:
     return {"model": model, "use_local": False}
 
 
-def _serve(server: dict, monkeypatch) -> Provider:
+def _serve(server: dict, monkeypatch, *, fallback_tiers=False) -> Provider:
     """The harness server again, on the loopback provider's models, with Main, Light and a fallback of its own."""
     server["stop_server"]()
-    settings_path = server["data_dir"] / "settings.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
+    from tests._model_choice_browser import save_provider_settings
+
+    settings = dict(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
                     OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback",
                     OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off",
                     OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    if fallback_tiers:
+        settings["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] = json.dumps({"main": "fast", "fallback": ["economy"]})
+    save_provider_settings(server["data_dir"], settings, main_fast=fallback_tiers)
     provider = Provider()
     # Plain functions, so the handler class binds each request's handler as their argument.
     monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: provider.post(handler))
@@ -281,7 +284,8 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             act = json.loads(reply.value.request.post_data)
             answer = reply.value.json()
             seen["act"], seen["answer"] = act, answer
-            assert act.pop("request_id") and act == {"action": "processing", "processing": "fast"}, act
+            target = first["processing"]["processing_target"]
+            assert target and act.pop("request_id") and act == {"action": "processing", "processing": "fast", "if_target": target}, act
             assert reply.value.status == 200 and answer["applied"] == "next_step", answer
             assert answer["processing"] == {"choice": "fast", "source": "owner", "resolved": "fast"}, answer
             _said(page, f"Fast for this work. {NEXT_STEP}")
@@ -321,7 +325,9 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             assert seen["strip_top_after_receipt"] == seen["strip_top_before_receipt"], \
                 ("the receipt filled its held line: the strip at the sheet's foot did not move", seen)
             seen["fast_sheet"] = page.evaluate(_SHEET)
-            assert seen["fast_sheet"]["scope"] == f"Fast · {WORK_SCOPE_OWN}", seen["fast_sheet"]
+            assert seen["fast_sheet"]["scope"] == (
+                "Fast · for this work from its next call and its new subagents without their own tier, only on this connection"
+            ), seen["fast_sheet"]
             _shot(page, evidence, f"tier-card-fast-{engine}")
             # The whole receipt (asked, sent, served) is also the card's Details line, never its meta line's.
             _close_sheet(page)
@@ -487,7 +493,10 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             main_rows = [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"]
             assert len(main_rows) == 1 and main_rows[0]["selected"] is True, ("Main row follows Settings > Models", sheet)
             _close_sheet(page)
-            role_tier = _state(page)["processing_tiers"]["main"]
+            state = _state(page)
+            role_tier = state["processing_tiers"]["main"]
+            main_target = state["main_chat"]["processing_target"]
+            assert main_target
 
             for tier, word in (("fast", "Fast"), ("economy", "Flex"), ("", "")):
                 _open_sheet(page, MAIN_CAPSULE)
@@ -514,7 +523,8 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
                 if tier == "economy":
                     _shot(page, evidence, f"main-capsule-flex-{engine}")
             assert _sent(writes, "owner/chat-processing") == [
-                {"processing": tier, "scope": "main_chat"} for tier in ("fast", "economy", "")], writes
+                {"processing": "fast", "scope": "main_chat", "if_target": main_target},
+                {"processing": "economy", "scope": "main_chat"}, {"processing": "", "scope": "main_chat"}], writes
             assert not _sent(writes, "owner/chat-model"), "a tier moves no model"
 
             # --- (d) A finger: a 390 px phone. A tap opens a bottom sheet over a scrim and raises no keyboard; every
@@ -620,7 +630,8 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             with page.expect_response(lambda r: r.url.endswith("/api/owner/chat-processing")) as reply:
                 page.keyboard.press("Enter")
             assert reply.value.json()["processing_choice"] == "fast"
-            assert _sent(writes, "owner/chat-processing", "project_id") == [{"processing": "fast", "project_id": room["id"]}], writes
+            assert room["processing_target"] and _sent(writes, "owner/chat-processing", "project_id") == [
+                {"processing": "fast", "project_id": room["id"], "if_target": room["processing_target"]}], writes
             page.wait_for_function("(sel) => document.querySelector(sel)?.getAttribute('aria-checked') === 'true'",
                                    arg=_SEG.format("fast"), timeout=10_000)
             assert page.query_selector(".ui-popup.model-sheet"), "a tier leaves the sheet open"
@@ -722,14 +733,8 @@ def test_default_fallback_tier_matches_the_real_call_and_explicit_standard(direc
     from playwright.sync_api import sync_playwright
 
     server = direct_server_with_data
-    provider = _serve(server, monkeypatch)
-    server['stop_server']()
-    settings_path = server['data_dir'] / 'settings.json'
-    settings = json.loads(settings_path.read_text())
-    settings['OUROBOROS_MODEL_PROCESSING_PREFERENCES'] = json.dumps({'main': 'fast', 'fallback': ['economy']})
-    settings_path.write_text(json.dumps(settings))
+    provider = _serve(server, monkeypatch, fallback_tiers=True)
     provider.broken = {'mock-main'}
-    server['start_server']()
     marker = 'ROOM_WIRE_FALLBACK_TIER'
     provider.hold(marker)
     evidence = _evidence(tmp_path)
@@ -780,20 +785,24 @@ def test_default_fallback_tier_matches_the_real_call_and_explicit_standard(direc
 
 def test_unavailable_inherited_ultrafast_can_be_left_by_keyboard(direct_server_with_data, monkeypatch):  # noqa: F811
     from playwright.sync_api import expect, sync_playwright
+    from ouroboros import config
+    from tests._task_settings_helpers import save_role_choices
 
     server = direct_server_with_data
     _serve(server, monkeypatch)
     server["stop_server"]()
-    path = server["data_dir"] / "settings.json"
-    settings = json.loads(path.read_text())
-    settings["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] = json.dumps({"main": "ultrafast"})
-    path.write_text(json.dumps(settings))
+    # A bare declaration is withheld: only Main's confirmed Ultrafast reaches the room, on a transport that cannot send it.
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "DATA_DIR", server["data_dir"])
+        patch.setattr(config, "SETTINGS_PATH", server["data_dir"] / "settings.json")
+        save_role_choices({}, main_ultrafast=True, OUROBOROS_MODEL_PROCESSING_PREFERENCES=json.dumps({"main": "ultrafast"}))
     server["start_server"]()
 
     with sync_playwright() as pw, pw.chromium.launch(headless=True) as browser:
         page = browser.new_page(viewport=DESK)
         writes = _record(page)
         _load(page, server["url"])
+        assert _state(page)["processing_tiers"]["main"] == "ultrafast"
         room = _post(page, "/api/projects", {"name": "Fixture · inherited Ultra"})["project"]
         _post(page, "/api/owner/chat-model", {"kind": "main", "project_id": room["id"]})  # only following it takes Main's tier
         prefix = _open_project(page, room)
@@ -1031,7 +1040,10 @@ def test_the_main_chats_ultrafast_asks_first_says_what_it_follows_and_a_cancel_s
             expect(dialog).to_have_count(0)
             page.wait_for_timeout(300)
             assert not _sent(writes, "owner/chat-processing"), ("a cancel sends nothing", writes)
-            assert chat_tier() == "" and _state(page)["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": ""}
+            initial = _state(page)["main_chat"]
+            target = initial["processing_target"]
+            assert target and chat_tier() == "" and initial == {
+                "model_choice": {"kind": "main"}, "processing_choice": "", "processing_target": target}
             assert page.evaluate(_CAPSULE, MAIN_CAPSULE)["tier"] == ""
             _shot(page, evidence, f"chat-ultrafast-3-cancelled-{name}")
 
@@ -1040,9 +1052,9 @@ def test_the_main_chats_ultrafast_asks_first_says_what_it_follows_and_a_cancel_s
             with page.expect_response(lambda r: r.url.endswith("/api/owner/chat-processing")) as reply:
                 dialog.get_by_role("button", name="Use Ultrafast").click()
             assert reply.value.json() == {"ok": True, "project_id": "", "processing_choice": "ultrafast",
-                                          "previous_processing_choice": ""}, reply.value.text()
-            # The write names what was asked about: the model, its locality and the profile ('' on Auto), by name alone.
-            assert _sent(writes, "owner/chat-processing") == [{"processing": "ultrafast", "scope": "main_chat", "confirmed": {
+                                          "previous_processing_choice": "", "processing_target": target}, reply.value.text()
+            # The target accompanies the exact model and account confirmation (blank for Auto).
+            assert _sent(writes, "owner/chat-processing") == [{"processing": "ultrafast", "scope": "main_chat", "if_target": target, "confirmed": {
                 "model": "claudexor::codex=gpt-test", "use_local": False, "account": case["account"]}}], writes
             page.wait_for_function("(sel) => document.querySelector(sel + ' .chat-capsule-tier')?.textContent === 'Ultrafast'",
                                    arg=MAIN_CAPSULE, timeout=10_000)
@@ -1050,7 +1062,7 @@ def test_the_main_chats_ultrafast_asks_first_says_what_it_follows_and_a_cancel_s
             assert saved["OUROBOROS_MAIN_CHAT_PROCESSING"].startswith("ultrafast@")
             assert saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] == role_tiers, "Main the role's own tier is not this one"
             state = _state(page)
-            assert state["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": "ultrafast"}
+            assert state["main_chat"] == {**initial, "processing_choice": "ultrafast"}
             assert state["processing_tiers"]["main"] == ""
             _open_sheet(page, MAIN_CAPSULE)
             page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .model-tier-scope')?.textContent.startsWith(words)",
@@ -1110,8 +1122,8 @@ def test_settings_main_ultrafast_is_bound_across_two_tabs(direct_server_with_dat
         level.select_option("ultrafast")
         dialog = first.get_by_role("dialog", name="Ultrafast for Main")
         expect(dialog).to_contain_text("Account: Auto")
-        expect(dialog).to_contain_text("settings file")
-        expect(dialog).to_contain_text("even on a fallback model")
+        expect(dialog).to_contain_text("An older Ouroboros reads Main’s Ultrafast as Default.")
+        expect(dialog).to_contain_text("only on this model and connection with the same account choice, including fallback calls")
         expect(dialog).to_contain_text("subagents inherit the work")
         expect(dialog).to_contain_text("costs on this route is not known")
         dialog.get_by_role("button", name="Cancel").click()
@@ -1158,7 +1170,7 @@ def test_settings_main_ultrafast_is_bound_across_two_tabs(direct_server_with_dat
                 expected[model_key] = target + "gpt-next"
             assert writes[0]["settings"] == expected
             assert set(writes[0]["if_unchanged"]) == {model_key, account_key, "USE_LOCAL_MAIN", tier_key, "ultrafast"}
-        stored = json.loads(path.read_text())
+        stored = read_settings_json_strict(path)
         assert json.loads(stored[tier_key]).get("main", "") == ("ultrafast" if succeeds else "")
         assert json.loads(stored[account_key]).get("main", "") == ("work" if race in ("before_save_account", "after_read") else "")
         final_model = {"before_save_model": "gpt-next", "edited_model": "gpt-next", "edited_model_already_saved": "gpt-third"}
@@ -1217,14 +1229,14 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         form = _role_editor(server, first)
         _type_model(form, "gpt-next")
         _save_main_tier(server, other, "fast")
-        assert json.loads(json.loads(path.read_text())[tier])["main"] == "fast"
+        assert json.loads(read_settings_json_strict(path)[tier])["main"] == "fast"
         before = path.read_bytes()
         with first.expect_response(checker) as refused:
             line = press_editor_save(first)
         assert refused.value.status == 409
         reply = refused.value.json()
         assert reply["code"] == "settings_changed_elsewhere" and reply["saved"] is False
-        assert line.startswith("Not saved. Main's processing is Fast now, set on another device."), line
+        assert line.startswith("Not saved. Fast changed on another device."), line
         assert len(writes) == 1 and path.read_bytes() == before, "no retry on the new tier and no change on disk"
         assert writes[0]["settings"] == {model: "claudexor::codex=gpt-next"}
         assert set(writes[0]["if_unchanged"]) == MAIN_BINDING
@@ -1247,7 +1259,7 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
             held[0].continue_()
         assert response.value.status == 200, response.value.text()
         expect(form.locator("[data-editor-result]")).to_contain_text("Saved")
-        stored = json.loads(path.read_text())
+        stored = read_settings_json_strict(path)
         assert stored[model] == "claudexor::codex=gpt-next" and json.loads(stored[tier])["main"] == "fast"
         # Light keeps its own source (this fixture seeds ``openai-compatible``): the other tab typed only its model.
         assert stored["OUROBOROS_MODEL_LIGHT"] == "openai-compatible::gpt-test", "the unrelated write stands too"

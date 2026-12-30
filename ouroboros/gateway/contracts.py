@@ -1,7 +1,4 @@
-"""Gateway HTTP/WebSocket contracts (v1): descriptive, not runtime validation.
-
-Keep discriminating ``type`` keys required; optional fields use ``NotRequired``."""
-
+"""Gateway contracts v1. Handlers opt into validation. Keep type discriminators required."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
@@ -583,17 +580,15 @@ class MessageAnnotationOutbound(TypedDict):
 
 
 class ProjectCreateRequest(TypedDict, total=False):
-    """POST /api/projects body. ONE source: ``path`` (attach an existing owner folder; only ``init_git`` adds an
-    attach-snapshot commit), ``git_url`` (server-side clone, typed ``auth_required`` on credential failure),
-    ``with_workspace`` (genesis) or none. Name lookup and its legacy exception: CLIENT_CONTRACT §6."""
+    """One source or none for POST /api/projects. Name lookup and legacy exception in CLIENT_CONTRACT §6."""
 
     id: str  # ``project_id`` is accepted as an alias
     name: str
     path: str
     from_picker: bool  # the server's canonical listing path, to be checked again on save
-    init_git: bool
-    git_url: str
-    with_workspace: bool
+    init_git: bool  # only this asks for a snapshot commit on attaching an existing folder by path
+    git_url: str  # server clone, auth_required on credential failure
+    with_workspace: bool  # genesis
     no_folder: bool  # records the choice to keep none; absent, a file-less room's first promoted task provisions one
 
 
@@ -621,6 +616,9 @@ class ProjectEntry(TypedDict, total=False):
     model_choice_copied: bool  # true while that is the starting model, not an owner's choice in the room
     processing_choice: ProcessingTier  # new work, '' = Default
     processing_choice_copied: bool  # an ordinary seed
+    processing_withheld: Literal["fast", "ultrafast"]  # another or unknown payment source
+    processing_target: str  # echo as if_target when choosing acceleration
+    processing_main_route: ChatModelRoute  # addressed row only: Main used to resolve processing_target
     processing_choice_cleared: bool  # explicit Default
     choice_generation: int  # model or tier saves
     provenance: str  # attached|cloned|genesis|none
@@ -851,20 +849,16 @@ class StateResponse(WorkStateFields, ComputersFields):
 
 
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingProgramFailure, OnboardingSubagentsPreviewResponse, RetainedTier,
-    ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState,
-    SettingsTiming,
+    ChatModelChoice, ChatModelRoute, FastBindIds, FileBrowserListResponse, OnboardingProgramFailure, OnboardingSubagentsPreviewResponse, RetainedTier,
+    ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState, SettingsTiming,
 )
 
 
 class AvailableSubagentsSettingsMeta(TypedDict, total=False):
-    """Saved/migrated intent returned beside ``GET /api/settings``.
+    """GET /api/settings never saves the candidate. An automatic roster follows Main and access until edited."""
 
-    ``candidate`` is an unsaved canonical object.  Absence stays ``None``; a
-    read never materializes the value on disk.  ``automatic``: the catalog is
-    the read's own, following Main and access until an edit saves one.
-    """
-
+    fast: Dict[str, str]  # active, held or unbound by subagent_id
+    processing_revisions: Dict[str, str]  # opaque, by subagent_id. Untouched legacy rows have no entry.
     source: str
     diagnostic: str
     diagnostics: list[Dict[str, Any]]
@@ -886,6 +880,9 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
     role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves
+    role_fast_withheld: list[str]  # direct Fast declarations awaiting a choice on this connection
+    main_ultrafast_withheld: bool  # Main declares Ultrafast, but cannot apply it on its current destination
+    fast_bind_ids: FastBindIds  # only active confirmations from this read, absent on older servers
     role_models_authored: list[str]  # model setting keys chosen on disk or by launch rather than proposed; absent when unreadable
     from_environment: list[str]  # on/off keys an operator's launch variable decides, the document read and naming none of them
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
@@ -1404,7 +1401,7 @@ class LogTailResponse(TypedDict, total=False):
 
 class OnboardingCompleteRequest(TypedDict, total=False):
     """Setup draft shared with Preview. Start rechecks eligibility and any requested live subscriptions."""
-    role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
+    role_tiers_if_unchanged: str  # Start checks the bootstrap token before changing access or resetting Main's tier
     connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
     subscriptionsConnected: bool  # at least one subscription is expected after individual omissions
     skipSubscriptionPresets: bool
@@ -1420,6 +1417,7 @@ class OnboardingCompleteRequest(TypedDict, total=False):
     propose_models: List[str]  # roles still the wizard's proposal: preview offers only these (omitted: any, []: none, null: invalid); Start leaves such a Light/Fallbacks equal to the access's proposal unsaved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
     recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
+    processing_recovery_token: str  # Start: as in SettingsSaveRequest
 
 
 class OnboardingPresetProjection(TypedDict):

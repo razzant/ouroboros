@@ -601,7 +601,7 @@ def _choice_context(ctx: Any) -> tuple[str, int]:
 
 
 def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door: str,
-                     args: Mapping[str, Any], geometry: Any) -> Optional[ComputerChoice]:
+                     args: Mapping[str, Any], geometry: Any, supervisor: Optional[Mapping] = None) -> Optional[ComputerChoice]:
     """Open/read one ordinary host quiz. Actual admission is a separate, later claim."""
     from ouroboros.owner_quiz import ComputerOffer
     from ouroboros.presence_owner_contact import contact_identity
@@ -614,9 +614,12 @@ def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door:
         return None
     task, chat = _choice_context(ctx)
     raw = {key: value for key, value in args.items() if key not in {"computer_confirmation", "_resolved_binding"}}
-    # The card names the call and its recipient: host-captured context (when it was selected, the delegating
-    # work's level a queued Auto leaf starts from) is not part of either, so a repeat is the same card.
+    # A change to the payer or the tier since this card was issued needs a new answer.
     selected = {key: value for key, value in snapshot.items() if key not in ("selected_at", "work_effort")}
+    if supervisor:
+        from ouroboros.supervisor_route import processing_source
+
+        selected["supervisor_processing"] = {**processing_source(supervisor), "tier": supervisor.get("processing_preference")}
     fingerprint = _digest([door, task, chat, getattr(ctx, "project_id", "") or "", geometry, raw, selected])
     key = f"one-computer:{fingerprint}"
     quiz, _ = contact_identity(task, "quiz", {}, key)
@@ -698,10 +701,12 @@ def check_computer_model_gateway(gateway: Any, role: str, waiter: Any) -> None:
     check_computer_gateway(gateway, _native_computer_actor(role, waiter).get("placement"))
 
 
-def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Optional[Mapping[str, Any]] = None) -> Tuple[Any, Any]:
+def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Optional[Mapping[str, Any]] = None,
+                prior: Any = None, settings: Optional[dict] = None) -> Tuple[Any, Any]:
     """Place an explicit delegate_start; the admitted choice crosses only the private call stack."""
-    from ouroboros.delegate_shared import _fail
-    from ouroboros.remote_placement import place_delegated
+    from ouroboros.delegate_shared import SubagentSelectionError, _fail
+    from ouroboros.remote_placement import place_continuation, place_delegated
+    from ouroboros.supervisor_route import with_work_tier
 
     args = dict(request if request is not None else options)
     options.pop("computer", None)
@@ -711,8 +716,12 @@ def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Op
             if any(args.get(key) is not None for key in ("computer", "computer_confirmation")):
                 raise ComputerRefusal("computer_continuation_conflict", "Continue keeps the predecessor’s computer.",
                                       definitely_unrun=True)
-            return place_delegated(ctx, snapshot, options["continue_from"]), None
-        placed, label = computer_candidate(ctx, snapshot, args)
+            placed = (place_continuation(snapshot, prior) if prior is not None
+                      else place_delegated(ctx, snapshot, options["continue_from"]))
+            label = ""
+        else:
+            placed, label = computer_candidate(ctx, snapshot, args)
+        placed = with_work_tier(ctx, placed, settings, prior)
         if label:
             if placed["route"]["kind"] != "agent_session":
                 return None, _fail("delegate_start", "api_actor_requires_schedule_subagent",
@@ -732,6 +741,8 @@ def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Op
         return placed, None
     except ComputerRefusal as exc:
         return None, exc.delegate_result()
+    except SubagentSelectionError:
+        raise
     except ValueError as exc:
         return None, _fail("delegate_start", "computer_invalid", str(exc), definitely_unrun=True)
 

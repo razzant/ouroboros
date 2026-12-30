@@ -843,7 +843,6 @@ def main_loop_wire_options(
     one, so an option added here reaches both and one added elsewhere reaches one."""
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.provider_models import provider_for_model
-
     remote = provider_for_model(model, use_local=use_local) not in ("local", "claudexor")
     return {
         "stream": True,
@@ -888,15 +887,16 @@ def prospective_wrapup_attempt_request(
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
     from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
-
-    processing_preference = resolve_processing_preference(model_role, override=processing_preference)
+    binding = {}
+    processing_preference = resolve_processing_preference(
+        model_role, override=processing_preference, model=model, use_local=use_local, options=binding)
+    processing_connection = binding.get("processing_connection", processing_connection)
     if use_local:
         # The copy the send dispatches: an original bound to its destination, the marker off (``LLMClient.chat``).
         target, candidate = llm._prepared_local_candidate(
             bind_projected_originals(messages, model, {}, False), tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
             model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
-
     resolved = None
     if callable(getattr(llm, "_resolve_remote_target", None)):
         from ouroboros.llm_attempt import ConnectionUnavailable
@@ -910,7 +910,7 @@ def prospective_wrapup_attempt_request(
             model=model, provider=provider_for_model(model, use_local=False),
             prompt_tokens_estimate=prompt_tokens,
             max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
-            processing_preference=processing_preference,
+            processing_preference=processing_on_target({}, processing_preference, processing_connection),
             force_unknown_reservation=True,
         ))[0]
 
@@ -997,9 +997,9 @@ def wrapup_model_options(ctx: Any, *, _bind: Any = None, _price_auto: bool = Fal
         else:
             role, account = (_bind or task_model_binding)(task, context_fit_plan=plan, overrides=overrides, send_route=route)
             account = resolve_carried_wrapup_account(owner, role, route, account, overrides)
+        processing = send_processing_options(task["task_metadata"], *route, role, overrides=overrides, account=account)
     return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
-            "model_turn_state": getattr(owner, "model_turn_state", None),
-            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides, account=account)}
+            "model_turn_state": getattr(owner, "model_turn_state", None), **processing}
 
 
 def forced_fit_binding(tools_ctx: Any, ctx: Any, plan: Any) -> Tuple[str, Optional[str]]:

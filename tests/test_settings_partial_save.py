@@ -1016,7 +1016,9 @@ def test_models_role_options_save_only_the_named_entry(document, monkeypatch, ke
     picked = press(before, {"vision": vision})
     assert picked.status_code == 200, picked.text
     saved = _stored(document)
-    assert json.loads(saved[key]) == {"vision": vision} and saved[marker] is True
+    if vision == "fast":
+        assert json.loads(saved[key]) == {"vision": None} and saved["_role_acceleration"] == {"vision": vision}
+    assert json.loads(config.role_tier_document(saved)[key]) == {"vision": vision} and saved[marker] is True
     assert shown()["_meta"]["role_options_saved"][key] == ["vision"]
     assert picked.json()["changes"][key]["token"] == shown()["_meta"]["tokens"][key]
     assert _save(client, {"TOTAL_BUDGET": 21}).status_code == 200
@@ -1135,7 +1137,7 @@ def test_models_explicit_default_keeps_the_common_fast_and_launch_choices_in_unt
     saved = client.post(endpoint, json={"role_options": "vision", "settings": {tiers: {"vision": ""}},
                                         "if_unchanged": tokens}, headers=APP)
     assert saved.status_code == 200, saved.text
-    assert _stored(document)[legacy] == "fast" and json.loads(_stored(document)[tiers]) == {"vision": ""}
+    assert _stored(document)[legacy] is None and json.loads(_stored(document)[tiers]) == {"vision": ""}
     monkeypatch.setenv(tiers, '{"main":"economy","vision":"standard"}')
     colab = build_colab_settings({}, existing=_stored(document))
     assert colab[legacy] == "fast" and json.loads(colab[tiers]) == {"vision": ""}

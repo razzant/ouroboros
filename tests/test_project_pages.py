@@ -475,7 +475,9 @@ def test_a_kept_room_still_opens_by_exact_address_without_reading_the_whole_list
         for key in ("id=p-001", "chat_id=1001"):
             reply = client.get("/api/projects?" + key)
             assert assert_bound("GET /api/projects", reply) == "ProjectListResponse"
-            assert reply.json()["projects"] == [kept]
+            [addressed] = reply.json()["projects"]
+            assert set(addressed.pop("processing_main_route")) == {"model", "use_local"}
+            assert addressed == kept
             dates.assert_called_once_with(tmp_path, chat_id=1001)
             dates.reset_mock()
 

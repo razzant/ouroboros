@@ -38,6 +38,28 @@ def _accepted_switch(live_wait):
     return root, owner, body, decide
 
 
+def test_wait_switch_keeps_confirmed_fast_on_the_edited_fallback_position(live_wait, monkeypatch):
+    from ouroboros import config, provider_connections as pc
+    from tests._native_model_testing import ANOTHER_MODEL as old
+    from tests._task_settings_helpers import save_role_choices
+
+    root, _gateway, _client, owner, _events, decide = live_wait
+    monkeypatch.setattr(config, "SETTINGS_PATH", root / "settings.json")
+    config.SETTINGS_PATH.write_text("{}", encoding="utf-8")
+    before = save_role_choices({"fallback:0": (old, False)},
+                               OUROBOROS_MODEL_FALLBACKS=f"{old}, {MODEL}",
+                               OUROBOROS_MODEL_PROCESSING_PREFERENCES={"fallback": ["fast", ""]})
+    row = {"wait_id": "wait-one", "revision": 1, "task_attempt": 1, "state": "waiting", "role": "fallback:0"}
+    model_wait.mutate_wait(root, "task-one", "wait-one", lambda _: row)
+    owner.waits["wait-one"], owner.revision = dict(row), 1
+    response = decide({"request_id": "fallback-saved", "decision_id": "model_wait:task-one:wait-one", "revision": 1,
+                       "action": "switch", "model": MODEL, "credential_profile_id": "", "use_local": False,
+                       "persist_role": True})
+    assert response.status_code == 202 and json.loads(response.body)["saved"] is True
+    assert json.loads(config.SETTINGS_PATH.read_text())["OUROBOROS_MODEL_FALLBACKS"] == f"{MODEL}, {MODEL}"
+    assert pc.recorded_role_fast(pc.settings_snapshot()) == before
+
+
 def test_failed_mailbox_read_retries_accepted_switch_without_another_post(live_wait, monkeypatch):
     root, owner, _body, _decide = _accepted_switch(live_wait)
     mailbox = owner_mailbox._mailbox_path(root, "task-one")
@@ -16019,6 +16041,78 @@ def test_r40_p2_2_vision_media_reprepare_with_live_execution_ctx_never_pickles_l
             model_role="vision", _execution_ctx=ctx, _turn_stop=lambda: False,
         )
     assert text == "ok:account-c" and seen_pins == ["account-c"]
+@pytest.mark.parametrize("source,away_tier", [
+    ("main", ""), ("safety", ""), ("chat", "standard"), ("card", "ultrafast"),
+    ("helper-main", ""), ("helper-card", "ultrafast"), ("reviewer", ""),
+])
+def test_ultrafast_uses_the_accepted_profile_and_the_scope_of_its_own_choice(live_wait, monkeypatch, source, away_tier):
+    from ouroboros import llm_claudexor, model_slots, route_choice
+    from ouroboros.review_records import ReviewSlot, apply_review_model_override
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, '{"main":"account-a"}')
+    monkeypatch.setenv(model_slots.MODEL_PROCESSING_PREFERENCES_KEY,
+                       json.dumps({"main": "ultrafast" if source in ("main", "safety") else "standard"}))
+    place, role, metadata = [MODEL, False], "main", {}
+    if source == "safety":
+        role = "safety"
+        monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "")
+        monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", "")
+    elif source == "card":
+        metadata["processing"] = route_choice.processing_carrier("owner", "ultrafast", place)
+    elif source in ("chat", "reviewer"):
+        # The author's chat confirmation must not reprice a reviewer using its own frozen profile.
+        pin = "account-b" if source == "reviewer" else "account-a"
+        metadata["processing"] = {"source": "room", "tier": "ultrafast", "route": [*place, pin]}
+    elif source.startswith("helper"):
+        role = "subagent:child"
+        metadata = {"delegation_role": "subagent", "configured_subagent": {
+            "selected_subagent_id": "child", "processing_preference": "ultrafast",
+            "processing_chosen_on": place if source == "helper-card" else [*place, "account-a"],
+            "route": {"kind": "api_model", "target_id": MODEL, "credential_profile_id": "account-a"}}}
+    owner.tool_context = SimpleNamespace(task_metadata=metadata)
+    if source == "reviewer":
+        seat = ReviewSlot("main", MODEL, session_profile="account-a", processing_preference="ultrafast")
+        role, tier = seat.model_role, seat.processing_preference
+    else:
+        tier = model_slots.send_processing_options(metadata, *place, role, account="account-a")["processing_preference"]
+    assert tier == "ultrafast"
+
+    def request(profile, preference):
+        target = {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model",
+                  "processing_preference": preference, "processing_preferences": ["standard", "ultrafast"]}
+        payload = llm_claudexor._request(target, [result()["message"]], None,
+                                         {"model_role": role, "model_account_override": profile})
+        assert payload["account"] == ({"mode": "pin", "profileId": profile} if profile else
+                                      {"mode": "auto", "preferredProfileId": "account-a"})
+        assert payload["options"].get("processingPreference", "") == target["processing_preference"]
+        return target["processing_preference"]
+
+    # The account that actually goes on the request wins over the profile in live Settings.
+    with model_wait.operation_wait_scope(owner):
+        assert request("account-a", tier) == "ultrafast"
+        if source == "reviewer":
+            def switch(row, pin):
+                return apply_review_model_override(row, {role: {
+                    "model": MODEL, "use_local": False, "model_account_override": pin}})
+            away = switch(seat, "account-b")
+            assert request("account-b", away.processing_preference) == away_tier
+            back = switch(away, "account-a").processing_preference
+        else:
+            assert request("account-b", tier) == request("", tier) == away_tier
+            held = model_slots.WaitTier(dict(model=MODEL, use_local=False, processing_preference=tier))
+
+            def switch_to(profile):
+                moved = held.on(dict(model=MODEL, use_local=False, model_account_override=profile))
+                return model_slots.moved_send_processing_options(
+                    metadata, moved["processing_preference"], *place, role, account=profile)["processing_preference"]
+
+            assert request("account-b", switch_to("account-b")) == away_tier
+            back = switch_to("account-a")
+        assert request("account-a", back) == "ultrafast"
+
+
 
 
 def test_r40_p2_3_verified_vision_retry_auto_rebinds_on_account_only_edit(live_wait, monkeypatch):

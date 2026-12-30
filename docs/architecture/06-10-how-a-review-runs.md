@@ -4,13 +4,15 @@ I pay for a review in rounds, at most `OUROBOROS_REVIEW_MAX_CYCLES`, and read it
 
 ### Review delivery
 
-**Three ways to reach a reviewer.** A **round** asks several reviewers at once, and each has a **seat** in it. The reviewer's row in the list of agents says how the request goes out (§7 "Review pool"):
+**Three ways to reach a reviewer.** A **round** asks several reviewers at once. Each has a **seat** whose agent row determines delivery (§7 "Review pool").
 
-- A **packet** seat is one request to a model API. The model has no tools, so it judges only what the request carries.
-- A **native** seat is a model API that reads the subject itself, with read-only tools of the host.
-- A **hosted** seat is one run of an outside agent in the engine, Claudexor, with tools of its own. It is recorded, cancelled and settled like any other delegated run (§6.9).
+- A **packet** seat judges one model API request's contents without tools.
+- A **native** seat uses a model API and read-only host tools to examine the subject.
+- A **hosted** seat runs an outside agent with its own tools in Claudexor, recorded, cancelled and settled like any delegation (§6.9).
 
-**No other reviewer steps in.** A failed route costs that seat its answer. The host never substitutes another model, agent or paid API: my human chooses who reads and who is paid. Only my human can replace a model or account, and only at a model API. The host asks the engine for the named model alone; the record says if an older engine cannot promise that.
+**No other reviewer steps in.** My human chooses who reads and gets paid. A route failure loses that answer. Only my human can replace a model or account, only on API seats. The engine gets one named model. The record notes older engines unable to promise it.
+
+Packet and native seats price and send each attempt on its acting route (`review_records.review_processing`, §6.2). A switch back can reuse held acceleration only with matching payer evidence. That evidence stays out of the saved seat.
 
 A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is as a rule sent once. An answer in the wrong form buys no second review. From a packet it counts as no answer. A native seat is asked once more, in the same conversation, for its verdict in the form. If none comes that counts, or it is clean although the first held findings that could not be counted, and always for an outside agent, my Light model, the small one for side work, as a rule tries once to put the words into the form.
 
@@ -56,7 +58,7 @@ Code: `tools/parallel_review.py`, `tools/review_brief_coupling.py` (Part 2), `to
 
 ### Prompt size, density and windows
 
-The packet of a commit, a change or a plan holds at most `REVIEW_PROMPT_TOKEN_BUDGET` estimated tokens, and less if the windows of its readers are smaller. The host counts four characters as one token and corrects this by what it has measured on the seat's route, or by a careful guess. Before the packet of a commit or a change loses whole files or is refused, the host may send a paid sample of it, at most 80,000 characters, to each seat for which it seems too large and which has no fresh measurement.
+The packet of a commit, change or plan holds at most `REVIEW_PROMPT_TOKEN_BUDGET` estimated tokens, less for smaller windows. The host estimates four characters per token, adjusted by a measurement on the seat's route or a careful guess. Before dropping whole files or refusing a commit or change packet, the host may send a paid sample (at most 80,000 characters) to each cold seat it would overflow. The sample uses that seat's captured tariff and payer condition.
 
 Without evidence about its window a row at a model API is as a rule taken to have a million tokens, because too low a guess would cancel a review that fits.
 
