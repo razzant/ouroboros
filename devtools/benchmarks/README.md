@@ -29,6 +29,10 @@ runtime core and are not packaged as app runtime code.
   prepare/package-only).
 - `ple/` — [Physical Engineering's Last Exam competition entry](ple/README.md).
   Runs the isolated server and native agents on the kit's injected model.
+- `posttrain_bench/` — [PostTrainBench](posttrain_bench/README.md) through
+  upstream's own Harbor launcher on Modal: ten hours on an H100 to post-train a
+  small model. Runs Ouroboros or Claude Code as the paired side; upstream's
+  code judges and scores.
 - `continual_learning/` — launcher wrapper for the EXTERNAL CL-Bench
   (continual-learning-bench.com) runner: strictly sequential memory /
   continual-learning runs against a live Ouroboros agent (evolution off).
