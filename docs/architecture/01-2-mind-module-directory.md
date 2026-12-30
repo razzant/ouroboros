@@ -107,6 +107,7 @@ context_attempt_reader.py, context_report_archive.py — viewers of saved model 
 context_timing.py, finalization_timing.py, checkpoint_waits.py — timing of context builds, delivery and host waits (§6.1, §6.14)
 process_logging.py — the logs `server.log` and `agent_stdout.log` (PERSISTENCE)
 task_source_store.py, task_source_views.py, task_source_export.py, source_retention.py, child_promotion_retry.py — a task's saved sources (§10 invariant 32)
+call_record_fold.py, task_source_dense.py, call_cards.py — a finished task's call records in a dense form, and a call's card wherever it lies (PERSISTENCE)
 evidence_packs.py, evidence_index_retry.py, evidence_part_cache.py, evidence_xz.py, unpack_evidence.py — evidence that older versions packed as `.xz` (PERSISTENCE)
 storage.py, storage_deleted.py, storage_removers.py — the count of what lies on disk (§3)
 storage_free.py, storage_free_view.py, storage_free_receipts.py, payload_release.py, ouroboros/tools/control_storage.py — freeing disk space (CLIENT_CONTRACT §15)

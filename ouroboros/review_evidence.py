@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 
 def _commit_source_payload(ctx: Any, ref: dict, *, manifest: bool = False) -> dict:
     """Read an exact selected redacted source, never scan the observability store."""
-    from ouroboros.observability import read_blob_ref
+    from ouroboros.observability import read_blob_ref, read_call_manifest_ref
     from ouroboros.tool_access import canonical_data_root
 
     errors = []
@@ -30,17 +30,8 @@ def _commit_source_payload(ctx: Any, ref: dict, *, manifest: bool = False) -> di
         try:
             source = ref
             if manifest:
-                path = pathlib.Path(str(ref.get("path") or "")).resolve(strict=True)
-                path.relative_to(pathlib.Path(root).resolve() / "observability" / "calls")
-                raw = path.read_bytes()
-                if hashlib.sha256(raw).hexdigest() != ref.get("sha256"):
-                    raise ValueError("call manifest digest mismatch")
-                record = json.loads(raw)
-                if record.get("task_id") != ctx.task_id or record.get("call_id") != ref.get("call_id"):
-                    raise ValueError("call manifest identity mismatch")
-                if record.get("call_type") != "llm_response":
-                    raise ValueError("selected model response is unavailable or failed")
-                source = record["redacted_projection_ref"]
+                source = read_call_manifest_ref(pathlib.Path(root), ref, task_id=ctx.task_id,
+                                                call_types=("llm_response",))["redacted_projection_ref"]
             payload = read_blob_ref(pathlib.Path(root), source, task_id=ctx.task_id)
             if not isinstance(payload, dict):
                 raise ValueError("selected source is not an object")

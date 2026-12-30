@@ -24,7 +24,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from typing import Any
 
-from ouroboros import evidence_packs as packs, store
+from ouroboros import call_cards, evidence_packs as packs, store
 from ouroboros.evidence_part_cache import LegacyWholeRead, PackedPartReplay, PackedReadOrder, may_have_packs
 from ouroboros.utils import file_identity
 
@@ -843,19 +843,29 @@ class RetentionWalk:
             pass
 
     def _displaced(self, task, target):
-        """The card that lies at TARGET in the parent now and its file's facts, ``None`` for none. Through no link: what lies
-        behind one is not the parent's."""
-        from ouroboros import observability as obs
+        """The card that lies at TARGET in the parent now, a file or moved (its task was folded before this history came),
+        and its file's facts; ``None`` for none. Through no link: what lies behind one is not the parent's."""
+        from ouroboros import observability as obs, task_source_store as tss
         from ouroboros.confined_files import open_regular_file
 
         if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
             raise InvalidRetainedSource("linked call inventory destination", target.parent)
-        try:
+        info = None
+
+        def look():
+            nonlocal info
             handle, info = open_regular_file(target.parent, target.name)
+            with handle:
+                return handle.read()
+
+        try:
+            return call_cards.read(target, look=look), info
         except FileNotFoundError:
             return None, None
-        with handle:
-            return handle.read(), info
+        except packs.EvidenceCorrupt:
+            if store.is_sqlite_file(tss.call_container_path(self.parent, task)):
+                raise  # the card this one displaces can lie there still: owed, as while the container is busy
+            return None, None
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs
