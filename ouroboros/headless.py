@@ -17,6 +17,7 @@ from hashlib import sha256
 from typing import Any, BinaryIO, Dict, Iterable, List, Literal, Optional, Sequence, Tuple  # noqa: F401
 from uuid import uuid4
 
+from ouroboros.artifact_storage import compress_in_place
 from ouroboros.contracts.task_constraint import normalize_task_constraint  # noqa: F401
 from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
@@ -890,6 +891,7 @@ def _file_artifact(kind: str, path: pathlib.Path, **facts: Any) -> Dict[str, Any
 def _memory_export_artifact(directory, payload, task, *, fsync=False, staging=None):
     path = directory / "memory_export.json"
     atomic_write_json(staging or path, payload, trailing_newline=True, fsync=fsync)
+    compress_in_place(staging or path)  # before it is measured, as a patch is
     row = _file_artifact("memory_export", staging or path, memory_mode=str(task.get("memory_mode") or ""))
     return {**row, "path": str(path), "name": path.name}
 

@@ -817,7 +817,7 @@ def test_the_compressor_never_publishes_a_file_back_after_the_release(finished):
         return task_custody.task_custody_lock(root, TASK, timeout_sec=0)
 
     with task_custody.task_custody_lock(root, TASK, timeout_sec=1):  # the release holds it
-        assert artifact_storage._compress_macos(path, before, None, False, serial) == "busy"
+        assert artifact_storage._compress_macos(path, before, None, serial) == "busy"
 
     def released_first():  # the owner's release took the lock first and moved the file after the hash
         os.rename(path, store_dir / "moved-away")

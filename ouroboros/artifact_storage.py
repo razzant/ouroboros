@@ -20,7 +20,6 @@ import os
 import pathlib
 import shutil
 import stat
-import subprocess
 import sys
 import zlib
 from contextlib import nullcontext
@@ -44,9 +43,9 @@ STAT_SKIPS = ("not_regular", "dataless", "small", "linked", "compressed_already"
 # What is decided without reading the file (that lstat, or one more question to the volume): a paced pass
 # counts the last three, and none of these is part of what it may read in one run.
 UNREAD_SKIPS = (*STAT_SKIPS, "shared", "share_unknown", "read_only")
+FIRST_BLOCK_SKIPS = ("incompressible", "low_space")  # decided after one block; a later outcome read the whole file, as a rule
 _SIBLING_TAG = "decmpfs"  # the compression sibling's own tag inside the atomic signature
 _SF_DATALESS = 0x40000000  # <sys/stat.h>: an evicted (File Provider) file; reading it would download it
-_UTILITY_DISK = ("/usr/sbin/taskpolicy", "-d", "utility")  # a program run at the utility disk tier (macOS)
 _REFUSES_TIMES = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
 
 
@@ -205,6 +204,11 @@ def is_compression_sibling(name: str) -> bool:
     return is_atomic_temp(name) and name.rsplit(".tmp.", 1)[0].endswith("." + _SIBLING_TAG)
 
 
+def compression_sibling_of(name: str) -> str:
+    """The name of the file whose compression sibling NAME is, or ``""``."""
+    return name.rsplit(".tmp.", 1)[0][1:-len(_SIBLING_TAG) - 1] if is_compression_sibling(name) else ""
+
+
 def compression_supported() -> bool:
     """Transparent compression exists here: decmpfs on macOS, NTFS on Windows. Linux, Docker and Colab
     keep ordinary files: Btrfs needs its compression attribute BEFORE the data write."""
@@ -218,7 +222,7 @@ def compress_in_place(path: pathlib.Path, *, owned: Optional[Callable[[], bool]]
 
 
 def compression_outcome(path: pathlib.Path, *, owned: Optional[Callable[[], bool]] = None,
-                        background: bool = False, serial: Optional[Callable[[], Any]] = None) -> str:
+                        serial: Optional[Callable[[], Any]] = None) -> str:
     """Compress PATH in place, logical size, bytes and sha256 preserved, or say why it stayed: the one
     floor every caller shares. ``unsupported`` off macOS and Windows; one ``lstat`` decides
     ``not_regular``, ``dataless`` (macOS: evicted, a read would download it), ``small`` (under 64 KiB),
@@ -227,13 +231,13 @@ def compression_outcome(path: pathlib.Path, *, owned: Optional[Callable[[], bool
     ``share_unknown`` when the volume does not say: compressing a shared file would unshare it), Windows
     a read-only one (``read_only``: its file control needs a writable handle); a first 64 KiB block zlib
     cannot shrink by one allocation block is ``incompressible``; free space below the file's size is
-    ``low_space``. macOS hashes, writes a ``ditto --hfsCompression`` sibling (``compression_sibling``;
-    BACKGROUND, the ``record_compression`` job's, runs it at the utility disk tier through ``taskpolicy``),
-    verifies and fsyncs it, takes SERIAL (a context yielding whether it holds the record's owner lock, the task's
-    custody lock the owner's Storage release shares; else ``busy``) around asking OWNED (else ``not_owned``), the
-    re-stat of the original (device, inode, size, mtime: else ``changed``) and the replace, then syncs the folder (``store.fsync_directory``); NTFS
-    asks OWNED, compresses in place through its file control and verifies the bytes after. Anything else is
-    ``failed``, the original untouched."""
+    ``low_space``. macOS writes a compressed sibling while it hashes (``compression_sibling``,
+    ``_write_compressed``: nothing gained by the whole is ``no_gain``), reads it back against that hash, fsyncs it, takes SERIAL (a context yielding whether it
+    holds the record's owner lock, the task's custody lock the owner's Storage release shares; else ``busy``)
+    around asking OWNED (else ``not_owned``), the re-stat of the original (``file_identity``: else
+    ``changed``) and the replace, then syncs the folder (``store.fsync_directory``); NTFS asks OWNED, compresses
+    in place through its file control and verifies the bytes after. Anything else is ``failed``, the original
+    untouched."""
     path = pathlib.Path(path)
     if not compression_supported():
         return "unsupported"
@@ -243,9 +247,9 @@ def compression_outcome(path: pathlib.Path, *, owned: Optional[Callable[[], bool
         if reason:
             return reason
         if sys.platform == "darwin":
-            return _compress_macos(path, before, owned, background, serial)
+            return _compress_macos(path, before, owned, serial)
         return _compress_ntfs(path, owned)
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return "failed"
 
 
@@ -337,22 +341,71 @@ def _extended_attribute(path: pathlib.Path, attribute: int, layout: str) -> Opti
     return struct.unpack_from("=" + layout, answer.raw, 24)[0]
 
 
+def _write_compressed(path: pathlib.Path, temporary: pathlib.Path, before: os.stat_result) -> Optional[Dict[str, Any]]:
+    """Write PATH (BEFORE: its stat) to a vacant TEMPORARY as a file macOS compresses transparently, with PATH's mode,
+    times, ACL and extended attributes: LZFSE blocks of 64 KiB in the resource fork, behind a table of where each one
+    ends, and the ``com.apple.decmpfs`` attribute that names this form (type 12) and the size. The system reads such
+    a file as PATH's own bytes. Returns their size and sha256, or None where nothing is gained: the blocks do not
+    shrink, or PATH has a resource fork of its own. Written here because ``ditto --hfsCompression`` leaves any file
+    over 512 MiB plain, with exit 0 and no word, so the largest results stayed uncompressed for good."""
+    import ctypes
+    import struct
+
+    system, codec = ctypes.CDLL(None, use_errno=True), ctypes.CDLL("/usr/lib/libcompression.dylib")
+    source, target, lzfse = os.fsencode(path), os.fsencode(temporary), 0x801  # COMPRESSION_LZFSE, <compression.h>
+    system.getxattr.restype = ctypes.c_ssize_t
+    if (own := system.getxattr(source, b"com.apple.ResourceFork", None, ctypes.c_size_t(0), 0, 0x1)) > 0:  # NOFOLLOW
+        return None
+    if own < 0 and ctypes.get_errno() != errno.ENOATTR:  # not "it has none": what it has would be lost
+        raise OSError(ctypes.get_errno(), "the file's resource fork could not be asked for", str(path))
+    encode = codec.compression_encode_buffer
+    encode.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int)
+    encode.restype = codec.compression_encode_scratch_buffer_size.restype = ctypes.c_size_t
+    scratch = ctypes.create_string_buffer(codec.compression_encode_scratch_buffer_size(lzfse))
+    packed = ctypes.create_string_buffer(FLOOR_BYTES)
+    ends = [4 * (-(-before.st_size // FLOOR_BYTES) + 1)]  # the table stands first: its own end, then each block's
+
+    class Blocks:
+        @staticmethod
+        def write(chunk: bytes) -> None:
+            for at in range(0, len(chunk), FLOOR_BYTES):
+                block = chunk[at:at + FLOOR_BYTES]
+                size = encode(packed, len(block) - 1, block, len(block), scratch, lzfse)  # 0: it does not shrink
+                fork.write(memoryview(packed)[:size] if size else b"\xff" + block)  # 0xff: a block kept as it is
+                ends.append(ends[-1] + (size or len(block) + 1))
+
+    with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as made:
+        # COPYFILE_ACL | COPYFILE_XATTR, first: it clears the attributes that stand on the target.
+        if system.copyfile(source, target, None, 0x1 | 0x4) != 0:
+            raise OSError(ctypes.get_errno(), "the file's attributes could not be copied", str(path))
+        with open(os.path.join(temporary, "..namedfork", "rsrc"), "wb", buffering=1 << 20) as fork:  # not a write a block
+            fork.seek(ends[0])
+            measured = stream_artifact_file(path, Blocks)
+            if ends[-1] + _BLOCK > min(before.st_size, before.st_blocks * 512) or ends[-1] > 0xFFFFFFFF:
+                return None  # a file with holes takes less than its size, and the table's numbers have 32 bits
+            fork.seek(0)
+            fork.write(struct.pack(f"<{len(ends)}I", *ends))
+            fork.flush()
+            os.fsync(fork.fileno())  # a fork is a stream of its own: syncing the file does not promise it
+        header = struct.pack("<4sIQ", b"fpmc", 12, before.st_size)
+        if system.fsetxattr(made.fileno(), b"com.apple.decmpfs", header, ctypes.c_size_t(len(header)), 0, 0x20) != 0:
+            raise OSError(ctypes.get_errno(), "the volume takes no compressed file", str(path))  # XATTR_SHOWCOMPRESSION
+    os.chflags(temporary, stat.UF_COMPRESSED | before.st_flags & (stat.UF_HIDDEN | stat.UF_NODUMP))
+    os.chmod(temporary, stat.S_IMODE(before.st_mode))
+    os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))  # last: the flag itself moves the time
+    return measured
+
+
 def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[Callable[[], bool]],
-                    background: bool = False, serial: Optional[Callable[[], Any]] = None) -> str:
-    from ouroboros.config import ARTIFACT_COMPRESSION_TIMEOUT_SEC
+                    serial: Optional[Callable[[], Any]] = None) -> str:
     from ouroboros.store import fsync_directory
 
-    expected = stream_artifact_file(path)
     temporary = compression_sibling(path)  # a hard kill's leftover is reaped (own tag), never a deliverable
     try:
-        subprocess.run(
-            [*(_UTILITY_DISK if background else ()), "/usr/bin/ditto", "--hfsCompression", str(path), str(temporary)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=ARTIFACT_COMPRESSION_TIMEOUT_SEC,
-        )
-        stream_artifact_file(temporary, expected=expected)
-        if not getattr(os.lstat(temporary), "st_flags", 0) & stat.UF_COMPRESSED:
-            return "incompressible"
+        expected = _write_compressed(path, temporary, before)
+        if expected is None:
+            return "no_gain"
+        stream_artifact_file(temporary, expected=expected)  # as every reader will: through the system's own expansion
         # A record may already be someone's synced copy (an archive whose original was let go): its verified
         # replacement reaches the disk before it takes the name, as the record's own writer synced it.
         reader = os.open(temporary, os.O_RDONLY)
@@ -366,9 +419,7 @@ def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[
                 return "busy"
             if owned is not None and not owned():  # it may wait on the store: before the last look, never after
                 return "not_owned"
-            now = os.lstat(path)
-            if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
-                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+            if file_identity(os.lstat(path)) != file_identity(before):
                 return "changed"  # a writer touched it since (or the owner released it): its state wins
             os.replace(temporary, path)
         fsync_directory(path.parent)  # and its new entry, where the platform syncs a directory
