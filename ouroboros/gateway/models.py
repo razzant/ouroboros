@@ -107,6 +107,17 @@ def _build_model_catalog_entry(
     }
 
 
+def _catalog_rows(payload: object) -> list[dict]:
+    """A failed /models read must not replace a key's known capabilities with an empty list."""
+    if not isinstance(payload, dict) or payload.get("error") is not None or not isinstance(payload.get("data"), list):
+        # The server's message may echo its Authorization header. Only this fixed reason reaches logs and the UI.
+        raise ValueError("Provider returned an error or invalid model catalog")
+    rows = [row for row in payload["data"] if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()]
+    if payload["data"] and not rows:
+        raise ValueError("Provider returned no usable model IDs")
+    return rows
+
+
 async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
     api_key: str, base_url: str,
@@ -120,8 +131,7 @@ async def _fetch_openrouter_model_catalog(
     response = await client.get(base + "models",
                                 headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+    raw_models = _catalog_rows(response.json())
 
     if record_image_input:  # a saved connection's read states its route's image, video, audio and file inputs
         from ouroboros.vision_routing import record_catalog_image_input
@@ -133,8 +143,8 @@ async def _fetch_openrouter_model_catalog(
 
     models: list[dict] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id or (public and "/" not in model_id):
+        model_id = item["id"].strip()
+        if public and "/" not in model_id:
             continue
         entry = _build_model_catalog_entry(
             "openrouter",
@@ -182,8 +192,7 @@ async def _fetch_openai_compatible_model_catalog(
         **({"follow_redirects": False} if (target or {}).get("follow_redirects") is False else {}),
     )
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+    raw_models = _catalog_rows(response.json())
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
@@ -193,9 +202,7 @@ async def _fetch_openai_compatible_model_catalog(
 
     models: list[dict[str, str]] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id:
-            continue
+        model_id = item["id"].strip()
         # AI/ML API lists every surface in one /models, each row typed. Checked 2026-12-12 (public GET, no key; both
         # /v1/models and /v1/models?include=all): 1504 rows, all typed, 357 ``openai/chat-completions``, among them
         # the default ids. Re-check with those two reads. The chat lane sends to /chat/completions, so the picker
@@ -242,7 +249,7 @@ async def _fetch_anthropic_model_catalog(
     )
     response.raise_for_status()
     data = response.json()
-    raw_models = data.get("data", []) or []
+    raw_models = _catalog_rows(data)
     if data.get("has_more"):
         raise ValueError("the Anthropic /models catalog did not fit in one page of 1000 models")
 
@@ -254,9 +261,7 @@ async def _fetch_anthropic_model_catalog(
 
     models: list[dict[str, str]] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id:
-            continue
+        model_id = item["id"].strip()
         models.append(
             _build_model_catalog_entry(
                 "anthropic",
@@ -1206,7 +1211,7 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
         public["error"] = str(result.get("error") or "Model request failed")
     if result.get("caution"):  # the request went to a server that named no program: said whatever the outcome
         public["caution"] = str(result["caution"])
-    if result.get("model"):  # the model ID a Kimi or Hopscotch Test named (llm_probe._tested_model)
+    if result.get("model"):  # the model ID a profiled Test named (llm_probe._tested_model)
         public["model"] = str(result["model"])
     withheld = get_args(get_args(get_type_hints(ProviderTestResponse, include_extras=True)["code"])[0])
     if not public["ok"] and result.get("code") in withheld:  # what kept a compatible send back
