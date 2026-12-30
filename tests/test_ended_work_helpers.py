@@ -1051,13 +1051,22 @@ def test_a_durable_resume_grant_at_the_last_moment_keeps_the_helper(env, monkeyp
 
 
 def test_a_technical_stops_continue_lost_at_the_last_moment_keeps_the_helper(env, monkeypatch):
+    """An ordinary write keeps an admitted claim (``owner_model.preserve_carrier``), so the loss is put into the stored
+    record itself; the cancelled write must read that record again in its own transaction."""
+    from ouroboros.task_store import patch_document
+
     _technical(env)
     _paused_helper(env.root, env.monkeypatch)
     _continued(env, ROOT, "work-next")
     assert close_abandoned_helpers() == [CHILD]
-    fired = _fire_before_write(env, monkeypatch, "inside_write", lambda: _continued(env, ROOT, "work-next", state="bound"))
-    assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "not_found"}
-    assert fired
+
+    def lose():
+        patch_document(env.root, ROOT, lambda row: {**row, "continued_by": {**row["continued_by"], "state": "bound"}})
+
+    fired = _fire_before_write(env, monkeypatch, "inside_write", lose)
+    outcomes = sweep_cancel_intents(now=time.time() + 3600)
+    assert fired and load_task_result(env.root, ROOT)["continued_by"]["state"] == "bound"
+    assert outcomes == {CHILD: "not_found"}
     _withdrawn(env)
 
 

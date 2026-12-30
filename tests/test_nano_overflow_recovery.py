@@ -1267,7 +1267,8 @@ def test_a_card_answered_inside_a_fallbacks_request_keeps_the_work_alive_on_what
     key without money: a card opens in it, and my human pays and presses Retry, or chooses another model there. The request
     is prepared anew inside the same call, from the view the work had, in the form that holds this length on the model they
     chose: Nano again for the same one or one as narrow, Max for a wide one."""
-    from ouroboros import loop, loop_model_call
+    from contextlib import nullcontext
+    from ouroboros import loop, loop_model_call, model_wait
 
     monkeypatch.setitem(loop_world.WINDOWS, "narrow", 280_000)
     calls, dispatch = [], loop._call_round_model
@@ -1280,7 +1281,13 @@ def test_a_card_answered_inside_a_fallbacks_request_keeps_the_work_alive_on_what
         if kwargs["model"] == "small" and not answered:
             step = calls[-1]
             answered.append((step.active_model, work.sent[-1].mode))
-            loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
+            waiter = model_wait.current_model_wait()
+            scope = (nullcontext() if (chosen == "small" or waiter is not None)
+                     else model_wait.operation_wait_scope(SimpleNamespace(overrides={}, tool_context=step.tools._ctx)))
+            with scope:
+                if chosen != "small":
+                    model_wait.current_model_wait().overrides[step.model_role] = {"model": chosen, "use_local": False}
+                loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
             answered.append((step.active_model, step.active_context_mode))
         elif size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
             _too_long()

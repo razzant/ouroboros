@@ -482,7 +482,7 @@ def admit_owner_turn(
     client_msg_id = _client_message_id(task_metadata)
     task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata, admission_author)
     root = pathlib.Path(str(task.get("drive_root") or "") or _pool().DRIVE_ROOT)
-    _stamp_admitted_choice(task, root)
+    opening_project = _stamp_admitted_choice(task, root)
     report_ref = (admission_author or {}).get("late_report_ref")
     quiz = not admission_author and _deferred_quiz_source(task_metadata)
     intake = open_owner_intake(task, root)  # before its row exists: a carrier only ever replaces the fact
@@ -543,7 +543,7 @@ def admit_owner_turn(
                         role="system", system_type="task_not_started")
                     return None
             meta = None if closed_quiz_intake or deferred else admit_turn(
-                task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False,
+                task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False, opening_project=opening_project,
                 reply_expected=reply_expected({"metadata": task_metadata or {}}),
             )
             if meta is not None:
@@ -557,6 +557,8 @@ def admit_owner_turn(
             _notice(root, task)  # the answer stands, but this cut has accepted no new work for it
             return None
         if deferred:
+            if opening_project is not None:  # the queue still has to admit this default
+                task["_project_admission"] = opening_project
             if update_return != "":
                 from supervisor.update_quiz_turn import defer_quiz_turn
 
@@ -589,21 +591,27 @@ def admit_owner_turn(
             close_owner_intake(task, root)
 
 
-def _stamp_admitted_choice(task: Dict[str, Any], root: Any) -> None:
-    """Before Q: the model and tier this turn starts on, chosen once as its words are accepted as work of their own
-    and kept on the seed, so its queue row holds them from its first moment (``route_choice.capture_lead``: its
-    room's saved choice, the Main chat's own without a room, the decided Default included). What the chip chooses
-    while the turn waits for a carrier, is stopped, paused or resumed reaches only work accepted after it. Words
-    accepted as new work already carry what their acceptance assigned (``_seed_task``), and a Reply or a command
-    given to a running work starts no turn here. An unreadable room or a failure stamps nothing: the carrier's
-    first step captures then, as it always did (``prepare_conversation_task``). Never raises."""
+def _stamp_admitted_choice(task: Dict[str, Any], root: Any) -> Optional[dict]:
+    """Before Q, stamp the model and tier (including Default) and return the owner's Project choice from
+    that same read. Later edits reach new work only. Keep choices already assigned by Send as new work.
+    The carrier still binds after staging and captures anything unreadable here."""
+    basis = None
     try:
+        from ouroboros.composer_cognition import read_room
+        from ouroboros.project_admission import project_admission_basis
         from ouroboros.route_choice import capture_lead
+        from ouroboros.workspace_admission import room_lens_applies
 
-        capture_lead(task, root)
+        room = None
+        if (pid := task.get("project_id")) and not task.get("admission_author"):
+            room = read_room(root, pid)
+            if room["id"] == pid and room["chat_id"] == task["chat_id"]:
+                basis = project_admission_basis(pid, room, frozen=not room_lens_applies(task))
+        capture_lead(task, root, project=room)
     except Exception:
         log.warning("turn %s: its model and tier were not captured at admission; its carrier captures them",
                     task.get("id"), exc_info=True)
+    return basis
 
 
 def open_owner_intake(task: Dict[str, Any], root: Any) -> str:
@@ -799,15 +807,8 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         from ouroboros.gateway.card_decision import card_press_model_text
 
         task["text"] = card_press_model_text(root, task_metadata.get("card_press"), text)
-    # v6.52.0 (P1, full desktop unify): route the WHOLE desktop attachment set
-    # (any type) through the shared staging substrate so the agent gets EVERY
-    # attachment — images natively via attachment_images + non-images via the
-    # read_file(root='artifact_store', path='attachments/...') manifest — exactly
-    # like the CLI/API/GAIA path. The uploads are resolved from data/uploads/ in
-    # ws._chat_attachment_uploads and carried as task['metadata'].
-    # On a non-empty manifest we DROP the legacy inline image so the same
-    # image is not double-injected; on absent/empty uploads (older clients, the
-    # single-image seam) the legacy inline source stays untouched.
+    # Stage the whole desktop upload set as for CLI/API: native images plus the artifact_store manifest.
+    # Only a non-empty manifest replaces the legacy inline image, so older clients keep their single image.
     uploads = task_metadata.get("chat_attachment_uploads")
     if uploads:
         from ouroboros.artifacts import (
@@ -911,7 +912,7 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         else:
             try:
                 if needs_basis and not deferred_quiz:
-                    basis = direct_turn_basis(root, pid)
+                    basis = (task.get(PREPARE_KEY) or {}).get("project") or direct_turn_basis(root, pid)
                 elif (needs_basis or basis.get("frozen") is not True
                       or basis["project"].get("chat_id") != task.get("chat_id")):
                     raise ValueError("No verified Project basis for the saved answer")
@@ -944,9 +945,12 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
                 if key not in carried and isinstance(stamped.get(key), dict)}
     if admitted:  # Only choices missing on the seed need a frame for the card and restore, including Default.
         publish(admitted)
-    if (deferred_quiz and isinstance(draft := task.get("task_contract"), dict)
-            and draft.get("source") == "host_draft" and not task.get("_working_recovery")):
-        # The queue's provisional contract predates card rendering and attachment staging.
+    from ouroboros.owner_wait import governing_continuation
+    # A cold pause can return the server's pre-staging draft of an answer even after the worker filled its copy.
+    if (isinstance(draft := task.get("task_contract"), dict) and draft.get("source") == "host_draft"
+            and not draft.get("attachment_manifest") and not task_metadata.get("continuation")
+            and (deferred_quiz and not task.get("_working_recovery")
+                 or queued and uploads and not governing_continuation(task))):
         task["task_contract"] = task["metadata"]["task_contract"] = {
             **draft, "objective": task.get("objective") or task.get("description") or task["text"],
             "attachment_manifest": task.get("attachments", ()),

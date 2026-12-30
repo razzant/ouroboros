@@ -21,9 +21,10 @@ floor, both lanes' booting processes must finish), and says why (``memory_unmeas
 ``OUROBOROS_MAX_WORKERS``, when set, caps acting tasks and claims. On macOS (issue #3397, ``loaded_load``) ``T`` is
 the mean loaded size of live workers. Each process qualifies at its first Main call or review lease, after any saved
 state is restored. Later resident growth counts across handoffs; each execution's own loaded reading can replace the
-estimate. A winning lifetime peak is labelled. An acting, unqualified process is charged its growth to ``T``, less
-what a resident beat of its current handoff already holds. Before any load only the floor admits. The worker marks
-each reading under one lock on its monotonic clock (``conversation_lane._reading``).
+estimate. A winning lifetime peak is labelled. An acting, unqualified process is charged its growth to ``T`` and its
+view job, less what a resident beat of its current handoff already holds; the job only until such a beat says that it
+ended (the worker sends one then). Before any load only the floor admits. The worker marks each reading under one lock
+on its monotonic clock (``conversation_lane._reading``).
 
 Reuse of an idle process and a warm return never ask; the conversation lane's starts stay outside (4A: spawn
 success). A crash replacement (after a confirmed death, a reap, a stranded cancel or a failed readiness) is bound to
@@ -43,7 +44,8 @@ part of the upper bound; neighbours on the host share memory without a common
 ledger; Windows Job and commit limits are not read; running out of memory is not prevented, only starting a process
 into a measured shortage; a slot held through critical pressure may be replaced beside a process growth
 started meanwhile, a surplus quiescence retires. On macOS growth between two reports is not seen; a task that ends
-before its first Main call leaves its process unsized, and while none is sized only the floor admits.
+before its first Main call leaves its process unsized, and while none is sized only the floor admits; a process once
+sized is not charged the view jobs of its later tasks.
 """
 
 from __future__ import annotations
@@ -168,7 +170,7 @@ def typical_size(slots: Iterable[Any], live: Optional[list] = None) -> Tuple[Opt
 
 
 def view_job_size(slots: Iterable[Any]) -> int:
-    """What a start takes while its memory view is read (``memory_view_job``): the largest peak a live worker's last job
+    """What a start takes while its memory view is read (``memory_view_job``): the largest peak a job of a live worker
     measured of itself, 0 before any ran. The job is gone when its read is, so no process's own size holds it: a
     measure of its own, beside the workers' typical size and never inside it."""
     from supervisor.worker_pool_lifecycle import is_worker_slot
@@ -218,10 +220,10 @@ def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional
     size of the live workers of both lanes (``LOADED``: a peak basis when any winning figure is a peak), else
     ``typical_size``'s answer marked a lower bound; and, for each live worker acting on a task without a loaded size,
     the bytes it already holds by a resident beat of that row's own handoff (0 for a lifetime ``peak``,
-    another task's or another handoff's beat, or none, so its whole growth is charged). Booting slots count as
-    starting, reaping ones are ending; idle spares and holders waiting on their process are not acting. A process that
-    has just started looks small on macOS, so its size counts only after its first model call: it would let dozens of
-    workers start at once."""
+    another task's or another handoff's beat, or none, so its whole growth is charged) and whether that beat says its
+    view job has ended. Booting slots count as starting, reaping ones are ending; idle spares and holders waiting on
+    their process are not acting. A process that has just started looks small on macOS, so its size counts only after
+    its first model call: it would let dozens of workers start at once."""
     from supervisor.worker_pool_lifecycle import is_worker_slot
 
     now, live = time.time(), [slot for slot in slots if is_worker_slot(slot) and slot.proc.is_alive()]
@@ -235,11 +237,13 @@ def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional
         if (tid is None or getattr(slot, "booting", False) or getattr(slot, "reaping", False)
                 or not acting(slot, row, now)):
             continue
-        beat = getattr(slot, "rss", None)
+        beat, job = getattr(slot, "rss", None), getattr(slot, "view_job", None)
         held = (beat and beat.get("pid") == slot.proc.pid and beat["rss_measure"] in RESIDENT
                 and beat.get("task_id") == tid and isinstance(row, dict)
                 and beat.get("phase_generation") == str(row.get("phase_generation") or ""))
-        residents[id(slot.proc)] = beat["rss_bytes"] if held else 0
+        # The one reading that says what this handoff holds also says, by naming its job, that the job has ended.
+        over = bool(held and job and (job["pid"], job["at"]) == (beat["pid"], beat["at"]))
+        residents[id(slot.proc)] = (beat["rss_bytes"] if held else 0, over)
     if sizes:
         peak = any(report["rss_measure"] not in RESIDENT for report in sizes)
         return sum(report["rss_bytes"] for report in sizes) // len(sizes), LOADED[peak], residents
@@ -286,9 +290,9 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
         starts, why = floor, "worker_size_unproven"
     else:
         # A start is its worker once loaded and, while it loads, the job that reads its view: a new start is charged
-        # both, and so is each acting process not yet sized loaded (its job may still be reading).
+        # both, and so is each acting process not yet sized loaded, until its handoff's own beat says that job ended.
         size = typical + job
-        growth = {key: max(0, size - held) for key, held in (residents or {}).items()}
+        growth = {key: max(0, (typical if over else size) - held) for key, (held, over) in (residents or {}).items()}
         charge = sum(growth.values())
         # Readiness or a loaded report does not replenish an earlier sample. A process moving
         # from booting to unsized spends one reservation, a different boot spends another.

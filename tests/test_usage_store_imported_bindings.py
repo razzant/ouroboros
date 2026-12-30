@@ -219,6 +219,16 @@ def test_an_imported_journal_gives_the_shipped_answer(subtests, tmp_path, monkey
                     result = continuation.admit_continuation(*args, **kwargs)
                     expected = checkpoint["result"]
                     stable = ("ok", "held", "error", "replay", "status", "successor_task_id")
+                    if expected.get("replay"):
+                        # Asked of the stored cards alone. Only the successor's queue row knows what holds it now: the
+                        # answer leaves ``held`` out (docs/CLIENT_CONTRACT.md) and gives every other recorded field.
+                        rest = {*stable, *expected} - {"held"}
+                        assert not workers.PENDING and "held" not in result
+                        assert {key: result.get(key) for key in rest} == {key: expected.get(key) for key in rest}
+                        # The recorded process still had that row: with it back, the whole shipped answer is owed.
+                        saved = json.loads(_DOC["blobs"][checkpoint["files"]["state/queue_snapshot.json"]])
+                        workers.PENDING.extend(item["task"] for item in saved["pending"])
+                        result = continuation.admit_continuation(*args, **kwargs)
                     assert {key: result.get(key) for key in stable} == {key: expected.get(key) for key in stable}
                     if checkpoint["continuation"] is not None and not expected.get("replay"):
                         assert _billing(workers.PENDING[-1]["metadata"]["continuation"]) == _billing(

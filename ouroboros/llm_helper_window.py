@@ -849,7 +849,13 @@ def validate_wait_entry_fallback(waiter: Any, role: str, watched_role: str, kwar
     if (cp.is_acting_forced_call() or watched_role in (getattr(waiter, "overrides", None) or {})
             or not watched_role.partition(":")[2].isdigit()):
         return
-    row = llm_route_options._fallback_watch_row(watched_role, None if fresh else watch_state.get("fallback_entry"))
+    if (not fresh and not ignored_slot
+            and getattr(kwargs.get("model_account_override"), "settings_binding", None) is None
+            and getattr(error, "_settings_binding", None) is None
+            and getattr(error, "model_role_route", None) is None):
+        return
+    with live_route_scope():
+        row = llm_route_options._fallback_watch_row(watched_role, None if fresh else watch_state.get("fallback_entry"))
     ctx = getattr(waiter, "tool_context", None)
     acting = cp.is_acting_round_call(role, round_wake=round_wake)
     lock = cp._reconcile_lock(waiter if waiter is not None else ctx) if ctx is not None else contextlib.nullcontext()

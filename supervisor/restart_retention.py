@@ -67,15 +67,22 @@ def exact_pause_row(task: Any) -> bool:
 
 
 def conserve_unreadable_pending(task: dict, *, orphaned: bool = False) -> bool:
-    """Keep saved holds and owed archive reads; a new Pause can replace a door without replacing the checkpoint."""
+    """Keep saved holds, owed archive reads and unissued Continues blocked by the queue."""
     from ouroboros.project_admission import hold_unreadable_result
     from ouroboros.work_stop import archive_source_state, held_for_release, hold_fact
+    from supervisor.continuation_admission import unissued_hint
+    from supervisor.queue_transitions import budget_pause_fact
 
     recovery = task.get("_working_recovery")
     source = recovery.get("source_ref") if isinstance(recovery, dict) else None
     if (exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
             or (isinstance(recovery, dict) and (hold_fact(task) or {}).get("door") == "app_stop")):
         return True
+    if budget_pause_fact(task) is not None:  # preparation, writer wait or Pause latch still bars dispatch
+        try:
+            return bool(unissued_hint(task))
+        except (KeyError, TypeError, ValueError):
+            pass  # another link or a possible dispatch proves nothing: the rules below decide
     return not orphaned and (archive_source_state(task) == "waiting" or held_for_release(task)
                              and (never_started(task) or isinstance(source, dict) and bool(source)))
 
@@ -534,6 +541,7 @@ def _end_lost_pause(queue: Any, task: Dict[str, Any], record: Dict[str, Any], ro
     from ouroboros.budget_pause import saved_budget_pause
     from ouroboros.store import acquisition_budget
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
+    from ouroboros.working_checkpoint import final_answer_registered
     from supervisor import workers
     from supervisor.ended_work_helpers import restore_custody_owns
     from supervisor.queue_publication import mark_dirty_locked
@@ -558,7 +566,7 @@ def _end_lost_pause(queue: Any, task: Dict[str, Any], record: Dict[str, Any], ro
                       and int(wait.get("task_attempt") or 0) >= attempt)
         return (same() and current.get("status") not in settled and not saved_wait
                 and all(pause.get(key) == seed.get(key) for key in identity)
-                and not restore_custody_owns(root, task_id) and not _answer_registered(root, task_id))
+                and not restore_custody_owns(root, task_id) and not final_answer_registered(root, task_id, strict=True))
 
     try:
         reason = crash_terminal(root, task, task_id, attempt, budget_pausing=True, replay_unsafe=True,
@@ -1323,7 +1331,7 @@ def _archive_owner(root: pathlib.Path, task_id: str, prior: int, stored: Optiona
     parked row is none), ``answer_registered``, ``saved_park`` or ``""``. Metadata only, never the archive; raises
     when they cannot answer now (an unreadable delivery registry or Stop authority proves no owner)."""
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, load_task_result
-    from ouroboros.working_checkpoint import recorded_park
+    from ouroboros.working_checkpoint import final_answer_registered, recorded_park
     from supervisor.ended_work_helpers import restore_custody_owns
 
     stored = stored if stored is not None else (load_task_result(root, task_id, strict=True) or {})
@@ -1332,17 +1340,9 @@ def _archive_owner(root: pathlib.Path, task_id: str, prior: int, stored: Optiona
         return "task_terminal"
     if status == STATUS_CANCEL_REQUESTED or restore_custody_owns(root, task_id):
         return "cancel_requested"
-    if _answer_registered(root, task_id):
+    if final_answer_registered(root, task_id, strict=True):
         return "answer_registered"
     return "saved_park" if recorded_park(stored, prior) else ""
-
-
-def _answer_registered(root: pathlib.Path, task_id: str) -> bool:
-    """Whether the delivery registry holds any answer of ``task_id`` (a receipt, a debt, an exhausted or unverified
-    id). A lock-free file read, also asked inside a result transaction; raises when the registry cannot answer."""
-    from ouroboros.working_checkpoint import final_answer_registered
-
-    return final_answer_registered(root, task_id, strict=True)
 
 
 def _frozen_step_refusal(task: Dict[str, Any], root: pathlib.Path, *, read=None) -> str:

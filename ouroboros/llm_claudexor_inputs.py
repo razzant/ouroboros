@@ -123,6 +123,76 @@ def request_route(payload: dict, target: dict) -> InputRoute:
     return InputRoute(str(target.get("connection") or ""), str(payload["source"]), str(payload["model"]), pin)
 
 
+def _admitted_repair_pin(target: dict, role: str, binding: ModelInputBinding, orig: Any) -> Any:
+    from ouroboros.compatible_profiles import _SettingsBindingPin, is_acting_round_call, settings_pin
+    from ouroboros.model_wait import current_model_wait
+
+    if current_model_wait() is None or (orig is not None and not isinstance(orig, _SettingsBindingPin)):
+        return binding.route.account
+    if getattr(orig, "admitted_repair", False) and str(orig) == binding.route.account:
+        return orig
+    acting = is_acting_round_call(role) if getattr(orig, "acting_pin", None) is None else bool(orig.acting_pin)
+    return settings_pin(
+        binding.route.account, (str(target.get("usage_model") or ""), False, binding.route.account),
+        verified_retry=False, restore_none=(orig is None or bool(getattr(orig, "restore_none", False))),
+        ignored_slot=getattr(orig, "ignored_slot", ()), follow_settings=getattr(orig, "follow_settings", True),
+        acting_pin=acting, admitted_repair=True)
+
+
+def _check_admitted_repair(target: dict, role: str, binding: ModelInputBinding | None, orig: Any) -> None:
+    """Enforce exclusions and destination (model/engine) moves on a Standard repair while allowing same-destination account edits."""
+    from ouroboros.compatible_profiles import (
+        _SettingsBindingPin, _exclusion_role, _ignored_switch_stands, _override_matches,
+        _reconcile_staged_unsettled, _same_route_dest, carried_ignored_slot, is_acting_round_call,
+        merge_exclusions, pin_is_excluded, slot_is_excluded,
+    )
+    from ouroboros.llm_route_options import (
+        _checks_followed_route, _helper_call_follows_settings, check_fallback_slot, followed_route_moved,
+    )
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, _slot_role_binding, live_route_scope
+
+    waiter = current_model_wait()
+    if waiter is None or (orig is not None and not isinstance(orig, _SettingsBindingPin)):
+        return
+    ctx, model = getattr(waiter, "tool_context", None), str(target.get("usage_model") or "")
+    route = (model, False)
+    pin = binding.route.account if isinstance(binding, ModelInputBinding) else str(orig or "")
+    acting = is_acting_round_call(role) if getattr(orig, "acting_pin", None) is None else bool(orig.acting_pin)
+    ignored = getattr(orig, "ignored_slot", ())
+    target_role = _exclusion_role(ignored, role)
+    overridden = _override_matches(waiter, role, route, orig)
+    with live_route_scope():
+        all_ig = ignored
+        if ctx is not None and not overridden:
+            _reconcile_staged_unsettled(ctx, waiter=waiter)
+            all_ig = merge_exclusions(ignored, carried_ignored_slot(ctx, role, acting=acting, reconcile=False))
+            if target_role != role:
+                all_ig = merge_exclusions(all_ig, carried_ignored_slot(ctx, target_role, acting=acting, reconcile=False))
+            if pin_is_excluded(role, route, pin, all_ig) or (target_role != role and pin_is_excluded(target_role, route, pin, all_ig)):
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        check_fallback_slot(ctx, role, target_role, model, False, overrides=getattr(waiter, "overrides", None),
+                            ignored=all_ig, pin=orig, exact_binding=None, round_wake=acting)
+        if _checks_followed_route(waiter, role, round_wake=acting) and followed_route_moved(ctx, ignored_slot=all_ig, reconcile=False):
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        if getattr(orig, "follow_settings", True) and _helper_call_follows_settings(waiter, role, round_wake=acting):
+            cur = _slot_role_binding(role)
+            if cur and not _same_route_dest(cur, route) and not (_ignored_switch_stands(role, all_ig) or slot_is_excluded(role, cur, all_ig)):
+                err = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                err.helper_rebind = cur
+                raise err
+
+
+def repair_admitted_account(target: dict, parameters: dict) -> dict:
+    """Keep the first send's admitted inline-input account on a Standard tier repair while preserving Settings provenance."""
+    binding = target.get(INPUT_BINDING_KEY)
+    if not isinstance(binding, ModelInputBinding):
+        return parameters
+    role, orig = str(parameters.get("model_role") or ""), parameters.get("model_account_override")
+    _check_admitted_repair(target, role, binding, orig)
+    return {**parameters, "model_account_override": _admitted_repair_pin(target, role, binding, orig)}
+
+
 def request_account(target: dict, messages: list, parameters: dict, *, work=None) -> dict:
     """Use the policy that admitted these originals, and keep it in the call's ``parameters``: a repair then prepares
     and seals its next request for that pin or Auto, even when the originals did not survive into it. Ordinary sends
@@ -138,13 +208,20 @@ def request_account(target: dict, messages: list, parameters: dict, *, work=None
 
     binding, orig = target.get(INPUT_BINDING_KEY), parameters.get("model_account_override")
     if isinstance(binding, ModelInputBinding):
-        if orig is None and current_model_wait() is None:
+        role = str(parameters.get("model_role") or "")
+        waiter = current_model_wait()
+        if orig is None and waiter is None:
             parameters["model_account_override"] = binding.route.account
             return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
+        if parameters.get("_processing_submission") == "standard":
+            _check_admitted_repair(target, role, binding, orig)
+            parameters["model_account_override"] = _admitted_repair_pin(target, role, binding, orig)
+            return send_account(target, messages, {**parameters, "model_account_override": binding.route.account},
+                                work=work, consume=not parameters.get("prospective"))[0]
         account = send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
         resolved = str(account.get("profileId") or "") if account.get("mode") == "pin" else ""
         if resolved != binding.route.account:
-            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=str(parameters.get("model_role") or ""))
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
         return account
     return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
 
@@ -169,6 +246,15 @@ def revalidate_input_account(target: dict, payload: dict, role: str, override: A
     from ouroboros.route_choice import ROUTE_MOVED_WAKE
     if current_model_wait() is None or (override is not None and not isinstance(override, _SettingsBindingPin)): return
     binding, tok = target.get(INPUT_BINDING_KEY), _HELPER_CALL_KEYS.set(None)
+    if getattr(override, "admitted_repair", False):
+        try: _check_admitted_repair(target, role, binding, override)
+        finally: _HELPER_CALL_KEYS.reset(tok)
+        asked = payload.get("account") or {}
+        asked_pin = str(asked.get("profileId") or "") if asked.get("mode") == "pin" else ""
+        expected_pin = binding.route.account if isinstance(binding, ModelInputBinding) else str(override)
+        if asked_pin != expected_pin:
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        return
     try: pin = send_account_pin(role, target.get("usage_model"), override)
     except Exception as error:
         if getattr(error, "_following_moved", False): raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role) from None
@@ -762,10 +848,10 @@ def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool
             if _same_route_dest(hd[1], route) and not pin_is_excluded(r_hd, route, hd[2], carried_ignored_slot(ctx, r_hd, reconcile=False)) and not _pin_retry_after_held(ctx, route, hd[2]): pin = hd[2]
         return {"model_role": role, "model_route": {}, "credential_profile_id": pin} if role else {"model_role": switched, "credential_profile_id": pin}
     if (model, use_local) != previous or ctx is None or plan is None or use_local: return None
-    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
+    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_bound, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
                                                is_adopted_fallback, live_slot_unusable, standing_carried_pin)
     from ouroboros.provider_models import provider_for_model
-    if (not hasattr(plan, "account_pin") or plan.account_pin is None
+    if (not hasattr(plan, "account_pin") or plan.account_pin is None or not _plan_pin_bound(plan)
             or (getattr(plan, "model", "") and not _same_route_dest((plan.model, False), route))
             or (str(getattr(plan, "provider", "") or "") != "claudexor" and (getattr(plan, "provider", "") or provider_for_model(route[0], use_local=False) != "claudexor"))):
         return None
