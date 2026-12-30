@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+from itertools import islice
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import room_messages
@@ -43,6 +44,15 @@ def _candidate(row: Mapping[str, Any]) -> bool:
         row.get("direction") == "in" and isinstance(row.get("reply_to"), dict))
 
 
+def _main_stamp(row: Mapping[str, Any]) -> bool:
+    return row.get("direction") == "out" and row.get("logical_room_chat_id") == 1
+
+
+def import_speakers(rows: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Only these rows can need their work's room when importing appearance keys."""
+    return room_messages.placement_tasks(row for row in rows if not _main_stamp(row) and _candidate(row))
+
+
 def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]], List[int]]:
     """``(index keys, other Projects that show it)`` for one chat row about to be written.
 
@@ -50,7 +60,7 @@ def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]],
     store's mark for the job, never recorded as needing none."""
     if not _candidate(row):
         return [], []
-    if row.get("direction") == "out" and row.get("logical_room_chat_id") == 1:
+    if _main_stamp(row):
         return (["room:1"] if row.get("chat_id", 1) != 1 else []), []
     from ouroboros.room_membership import appearance_keys, row_rooms
 
@@ -314,10 +324,12 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         return {"state": "pending", "items": items}
     for segment, base, upper in _older_imports(root):  # exactly the rows an older body imported below the mark
         keys, dated = [], []
-        for entry in ds.iter_rows(root, "chat", lower=base, upper=upper, batch=_BATCH):
-            keys.extend((key, "chat", entry.seq) for key in (appearance_keys(entry.row, projects, rooms)
-                                                             if _candidate(entry.row) else ()))
-            dated.extend(room_messages.shown([entry], projects, rooms))
+        entries = ds.iter_rows(root, "chat", lower=base, upper=upper, batch=_BATCH)
+        # Share the reads of a page, keep each row's own role and settle only a complete segment.
+        while page := list(islice(entries, _BATCH)):
+            dated.extend(room_messages.shown(page, projects, rooms, share_roles=False))
+            keys.extend((key, "chat", entry.seq) for entry in page if _candidate(entry.row)
+                        for key in appearance_keys(entry.row, projects, rooms))
         with ds.transaction(root, write=True) as conn:
             conn.execute(ds.APPEARANCES_DDL)
             conn.executemany("INSERT OR IGNORE INTO room_appearances (key, stream, seq) VALUES (?, ?, ?)", keys)

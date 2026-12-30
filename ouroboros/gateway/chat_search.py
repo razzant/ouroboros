@@ -122,7 +122,7 @@ def _saved_message(row_matches_thread, child):
 
 def _legacy_children(rooms, found) -> set:
     """The found messages' speakers whose role an older body kept only in its task's ``metadata`` (no typed
-    lineage): one statement over those tasks, the reader message dating uses (``room_messages._legacy_roles``).
+    lineage): one snapshot of those roles, shared code with message dating (``room_messages._legacy_roles``).
     An unanswered read names none: those words stay matches, as before a child's card is known."""
     from ouroboros.room_messages import _legacy_roles
 
