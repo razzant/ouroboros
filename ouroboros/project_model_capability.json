@@ -10,7 +10,7 @@
     "claudexor", "openrouter", "openai", "anthropic", "deepseek", "zai",
     "minimax", "aimlapi", "cloudru", "gigachat", "openai-compatible"
   ],
-  "profiles": ["qwencloud", "kimi-code", "kimi-payg", "hopscotch"],
+  "profiles": ["qwencloud", "kimi-code", "kimi-payg", "hopscotch", "xindu"],
   "lead_sources": ["main", "room", "owner", "owner_words", "owner_press", "mind", "place", "circle", "rules"],
   "tiers": ["standard", "fast", "economy", "ultrafast"]
 }
