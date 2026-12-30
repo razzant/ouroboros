@@ -384,22 +384,18 @@ browser cannot press this endpoint or `/api/owner/chat-model`.
 
 Two informative response headers describe the body, never its shape: `X-Ouroboros-State-Generation` (the server process's publication it came from) and `X-Ouroboros-State-Age` (seconds since that publication was produced). A fact that changes by clock passage alone refreshes when the next change moves the publication. Clients may ignore both.
 
-A quiz-bound activity may carry `owner_wait.quiz_id`, the exact question its wait
-names, in Main as in a Project; absence names none. To open it, match the exact task and
-quiz in `GET /api/tasks/{task_id}?quiz_id=<quiz_id>` (`no-store`): the detail's `task_id`
-and `owner_wait`, that question alone in `owner_quiz` and `question_rooms` (an older core
-answers the whole detail). `404` proves no record holds it, except for an empty `quiz_id`,
-which is not looked up; on `503` keep what you show.
-Its `question_rooms[quiz_id]`, the shared room resolver's projection (not the
-task's contextual `project_id` or publication/reply address), proves
-current display membership: `state:known` supplies `chat_id` and `project_id`
-(empty for Main) to match Main's chat or the named Project (its Main mirror
-included), and for a private Main question `also_project_ids`, the Project
-that shows the same row; `unknown` or absent proof permits no form, and hidden chat 0 proves
-Main only through that exact quiz's recorded Main publication (§7). A `known` room
-carries `row_address` by the same lookup, a current card published unnamed sought among its asker's rows once
-chat history is whole; two rows or none in its publication chat name none, and the
-address never proves membership.
+In Main or a Project `owner_wait.quiz_id` names the wait's question; absent, none.
+Open `GET /api/tasks/{task_id}?quiz_id=<quiz_id>` (`no-store`). Match both ids: the named
+task's `task_id`, `owner_wait` and one entry in `owner_quiz` and `question_rooms`. Older
+cores return full detail and may follow retries: reject a different `task_id`.
+`404` proves absence except for an empty `quiz_id` (no lookup); on `503` keep what you show.
+Only `question_rooms[quiz_id]` proves current membership, never the task's contextual
+`project_id` or a row address. Match `state:known`, `chat_id` and `project_id` (empty for Main)
+to Main or the Project (including its Main mirror). A private Main question names a Project
+showing the same row in `also_project_ids`. Missing or `unknown` permits no form. A hidden
+author's ordinary quiz needs its own publication in chat 1 (§7); a legacy Project reserving 1 owns it.
+A `known` room carries `row_address` by the same lookup, seeking unnamed current cards among the
+asker's rows once chat history is whole. Two rows or none in the publication chat name none.
 Opening submits no decision; stale socket epochs authorize nothing. Wait and quiz state
 stay separate (resuming the task does not answer the question).
 

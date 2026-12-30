@@ -2,7 +2,8 @@
 
 The store installs the schema. Binding reads and writes supply the transaction and
 choose the rows and whether to join retained words. Decode captured rows outside
-a read transaction. During a write the old row decides the edit inside it.
+a read transaction except for the links needed to select the next generation.
+During a write the old row decides the edit inside it.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ouroboros import store_binding_index as _index
 from ouroboros.binding_keys import binding_address as binding_address, room_address as room_address
@@ -56,6 +57,36 @@ def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
         text = value["source_text"]
         return machine_json({key: item for key, item in value.items() if key != "source_text"}), text, text_digest(text)
     return machine_json(value), None, None
+
+
+class InvalidBinding(ValueError):
+    """The store answered for this key, but its binding or admitted address cannot prove a placement."""
+
+
+def checked_binding(row: Any, task_id: str | None = None) -> dict:
+    """A held value, even a legacy null, must name an exact Project id. For current placement the normalized table
+    key owns the binding. A legacy row may omit its copy of the key but cannot contradict it."""
+    if not binding_address(row)[0] or (task_id is not None and row.get("task_id", task_id) != task_id):
+        raise InvalidBinding("Project binding is unavailable")
+    return row
+
+
+def binding_in(rows: dict, key: str, *, strict: bool, indexed: bool = False) -> dict | None:
+    """One normalized key in a held map. Indexed history places rows by the table key alone."""
+    if not key or key not in rows:
+        return None
+    row = rows[key]
+    if strict:
+        checked_binding(row, None if indexed else key)
+    return dict(row) if isinstance(row, dict) else None
+
+
+def binding_chat(row: Any, strict: bool = False) -> int:
+    """A strict reader also needs a valid address before it can use the Project's reservation."""
+    chat = room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
+    if strict and row is not None and not chat:
+        raise InvalidBinding("Project binding is unavailable")
+    return chat
 
 
 def _columns(value: Any, digest: Optional[str]) -> Tuple[Any, ...]:
@@ -118,13 +149,40 @@ def _present(txn: Any) -> bool:
     return held
 
 
+class _TaskCapture:
+    """Capture a set of exact task keys now. Only the caller decides when to decode.
+
+    Keep one statement even for ordinary pages larger than SQLite's parameter limit.
+    Bind a set with embedded NULs directly so its meaning cannot depend on the JSON1 version.
+    """
+
+    def __init__(self, conn, sql, task_ids, columns, **fields):
+        from ouroboros.store_capture import capture
+
+        ids = tuple(task_ids)
+        if any("\x00" in tid for tid in ids):
+            # SQL IN deduplicates within a statement. Do the same across statements.
+            self.pages = [capture(conn, sql.format(ids=",".join("?" * len(batch)), **fields), batch, columns)
+                          for batch in _index.task_batches(dict.fromkeys(ids))]
+        else:
+            query = sql.format(ids="SELECT value FROM json_each(?)", **fields)
+            self.pages = [capture(conn, query, (json.dumps(ids),), columns)]
+
+    def tuples(self) -> List[tuple]:
+        rows = self.pages[0].tuples()
+        for page in self.pages[1:]:
+            rows.extend(page.tuples())
+        return rows
+
+
 class _Rows:
-    """The rows one read captured in ONE aggregate step (``store_capture``), each with its copy joined when asked;
-    decoded only after the transaction ended. No table: no rows."""
+    """One aggregate step per batch (``store_capture``), with retained copies only when asked.
+    Restore insertion order across batches after closing the read. No table: no rows."""
 
     __slots__ = ("captured", "texts", "revision")
 
-    def __init__(self, txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool = False) -> None:
+    def __init__(self, txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool = False,
+                 task_ids: Iterable[str] | None = None) -> None:
         from ouroboros.store_capture import capture
 
         self.texts, self.captured, self.revision = texts, None, None
@@ -133,10 +191,27 @@ class _Rows:
                       f" FROM {TABLE} b LEFT JOIN {TEXTS} t ON t.digest = b.text_digest") if texts else f" FROM {TABLE} b"
             sql = ("SELECT b.task_id AS task_id, b.first_seq AS first_seq, b.seq AS seq, b.facts AS facts, "
                    "b.text_digest AS text_digest" + joined + (f" {where}" if where else ""))
-            self.captured = capture(txn.conn, sql, params, (*_SLIM, "text_digest", *(("kind", "value") if texts else ())))
+            columns = (*_SLIM, "text_digest", *(("kind", "value") if texts else ()))
+            if task_ids is None:
+                self.captured = capture(txn.conn, sql, params, columns)
+            else:
+                sql += (" AND" if where else " WHERE") + " b.task_id IN ({ids})"
+                self.captured = _TaskCapture(txn.conn, sql, task_ids, columns)
 
     def tuples(self) -> List[tuple]:
         return [] if self.captured is None else sorted(self.captured.tuples(), key=lambda record: record[1])
+
+    def slim(self, *, isolate_errors: bool = False) -> Dict[str, Any]:
+        """Raise on unreadable JSON. Isolated walks keep the key with None so only its lookup fails."""
+        rows = {}
+        for tid, _, _, facts, _ in self.tuples():
+            try:
+                rows[tid] = _index.decode_facts(facts)
+            except _index.UnreadableBinding:
+                if not isolate_errors:
+                    raise
+                rows[tid] = None
+        return rows
 
     def full(self) -> List[Tuple[str, Any, bool]]:
         """``(task id, row, intact)`` in insertion order; a row whose copy is missing or damaged is not intact."""
@@ -152,34 +227,70 @@ class _Rows:
         return out
 
 
-# One capture (``store_capture``). ``chat_id`` is the column its writer derived (``store_hot_facts.admitted_chat``);
-# only a row an older writer left underived, and every row of a store before that column, reads its body for it:
-# text or, from a JSON real, its integer part (what ``int()`` gave). A derived row's body is never read
-# (a legacy metadata role is message dating's own read: ``room_messages.classified``).
-_BODY_CHAT = ("(SELECT CASE json_type(b.body, '$.chat_id') WHEN 'real' THEN CAST(json_extract(b.body, '$.chat_id') "
-              "AS INTEGER) ELSE '' || json_extract(b.body, '$.chat_id') END FROM task_bodies b WHERE b.task_id = t.task_id)")
-_LINEAGE_SELECT = ("SELECT t.task_id, t.parent_task_id, t.root_task_id, t.delegation_role, {chat} AS chat_id, t.status "
-                   "FROM tasks t WHERE t.task_id IN (SELECT value FROM json_each(?))")
+# Only an underived chat reads its body. Apply store_hot_facts.own_document's shape
+# checks here and compare the id in Python. Multi-path extraction preserves JSON types
+# and embedded NULs. Hex keeps a damaged string out of the aggregate's UTF-8.
+# Since SQLite 3.42 the reader also accepts machine_json's NaN and Infinity.
+_READABLE = "json_error_position(b.body)=0" if sqlite3.sqlite_version_info >= (3, 42) else "json_valid(b.body)"
+_LINEAGE_SELECT = """
+    SELECT t.task_id, t.parent_task_id, t.root_task_id, t.delegation_role, t.status, {chat} AS chat_id,
+        CASE WHEN {chat} IS NULL THEN (
+            SELECT CASE WHEN typeof(b.body)='text' AND {readable} THEN
+                CASE WHEN json_type(b.body)='object'
+                    AND coalesce(json_type(b.body, '$.status'), '') NOT IN ('array', 'object')
+                    THEN hex(json_extract(b.body, '$.task_id', '$.chat_id')) END END
+            FROM task_bodies b WHERE b.task_id=t.task_id
+        ) END AS body_chat
+    FROM tasks t WHERE t.task_id IN ({ids})"""
 
 
-def capture_lineage(txn: Any, task_ids: Any):
-    """Copy the addressing columns of one generation. Decode them after the transaction closes."""
-    from ouroboros.store_capture import capture
+def capture_lineage(txn: Any, task_ids: Iterable[str]) -> _TaskCapture:
+    """Copy the addressing columns of one generation."""
     from ouroboros.store_hot_facts import CHAT_VERSION
 
-    typed = int(txn.meta("schema_version") or 1) >= CHAT_VERSION
-    chat = f"CASE WHEN t.chat_id IS NULL THEN {_BODY_CHAT} ELSE t.chat_id END" if typed else _BODY_CHAT
-    return capture(txn.conn, _LINEAGE_SELECT.format(chat=chat), (json.dumps(sorted(task_ids)),),
-                   ("task_id", "parent_task_id", "root_task_id", "delegation_role", "chat_id", "status"))
+    chat = "t.chat_id" if int(txn.meta("schema_version") or 1) >= CHAT_VERSION else "NULL"
+    columns = ("task_id", "parent_task_id", "root_task_id", "delegation_role", "status", "chat_id", "body_chat")
+    return _TaskCapture(txn.conn, _LINEAGE_SELECT, task_ids, columns, chat=chat, readable=_READABLE)
 
 
 def lineage_facts(record: tuple) -> tuple[str, dict, bool]:
     """A task id, the links and address it supplied, and whether it passed the request stage."""
-    tid, parent, root, role, address, status = record
+    tid, parent, root, role, status, address, body_chat = record
+    if address is None and body_chat is not None:
+        from ouroboros.store_hot_facts import admitted_chat
+
+        try:
+            body_id, value = json.loads(bytes.fromhex(body_chat).decode("utf-8"))
+            if str(body_id or "") == tid:
+                address = admitted_chat(value)  # "" for a known absence, including a missing or null chat
+        except (ValueError, RecursionError):
+            pass  # This row keeps its typed links but cannot supply a chat.
     try:
         chat = int(address) if address not in (None, "") else None
     except (TypeError, ValueError):
         chat = None
     facts = {"parent_task_id": str(parent or ""), "root_task_id": str(root or ""),
              "delegation_role": str(role or ""), "chat_id": chat}
+    if address is None:
+        facts["chat_unavailable"] = True
     return str(tid), facts, bool(status) and status != "requested"
+
+
+def lineage_in(txn: Any, task_ids: Iterable[str]) -> dict[str, dict]:
+    """All named tasks, parents and roots in this transaction, including {} for each missing task.
+
+    A binding can precede its task. Follow exact stored links once, even through a cycle.
+    Only binding keys lose leading and trailing whitespace. These small columns need decoding
+    while the transaction is open to choose the next generation.
+    """
+    facts = {}
+    wanted = set(task_ids)
+    while wanted:
+        facts.update((tid, {}) for tid in wanted)
+        links = set()
+        for record in capture_lineage(txn, wanted).tuples():
+            tid, row, _ = lineage_facts(record)
+            facts[tid] = row
+            links.update((row["parent_task_id"], row["root_task_id"]))
+        wanted = {tid for tid in links if tid and tid not in facts}
+    return facts

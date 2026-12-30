@@ -51,7 +51,8 @@ from ouroboros import store, store_binding_index as _index
 from ouroboros.store_binding_index import BindingRequest, BindingSelection, BindingStamp, UnreadableBinding
 from ouroboros.store_binding_rows import (
     EPOCH, EXPORT, IMPORT, SEQ, TABLE, VERSION, _Rows, _joined, _present, _put, room_address as room_address,
-    SCHEMA as SCHEMA, TEXTS as TEXTS, text_digest as text_digest, upgrade as upgrade, binding_address,
+    SCHEMA as SCHEMA, TEXTS as TEXTS, text_digest as text_digest, upgrade as upgrade, binding_address, binding_chat,
+    binding_in, checked_binding,
 )
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
@@ -151,27 +152,43 @@ def _readable_state(txn: Any) -> Dict[str, Any]:
     return state
 
 
-def _read(root: Any, where: str, params: Tuple[Any, ...] = (), *, texts: bool = True) -> "_Rows":
-    """Capture one selection from a readable store. Only content readers join the retained copies."""
+def _read(txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool,
+          task_ids: Iterable[str] | None = None) -> _Rows:
+    """Capture one selection from a readable store. Only content readers join retained copies."""
+    state = _readable_state(txn)
+    _check_table(txn, state)
+    rows = _Rows(txn, where, params, texts=texts, task_ids=task_ids)
+    rows.revision = state["epoch"], state["seq"]
+    return rows
 
+
+def _content(root: Any, where: str = "", params: Tuple[Any, ...] = (), *, task_ids: Iterable[str] | None = None) -> _Rows:
     with store.open_store(root, write=False) as txn:
-        state = _readable_state(txn)
-        _check_table(txn, state)
-        rows = _Rows(txn, where, params, texts=texts)
-        rows.revision = state["epoch"], state["seq"]
-        return rows
+        return _read(txn, where, params, texts=True, task_ids=task_ids)
+
+
+def require_independent_read() -> None:
+    """Check before gathering keys. An outer map read owns its revision and may already hold Q."""
+    if _ONE_READ.get() is not None:
+        raise RuntimeError("Prepare task rooms outside one_read and read_before")
+
+
+def slim_rows_in(txn: Any, task_ids: Iterable[str]) -> _Rows:
+    """Capture by primary key in an independent read. Decode with .slim() after release."""
+    require_independent_read()
+    return _read(txn, texts=False, task_ids=tuple(task_ids))
 
 
 def result_project(txn: Any, task_id: str) -> dict:
     """One root's binding in the caller's transaction, independent of any display or event snapshot."""
-    _require_readable(_state(txn))
-    row = txn.conn.execute(f"SELECT facts FROM {TABLE} WHERE task_id=?", (task_id,)).fetchone()
+    if not _check_table(txn, _readable_state(txn)):
+        raise store.StoreMigrating("Result placement requires the task bindings table")
+    tid = str(task_id or "").strip()
+    row = txn.conn.execute(f"SELECT facts FROM {TABLE} WHERE task_id=?", (tid,)).fetchone()
     if row is None:
         return {}
-    facts = json.loads(row[0])
-    pid, chat = binding_address(facts)
-    if not pid or not chat or facts.get("task_id", task_id) != task_id:
-        raise ValueError("Project binding is unavailable")
+    facts = checked_binding(_index.decode_facts(row[0]), tid)
+    binding_chat(facts, strict=True)
     return facts
 
 
@@ -189,7 +206,8 @@ def slim_rows(root: Any, task_ids: Iterable[str], *, strict: bool = True) -> Dic
 
     A surrounding one_read (including read_before) owns the snapshot or failure for the whole operation.
     Outside it, only a display may fall back to a recent address (project id and chat alone)
-    or a row of the last whole map. No selection becomes a whole map.
+    or a row of the last whole map on an outage. A bad document instead stays under its key
+    as None for display and raises on a strict read. No selection becomes a whole map.
     """
 
     ids = list(dict.fromkeys(task_ids))
@@ -201,9 +219,9 @@ def slim_rows(root: Any, task_ids: Iterable[str], *, strict: bool = True) -> Dic
 
     key, identity = str(pathlib.Path(root)), _identity(root)
     try:
-        with contextlib.nullcontext() if strict else store.acquisition_budget(0):
-            selected = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?))",
-                             (json.dumps(ids),), texts=False)
+        budget = contextlib.nullcontext() if strict else store.acquisition_budget(0)
+        with budget, store.open_store(root, write=False) as txn:
+            selected = slim_rows_in(txn, ids)
     except (store.StoreError, sqlite3.Error):
         if strict:
             raise
@@ -214,7 +232,7 @@ def slim_rows(root: Any, task_ids: Iterable[str], *, strict: bool = True) -> Dic
                 return {}
             return {tid: dict(held.recent[tid][1]) if tid in held.recent else held.rows[tid]
                     for tid in ids if tid in held.recent or tid in held.rows}
-    rows = {tid: json.loads(facts) for tid, _, _, facts, _ in selected.tuples()}
+    rows = selected.slim(isolate_errors=not strict)
     if identity is not None:
         _remember(key, identity, *selected.revision, ids, rows)
     return rows
@@ -249,11 +267,52 @@ def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
     """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
     a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
     damaged leaves the row without it, marked (``_marked``; the export names it too)."""
-    for tid, row, intact in _read(root, "WHERE b.task_id=?", (str(task_id),)).full():
+    for tid, row, intact in _content(root, "WHERE b.task_id=?", (str(task_id),)).full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
         return True, _marked(row, intact)
     return False, None
+
+
+def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = False,
+                             bindings_snapshot: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """The binding from a caller's snapshot, else the full row with its opening for Continue.
+    Only display readers may reuse the last whole map when the store cannot answer."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    if bindings_snapshot is not None:
+        return binding_in(bindings_snapshot, tid, strict=strict)
+    try:
+        with contextlib.nullcontext() if strict else store.acquisition_budget(0):
+            held, row = task_row(drive_root, tid)
+    except store.StoreError as exc:
+        if strict or isinstance(exc, UnreadableBinding):
+            raise
+        log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
+        held, row = False, last_known(drive_root).get(tid)
+    if strict and held:
+        checked_binding(row, tid)
+    return dict(row) if isinstance(row, dict) else None
+
+
+def _slim(drive_root: Any, task_id: str, strict: bool) -> dict | None:
+    """The binding alone, including a held null for strict validation."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    return binding_in(slim_rows(drive_root, [tid], strict=strict), tid, strict=strict)
+
+
+def project_chat_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> int:
+    return binding_chat(_slim(drive_root, task_id, strict), strict)
+
+
+def project_id_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> str:
+    """A move outranks the worker's original scope. Outside a snapshot read only this key.
+    Use strict=True for decisions so only confirmed absence answers an empty id."""
+    row = _slim(drive_root, task_id, strict)
+    return str(row.get("project_id") or "").strip() if row else ""
 
 
 def room_rows(root: Any, chat_id: int, *, snapshot: Optional[dict] = None,
@@ -267,9 +326,9 @@ def room_rows(root: Any, chat_id: int, *, snapshot: Optional[dict] = None,
         if not selected:
             return []
         snapshot = selected
-        source = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?))", (json.dumps(list(selected)),))
+        source = _content(root, task_ids=selected)
     else:
-        source = _read(root, "WHERE b.project_chat_id=?", (int(chat_id),))
+        source = _content(root, "WHERE b.project_chat_id=?", (int(chat_id),))
     rows = []
     for tid, row, intact in source.full():
         if not isinstance(row, dict):
@@ -295,8 +354,7 @@ def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
                      and "source_text" not in row and isinstance(row.get("task_id"), str)})
     if not wanted:
         return rows
-    found = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?)) AND b.text_digest IS NOT NULL",
-                  (json.dumps(wanted),))
+    found = _content(root, "WHERE b.text_digest IS NOT NULL", task_ids=wanted)
     read = found.full()
     copies = {tid: row["source_text"] for tid, row, intact in read if intact and isinstance(row, dict)}
     damaged = {tid for tid, _row, intact in read if not intact}

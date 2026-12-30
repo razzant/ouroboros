@@ -51,7 +51,7 @@ Code: `room_membership.py`, `projects_registry.py` (`mirrored_answer`), `project
 
 #### Questions and quiz cards
 
-A question stands in the room of its work, which the host looks up and never takes from a `project_id` in the question. One from a Project also has a copy in Main until it is settled. One from the hidden chat, which no room shows (§12), appears in Main only with proof that it was published in Main. A work can go on while its question stays open. `GET /api/state` lists the open ones, and settled ones still owed a delivery, and says if something could not be read (`current_questions_complete`). A question missing there is not proved closed.
+Questions follow their work (§6.15), never a `project_id` on the form. Work can continue or end with a question open. Main mirrors Project questions and shows a hidden chat's question (§12) only with proof it appeared there. `GET /api/state` lists open questions and settled ones still owed delivery. `current_questions_complete` flags gaps. Omission proves neither closure nor delivery: my human can dismiss an uncertain delivery.
 
 **Sending an answer.** The page keeps the draft and the sent answer, but nothing from a field for secrets, in this browser, or only in the open window if the browser cannot store them. If the request breaks off, the server fails or 15 seconds pass, the outcome is unknown until the server's record shows it: the page then only checks and never resends by itself, also after a reload. **Retry same answer** first reads the question and sends the same bytes once if it is still open. **Forget** deletes only this browser's copy, not a saved answer. Only a definite refusal gives the words back for a new answer, and only if no other sending of it is still in doubt.
 

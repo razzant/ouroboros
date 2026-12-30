@@ -960,3 +960,550 @@ def test_quiz_display_follows_current_room_without_rewriting_publication(tmp_pat
     assert not _membership(tmp_path, 1)(rooms['native'], row)
     # Ordinary work still obeys the public room rule.
     assert _membership(tmp_path, rooms['b'])(rooms['native'], {**row, 'type': 'send_message'})
+
+
+def test_for_tasks_reads_even_warm_ancestors_and_bindings_in_one_transaction(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing, contextmanager
+
+    from ouroboros import store, store_binding_rows, store_bindings as sb
+
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "WAL")  # allow a commit during this synthetic read
+    chats = _world(tmp_path)
+    write_task_result(tmp_path, "early", "requested", create_only=True)
+    write_task_result(tmp_path, "first", "running", parent_task_id="grand-1")
+    write_task_result(tmp_path, "second", "running", parent_task_id="early")
+    monkeypatch.setattr(pr, "_TASK_LINEAGE", {})
+    pr._read_lineage(tmp_path, ["grand-1", "direct-1"])
+    batches, selections, registries, active = [], [], [], []
+    read, slim, registry = store_binding_rows.capture_lineage, sb.slim_rows_in, pr.reserved_rooms
+    open_store = pr.open_store
+
+    @contextmanager
+    def reading(root, *, write):
+        assert not active and not write
+        with open_store(root, write=write) as txn:
+            active.append(txn)
+            yield txn
+        active.clear()
+
+    def generation(txn, ids):
+        assert active == [txn] and txn.conn.in_transaction
+        batches.append(set(ids))
+        result = read(txn, ids)
+        if len(batches) == 1:
+            # The next generation changes together with a binding of the first.
+            with closing(sqlite3.connect(store.store_path(tmp_path), timeout=0)) as writer, writer:
+                writer.row_factory = sqlite3.Row
+                other = store.Txn(writer)
+                writer.execute("UPDATE tasks SET parent_task_id='mid-1', status='running' WHERE task_id='early'")
+                seq = sb._state(other)["seq"] + 1
+                sb._put(other, "first", {"project_id": "room-a", "project_chat_id": chats["a"]}, seq, False)
+                sb._put(other, "unrelated", None, seq + 1, False)
+                other.set_meta(sb.SEQ, seq + 1)
+        return result
+
+    def selected(txn, ids):
+        assert active == [txn] and txn.conn.in_transaction
+        selections.append(set(ids))
+        return slim(txn, selections[-1])
+
+    def reservations(root):
+        assert not active
+        registries.append(root)
+        return registry(root)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected full map or storage read")
+
+    monkeypatch.setattr(pr, "open_store", reading)
+    monkeypatch.setattr(store_binding_rows, "capture_lineage", generation)
+    monkeypatch.setattr(sb, "slim_rows_in", selected)
+    monkeypatch.setattr(sb, "projection", forbidden)
+    monkeypatch.setattr(sb, "display", forbidden)
+    monkeypatch.setattr(sb, "display_read", forbidden)
+    monkeypatch.setattr(pr, "reserved_rooms", reservations)
+    named = {"first", "second", "born-1", "missing"}
+    rooms = pr.RoomResolver.for_tasks(tmp_path, iter(named))
+    assert batches == [named, {"grand-1", "early"}, {"mid-1", "root-1"}]
+    assert selections == [set.union(*batches)]
+    assert registries == [tmp_path]
+    assert {key[1] for key in pr._TASK_LINEAGE} == {"grand-1", "direct-1"}
+    for lookup in (rooms, rooms.binding_chat, rooms.lineage):
+        with pytest.raises(KeyError):
+            lookup("direct-1")  # remembered by the process, outside this selection
+    current = pr.RoomResolver.for_tasks(tmp_path, ["first", "second"])
+    assert current("first") == chats["a"] and current("second") == chats["b"]
+    monkeypatch.setattr(pr, "_TASK_LINEAGE", {})
+    monkeypatch.setattr(pr, "open_store", forbidden)
+    monkeypatch.setattr(store, "open_store", forbidden)
+    monkeypatch.setattr(pr, "get_reserved_project", forbidden)
+    monkeypatch.setattr(pr, "reserved_project_chat_ids", forbidden)
+    monkeypatch.setattr(pr, "reserved_rooms", forbidden)
+    assert rooms("first") == chats["b"] and rooms.binding_chat("first") == 0
+    assert rooms("second") == 0 and rooms("born-1") == chats["native"]
+    assert rooms.lineage("early")["parent_task_id"] == ""
+    assert rooms.lineage("grand-1")["parent_task_id"] == "mid-1"
+    assert rooms("missing") == rooms.binding_chat("missing") == 0 and rooms.lineage("missing") == {}
+    assert rooms.warm(named)
+    with pytest.raises(KeyError):
+        rooms.warm(["outside"])
+    with pytest.raises(RuntimeError, match="whole bindings"):
+        getattr(rooms, "bindings", {})
+    assert pr.RoomResolver.for_tasks(tmp_path, [])("") == 0
+
+
+def test_for_tasks_uses_exact_reservations_and_keeps_early_bindings(tmp_path, monkeypatch):
+    from ouroboros import store_binding_rows
+    from tests._bindings import save_bindings
+
+    for task, chat in (("main", 1), ("small", 2), ("hidden", 0), ("internal", -7)):
+        write_task_result(tmp_path, task, "running", chat_id=chat)
+    write_task_result(tmp_path, "child", "running", parent_task_id="early", root_task_id="child")
+    write_task_result(tmp_path, "a", "running", parent_task_id="b")
+    write_task_result(tmp_path, "b", "running", parent_task_id="a", root_task_id="early")
+    save_bindings(tmp_path, {"bindings": {"early": {"project_id": "legacy", "project_chat_id": 1}}})
+    pr._registry_path(tmp_path).write_text('{"projects":[{"id":"legacy","chat_id":1},{"id":"old","chat_id":2}]}')
+    with pr.open_store(tmp_path, write=False) as txn:
+        facts = store_binding_rows.lineage_in(txn, iter(["a"]))
+    assert set(facts) == {"a", "b", "early"} and facts["early"] == {}
+    selected = pr.RoomResolver.for_tasks(tmp_path, ["child", "main", "small", "hidden", "internal"])
+    assert selected("child") == selected("early") == selected("main") == 1
+    assert selected("small") == 2 and selected.home_reservations(2)[0]["id"] == "old"
+    assert selected("internal") == selected("hidden") == 0
+    assert selected.lineage("internal")["chat_id"] == -7 and selected.lineage("hidden")["chat_id"] == 0
+
+    def unavailable(root):
+        raise OSError("registry unavailable")
+
+    monkeypatch.setattr(pr, "reserved_rooms", unavailable)
+    with pytest.raises(OSError):
+        pr.RoomResolver.for_tasks(tmp_path, ["main"])
+    with pytest.raises(OSError):
+        pr.RoomResolver.for_tasks(tmp_path, ["hidden"], read_reserved=unavailable)
+    # Their walks need no registry. Left unread, it is not the empty one a caller proved.
+    unread = pr.RoomResolver.for_tasks(tmp_path, ["hidden", "internal"])
+    assert unread("hidden") == unread("internal") == 0 and unread.reserved is None
+    assert unread.home_reservations(1) is None
+    with pytest.raises(RuntimeError, match="not prepared"):
+        pr.routed_reservation(tmp_path, 1, rows=unread.home_reservations(1))
+    assert pr.RoomResolver.for_tasks(tmp_path, ["hidden"], reserved={}).home_reservations(1) == []
+
+
+def test_for_tasks_keeps_hints_local_and_requires_their_ids_up_front(tmp_path, monkeypatch):
+    chats = _world(tmp_path)
+    reserved = {row["id"]: row for row in pr.reserved_rooms(tmp_path)}
+    monkeypatch.setattr(pr, "reserved_rooms", lambda *_: pytest.fail("already supplied"))
+    ids = ["grand-1", "mid-1", "root-1", "missing"]
+    full = pr.RoomResolver(tmp_path, strict=True, reserved=reserved)
+    selected = pr.RoomResolver.for_tasks(tmp_path, ids, reserved=reserved)
+    assert selected.reserved is reserved
+    for rooms in (full, selected):
+        with rooms.defer_answers():
+            assert rooms("grand-1") == chats["b"]
+            assert rooms("grand-1", "root-1") == chats["a"]
+            assert rooms("missing", "mid-1") == chats["b"]
+            assert rooms("missing", root_task_id="root-1") == chats["a"]
+        assert rooms.answers["grand-1"] == chats["b"] and "missing" not in rooms.answers
+        assert rooms("grand-1", "root-1") == chats["a"]
+        assert rooms("missing") == 0 and rooms("grand-1") == chats["b"]
+    for hints in ({"parent_task_id": "outside"}, {"root_task_id": "outside"}):
+        with pytest.raises(KeyError):
+            selected("mid-1", **hints)  # even when a direct binding wins
+
+
+def test_for_tasks_needs_a_legacy_body_only_for_its_own_admitted_address(tmp_path):
+    from ouroboros.store_binding_rows import InvalidBinding
+
+    a, b = (pr.create_project(tmp_path, pid)["chat_id"] for pid in ("a", "b"))
+    pr.bind_task_to_project(tmp_path, "leaf", "a", origin={"absent": "system"})
+    broken = ("old", "missing-body", "bad-text", "array")
+    with pr.open_store(tmp_path, write=True) as txn:
+        for tid in broken:
+            txn.store_task({"task_id": tid, "status": "running", "chat_id": a})
+        txn.store_task({"task_id": "leaf", "status": "running", "parent_task_id": "old"})
+        txn.store_task({"task_id": "child", "status": "running", "parent_task_id": "old", "chat_id": b})
+        txn.store_task({"task_id": "via-root", "status": "running", "root_task_id": "leaf"})
+        txn.store_task({"task_id": "healthy", "status": "running", "chat_id": str(b)})
+        txn.store_task({"task_id": "absent", "status": "running"})
+        txn.conn.execute("UPDATE tasks SET chat_id=NULL")
+        txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id IN ('old','leaf','via-root')")
+        txn.conn.execute("UPDATE task_bodies SET body='[]' WHERE task_id='array'")
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id='missing-body'")
+        txn.conn.execute("UPDATE task_bodies SET body=CAST(? AS TEXT) WHERE task_id='bad-text'",
+                         (b'{"task_id":"bad-text","chat_id":"\xff"}',))
+
+    assert pr.RoomResolver.for_tasks(tmp_path, ["leaf"])("leaf") == a
+    rooms = pr.RoomResolver.for_tasks(tmp_path, ["leaf", "child", "healthy", "absent", "via-root", *broken])
+    assert rooms("leaf") == rooms("via-root") == a
+    assert rooms("child") == rooms("healthy") == b
+    assert rooms("absent") == 0
+    for tid in broken:
+        with pytest.raises(InvalidBinding):
+            rooms(tid)
+    facts = pr._read_lineage(tmp_path, ["healthy", "old"], strict=True)
+    assert facts["healthy"]["chat_id"] == b and facts["old"]["chat_unavailable"]
+    with pytest.raises(ValueError, match="project_source_unknown"):
+        pr.RoomResolver(tmp_path, strict=True)("old")
+
+
+def test_missing_legacy_body_keeps_the_nearest_parent_binding_without_warming_an_answer(tmp_path):
+    from ouroboros.store import StoreError
+    from ouroboros.store_binding_rows import InvalidBinding
+
+    chats = _world(tmp_path)
+    with pr.open_store(tmp_path, write=True) as txn:
+        for tid, parent in (("leaf", "middle"), ("middle", "mid-1"), ("unknown", "")):
+            txn.store_task({"task_id": tid, "status": "running", "parent_task_id": parent,
+                            "root_task_id": "root-1" if parent else tid, "chat_id": 1})
+        txn.conn.execute("UPDATE tasks SET chat_id=NULL WHERE task_id IN ('middle','unknown')")
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id IN ('middle','unknown')")
+
+    for rooms, error in (
+        (pr.RoomResolver(tmp_path), None),
+        (pr.RoomResolver(tmp_path, indexed=True), None),
+        (pr.RoomResolver(tmp_path, current=True), StoreError),
+        (pr.RoomResolver(tmp_path, current=True, indexed=True), StoreError),
+        (pr.RoomResolver(tmp_path, strict=True), InvalidBinding),
+        (pr.RoomResolver(tmp_path, strict=True, indexed=True), InvalidBinding),
+        (pr.RoomResolver.for_tasks(tmp_path, ["leaf", "unknown"]), InvalidBinding),
+    ):
+        assert rooms.warm(["leaf"])
+        assert rooms("leaf") == chats["b"] != chats["a"]  # root-1 is farther away
+        assert rooms.lineage("middle")["parent_task_id"] == "mid-1"
+        assert "leaf" not in rooms.answers and (str(tmp_path), "middle") not in pr._TASK_LINEAGE
+        assert rooms.complete
+        if error is not None:
+            with pytest.raises(error):
+                rooms("unknown")
+        else:
+            with rooms.defer_answers():
+                assert rooms("unknown") == 0
+            assert not rooms.complete
+        assert "unknown" not in rooms.answers and (str(tmp_path), "unknown") not in pr._TASK_LINEAGE
+    with pr.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "unknown", "status": "running", "chat_id": chats["native"]})
+    assert pr.RoomResolver(tmp_path)("unknown") == chats["native"]
+
+
+def test_history_and_memory_keep_both_rows_and_report_a_damaged_legacy_chat(tmp_path):
+    from ouroboros import dialogue_store, memory_inventory
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests._history_navigation import _read
+    from tests._store_shared import seed_old_task
+
+    dialogue_test.confirm_first_use(tmp_path)
+    dialogue_test.import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    tasks = ["damaged", "healthy"]
+    with pr.open_store(tmp_path, write=True) as txn:
+        for tid in tasks:
+            seed_old_task(txn, tid, chat_id=1)
+        txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='damaged'")
+    for index, tid in enumerate(tasks):
+        dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "ts": f"2026-10-01T00:00:0{index}Z",
+                                                 "direction": "out", "task_id": tid, "text": tid})
+
+    status, page = _read(tmp_path)
+    assert status == 200, page
+    assert [row["text"] for row in page["messages"] if row.get("text")] == tasks
+    assert not page["window"]["complete"] and "chat_projection_failed" in page["window"]["truncated_by"]
+    assert not page.get("after_cursor")
+    lost = {}
+    opened = memory_inventory.open_rows_by_room(tmp_path, lost=lost)
+    assert [meta["task_id"] for _, meta, _ in opened["1"]] == tasks
+    assert lost["room_gap"] == "rooms_unreadable_bindings"
+
+
+def test_nul_task_keys_survive_batched_lineage_and_slim_reads(tmp_path, monkeypatch):
+    from ouroboros import store_binding_rows, store_bindings as sb, store_capture
+    from tests._bindings import save_bindings
+
+    child, parent, broken = "child\x00one", "parent\x00one", "parent\x00two"
+    room = {"task_id": parent, "project_id": "room", "project_chat_id": 7}
+    full = dict(room, source_text="retained opening")
+    save_bindings(tmp_path, {"bindings": {broken: None, "parent": None, parent: full}})
+    with pr.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "child", "status": "running", "parent_task_id": "parent"})
+        txn.store_task({"task_id": child, "status": "running", "parent_task_id": parent})
+        txn.conn.execute("UPDATE task_bindings SET facts='{' WHERE task_id=?", (broken,))
+
+    batches, capture = [], store_capture.capture
+
+    def record(conn, sql, params, columns):
+        assert conn is txn.conn and conn.in_transaction
+        batches.append(tuple(params))
+        return capture(conn, sql, params, columns)
+
+    ids = [parent, *(f"miss-{i}" for i in range(1100)), broken, parent]
+    with pr.open_store(tmp_path, write=False) as txn, monkeypatch.context() as patch:
+        patch.setattr(store_capture, "capture", record)
+        lineage = store_binding_rows.lineage_in(txn, [child])
+        selected = sb.slim_rows_in(txn, iter(ids))
+    # Exercise the older JSON1 boundary even on SQLite versions that no longer truncate.
+    assert any(child in batch for batch in batches) and any(broken in batch for batch in batches)
+    assert any(len(batch) > 1 for batch in batches)
+    assert set(lineage) == {child, parent} and lineage[child]["parent_task_id"] == parent
+    assert list(selected.slim(isolate_errors=True).items()) == [(broken, None), (parent, room)]
+    with pytest.raises(sb.UnreadableBinding):
+        selected.slim()
+    assert sb.room_rows(tmp_path, 7, selected={parent: room}) == sb.with_texts(tmp_path, [room]) == [full]
+    assert pr.RoomResolver.for_tasks(tmp_path, [child], reserved={"room": {"chat_id": 7}})(child) == 7
+
+
+def test_for_tasks_matches_strict_key_and_legacy_chat_conversions(tmp_path):
+    import sqlite3
+
+    reserved = {str(chat): {"id": str(chat), "chat_id": chat} for chat in (1, 7, 8)}
+    with pr.open_store(tmp_path, write=True) as txn:
+        for tid, chat in (("1", 7.8), ("True", " 8 "), ("0", True), ("hidden", False), ("list", [7])):
+            txn.store_task({"task_id": tid, "status": "running", "chat_id": chat})
+        txn.conn.execute("UPDATE tasks SET chat_id=NULL")
+        if sqlite3.sqlite_version_info >= (3, 42):  # the previous JSON1 reader accepts nonfinite costs
+            txn.conn.execute("""UPDATE task_bodies SET body='{"task_id":"True","chat_id":" 8 ","cost":NaN}'
+                                WHERE task_id='True'""")
+    full = pr.RoomResolver(tmp_path, strict=True, reserved=reserved)
+    # True and 1 must become strings before deduplication. Only the text "0" names a task.
+    rooms = pr.RoomResolver.for_tasks(tmp_path, [True, 1, 0, "0", "hidden", "list"], reserved=reserved)
+    for tid, expected in ((1, 7), (True, 8), (0, 0), ("0", 1), ("hidden", 0), ("list", 0)):
+        assert rooms(tid) == full(tid) == expected
+        assert rooms.lineage(tid) == full.lineage(tid)
+
+
+def test_for_tasks_normalizes_bindings_but_follows_exact_stored_links(tmp_path):
+    chats = _world(tmp_path)
+    cases = {"by-root": "a", "by-parent": "b", "by-link": "b", "by-miss": "native"}
+    with pr.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "by-root", "status": "running", "root_task_id": " root-1 "})
+        assert txn.row("by-root", "root_task_id") == " root-1 "
+        for tid in ("by-parent", "by-link", "by-miss"):
+            txn.store_task({"task_id": tid, "status": "running", "chat_id": chats["native"]})
+        # The two parent rows differ. Only the exact one leads to B, and ' kid-1 ' has no row.
+        txn.store_task({"task_id": "parent", "status": "running", "parent_task_id": "root-1"})
+        txn.store_task({"task_id": " parent ", "status": "running", "parent_task_id": "mid-1"})
+        # Set the stored parent links directly because today's writer strips them.
+        txn.conn.executemany("UPDATE tasks SET parent_task_id=? WHERE task_id=?",
+                             [("\tmid-1\u00a0", "by-parent"), (" parent ", "by-link"), (" kid-1 ", "by-miss")])
+    full = pr.RoomResolver(tmp_path, strict=True)
+    display = pr.RoomResolver(tmp_path)
+    together = pr.RoomResolver.for_tasks(tmp_path, [*cases, "root-1", "mid-1", "parent", "kid-1"])
+    for tid, expected in cases.items():
+        alone = pr.RoomResolver.for_tasks(tmp_path, [tid])
+        assert alone(tid) == together(tid) == full(tid) == chats[expected]
+        assert display(tid) == chats[expected]
+        if tid == "by-miss":
+            with pytest.raises(KeyError):
+                alone("kid-1")  # only its binding key and the distinct ' kid-1 ' task were needed
+    assert together("by-link", " parent ") == chats["a"], "caller hints use normalized task ids"
+
+
+def test_indexed_history_keeps_a_bare_row_when_the_stored_link_is_not_an_exact_match(tmp_path):
+    from ouroboros import dialogue_store
+    from tests._history_navigation import _read
+
+    dialogue_test.confirm_first_use(tmp_path)
+    dialogue_test.import_all(tmp_path)
+    chats = _world(tmp_path)
+    with pr.open_store(tmp_path, write=True) as txn:
+        for tid, link in (("exact", "root-1"), ("padded", " root-1 ")):
+            txn.store_task({"task_id": tid, "status": "running", "root_task_id": link})
+            assert txn.row(tid, "root_task_id") == link
+    for index, tid in enumerate(("exact", "padded")):
+        dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "ts": f"2026-10-01T00:00:0{index}Z",
+                                                 "direction": "out", "task_id": tid, "text": tid})
+    seen = {}
+    for chat in (1, chats["a"]):
+        status, page = _read(tmp_path, chat_id=chat)
+        assert status == 200, page
+        seen[chat] = [row["text"] for row in page["messages"] if row.get("text") in ("padded", "exact")]
+    assert seen == {1: ["padded"], chats["a"]: ["exact"]}
+
+
+def test_current_rooms_require_a_present_binding_task_id_to_match_its_key(tmp_path):
+    from ouroboros.store_binding_rows import InvalidBinding
+    from tests._bindings import save_bindings
+
+    chats = _world(tmp_path)
+    rows = pr.project_task_bindings(tmp_path, strict=True)
+    rows["mid-1"]["task_id"] = "root-1"
+    rows["kid-1"] = {**rows["mid-1"], "task_id": ""}
+    rows["legacy"] = {"project_id": "room-b", "project_chat_id": chats["b"]}
+    save_bindings(tmp_path, {"bindings": rows})
+
+    selected = pr.RoomResolver.for_tasks(tmp_path, ["grand-1", "kid-1", "legacy"])
+    for rooms in (pr.RoomResolver(tmp_path, current=True), pr.RoomResolver(tmp_path, strict=True), selected):
+        for tid in ("mid-1", "kid-1", "grand-1"):
+            with pytest.raises(InvalidBinding):
+                rooms(tid)  # Neither a bad binding nor a bad ancestor can fall through to root-1.
+        assert rooms.binding_chat(" root-1 ") == chats["a"]
+        assert rooms("legacy") == chats["b"]
+
+    assert pr.RoomResolver(tmp_path)("mid-1") == chats["b"]
+    assert pr.RoomResolver(tmp_path, strict=True, indexed=True)("mid-1") == chats["b"]
+
+
+def test_strict_direct_bindings_and_results_check_the_normalized_key(tmp_path):
+    from ouroboros import store_bindings as sb
+    from ouroboros.project_admission import task_project_membership
+    from ouroboros.store_binding_rows import InvalidBinding
+    from tests._bindings import save_bindings
+
+    legacy = {"project_id": "garden", "project_chat_id": 7}
+    rows = {"legacy": legacy, "work": dict(legacy, task_id="work"), "wrong": dict(legacy, task_id="work")}
+    save_bindings(tmp_path, {"bindings": rows})
+    for read in (pr.project_binding_for_task, pr.project_chat_for_task, pr.project_id_for_task):
+        with pytest.raises(InvalidBinding):
+            read(tmp_path, " wrong ", strict=True)
+        assert read(tmp_path, "wrong") == read(tmp_path, " work ", strict=True)
+    with pytest.raises(InvalidBinding):
+        pr.project_binding_for_task(tmp_path, "wrong", strict=True, bindings_snapshot=rows)
+    assert pr.project_binding_for_task(tmp_path, " legacy ", strict=True) == legacy
+    with pytest.raises(InvalidBinding):
+        task_project_membership(None, {"id": "wrong", "root_task_id": "legacy"}, bindings_snapshot=rows)
+    assert task_project_membership(None, {"id": "legacy"}, bindings_snapshot=rows) == ("garden", True)
+    with pr.open_store(tmp_path, write=False) as txn:
+        assert sb.result_project(txn, " legacy ") == legacy
+        assert sb.result_project(txn, " work ") == rows["work"]
+        with pytest.raises(InvalidBinding):
+            sb.result_project(txn, " wrong ")
+
+
+def test_for_tasks_distinguishes_bad_values_from_a_failed_source(tmp_path, monkeypatch):
+    from ouroboros import store, store_bindings as sb
+    from ouroboros.store_binding_index import UnreadableBinding
+    from ouroboros.store_binding_rows import InvalidBinding
+    from tests._bindings import break_bindings, save_bindings
+
+    prior = {"project_id": "before", "project_chat_id": 6}
+    save_bindings(tmp_path, {"bindings": {
+        "null": None, "torn": prior, "bad": {"project_id": "ok", "project_chat_id": True},
+        "gone": {"project_id": "gone", "project_chat_id": 7},
+        "broken": {"project_id": "broken", "project_chat_id": 8},
+        "ok": {"project_id": "ok", "project_chat_id": 9},
+    }})
+    assert sb.slim_rows(tmp_path, ["torn"]) == {"torn": prior}
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bindings SET facts='{' WHERE task_id='torn'")
+    shown = sb.slim_rows(tmp_path, ["ok", "torn", "absent"], strict=False)
+    assert shown == {"ok": {"project_id": "ok", "project_chat_id": 9}, "torn": None}
+    with pytest.raises(UnreadableBinding) as damaged:
+        sb.slim_rows(tmp_path, ["torn"])
+    assert isinstance(damaged.value.__cause__, json.JSONDecodeError)
+    assert sb.observe_result_project(tmp_path, "torn") == ("", "UnreadableBinding")
+    sb.forget(tmp_path)
+    assert sb.slim_rows(tmp_path, ["torn"], strict=False) == {"torn": None}
+    with pytest.raises(UnreadableBinding):
+        pr.project_binding_for_task(tmp_path, "torn")
+    path = pr._registry_path(tmp_path)
+    path.write_text('{"projects":[{"id":"ok","chat_id":9},{"id":"broken","chat_id":8,"lifecycle":false}]}')
+    ids = ["null", "torn", "bad", "gone", "broken", "ok", "missing"]
+    rooms = pr.RoomResolver.for_tasks(tmp_path, ids)
+    for tid in ("null", "torn", "bad"):
+        with pytest.raises(InvalidBinding):
+            rooms(tid, "ok")
+    for tid in ("gone", "broken"):
+        with pytest.raises(ValueError) as error:
+            rooms(tid, "ok")
+        assert not isinstance(error.value, InvalidBinding), "the registry may change independently"
+    assert rooms("missing", "ok") == rooms("ok") == 9
+    path.write_text("{")
+    with pytest.raises(ValueError):
+        pr.RoomResolver.for_tasks(tmp_path, ["ok"])
+    loan = pr.RoomResolver.for_tasks(tmp_path, ids, reserved=rooms.reserved)
+    assert loan("ok") == 9
+    with pytest.raises(ValueError):
+        loan("broken")
+    assert pr.RoomResolver.for_tasks(tmp_path, ["ok"], reserved={"ok": {"chat_id": 10}})("ok") == 10
+    supplied = pr.RoomResolver.for_tasks(tmp_path, ["ok"], reserved={})
+    with pytest.raises(ValueError, match="project_source_unknown"):
+        supplied("ok")
+    assert pr.RoomResolver.for_tasks(tmp_path, ["missing"])("missing") == 0
+    with monkeypatch.context() as fault:
+        _busy_store(fault, {"on": True})
+        with pytest.raises(store.StoreBusy):
+            pr.RoomResolver.for_tasks(tmp_path, ["other"])
+    break_bindings(tmp_path)
+    with pytest.raises(store.StoreMigrating):
+        pr.RoomResolver.for_tasks(tmp_path, ["missing"])
+    assert rooms("ok") == 9
+    with sb.one_read():
+        monkeypatch.setattr(pr, "open_store", lambda *a, **k: pytest.fail("read under an outer scope"))
+        with pytest.raises(RuntimeError, match="one_read"):
+            pr.RoomResolver.for_tasks(tmp_path, ["other"])
+        with sb.read_before(tmp_path):
+            with pytest.raises(RuntimeError, match="read_before"):
+                pr.RoomResolver.for_tasks(tmp_path, ["other"])
+
+
+def test_from_selection_is_strict_and_never_reads_or_publishes_a_partial_map(tmp_path, monkeypatch):
+    from ouroboros import store, store_bindings
+    from ouroboros.store_binding_rows import InvalidBinding
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected storage read")
+
+    for module, name in ((store, "open_store"), (pr, "open_store"), (pr, "reserved_rooms"),
+                         (pr, "get_reserved_project"), (pr, "reserved_project_chat_ids")):
+        monkeypatch.setattr(module, name, forbidden)
+    lineage = {"leaf": {"parent_task_id": "parent", "chat_id": 1}, "parent": {}, "bad": {}, "elsewhere": {}}
+    bindings = {"parent": {"project_id": "garden", "project_chat_id": 7}, "bad": None}
+    reserved = {"garden": {"id": "garden", "chat_id": 8}}
+    rooms = pr.RoomResolver.from_selection(tmp_path, lineage=lineage, bindings=bindings, reserved=reserved)
+    assert rooms.strict and rooms.current and rooms.complete
+    assert rooms("leaf") == 8 and rooms.home_reservations(8) == [reserved["garden"]]
+    assert rooms("elsewhere", "parent") == 8 and rooms("elsewhere") == 0
+    with pytest.raises(InvalidBinding):
+        rooms("bad")
+    with pytest.raises(KeyError):
+        rooms("outside")
+    with pytest.raises(RuntimeError, match="whole bindings"):
+        getattr(rooms, "bindings", {})
+    with pytest.raises(TypeError):
+        pr.RoomResolver.from_selection(tmp_path, lineage=lineage, bindings=None, reserved=reserved)
+    assert not store_bindings.last_known(tmp_path)
+
+
+def test_from_selection_supplies_the_reservation_key_to_both_room_readers(tmp_path):
+    reserved = {"garden": {"chat_id": 8, "name": "Garden"}}
+    bindings = {"moved": {"project_id": "garden", "project_chat_id": 7}}
+    rooms = pr.RoomResolver.from_selection(tmp_path, lineage={"moved": {}, "born": {"chat_id": 8}},
+                                           bindings=bindings, reserved=reserved)
+    assert rooms.binding_chat("moved") == rooms("born") == 8
+    project = pr.routed_reservation(tmp_path, 8, rows=rooms.home_reservations(8))
+    assert project["id"] == rooms.reserved["garden"]["id"] == "garden"
+    assert project["name"] == "Garden" and "id" not in reserved["garden"]
+
+
+def test_for_tasks_reads_only_addressed_rows_and_keeps_project_names_for_main(tmp_path, monkeypatch):
+    from ouroboros import project_admission, store_bindings as sb
+    from ouroboros.project_dialogue import project_question_pointer
+    from tests._bindings import save_bindings
+
+    row = {"project_id": "alpha", "project_chat_id": 9, "source_text": "retained opening"}
+    bindings = {f"other-{n}": row for n in range(1024)}
+    bindings["selected"] = row
+    save_bindings(tmp_path, {"bindings": bindings})
+    pr._registry_path(tmp_path).write_text(json.dumps({"projects": [
+        {"id": "alpha", "chat_id": 9, "name": "Blue Room", "last_active_at": "2025"},
+        {"id": "beta", "chat_id": 10, "name": "Green Room", "last_active_at": "2026"},
+    ]}))
+    reads, parses = [], []
+    tuples, snapshot = sb._Rows.tuples, project_admission._registry_snapshot
+
+    def counted(self):
+        records = tuples(self)
+        reads.append((self.texts, [item[0] for item in records]))
+        return records
+
+    monkeypatch.setattr(sb._Rows, "tuples", counted)
+    monkeypatch.setattr(project_admission, "_registry_snapshot", lambda *a, **k: parses.append(1) or snapshot(*a, **k))
+    rooms = pr.RoomResolver.for_tasks(tmp_path, iter([" selected ", "selected", "missing"]))
+    assert list(rooms.reserved) == ["alpha", "beta"]
+    assert rooms.reserved["beta"]["name"] == "Green Room"
+    project, = rooms.home_reservations(rooms("selected"))
+    pointer = project_question_pointer({"task_id": "selected", "quiz_id": "q"}, {}, project)
+    assert pointer["project_name"] == "Blue Room" and pointer["project_chat_id"] == 9
+    assert rooms("missing") == 0 and not sb.last_known(tmp_path)
+    assert reads == [(False, ["selected"])] and parses == [1]
+    print("Bindings captured / stored, opening joins, registry reads:",
+          sum(len(ids) for _, ids in reads), len(bindings), sum(texts for texts, _ in reads), len(parses))
