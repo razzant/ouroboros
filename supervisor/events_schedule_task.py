@@ -350,8 +350,10 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     for new work, and an absence it recorded is nothing to lend: what the registry says of that id is read anew (the
     parent's lease stays). The lineage is the parent's own: its confirmed retry, parent and root from its running row or
     stored record. Its actual ancestor IDs are returned separately for event ordering. Without a record
-    only the parent id is known; an event's suggested root establishes no room."""
-    from ouroboros.project_admission import ProjectAdmissionError, child_project_lineage, host_unscoped, lineage_project
+    only the parent id is known; an event's suggested root establishes no room. The saved row outranks the
+    running row's top-level lineage, which after a Resume can carry client-written retry names."""
+    from ouroboros.project_admission import (ProjectAdmissionError, child_project_lineage, host_unscoped,
+                                         is_root_retry, lineage_project, merge_stored_lineage)
     from ouroboros.projects_registry import project_admission_view, validate_project_admission
     from ouroboros.task_results import load_task_result
 
@@ -364,8 +366,28 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     parent = (running.get(str(parent_id)) or {}).get("task") or {}
     lineage = [parent_id] if parent_id else []
     try:
-        facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
-        ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
+        stored = gated(load_task_result, str(parent_id), strict=True) if parent_id else None
+        if parent and is_root_retry(parent_id, parent):
+            # The saved row outranks the running row's top-level lineage: after a Resume the running
+            # row can carry client-written retry names the saved record does not have.
+            facts = merge_stored_lineage(parent, stored) if stored else parent
+            if stored and is_root_retry(parent_id, stored):
+                # A saved root retry that names no predecessor itself leaves no authority for the
+                # running row's copies; they are client-written and must not supply one.
+                if not (stored.get("original_task_id") not in (None, "")
+                        and stored.get("timeout_retry_from") not in (None, "")):
+                    facts["original_task_id"] = ""
+                    facts["timeout_retry_from"] = ""
+                if stored.get("parent_task_id") in (None, ""):
+                    facts["parent_task_id"] = ""
+        else:
+            facts = parent or stored or {}
+        if is_root_retry(parent_id, facts):
+            # A root retry has no physical parent, and its metadata may carry a client-written
+            # parent/predecessor: the progress chain is just the physical parent itself.
+            ancestors = (str(parent_id),)
+        else:
+            ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
         lineage = child_project_lineage(parent_id, facts)
         bound = gated(lineage_project, lineage)
         basis = facts.get("_project_admission") if isinstance(facts.get("_project_admission"), dict) else {}

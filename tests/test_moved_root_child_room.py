@@ -170,6 +170,72 @@ def test_only_a_confirmed_root_retry_follows_the_previous_attempt(tmp_path, monk
     assert task["_prepared_lineage"] == expected
 
 
+def test_a_restored_root_retry_ignores_client_retry_labels_after_it_leaves_running(tmp_path, monkeypatch):
+    """A paused historical root retry restored by Resume keeps its saved lineage.
+
+    Its saved record names only the logical root (the previous attempt), while the worker's metadata carries
+    client-written retry names for another room. A helper is prepared from it, then the parent leaves RUNNING.
+    Preparation and admission must agree on the saved Project, and only the physical parent (the retry itself)
+    is a progress ancestor.
+    """
+    repo, drive = _tree(tmp_path, bound_to="room-b")
+    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
+    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
+    seed_result(drive, "retry", {
+        "status": "running", "type": "task", "delegation_role": "root",
+        # The saved record names the previous attempt as the logical root and nothing else.
+        "root_task_id": "previous",
+    })
+    metadata = {"root_task_id": "previous", "delegation_role": "root",
+               "original_task_id": "other", "timeout_retry_from": "other"}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
+                                       lineage=metadata)
+    assert event is not None, answer
+    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
+
+    # The parent leaves RUNNING: admission reads only its saved record.
+    from supervisor import events
+
+    supervisor = _supervisor(drive)
+    events._handle_schedule_task(event, supervisor)
+    [task] = supervisor.PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
+    assert task["_prepared_lineage"] == ["retry", "previous"]
+    assert "other" not in task["_prepared_lineage"]
+    assert task["_progress_ancestors"] == ("retry",)
+    assert "other" not in task["_progress_ancestors"]
+
+
+def test_a_running_root_retry_admission_reads_the_saved_lineage(tmp_path, monkeypatch):
+    """A restored root retry still RUNNING does not let the running row's client labels redirect admission."""
+    repo, drive = _tree(tmp_path, bound_to="room-b")
+    registry.bind_task_to_project(drive, "previous", "room-b", origin=MOVED)
+    registry.bind_task_to_project(drive, "other", "room-a", origin=MOVED)
+    seed_result(drive, "retry", {
+        "status": "running", "type": "task", "delegation_role": "root",
+        # The saved record names only the logical root (the previous attempt).
+        "root_task_id": "previous",
+    })
+    metadata = {"root_task_id": "previous", "delegation_role": "root",
+               "original_task_id": "other", "timeout_retry_from": "other"}
+    answer, event, prepared = _schedule(monkeypatch, repo, drive, by="retry", scope="room-b",
+                                       lineage=metadata)
+    assert event is not None, answer
+    assert event["project_id"] == "room-b" and prepared == ["room-b"], answer
+
+    # The running row carries the client-written labels at the top level and in metadata; admission
+    # merges the saved record over it and drops the copies the saved root retry does not have.
+    stale_running = {"project_id": "room-b", "root_task_id": "previous", "delegation_role": "root",
+                     "original_task_id": "other", "timeout_retry_from": "other",
+                     "metadata": metadata}
+    supervisor = _admit(drive, event, by="retry", running=stale_running)
+    [task] = supervisor.PENDING
+    assert task["project_id"] == task["_project_admission"]["project_id"] == "room-b"
+    assert task["_prepared_lineage"] == ["retry", "previous"]
+    assert "other" not in task["_prepared_lineage"]
+    assert task["_progress_ancestors"] == ("retry",)
+
+
 def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypatch):
     """A parent readmitted after the move (a crash retry) runs in the moved room on the basis the queue recaptured."""
     repo, drive = _tree(tmp_path)
