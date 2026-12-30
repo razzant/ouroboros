@@ -323,20 +323,20 @@ def _anchored(root: Any, state: Mapping[str, Any]) -> bool:
     return anchor is None or (row is not None and chat_chain.source_row_id(row.row) == anchor[1])
 
 
-def _tail(root: Any, frontier: Mapping[str, Any]) -> Tail:
+def _tail(store: ChronicleStore, frontier: Mapping[str, Any]) -> Tail:
     """Every chat row after the frontier, read once per capture: the facts stored beside the chronicle
     (``ChronicleStore.tail_facts``) when the source and its last row (anchor) still match, then any live suffix.
     Missing or incompatible facts come from the dialogue; ``memory_tail`` (``fill_tail``) refills them.
     An ordinary reader can extend a complete prefix; a passive capture or an unfinished fill writes nothing."""
-    return capture_memo(root, "tail", lambda: _read_tail(root, frontier))
+    return capture_memo(store.data_root, "tail", lambda: _read_tail(store, frontier))
 
 
 @timed_section("memory_view.tail")
-def _read_tail(root: Any, frontier: Mapping[str, Any], *, terminal_only: bool = False,
+def _read_tail(store: ChronicleStore, frontier: Mapping[str, Any], *, terminal_only: bool = False,
                tasks=None, after_pos=None) -> Tail:
     """``_tail``'s read; ``terminal_only`` keeps the rows with a terminal status (the stored ones read alone). The rows
     read live are projected as the dialogue gives them, a page at a time: only an extension holds their facts whole."""
-    state, prefix, gap = _tail_input(root, frontier, terminal_only=terminal_only, tasks=tasks, after_pos=after_pos)
+    state, prefix, gap = _tail_input(store, frontier, terminal_only=terminal_only, tasks=tasks, after_pos=after_pos)
     rows = [_entry(fact) for source in (prefix, gap) for fact in source
             if _wanted(fact, terminal_only, tasks, after_pos)]
     counted("rows_read", 0 if terminal_only else len(rows))
@@ -383,11 +383,11 @@ def _terminal_stream(root, lower, upper, tasks, *, covered_from=None):
                                  and str(entry.row.get("task_id") or "") in tasks)
 
 
-def _tail_input(root, frontier, *, terminal_only=False, tasks=None, after_pos=None):
+def _tail_input(store, frontier, *, terminal_only=False, tasks=None, after_pos=None):
     """A matching captured prefix plus one live range; only a full suffix may advance the stored tail."""
     from ouroboros.dialogue_positions import position_window
 
-    store = ChronicleStore(root)
+    root = store.data_root
     source, end = capture_memo(root, "tail_edge", lambda: _tail_edge(root, frontier))
     start = source["frontier"]
     held = store.tail_fact_pages(source, terminal_only=terminal_only, after_pos=after_pos)
@@ -422,9 +422,9 @@ class _ViewTail(NamedTuple):
 
 
 @timed_section("memory_view.tail")
-def _view_tail(root, frontier):
+def _view_tail(store, frontier):
     """Freeze the view's suffix once so story terminals, grouping and a Reply retry use the very same facts."""
-    state, prefix, gap = _tail_input(root, frontier)
+    state, prefix, gap = _tail_input(store, frontier)
     stored, pages = sum(page.count for page in prefix.pages), list(prefix.pages)
     source = iter(gap)
     chunk = list(islice(source, _FILL_ROWS))
@@ -501,36 +501,35 @@ def fill_tail(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         return {"state": "pending", "items": 0}
 
 
-def _projection_rows(root: Any, frontier: Mapping[str, Any]) -> List[Entry]:
-    return [(address, meta, pos) for pos, address, meta, _terminal in _tail(root, frontier).rows]
+def _projection_rows(store: ChronicleStore, frontier: Mapping[str, Any]) -> List[Entry]:
+    return [(address, meta, pos) for pos, address, meta, _terminal in _tail(store, frontier).rows]
 
 
-def terminal_rows(root: Any, *, tasks=None, after_pos=None) -> List[Tuple[Dict[str, Any], Dict[str, Any], int, str]]:
+def terminal_rows(root: Any, *, tasks=None, after_pos=None, store=None) -> List[Tuple[Dict[str, Any], Dict[str, Any], int, str]]:
     """``(address, row_meta, pos, status)`` of the requested terminal rows, in dialogue coordinate order."""
-    store = ChronicleStore(root)
-    frontier = _active_frontier(store)
-    if frontier is None:
+    store = store or ChronicleStore(root)
+    if (frontier := _active_frontier(store)) is None:
         return []
     snapshot = store._pinned()
     memo = snapshot.memo if snapshot is not None else {}
     whole = memo.get("tail_scope") == "all"
     if memo.get("view_tail") and (whole or "view_pages" in memo):
-        tail = _view_tail_once(root, frontier)
+        tail = _view_tail_once(store, frontier)
         return [(address, meta, pos, status) for pos, address, meta, status in (
             _entry(fact) for page in tail.pages for fact in page.terminals() if _wanted(fact, True, tasks, after_pos))]
     if whole:
-        tail = _tail(root, frontier)
+        tail = _tail(store, frontier)
     elif memo.get("view_tail") or snapshot is None:
         key = ("terminal_tail", frozenset(tasks) if tasks is not None else None, after_pos)
-        tail = capture_memo(root, key, lambda: _read_tail(root, frontier, terminal_only=True, tasks=tasks, after_pos=after_pos))
+        tail = capture_memo(root, key, lambda: _read_tail(store, frontier, terminal_only=True, tasks=tasks, after_pos=after_pos))
     else:
-        tail = capture_memo(root, "terminal_tail", lambda: _read_tail(root, frontier, terminal_only=True))
+        tail = capture_memo(root, "terminal_tail", lambda: _read_tail(store, frontier, terminal_only=True))
     return [(address, meta, pos, terminal) for pos, address, meta, terminal in tail.rows if terminal is not None
             and (after_pos is None or pos > after_pos) and (tasks is None or str(meta.get("task_id") or "") in tasks)]
 
 
-def _view_tail_once(root, frontier):
-    return capture_memo(root, "view_pages", lambda: _view_tail(root, frontier))
+def _view_tail_once(store, frontier):
+    return capture_memo(store.data_root, "view_pages", lambda: _view_tail(store, frontier))
 
 
 def tail_filling(memo):
@@ -551,8 +550,9 @@ def rows_after_frontier(root: Any) -> List[Entry]:
 
     Empty before activation: without the frontier nothing is known to be open.
     """
-    frontier = _active_frontier(ChronicleStore(root))
-    return [] if frontier is None else _projection_rows(root, frontier)
+    store = ChronicleStore(root)
+    frontier = _active_frontier(store)
+    return [] if frontier is None else _projection_rows(store, frontier)
 
 
 def conversation_seal_rooms(notes, projects) -> set[str]:
@@ -564,7 +564,7 @@ def open_rows_by_room(root: Any, gaps: Optional[Dict[str, set]] = None,
                       quiet: Optional[Dict[str, List[Entry]]] = None,
                       sealed: Optional[Dict[str, List[Entry]]] = None, *,
                       lost: Optional[dict] = None,
-                      ordered_seals: Optional[set[str]] = None,
+                      ordered_seals: Optional[set[str]] = None, store: Optional[ChronicleStore] = None,
                       sealed_rooms: Optional[AbstractSet[str]] = None) -> Dict[str, List[Entry]]:
     """The open rows of every room that has one: after the frontier, outside the room's sealed set, in
     reading order (``open_room_rows``). ``gaps`` collects, by room, what its rows may lack: a Reply whose
@@ -575,14 +575,14 @@ def open_rows_by_room(root: Any, gaps: Optional[Dict[str, set]] = None,
     seals only for that set, open rooms, reply gaps and possible binding destinations; inactive ones supply gists.
     Main and Projects supply selected conversation facts. ``ordered_seals`` names monotone full histories.
     ``lost`` collects gaps affecting the entire capture, even a room with no remaining rows."""
-    store = ChronicleStore(root)
-    with capture(root, view_plan=tail_read_plan()):
+    store = store or ChronicleStore(root)
+    with capture(store, view_plan=tail_read_plan()):
         frontier = _active_frontier(store)
         if frontier is None:
             return {}
         facts = membership_facts(root)
-        pages = (_view_tail_once(root, frontier).pages if capture_memo(root, "view_tail", lambda: False)
-                 else [_projection_rows(root, frontier)])
+        pages = (_view_tail_once(store, frontier).pages if capture_memo(root, "view_tail", lambda: False)
+                 else [_projection_rows(store, frontier)])
         return _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms, lost)
 
 
@@ -735,13 +735,13 @@ def _room_entries(root: Any, store: ChronicleStore, room: str,
     return entries
 
 
-def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every: bool = False) -> List[Entry]:
+def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every: bool = False, store=None) -> List[Entry]:
     """The rows of ``entries`` (already read from the room: a task page's selection), in their order, whose identity
     ``open_room_rows`` holds: outside the sealed set (``every``: or in it) and with a copy at or past the frontier. A row read by
     coordinate with an eligible position answers itself; other copies are checked by their keys (``held_from``)."""
     from ouroboros.dialogue_positions import position_window
 
-    store, room = ChronicleStore(root), str(room_id)
+    store, room = store or ChronicleStore(root), str(room_id)
     frontier = _active_frontier(store)
     if frontier is None or not entries or not room.lstrip("-").isdigit():
         return []
@@ -755,7 +755,7 @@ def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every:
     return [entry for entry in unsealed if entry[0]["row_sha256"] in held]
 
 
-def open_room_rows(root: Any, room_id: Any, gaps: Optional[set] = None, *,
+def open_room_rows(root: Any, room_id: Any, gaps: Optional[set] = None, *, store: Optional[ChronicleStore] = None,
                    runs: Optional[List[List[Entry]]] = None, every: Optional[List[Entry]] = None) -> List[Entry]:
     """``(address, row_meta, pos)`` of one room's open rows in reading order: append order, or in a room
     holding imported earlier messages its time order, though pages sealed them all
@@ -763,7 +763,7 @@ def open_room_rows(root: Any, room_id: Any, gaps: Optional[set] = None, *,
     ``room_facts`` bounds their stored times. Addresses and positions stay physical. ``runs`` collects, from the
     same one read, the maximal untold runs in reading order. ``every`` receives the physical sequence,
     including seals and crossings, so each untold run can name exact room readers (``memory_members``)."""
-    store, room = ChronicleStore(root), str(room_id)
+    store, room = store or ChronicleStore(root), str(room_id)
     crossings = set() if every is not None else None
     entries = _room_entries(root, store, room, gaps=gaps, crossings=crossings)
     if every is not None:

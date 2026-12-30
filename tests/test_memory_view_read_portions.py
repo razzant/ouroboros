@@ -752,7 +752,7 @@ def _whole_snapshot(store, tail, *, read_only=False, view_plan=None, compact_pag
                            *rest, [] if held is None else [_WholeTail(held)]], tail)
 
 
-def _whole_tail(root, frontier, *, terminal_only=False):
+def _whole_tail(store, frontier, *, terminal_only=False):
     """The control: ``memory_inventory._read_tail`` as it was, every row read live held before any is projected,
     every row's meta copied."""
     def projected(entries):
@@ -766,7 +766,8 @@ def _whole_tail(root, frontier, *, terminal_only=False):
             meta["source_keys"] = tuple(tuple(key) for key in meta["source_keys"])
         return pos, cc.address_at(meta, seq, legacy, sha=sha), meta, terminal
 
-    store, source = ChronicleStore(root), mi._tail_source(root, frontier)
+    root = store.data_root
+    source = mi._tail_source(root, frontier)
     end = ds.stream_end(root, "chat")
     held = store.tail_facts(source, terminal_only=terminal_only)
     if held is not None:

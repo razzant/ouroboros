@@ -12,6 +12,7 @@ fast path. No test calls a model or the network.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -20,17 +21,19 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store, memory_view as mv
+from ouroboros import chat_chain, chronicle_store, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
+from ouroboros.tools import chronicle_coverage as coverage
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, _quote_resolver, check_quotes, host_stamp, page_covers,
 )
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
-from tests._store_shared import result_exists, seed_result
+from tests._chronicle_busy import WRITER, _Pauses, _leave_index_behind, _work
 from tests._chronicle_pages import read_everything
+from tests._store_shared import result_exists, seed_result
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
@@ -1697,7 +1700,16 @@ def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, m
         pages = [write(ctx, kind="page", text="Source words here.", **one(r))["node_id"]
                  for r in rows]
     real = ChronicleStore.get
-    monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident == pages[0] else real(self, ident))
+    # Lose a lookup only while reading the receipt. Publication requires a real, known source revision.
+    from ouroboros import memory_fold_receipt as receipts
+    missing, read_sizes = {pages[0]}, receipts._read
+
+    def read_back(store, refs):
+        with monkeypatch.context() as receipt:
+            receipt.setattr(ChronicleStore, "get", lambda self, ident: None if ident in missing else real(self, ident))
+            return read_sizes(store, refs)
+
+    monkeypatch.setattr(receipts, "_read", read_back)
     effect = write(ctx, kind="account", text="About both.", sources=pages)["effect"]
     assert effect.split("\n")[1] == "the account's own words: 4 tokens; its 2 sources' own words: 5 tokens, 1 size not read"
     # A part's lead clause covers the members read and names the one not read; when none is read, no count at all.
@@ -1707,7 +1719,7 @@ def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, m
     assert part["effect"].split("\n")[1].endswith(f"its 2 members' own words: 5 tokens, 1 size not read; their lead "
                                                   f"sentences alone: {lead:,} tokens, 1 size not read; 0 of 1 read "
                                                   "carry no lead mark")
-    monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident in pages else real(self, ident))
+    missing.update(pages)
     effect = write(ctx, kind="account", text="Again.", sources=pages)["effect"]
     assert effect.split("\n")[1].endswith("its 2 sources' own words: size not read")
     assert part_lines(store, store.get(part["node_id"]))[1].endswith(
@@ -1765,7 +1777,7 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
 
 
 @pytest.mark.parametrize("kind, marked", [("page", False), ("page", True), ("part", False), ("part", True),
-                                          ("account", False), ("account", True), ("decision", False)])
+                                          ("account", False), ("account", True), ("decision", False), ("decisions", False)])
 def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind, marked):
     from ouroboros import memory_fold_receipt as fr, tool_call_log as calls
 
@@ -1777,6 +1789,8 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
         monkeypatch.setattr(fr, "_own_size", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
     elif kind == "part":  # the members' reads by id, after the part is saved
         monkeypatch.setattr(fr, "_read", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
+    elif kind == "decisions":
+        monkeypatch.setattr(ChronicleStore, "targeting", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
     else:  # every read by id once the record is saved (the read floor reads an account's sources before it)
         saved, get, commit = [], ChronicleStore.get, ChronicleStore._commit
 
@@ -1791,12 +1805,151 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
     args = {"page": dict(text="Next.", **one(rows[1])),
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),
+            "decisions": dict(target_ids=[page], accepted=False, reason="back"),
             "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
+    if kind == "decisions":
+        kind = "decision"
     with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
         reply = write(ctx, kind=kind, **args)
+    if "target_ids" in args:
+        assert reply["decided"] == [page]
     fact = [UNMARKED] if kind in ("page", "part", "account") and not marked else []  # the committed record's own fact survives
     assert reply["ok"] and reply["effect"] == "\n".join([
         f"saved: {kind} {reply['node_id']}; the rest of this receipt could not be read back (OSError); "
         f"memory_read(node_id='{reply['node_id']}') prints what it recorded", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind
+
+
+def test_a_batch_reports_its_own_decisions_when_another_writer_has_already_withdrawn_one(tmp_path, monkeypatch):
+    rows, ctx = _room_rows(tmp_path), ctx_for(tmp_path)
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated(wait=True)
+    drafts = [store.publish_page(room_id="1", text="Draft.", author=LIGHT,
+                                 covers={"rows": [sha(row)], "stream_span": [i, i]}).record["id"]
+              for i, row in enumerate(rows)]
+    publish, read, readers = ChronicleStore.publish, ChronicleStore.targeting, []
+
+    def withdraw(self, records, **kwargs):
+        result = publish(self, records, **kwargs)
+        assert result.ok and store.decide(drafts[0], False, WRITER, "back").ok
+        self._wait.ended = "finalize_requested"
+        return result
+
+    def history(self, *args, **kwargs):
+        readers.append(self._wait)
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChronicleStore, "publish", withdraw)
+    monkeypatch.setattr(ChronicleStore, "targeting", history)
+    monkeypatch.setattr(ChronicleStore, "_current", lambda self, **kwargs: None)  # every receipt read takes the lock
+    reply = write(ctx, kind="decision", target_ids=drafts, accepted=True, reason="mine now")
+    assert reply["ok"] and reply["decided"] == drafts
+    assert readers == [None, None]
+    assert reply["effect"].splitlines()[:2] == [f"accepted: the page {d} by Light (it was draft) is accepted" for d in drafts]
+    assert [d["accepted"] for d in store.records(kinds=["decision"])] == [True, True, False]
+
+
+@pytest.mark.parametrize("kind", ["page", "telling"])
+@pytest.mark.parametrize("selector", ["note", "room", "conversation"])
+def test_the_writers_nested_reads_share_its_wait_and_its_receipt_does_not(tmp_path, monkeypatch, kind, selector):
+    if selector == "note":
+        ctx = ctx_for(tmp_path)
+        note = write(ctx, kind="note", text="Source.")["node_id"]
+        covers, target = {"note_ids": [note]}, {"node_id": note}
+    elif selector == "conversation":  # a Place also needs a conversation key for the telling's scope
+        [row] = chat(tmp_path, [_github_row("repo.1", "i1", 1, "first issue")])
+        ctx = ctx_for(tmp_path, current_chat_id=row["chat_id"])
+        covers, target = {"to": addr(row), "conversation": True}, {"address": addr(row)}
+    else:
+        # The opening was named by a finish. Its unread host fact goes with it only if the work really ended.
+        row = _room_rows(tmp_path)[0]
+        [end] = chat(tmp_path, [{"chat_id": 1, "ts": ts(3), "text": "Done.", "direction": "system", "type": "task_summary",
+                                 "task_id": "done0001", "root_task_id": "done0001", "summary_kind": "terminal_root_projection",
+                                 "status": "completed", "outcome_phase": "done", "terminal_origin": "model_final",
+                                 "outcome_authority": "canonical_task_result_after_finalization",
+                                 "read_spans": {"told": ["#" + sha(row)[:12]]}}])
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1,
+                          task_metadata={"origin_message_ref": chat_chain.row_address(row)})
+        covers, target = {"to": addr(end)}, {"address": addr(row)}
+    mark = json.loads(_memory_mark(ctx, text="Revisit this source.", **target))["mark_id"]
+    args = {"covers": covers} if kind == "page" else {"over": [covers]}
+    store, publishing = ChronicleStore(tmp_path), ChronicleStore._publishing
+    before, reads = store.log_path.stat().st_size, []
+
+    def observe(self, wait_sec=None):
+        if wait_sec is None:
+            reads.append((self._wait, self.log_path.stat().st_size == before))
+        return publishing(self, wait_sec)
+
+    monkeypatch.setattr(ChronicleStore, "_current", lambda self, **kwargs: None)
+    monkeypatch.setattr(ChronicleStore, "_publishing", observe)
+    reply = write(ctx, kind=kind, text="Covered.", **args)
+    assert reply["ok"] and mark in reply["effect"] and "Revisit this source." in reply["effect"], reply
+    if selector == "room":
+        assert reply["rows"] == 2 and "done0001 (completed)" in reply["effect"]
+    wait = reads[0][0]
+    assert wait is not None and len(reads) > 2 and (None, False) in reads
+    assert all(seen is (wait if preparing else None) for seen, preparing in reads), reads
+    assert "could not be read back" not in reply["effect"]
+
+
+def test_a_room_that_changed_in_the_pause_refuses_the_write_based_on_its_old_head(tmp_path, monkeypatch):
+    ctx, store, _ids = _work(tmp_path)
+    note = store.write_note(room_id="1", task_id="root0001", text="a note", author=WRITER).record
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+
+        def meanwhile(n):
+            reader.close()
+            assert store.correct(note["id"], "another's", WRITER).ok
+
+        pauses = _Pauses(monkeypatch, meanwhile)
+        refused = json.loads(_chronicle_write(ctx, kind="correction", target_id=note["id"], text="mine",
+                                              expected_sequence=note["sequence"]))
+    assert not refused["ok"] and refused["reason"] == "revision_conflict" and len(pauses.slept) == 1
+    assert [record["text"] for record in store.records() if record["kind"] == "correction"] == ["another's"]
+
+
+@pytest.mark.parametrize("slow", ["selection", "trial"])
+def test_a_slow_page_can_finish_after_the_wait_if_the_lock_is_free(tmp_path, monkeypatch, slow):
+    ctx, rows = ctx_for(tmp_path), _room_rows(tmp_path)
+    store = ChronicleStore(tmp_path)
+    write(ctx, kind="note", text="Another entry.")
+    method = "publish_page" if slow == "selection" else "_trial"
+    original = getattr(ChronicleStore, method)
+
+    def expensive(self, *args, **kwargs):
+        pauses.now += 75
+        return original(self, *args, **kwargs)
+
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+        if slow == "selection":
+            # Start the allowance during activation, before the writer selects its page.
+            _leave_index_behind(store)
+        pauses = _Pauses(monkeypatch, lambda n: reader.close())
+        monkeypatch.setattr(ChronicleStore, method, expensive)
+        answer = write(ctx, kind="page", text="Kept.", **one(rows[0]))
+    assert answer["ok"] and len(pauses.slept) == 1 and pauses.now > 60
+    assert len(store.records(kinds=["page"])) == 1
+
+
+def test_a_live_call_and_a_host_writer_try_once(tmp_path, monkeypatch):
+    ctx, store, _ids = _work(tmp_path, execution_transport={"kind": "live_conversation"})
+    live = coverage._writing_store(ctx, tmp_path)
+    attempts, pauses = [], _Pauses(monkeypatch)
+
+    def held(_path, *, timeout_sec, outcome, **_options):
+        attempts.append(timeout_sec)
+        outcome.update(reason="contention")
+
+    monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock", held)
+    for writer in (store, live, coverage._activated(tmp_path)):
+        with pytest.raises(TimeoutError):
+            writer.write_note(room_id="1", task_id="root0001", text="once", author=WRITER)
+    assert not store.extend_tail(None, [], {}, wait_sec=0)
+    monkeypatch.setattr(ChronicleStore, "_current", lambda self: None)
+    with pytest.raises(TimeoutError):
+        store.records()
+    assert attempts == [10, 10, 10, 0, 10] and not pauses.slept

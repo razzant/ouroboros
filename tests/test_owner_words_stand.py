@@ -5,6 +5,7 @@ Each rule in both directions, at the seams the writers use; no test calls a mode
 """
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
@@ -16,6 +17,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_account import kept_quotes
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, _signed_author
 from tests import _memory_inventory_shared as shared, _memory_scale_fixture as scale
+from tests._chronicle_busy import _Pauses
 from tests.test_chronicle_telling import CHILD, ctx_for, read_rows, say, sha, tag, tell, whole
 from tests.test_context_fit_walk_equality import _core, _env, resolver
 from tests.test_memory_fallback import _Light, _consciousness, _run, light_route
@@ -256,6 +258,52 @@ def test_each_offer_answers_for_itself_whoever_holds_or_quotes_the_message_meanw
     assert write(ctx, "page", room_id="777", covers=span(his, his), quotes=whole(his))["ok"] and sha(his) not in open_in(tmp_path, 777)
     assert write(ctx, "decision", target_id=claims, accepted=True, reason="true")["reason"] == "hides_untold"
     assert write(ctx, "decision", target_id=quotes, accepted=True, reason="true")["ok"] and store.holder_of(pages[0]) is None
+
+
+def test_a_sender_confirmed_while_publication_waits_keeps_their_untold_words(tmp_path, monkeypatch):
+    _install(tmp_path)
+    places.connect_place(tmp_path, connector="bridge", place_id="p", provider="telegram", account_id="post")
+    store, ctx, kid = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001"), ctx_for(tmp_path, "kid00001", meta=CHILD)
+    mine = [say(tmp_path, 30 + n, f"plan {n}", direction="out") for n in range(2)]
+    his = in_a_messenger(tmp_path, 32, "keep the north gate shut")
+    read_rows(ctx, 1, *mine)
+    pages = [write(ctx, "page", covers=span(row, row))["node_id"] for row in mine]
+    read_rows(ctx, 777, his, his, "his")
+    read_rows(kid, 777, his, his)
+    offers = []
+    for n, page in enumerate(pages):
+        read(kid, call_id=f"page{n}", node_id=page)
+        offer = tell(kid, text=f"Offer {n}.", over=[page] if n else [page, span(his, his, 777)])["node_id"]
+        read(ctx, call_id=f"offer{n}", node_id=offer)
+        offers.append(offer)
+
+    def contended(sender, kind, **args):
+        with monkeypatch.context() as patch, contextlib.ExitStack() as reader:
+            reader.enter_context(store._index())
+
+            def meanwhile(n):
+                reader.close()
+                places.edit_place(tmp_path, "p", "confirm_owner_account", author="owner", platform_actor_id=sender)
+                patch.setattr(mi, "_room_entries", lambda *a, **kw: pytest.fail("read the room again after waiting"))
+
+            pauses = _Pauses(patch, meanwhile)
+            reply = write(ctx, kind, **args)
+        assert len(pauses.slept) == 1
+        return reply
+
+    before = store.log_path.read_bytes()
+    for kind, args in (("decision", dict(target_id=offers[0], accepted=True, reason="true")),
+                       ("decision", dict(target_ids=offers, accepted=True, reason="true")),
+                       ("telling", dict(over=offers, accept=offers, reason="true")),
+                       ("telling", dict(over=[span(his, his, 777)])),
+                       ("page", dict(room_id="777", covers=span(his, his)))):
+        refused = contended("17", kind, **args)
+        assert not refused["ok"] and refused["reason"] == "revision_conflict", (kind, refused)
+        assert store.log_path.read_bytes() == before and sha(his) in open_in(tmp_path, 777)
+        places.edit_place(tmp_path, "p", "revoke_owner_account", author="owner", platform_actor_id="17")
+    # A different participant's confirmation changes the same file, but neither offer depends on it.
+    assert contended("18", "decision", target_ids=offers, accepted=True, reason="true")["ok"]
+    assert sha(his) not in open_in(tmp_path, 777) and [store.holder_of(page) for page in pages] == offers
 
 
 @pytest.mark.parametrize("door", ["decision", "telling"])

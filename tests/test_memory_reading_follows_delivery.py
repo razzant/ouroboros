@@ -342,6 +342,32 @@ def test_a_record_is_read_at_one_revision_and_its_windows_never_join_across_two(
     assert reading.record_of(ctx)["revisions"][short] == short  # the revision the read named, not the current one
 
 
+@pytest.mark.parametrize("kind", ["note", "withdrawn telling"])
+def test_a_node_read_credits_only_the_corrections_it_rendered(tmp_path, monkeypatch, kind):
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader", current_chat_id=1)
+    if kind == "note":
+        ident = store.write_note(room_id="1", task_id="t1", text="Count.", author=shared.MIND).record["id"]
+    else:  # the inactive telling's header has no revision, but its text includes corrections
+        ident = store.publish_telling(room_id="1", rooms={"1": ["row"]}, text="Count.", author=shared.MIND).record["id"]
+        assert store.decide(ident, False, shared.MIND, "withdrawn").ok
+    first = store.correct(ident, "Twelve.", shared.MIND).record["id"]
+    targeting = ChronicleStore.targeting
+
+    def changed(self, *args, **kwargs):
+        history = targeting(self, *args, **kwargs)
+        assert store.correct(ident, "Thirteen.", shared.MIND, expected_revision=first).ok
+        return history
+
+    with monkeypatch.context() as race:
+        race.setattr(ChronicleStore, "targeting", changed)
+        text = read(ctx, node_id=ident)
+    assert "Twelve." in text and "Thirteen." not in text and reading.record_of(ctx)["revisions"][ident] == first
+    original = read(ctx, call_id="original", node_id=ident, revision=ident)
+    assert "Twelve." not in original and "Thirteen." not in original and reading.record_of(ctx)["revisions"][ident] == ident
+
+
 def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_pages_it_drew_whole():
     story = [{"id": "account", "kind": "account"}, {"id": "whole", "kind": "page"}, {"id": "counted", "kind": "page"},
              {"id": "lead", "kind": "part"}, {"id": "told", "kind": "page", "told_by": "account"}]

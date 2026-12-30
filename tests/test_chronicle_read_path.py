@@ -8,17 +8,24 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
+import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import chat_chain, chronicle_import, chronicle_store, memory_inventory
-from ouroboros import memory_view as mv
+from ouroboros import memory_view as mv, store as sqlite, store_timing
 from ouroboros.chronicle_import import legacy_frontier
 from ouroboros.chronicle_store import ChronicleStore, ChronicleViewReader, capture, source_time_span
 from ouroboros.context_timing import measured_sections, section_spans
-from ouroboros.tools.chronicle import page_covers
+from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from ouroboros.tools import chronicle_coverage as coverage
+from ouroboros.tools.chronicle import _memory_mark, page_covers
+from tests._chronicle_busy import _Pauses, _can_begin, _leave_index_behind, _work
 from tests import _memory_inventory_shared as shared
 
 MIND = {"kind": "mind", "task_id": "t1", "focus": {"role": "root", "task_id": "t1"}}
@@ -133,8 +140,6 @@ def test_a_writer_meeting_a_lock_free_reader_waits_its_own_bound_and_is_told_bus
     """Lock-free readers hold SQLite's read lock, not the publication lock: the tail facts' zero-wait writer gives up
     at once (its rows wait for the next writer) and a publication past its wait is a typed ``TimeoutError``, never
     SQLite's own five seconds nor an untyped error; once the reader is gone both write."""
-    import time
-
     chronicle = ChronicleStore(tmp_path)
     _note(chronicle, "kept")
     expected = chronicle.tail_state()
@@ -1352,3 +1357,221 @@ def test_a_capture_s_tail_facts_are_its_readers_own_and_no_reader_changes_them(r
     assert snapshots == [1] and scanned and (5 in scanned) == heads
     assert any("source_keys" in row[4] for row in hydrated) == heads
     assert mv.render_story(snapshot) and mv.render_room(snapshot) and mv.snapshot_json(snapshot) == plain
+
+
+@contextlib.contextmanager
+def _publisher(store):
+    """Another live publisher, at work under the lock file."""
+    fd = acquire_exclusive_file_lock(store.lock_path, timeout_sec=0, stale_sec=90, owner_aware_stale=True)
+    assert fd is not None
+    try:
+        yield
+    finally:
+        release_exclusive_file_lock(store.lock_path, fd)
+
+
+def test_a_reader_begins_between_two_tries_without_the_lock_and_the_mark_is_saved_once(tmp_path, monkeypatch):
+    """The real waits. While a try waits for a reader no other can begin (SQLite's PENDING), so a try is shorter than a
+    lock-free read waits: the read asked for here during one is answered after it, never through the publication lock."""
+    ctx, store, ids = _work(tmp_path)
+    ready = threading.Barrier(2, timeout=10)
+    execute, waits = sqlite._StoreConnection.execute, []
+
+    def together(db, sql, *args):
+        if sql == "BEGIN EXCLUSIVE":
+            waits.append(execute(db, "PRAGMA busy_timeout").fetchone()[0])
+            if len(waits) == 1:
+                ready.wait()  # the observer is already waiting before SQLite enters PENDING
+        return execute(db, sql, *args)
+
+    monkeypatch.setattr(sqlite._StoreConnection, "execute", together)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store._index():
+            writer = pool.submit(_memory_mark, ctx, task_id="task0001", text="kept")
+            ready.wait()
+            limit = time.monotonic() + 10
+            while _can_begin(store):  # a later attempt also enters PENDING if we missed the first one
+                assert time.monotonic() < limit and not writer.done(), "the writer never waited on SQLite"
+                time.sleep(0.001)
+            with store_timing.metered() as opened:
+                assert store.get(ids[0])["text"] == "mark 0"
+            assert not writer.done() and opened["chronicle.read"] == 1 and "chronicle.locked" not in opened, opened
+        assert json.loads(writer.result(timeout=15))["ok"]
+    assert len(waits) >= 2 and 0 < max(waits[:3]) <= 250 and max(waits) <= 10000
+    assert [record.get("text") for record in store.records()].count("kept") == 1
+
+
+def test_a_pending_write_keeps_current_reads_off_the_publication_lock(tmp_path, monkeypatch):
+    ctx, store, ids = _work(tmp_path)
+    mine = coverage._writing_store(ctx, tmp_path)
+    with store._index() as db:
+        assert 10000 < db.execute("PRAGMA busy_timeout").fetchone()[0] <= 11000
+    with sqlite.acquisition_budget(0), store._index() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+    with store._index(read_only=True) as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] <= 5000
+
+    with contextlib.ExitStack() as other:
+        other.enter_context(store._publishing()).execute("BEGIN EXCLUSIVE")
+        taken = _counted_locks(monkeypatch)
+        pauses = _Pauses(monkeypatch, lambda n: other.close())
+        assert mine.get(ids[0])["text"] == "mark 0"
+    assert pauses.slept == [0.5] and not taken
+    _leave_index_behind(store)
+    assert mine.get("left-behind")["text"] == "left behind" and taken == [1]
+
+
+@pytest.mark.parametrize("held_by", ["a reader", "a reader of an index left behind", "another publisher"])
+def test_each_pause_frees_both_locks_and_the_write_is_saved_once(tmp_path, monkeypatch, held_by):
+    ctx, store, _ids = _work(tmp_path)
+    mine, publisher = coverage._writing_store(ctx, tmp_path), held_by == "another publisher"
+    with contextlib.ExitStack() as holder:
+        holder.enter_context(_publisher(store) if publisher else store._index())
+        if held_by == "a reader of an index left behind":
+            _leave_index_behind(store)
+
+        def meanwhile(n):
+            assert _can_begin(store) and store.lock_path.exists() == publisher
+            if n == 3:
+                holder.close()
+
+        pauses = _Pauses(monkeypatch, meanwhile)
+        assert mine.write_note(room_id="1", task_id="t1", text="kept", author=MIND).ok
+    behind = ["left behind"] if held_by == "a reader of an index left behind" else []
+    assert len(pauses.slept) == 3 and [record.get("text") for record in store.records()][-1 - len(behind):] == [*behind, "kept"]
+
+
+def test_after_a_file_lock_miss_the_writer_still_gives_overlapping_readers_time_to_drain(tmp_path, monkeypatch):
+    """Another publisher wins first and just as each longer SQLite wait falls due. Keep the earned wait."""
+    ctx, store, _ids = _work(tmp_path)
+    mine = coverage._writing_store(ctx, tmp_path)
+    tries, waits, competing = [], [], {0, 3, 7}
+    open_projection, execute = ChronicleStore._open_projection, sqlite._StoreConnection.execute
+
+    def observe(self, seconds):
+        waits.append(seconds)  # the allowance before connection setup can consume it
+        db = open_projection(self, seconds)
+        pauses.now += 0.125
+        return db
+
+    def begin(db, sql, *args):
+        if sql == "BEGIN EXCLUSIVE":
+            granted = execute(db, "PRAGMA busy_timeout").fetchone()[0] / 1000
+            assert 0 < granted <= waits[-1] - 0.125  # setup consumed part of this attempt
+            pauses.now += granted
+            execute(db, "PRAGMA busy_timeout = 0")
+        return execute(db, sql, *args)
+
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+
+        def queue(*args, **options):
+            tries.append(options["timeout_sec"])
+            if len(waits) in competing:
+                competing.remove(len(waits))
+                with _publisher(store):
+                    return acquire_exclusive_file_lock(*args, **options)
+            return acquire_exclusive_file_lock(*args, **options)
+
+        def meanwhile(n):
+            assert _can_begin(store) and not store.lock_path.exists()
+            if len(waits) == 8:
+                reader.close()
+
+        monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock", queue)
+        monkeypatch.setattr(ChronicleStore, "_open_projection", observe)
+        monkeypatch.setattr(sqlite._StoreConnection, "execute", begin)
+        pauses = _Pauses(monkeypatch, meanwhile, TRY_SEC=coverage.TRY_SEC)
+        assert mine.write_note(room_id="1", task_id="t1", text="kept", author=MIND).ok
+    assert waits == [0.25] * 3 + [3.25] + [0.25] * 3 + [10, 0.25]
+    assert tries == [0] * 12 and pauses.slept == [0.5] * 11
+
+
+@pytest.mark.parametrize("hold, deadline", [(3, False), (3, True), (6, False), (9.9, False), (9.9, True)])
+def test_snapshots_every_two_seconds_drain_within_the_task_window(tmp_path, monkeypatch, hold, deadline):
+    """Real read locks, virtual elapsed time. PENDING holds off the *next* reader while earlier snapshots drain."""
+    from ouroboros import deadline_utils
+
+    ctx, store, _ = _work(tmp_path)
+    writer = coverage._writing_store(ctx, tmp_path)
+    before, start = store.log_path.read_bytes(), deadline_utils.utc_now()
+    execute, windows, arrivals = sqlite._StoreConnection.execute, [], []
+    attempts = 4 if hold == 3 else 8
+
+    with contextlib.ExitStack() as readers:
+        def arrive(_n):
+            assert not store.lock_path.exists() and _can_begin(store)
+            while clock.now >= 2 * len(arrivals):
+                readers.enter_context(store._index())
+                arrivals.append(clock.now)  # readers queued behind PENDING start their full read here
+            if deadline and len(windows) == attempts - 1:
+                ctx.task_metadata["deadline_at"] = (start + timedelta(seconds=clock.now + 0.125)).isoformat()
+
+        def advance(db, sql, *args):
+            if sql == "BEGIN EXCLUSIVE":
+                seconds = execute(db, "PRAGMA busy_timeout").fetchone()[0] / 1000
+                windows.append(seconds)
+                remaining = arrivals[-1] + hold - clock.now
+                clock.now += min(remaining, seconds)
+                if seconds >= remaining:
+                    readers.close()
+                else:
+                    execute(db, "PRAGMA busy_timeout = 0")  # the virtual wait elapsed, take the real refusal
+            return execute(db, sql, *args)
+
+        clock = _Pauses(monkeypatch, arrive, TRY_SEC=coverage.TRY_SEC)
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: start + timedelta(seconds=clock.now))
+        monkeypatch.setattr(sqlite._StoreConnection, "execute", advance)
+        arrive(0)
+        if deadline:
+            with pytest.raises(TimeoutError, match="deadline"):
+                _note(writer, "late")
+            assert 0 < windows[-1] <= 0.125
+            assert deadline_utils.utc_now().isoformat() == ctx.task_metadata["deadline_at"]
+            assert store.log_path.read_bytes() == before
+        elif hold == 6:
+            assert json.loads(_memory_mark(ctx, task_id="task0001", text="kept"))["ok"]
+            assert [mark["text"] for mark in store.active_marks()].count("kept") == 1
+        else:
+            saved = _note(writer, "kept")
+            assert store.records(kinds=["note"]) == [saved]
+            assert hold <= windows[-1] <= (3.25 if attempts == 4 else 10)
+        assert len(windows) == attempts and len(arrivals) >= attempts // 2
+        assert all(0 < sec <= coverage.TRY_SEC for n, sec in enumerate(windows, 1) if n % 4)
+        if attempts == 8:
+            assert 3 <= windows[3] <= 3.25
+
+
+def test_several_writers_let_a_reader_through_while_the_old_reader_is_still_open(tmp_path, monkeypatch):
+    ctx, store, ids = _work(tmp_path)
+    writers = [coverage._writing_store(ctx, tmp_path) for _ in range(3)]
+    ready, resume = threading.Barrier(len(writers) + 1, timeout=15), threading.Event()
+    replies = []
+
+    def pause(_seconds):
+        if not resume.is_set():
+            ready.wait()
+            assert resume.wait(15)
+        else:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(coverage, "time", SimpleNamespace(monotonic=time.monotonic, sleep=pause))
+    threads = [threading.Thread(target=lambda mine=mine, n=n: replies.append(
+        mine.write_note(room_id="1", task_id="t1", text=f"writer {n}", author=MIND))) for n, mine in enumerate(writers)]
+    try:
+        with store._index():
+            for writer in threads:
+                writer.start()
+            ready.wait()
+            assert _can_begin(store) and not store.lock_path.exists()
+            with store_timing.metered() as opened:
+                assert store.get(ids[0])["text"] == "mark 0"
+            assert opened["chronicle.read"] == 1 and "chronicle.locked" not in opened
+    finally:
+        resume.set()
+        for writer in threads:
+            if writer.ident is not None:
+                writer.join(15)
+                assert not writer.is_alive()
+    assert len(replies) == 3 and all(result.ok for result in replies)
+    assert sorted(record["text"] for record in store.records(kinds=["note"])) == ["writer 0", "writer 1", "writer 2"]

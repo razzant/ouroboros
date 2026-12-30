@@ -41,6 +41,8 @@ lineage epoch.
 from __future__ import annotations
 
 import json
+import sqlite3
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -55,7 +57,7 @@ from ouroboros.dialogue_provenance import memory_row_header, recorded_finality, 
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
-from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable, owner_words, untold
+from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, WriteLineage, bound, foldable, owner_words, untold
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_sealing import with_answered
 from ouroboros.memory_view_account import kept_quotes, quote_line, selection_facts, source_change_lines, told_by
@@ -65,8 +67,8 @@ from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.chronicle_coverage import (  # noqa: F401  (the tool's import surface: the fallback writer, tests)
     HIDES_UNTOLD, _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
-    _published, _quote_resolver, _refused, _reply, _room, _root, _source_bytes, _unconfirmed_write, check_quotes, host_stamp,
-    marks_on, opening_refs, page_covers, page_room_label, record_left, told_out)
+    _published, _quote_resolver, _refused, _reply, _room, _root, _source_bytes, _unconfirmed_write, _writing_store, check_quotes,
+    host_stamp, marks_on, opening_refs, page_covers, page_room_label, record_source, told_out)
 from ouroboros.tools.chronicle_marks import (  # noqa: F401  (the tool's import surface: tests)
     _mark_target, _memory_mark, _source_texts, _task_final_quote_parts, mark_tool)
 from ouroboros.tools.chronicle_telling import write_telling
@@ -87,6 +89,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
                          covers_arg: Dict[str, Any], *, quotes: Iterable[Any] = (), expected_sequence: Optional[int] = None,
                          closes_project: str = "", closure_delivery: str = "", lead_rule: Optional[int] = None,
                          reader: Any = None, told: Iterable[Any] = (), open_left: Optional[List[Any]] = None,
+                         lineage: Optional[Dict[str, Any]] = None,
                          ) -> Tuple[PublishResult, Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Any]]:
     """Expand a page's covers (``_expand``) and publish it: ``(result, covers, coverage facts, host stamp, the rows read)``, as
     ``chronicle_write(kind='page')`` and ``close_project`` (its closing note, ``closes_project``: the notice it posts
@@ -99,15 +102,16 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
 
     from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
 
-    lineage = row_lineage(root)
+    if lineage is None:
+        lineage = row_lineage(root, store=store)
     scope = one_read() if covers_arg.get("task_ids") is not None else nullcontext()
     with scope:  # use the task page's current binding map through its final room-position read
         covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
                                       task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
-                                      conversation=covers_arg.get("conversation") is True)
+                                      conversation=covers_arg.get("conversation") is True, store=store)
         if reader is not None:
             covers, rows, left, (standing, quotes, spoken) = bound(root, record_of(reader), author, room, covers, rows, lineage,
-                                                                   opening_refs(reader), quotes, list(told))
+                                                                   opening_refs(reader), quotes, list(told), store=store)
             (open_left if open_left is not None else []).extend(standing)
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
@@ -148,7 +152,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         result, covers, facts, stamp, rows = publish_covered_page(root, store, author, room, a["text"],
                                                             covers_arg, quotes=a["quotes"] or (), told=a.get("told") or (),
                                                             expected_sequence=a["expected_sequence"], open_left=open_left,
-                                                            reader=ctx, **chronicle_lead_metadata())
+                                                            reader=ctx, lineage=WriteLineage(store), **chronicle_lead_metadata())
     except NotShown as exc:  # a read changes only what is unread: running work stays open even when read
         said = receipts.owner_lines(exc.standing, {"author": author, "metadata": {"told": exc.told}})
         if not exc.left:
@@ -175,17 +179,15 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
                           result.record, lambda: [
-                              *receipts.page_lines(result.record, rows, root=root), *receipts.standing_marks(store, result.record, author),
+                              *receipts.page_lines(result.record, rows, root=root),
+                              *receipts.standing_marks(ChronicleStore(root), result.record, author),
                               *receipts.owner_lines(open_left, result.record)]))
 
 
-def _unread(store: ChronicleStore, reading: Dict[str, Any], author: Dict[str, Any], refs: Iterable[Any]) -> List[Dict[str, Any]]:
-    """Of the records a part, an account or a selection names (ids, or ``{id, revision}``), those its author does
-    not know under the read floor (``record_left``), each with its exact reader. One the chronicle does not hold is
-    left to the store's own refusal."""
-    named = [(str(ref.get("id") or ""), ref.get("revision")) if isinstance(ref, dict) else (str(ref), None) for ref in refs]
-    return [left for ident, wanted in named if (found := store.get(ident)) is not None
-            and (left := record_left(store, reading, author, found, wanted)) is not None]
+def _unread(store: ChronicleStore, reading: Dict[str, Any], author: Dict[str, Any], ids: Iterable[Any]) -> List[Dict[str, Any]]:
+    """A part, decision or selection names ids alone. Missing records are the store's own refusal."""
+    return [item for ident in ids if (found := store.get(str(ident))) is not None
+            and "reader" in (item := record_source(reading, author, found))]
 
 
 def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -208,13 +210,13 @@ def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
     if room is None or str(room).strip() == "":
         first = store.get(str(members[0]))  # the members' own room unless one is named
         room = first["room_id"] if first else _room(ctx, root, None)
-    lineage, members = row_lineage(root), [str(m) for m in members]
-    *_rows, quotes, told = owner_words(root, author, lineage, quotes=a["quotes"] or (), held=members)
+    lineage, members = WriteLineage(store), [str(m) for m in members]
+    *_rows, quotes, told = owner_words(root, author, lineage, quotes=a["quotes"] or (), held=members, store=store)
     result = store.publish_part(room_id=room, text=a["text"], member_ids=members, author=author,
                                 expected_sequence=a["expected_sequence"], quotes=quotes,
                                 quote_resolver=_quote_resolver(root, lineage), metadata={**chronicle_lead_metadata(), "told": told})
     return _published(ctx, result, effect=receipts.fold_receipt(
-        result.record, lambda: receipts.part_lines(store, result.record)) if result.ok else None)
+        result.record, lambda: receipts.part_lines(ChronicleStore(root), result.record)) if result.ok else None)
 
 
 def _write_note(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -249,46 +251,49 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
             return _refused(ctx, "not_read", "Nothing was decided: an offer takes what it names once accepted, and it "
                             "is accepted only by a focus that read it; read it with memory_read(node_id=…) first",
                             conflict_ids=[item["id"] for item in unread], left={"unread": unread})
-        if hidden := [each for found in pending for each in untold(root, found, row_lineage(root))]:
+        lineage = WriteLineage(store) if pending else {}
+        if hidden := [each for found in pending for each in untold(root, found, lineage, store=store)]:
             return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
         return _published(ctx, result, effect=receipts.fold_receipt(
-            result.record, lambda: receipts.decision_lines(store, result.record)) if result.ok else None)
+            result.record, lambda: receipts.decision_lines(ChronicleStore(root), result.record)) if result.ok else None)
     targets = [store.get(str(target)) for target in several]
     if None in targets:
         return _refused(ctx, "target_missing", "Nothing was decided: a target is not in this chronicle",
                         conflict_ids=[str(t) for t, found in zip(several, targets) if found is None])
-    decisions = [{"kind": "decision", "room_id": target["room_id"], "target_id": target["id"], "author": author,
+    # Give each decision its id here. A withdrawal may already follow it when the receipt reads the history.
+    decisions = [{"id": uuid.uuid4().hex, "kind": "decision", "room_id": target["room_id"], "target_id": target["id"], "author": author,
                   "accepted": a["accepted"], "reason": str(a["reason"] or "")} for target in targets]
     result = store.publish(decisions)  # one transaction: every target decided, or none
     if not result.ok:
         return _published(ctx, result)
-    written = [each for target in targets for each in store.targeting(target["id"], ("decision",))[-1:]]
-    return _published(ctx, result, decided=[each["target_id"] for each in written], effect=receipts.fold_receipt(
-        result.record, lambda: [line for each in written for line in receipts.decision_lines(store, each)]))
+    reader = ChronicleStore(root)
+    return _published(ctx, result, decided=[each["target_id"] for each in decisions], effect=receipts.fold_receipt(
+        result.record, lambda: [line for each in decisions for line in receipts.decision_lines(reader, each)]))
 
 
 def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
     sources = a["sources"]
     if not isinstance(sources, list) or not sources:
         return _arg_error(ctx, "an account needs sources: the records it is based on, each {id, revision?} or an id")
-    reading = record_of(ctx)
-    unread = _unread(store, reading, author, sources)
+    reading, pinned, unread = record_of(ctx), [], []
+    for source in sources:
+        ref = source if isinstance(source, dict) else {"id": source}
+        ident = str(ref.get("id") or "")
+        if (found := store.get(ident)) is None:
+            return _refused(ctx, "target_missing", "a source is a record of this chronicle", conflict_ids=[ident])
+        item = record_source(reading, author, store.interpret([found], sources=False)[0], ref.get("revision"))
+        (unread if "reader" in item else pinned).append(item)
     if unread:
         return _refused(ctx, "not_read", "No account was written: an account is based on the exact versions its author "
                         "read; read each source with its reader first", conflict_ids=[item["id"] for item in unread],
                         left={"unread": unread})
-    read_at = reading.get("revisions") or {}  # a source named without a revision stands at the one its author read
-    unversioned = [each if isinstance(each, str) else each.get("id") if isinstance(each, dict) and not each.get("revision")
-                   else None for each in sources]
-    sources = [{"id": ident, "revision": read_at[ident]} if ident and read_at.get(ident) else each
-               for each, ident in zip(sources, unversioned)]
-    result = store.publish_account(room_id=_room(ctx, root, a["room_id"]), text=a["text"], sources=sources, author=author,
+    result = store.publish_account(room_id=_room(ctx, root, a["room_id"]), text=a["text"], sources=pinned, author=author,
                                    metadata=chronicle_lead_metadata(), quotes=a["quotes"] or (),
-                                   quote_resolver=_quote_resolver(root, row_lineage(root)))
+                                   quote_resolver=_quote_resolver(root, row_lineage(root, store=store)))
     return _published(ctx, result, sources=len(sources) if result.ok else None, effect=receipts.fold_receipt(
-        result.record, lambda: receipts.account_lines(store, result.record)) if result.ok else None)
+        result.record, lambda: receipts.account_lines(ChronicleStore(root), result.record)) if result.ok else None)
 
 
 def _write_selection(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -305,13 +310,13 @@ def _write_selection(ctx: Any, root: Path, store: ChronicleStore, author: Dict[s
                         "wrote in this work or was shown whole or read; read them with memory_read(node_id=…) first",
                         conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     said = (store.get(str(a["target_id"])) or {}).get("quotes") or ()
-    told = owner_words(root, author, row_lineage(root), quotes=said, held=map(str, replaces))[3] if shown else {}
+    told = owner_words(root, author, WriteLineage(store), quotes=said, held=map(str, replaces), store=store)[3] if shown else {}
     result = store.select_account(str(a["target_id"]), replaces=[str(r) for r in replaces], author=author,
                                   reason=str(a["reason"] or ""), shown=shown, metadata={"told": told})
     if not result.ok:
         return _published(ctx, result)
-    effect, receipt = receipts.selection_receipt(store, result.record,
-                                                 lambda: _selection_receipt(root, store, result.record))
+    reader = ChronicleStore(root)
+    effect, receipt = receipts.selection_receipt(reader, result.record, lambda: _selection_receipt(root, reader, result.record))
     return _published(ctx, result, replaces=len(replaces), shown=shown, receipt=receipt, effect=effect)
 
 
@@ -326,7 +331,7 @@ def _selection_receipt(root: Path, store: ChronicleStore, selection: Dict[str, A
             current = store.interpret([store.get(account)], sources=False)[0].get("selection") or {}
             back = ({"state": "acting", "facts": selection_facts(store, account)} if current.get("id") == selection["id"]
                     else {"state": "superseded", "acting": current.get("id")})
-    except (OSError, TimeoutError, ValueError, StoreError) as exc:
+    except (OSError, sqlite3.Error, ValueError, StoreError) as exc:
         back = {"state": "failed", "error": type(exc).__name__}
     if back["state"] == "superseded":
         return ("Selection saved; another selection is now acting, so its displacement is not attributed to this "
@@ -401,14 +406,14 @@ def _chronicle_write(ctx: Any, kind: str = "", room_id: Any = None, text: str = 
             "target_ids": target_ids, "told": told if not told or isinstance(told, list) else [told]}
     try:
         root = _root(ctx)
-        return writer(ctx, root, _activated(root), author, args)
+        return writer(ctx, root, _writing_store(ctx, root), author, args)
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
     except ChronicleWriteUnconfirmed as exc:
         return _unconfirmed_write(ctx, str(kind), exc)
     except ValueError as exc:
         return _arg_error(ctx, str(exc))
-    except (OSError, TimeoutError) as exc:
+    except (OSError, sqlite3.Error) as exc:
         return _failure(ctx, exc)
 
 
@@ -726,10 +731,11 @@ def _source_section(src: Dict[str, Any], of: str = "account", cited: bool = Fals
     return "\n".join(["; ".join([head, *facts, read]), *source_change_lines(src, of)])
 
 
-def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str = "") -> Tuple[Dict[str, Any], str]:
+def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str = "") -> Tuple[Dict[str, Any], str, str]:
     """The record as it acts (interpreted when it is a story record), or as of ``revision``, and its full text
     document with the author's words first: what identifies it (counts, not lists), ``text:``, what acts on it, its
-    quotes, then the host's lists once (a stamp line per task, sources, the accounts it informs)."""
+    quotes, then the host's lists once (a stamp line per task, sources, the accounts it informs). Return the revision
+    with the document since an inactive telling's header shows the original alone."""
     room, kind = record["room_id"], record["kind"]
     read = store.interpret([record], revision=revision or None)[0]  # the store's one composition at every revision
     shown = read if revision or kind in _ROOM_KINDS and read.get("status") not in ("rejected", "candidate") else record
@@ -795,9 +801,10 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                                                           else "the original and its corrections up to that one")
                         + (f"; later corrections not shown: {', '.join(later)}" if later else "; none later"))
     sections.append("text:\n" + str(record.get("text") if record.get("text") is not None else record.get("reason") or ""))
+    fixes = {fix["id"] for fix in read["corrections"]}
     for other in store.targeting(record["id"], ("correction", "decision", "mark_view", "mark_release", "selection")):
-        if revision and other["kind"] == "correction" and other["id"] not in (fix["id"] for fix in shown.get("corrections") or ()):
-            continue  # a later correction is named above, not shown as that version
+        if other["kind"] == "correction" and other["id"] not in fixes:
+            continue  # a later correction may have arrived even between the two reads
         body = other.get("text") if other["kind"] == "correction" else (
             f"accepted={other.get('accepted')}; " if other["kind"] == "decision" else
             f"shown={other.get('shown')}; replaces {len(other.get('replaces') or [])}: "
@@ -835,7 +842,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
             if src.get("id") == record["id"]:
                 sections.append(f"informs account {account['id']} (revision {src.get('revision')} read; seq {account['sequence']}): "
                                 f"memory_read(node_id={account['id']})")
-    return shown, "\n".join(sections)
+    return shown, "\n".join(sections), read["revision"]
 
 
 def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str = "") -> Tuple[str, str]:
@@ -844,8 +851,7 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
     record = store.get(node_id) if store is not None else None
     if record is None:
         raise ValueError(f"memory node {node_id} not found")
-    shown, document = _node_document(store, record, revision)
-    read_at = revision or str(store.interpret([record], sources=False)[0].get("revision") or "")
+    shown, document, read_at = _node_document(store, record, revision)
     from ouroboros import memory_sealing as sealing, memory_view as mv
     rooms = sealing.covered_rooms(root, record, make_label=mv.room_labeler)
     if rooms:  # a conversation page: each room it sealed, with the exact reader of its rows there
@@ -1039,7 +1045,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=str(exc)))
     except ValueError as exc:
         return _arg_error(ctx, str(exc))
-    except (OSError, TimeoutError) as exc:
+    except (OSError, sqlite3.Error) as exc:
         return _failure(ctx, exc)
     return with_argument_notes(ctx, _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text)), notes)
 
