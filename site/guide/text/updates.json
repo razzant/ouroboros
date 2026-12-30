@@ -12,6 +12,10 @@
   ],
   "need": [
     [
+      "Если вы установили [[remote|сервер через uv]], обновите его в терминале: остановите сервер, выполните `uv tool upgrade ouroboros` и снова запустите `ouroboros server`. Кнопки и каналы ниже относятся к установкам со встроенным обновлением.",
+      "If you installed the [[remote|server with uv]], stop the server, run `uv tool upgrade ouroboros` in a terminal, then run `ouroboros server` again. The buttons and channels below apply to installations with built-in updates."
+    ],
+    [
       "Доступ в интернет: новые версии проверяются на GitHub.",
       "Internet access: new versions are checked on GitHub."
     ]
