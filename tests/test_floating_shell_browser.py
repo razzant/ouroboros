@@ -723,26 +723,41 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
     assert reserve["line"] <= min(reserve["button"], reserve["composer"]) + 0.5, ("the end reserve clears ↓ and the composer", facts)
 
 
-# A file dragged over a gap of a room's bar, where its strip takes the pointer: each drag event on the element there
-# (whether the page cancelled it), the rooms whose input area shows the drop state, and each room's staged files.
-BAR_DROP = """([scope, barSel]) => {
-    const bar = document.querySelector(scope).querySelector(barSel), b = bar.getBoundingClientRect();
-    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
-        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
-    const y = (Math.min(...caps.map((c) => c.top)) + Math.max(...caps.map((c) => c.bottom))) / 2;
-    let x = null, at = null;
-    for (let px = b.left + 4; px < b.right - 4 && at !== bar; px += 4) { x = px; at = document.elementFromPoint(px, y); }
-    if (at !== bar) return null;
+# A file dragged over a gap of a room's bar, where its strip takes the pointer: aimed at the middle of the widest gap
+# between two capsules, clear of both and of the bar's own ends. `at` names what is met there and `row` everything met
+# along the capsules' line, as [what, from, to] (null is past the window's edge); they come back whatever is met, with
+# the boxes and each room's staged files. With `release`, and only on the bar itself, the file is let go there: each
+# drag event (whether the page cancelled it) and the rooms whose input area shows the drop state.
+BAR_DROP = """([scope, barSel, release]) => {
+    const host = document.querySelector(scope), bar = host.querySelector(barSel);
+    const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+    const name = (el) => (!el ? null : el === bar ? 'bar' : el.closest('.chat-messages, #chat-messages') ? 'feed'
+        : el.id || el.getAttribute('class') || el.localName);
+    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
+        .filter((c) => c.getClientRects().length).map(box).sort((a, b) => a[0] - b[0]);
+    const line = caps.length ? caps : [box(bar)], [left, , right] = box(bar);
+    const y = (Math.min(...line.map((c) => c[1])) + Math.max(...line.map((c) => c[3]))) / 2;
+    const row = [];
+    for (let px = left + 4; px < right - 4; px += 4) {
+        const met = name(document.elementFromPoint(px, y)), run = row.at(-1);
+        if (run && run[0] === met) run[2] = px; else row.push([met, px, px]);
+    }
+    let gap = null, end = line[0][2];
+    for (const c of line) { if (c[0] - end > (gap ? gap[1] - gap[0] : 0)) gap = [end, c[0]]; end = Math.max(end, c[2]); }
+    const x = gap && (gap[0] + gap[1]) / 2, at = gap && document.elementFromPoint(x, y);
+    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    const seen = () => ({ at: name(at), x, y, gap, row, bar: box(bar),
+        host: { class: host.className, box: box(host), moving: host.getAnimations().map((motion) => motion.playState) },
+        rooms: Object.fromEntries(rooms().map((r) => [r.id, { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) });
+    if (!release || at !== bar) return seen();
     const transfer = new DataTransfer();
     transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
     const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
         clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
-    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
     const enter = fire('dragenter'), over = fire('dragover');
     const active = rooms().filter((r) => r.querySelector('.drag-active')).map((r) => r.id);
     const drop = fire('drop');
-    return { enter, over, drop, active, rooms: Object.fromEntries(rooms().map((r) => [r.id,
-        { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) };
+    return { enter, over, drop, active, ...seen() };
 }"""
 
 
@@ -755,17 +770,23 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
     Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
                                                               43: _addressed(43, "Other")})
     facts = {"engine": shell_ui["engine"]}
+    open_project = "p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))"
+    shown_room = "#project-panel.open #panel-pchat-{}:not([hidden])"  # known by its own room: the panel and its bar serve every Project
     try:
         page.goto(shell_ui["url"])
         page.wait_for_selector("#chat-input")
         page.wait_for_selector("#chat-messages .chat-message-reply")
-        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header"])  # before a Project docks beside it
+        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header", True])  # before a Project docks beside it
         page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
-        for project in (PROJECT, OTHER_PROJECT):
-            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", project)
-            page.wait_for_selector("#project-panel.open .rw-trigger:not([hidden])")
+        page.evaluate(open_project, PROJECT)
+        page.wait_for_selector(shown_room.format(PROJECT["id"]))
+        page.evaluate(open_project, OTHER_PROJECT)
+        # Evidence alone (#6022): where a slow machine has the panel, its rooms and its bar half a second into the second open.
         page.wait_for_timeout(500)
-        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar"])
+        facts["early"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar", False])
+        page.wait_for_selector(shown_room.format(OTHER_PROJECT["id"]) + " .chat-message-reply")
+        _wait_for_project_motion(page)
+        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar", True])
         # A status line in the Project room moves the feed's first row up under it; focus follows the same top.
         facts["top"] = page.evaluate("""() => { const room = document.querySelector('#project-panel .chat-instance-panel:not([hidden])');
             const feed = room.querySelector('.chat-messages'), read = () => { const s = getComputedStyle(feed);
@@ -776,10 +797,10 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
         record(f"room-bar-drop-{shell_ui['engine']}", facts)
         page.close()
     project, main = facts["project"], facts["main"]
-    assert project and main, ("the case: a gap of each bar where its strip takes the pointer", facts)
+    assert main["at"] == project["at"] == "bar", ("the case: a gap of each bar where its strip takes the pointer", facts)
     panels = {room: each for room, each in project["rooms"].items() if room != "page-chat"}
     shown = [room for room, each in panels.items() if not each["hidden"]]
-    assert len(shown) == 1 and len(panels) >= 2, ("the case: one Project room shown, another kept hidden", facts)
+    assert shown == [f"panel-pchat-{OTHER_PROJECT['id']}"] and panels[f"panel-pchat-{PROJECT['id']}"]["hidden"], facts
     assert project["enter"] and project["over"] and project["drop"], ("the drop is the page's own", facts)
     assert project["active"] == shown, ("the drop state shows in the room shown, only there", facts)
     assert {room: each["staged"] for room, each in panels.items()} == {room: int(room in shown) for room in panels}, (

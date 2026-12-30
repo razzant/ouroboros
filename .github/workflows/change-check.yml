@@ -145,6 +145,10 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
         run: |
           python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node --pinned-chromium chromium webkit
+          # The disposable VM's hostname may resolve only to 127.0.1.1. Give its private test origin a local name and IP.
+          sudo ip address replace 192.168.255.254/32 dev lo scope host
+          fixture='192.168.255.254 browser-fixture.test'
+          grep -Fxq "$fixture" /etc/hosts || echo "$fixture" | sudo tee -a /etc/hosts
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -169,6 +173,7 @@ jobs:
         env:
           OUROBOROS_RUN_UI_SMOKE: "1"
           OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          OUROBOROS_TEST_PRIVATE_BROWSER_HOST: browser-fixture.test
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
           PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
         run: |
@@ -183,5 +188,6 @@ jobs:
           path: |
             ${{ runner.temp }}/change-check/whose.json
             ${{ runner.temp }}/change-check/*/results.json
+            ${{ runner.temp }}/change-check/*/ui/*.json
           retention-days: 14
           if-no-files-found: ignore

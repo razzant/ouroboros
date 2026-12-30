@@ -176,6 +176,8 @@ def main() -> int:
                 json.dumps({"pid": os.getpid(), "inode": root.stat().st_ino}), encoding="utf-8")
         env = boundary(root, repo, keep=(
             "OUROBOROS_RUN_UI_SMOKE", "OUROBOROS_EXPECT_BROWSER_ENGINES",
+            "OUROBOROS_TEST_PRIVATE_BROWSER_HOST", "OUROBOROS_TEST_PRIVATE_BROWSER_ADDRESS",
+            "OUROBOROS_EXPECT_PRIVATE_BROWSER",
             # A person's explicit engine for env-driven UI tests. The hermetic gate keeps scrubbing it.
             "OUROBOROS_UI_BROWSER_ENGINE",
             "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_PREFLIGHT_SERIAL",
