@@ -8,14 +8,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
 
 from ouroboros import test_selection
+from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from tests.test_preflight_runner import _make_repo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +34,8 @@ def cli(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     repo = _make_repo(tmp_path, {
         ".gitignore": "__pycache__/\n.pytest_cache/\n",
-        "pytest.ini": "[pytest]\nmarkers =\n    serial: serial lane\n    ui_browser: screens\n",
+        "pytest.ini": (f"[pytest]\naddopts = -m '{LANE_EXCLUSION_EXPR}'\nmarkers =\n"
+                       "    serial: serial lane\n    ui_browser: screens\n    browser: agent\n    integration: elsewhere\n"),
         "tests/conftest.py": "def pytest_addoption(parser): parser.addoption('--ci-evidence-dir')\n",
         "tests/test_floor.py": "def test_floor(): assert 0, 'red on this computer'\n",
         "leaf.py": "value = 1\n",
@@ -44,10 +46,20 @@ def cli(tmp_path, monkeypatch):
         "tests/test_unrelated.py": "raise AssertionError('must not collect')\n",
         "web/page.css": "a {}\n",
         "tests/test_page_browser.py": (
-            "import pathlib, pytest\npytestmark = pytest.mark.ui_browser\n\n\n"
+            "import json, os, pathlib, pytest\n@pytest.mark.ui_browser\n"
             "@pytest.mark.parametrize('engine', ['chromium', 'webkit'])\ndef test_page(engine):\n"
             "    css = (pathlib.Path(__file__).parents[1] / 'web/page.css').read_text()\n"
-            "    assert css == 'a {}\\n' or engine == 'chromium'\n"),
+            "    (pathlib.Path(os.environ['OUROBOROS_UI_EVIDENCE_DIR']) / 'page.json').write_text(json.dumps(css))\n"
+            "    assert css == 'a {}\\n' or engine == 'chromium'\n"
+            "from unittest.mock import patch\nfrom types import SimpleNamespace\n"
+            "app = SimpleNamespace(browser=SimpleNamespace(url=''))\n"
+            "@patch.object(app.browser, 'url', 'local')\n"
+            "@pytest.mark.parametrize('kind', [pytest.param('agent', marks=pytest.mark.browser),\n"
+            "    pytest.param('paid', marks=[pytest.mark.integration, pytest.mark.browser]), 'plain'])\n"
+            "def test_request(kind):\n"
+            "    if kind == 'agent':\n"
+            "        (pathlib.Path(os.environ['OUROBOROS_UI_EVIDENCE_DIR']) / 'request.txt').write_text(__file__, encoding='utf-8')\n"
+            "    assert kind == 'plain'\n"),
         "tests/test_group.py": "class TestGroup:\n    def test_in_it(self): assert __import__('leaf').value == 1\n",
         "tests/test_torn_browser.py": (
             "import a_module_this_computer_lacks, pytest\npytestmark = pytest.mark.ui_browser\n# page.css\ndef test_x(): pass\n"),
@@ -60,6 +72,7 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_select, "SENTINELS", ())
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))  # as safe_test names the author's checkout to the command
     monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path))
+    monkeypatch.delenv("OUROBOROS_UI_EVIDENCE_DIR", raising=False)
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
@@ -174,12 +187,99 @@ def test_named_tests_run_alone_and_an_unknown_name_runs_nothing(cli, capsys):
     assert "nothing ran: this checkout has no tests/test_gone.py" in capsys.readouterr().err
 
 
-def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys):
+def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("OUROBOROS_TEST_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "ui"))  # safe_test's default
     (cli.REPO / "web/page.css").write_text("b {}\n", encoding="utf-8")  # not committed: the author asks while editing
     code, reds, said = _ask(cli, capsys, "--screens", "--base", "HEAD")
     assert code == 1 and reds["broken"] == ["tests/test_page_browser.py::test_page[webkit]"], said
-    assert reds["before"] == ["tests/test_torn_browser.py"]  # a module that imports nowhere here stops none of the others
-    assert FLOOR not in said and "2 Python tests ran, only the screens that name a changed file and the sentinels." in said
+    # A browser failure is re-run against the base too. A module that imports nowhere here stops none of the others.
+    assert set(reds["before"]) == {"tests/test_torn_browser.py", "tests/test_page_browser.py::test_request[agent]"}
+    assert FLOOR not in said and "3 Python tests ran, only the screens that name a changed file and the sentinels." in said
+    assert os.environ["OUROBOROS_UI_EVIDENCE_DIR"] == str(tmp_path / "ui")
+    for label, css in (("screens", "b"), ("again-1", "b"), ("again-2", "a")):
+        assert json.loads((cli.evidence / label / "ui/page.json").read_text()) == css + " {}\n"
+    cli._retain_selected_evidence(cli.evidence)
+    assert len(list(cli.evidence.glob("*/ui.previous-*/page.json"))) == 3
+
+
+def test_each_job_runs_its_own_named_cases_and_only_those(cli, capsys, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
+    monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", "my frames")
+    # Moving a red case from browser to ui_browser must still find the same failure at the starting commit.
+    page = cli.REPO / "tests/test_page_browser.py"
+    page.write_text(page.read_text(encoding="utf-8").replace("marks=pytest.mark.browser", "marks=pytest.mark.ui_browser"),
+                    encoding="utf-8")
+    target = "tests/test_page_browser.py::test_request"
+    plain, browser = target + "[plain]", target + "[agent]"
+    code, reds, said = _ask(cli, capsys, "--screens", plain, browser)
+    assert code == 0 and reds["before"] == [browser] and "1 Python tests ran" in said
+    # Keep the original frame and both repeats even after the base checkout goes away.
+    frames = cli.REPO / "my frames"
+    first = (frames / "request.txt").read_bytes()
+    assert (frames / "again-1/request.txt").read_bytes() == first
+    assert (frames / "again-2/request.txt").read_bytes() != first
+    assert os.environ["OUROBOROS_UI_EVIDENCE_DIR"] == "my frames"
+    code, reds, said = _ask(cli, capsys, plain, browser)
+    assert code == 0 and not any(reds.values()) and "1 Python tests ran" in said
+    # A request for a whole mixed module also keeps the default pass and excludes both browser marks.
+    code, reds, said = _ask(cli, capsys, "tests/test_page_browser.py")
+    assert code == 0 and not any(reds.values()) and "1 Python tests ran" in said
+
+
+def test_a_passing_neighbour_cannot_cover_an_unowned_or_uncollected_request(cli, capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path))  # an explicit choice survives
+    module = "tests/test_page_browser.py"
+    with (cli.REPO / module).open("a", encoding="utf-8") as stream:
+        stream.write("@pytest.mark.browser\n@pytest.mark.parametrize('n', range(2))\ndef test_generated(n): pass\n")
+    missing = [module + "::test_request[paid]", module + "::test_generated[7]", module + "::test_absent"]
+    code, reds, said = _ask(cli, capsys, "--screens", module + "::test_page[chromium]", *missing)
+    assert code == 1 and not any(reds.values()) and "1 Python tests ran" in said
+    assert (tmp_path / "page.json").is_file()
+    unfinished = json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))["unfinished"]
+    assert all(any(name in reason for reason in unfinished) for name in missing)
+
+
+def test_a_passing_neighbour_and_collectors_cannot_answer_for_named_children(cli, capsys):
+    (cli.REPO / "tests/test_skip.py").write_text(
+        "import pytest\npytest.skip('missing', allow_module_level=True)\n@pytest.mark.browser\ndef test_x(): pass\n", encoding="utf-8")
+    children = ["tests/test_skip.py::test_x", "tests/test_torn_browser.py::test_x"]
+    code, reds, said = _ask(cli, capsys, "--screens", "tests/test_page_browser.py::test_page[chromium]", *children)
+    assert code == 1 and reds["before"] == ["tests/test_torn_browser.py"] and "1 Python tests ran" in said
+    assert all(f"{name} was not collected" in said for name in children)
+
+
+def test_an_executed_xfail_counts_as_run_but_a_strict_xpass_stays_red(cli, capsys, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    (cli.REPO / "tests/conftest.py").write_text("pytest_plugins = ['tests.ci_evidence']\n", encoding="utf-8")
+    module = "tests/test_urls.py"
+    (cli.REPO / module).write_text(
+        "import pytest\npytestmark = pytest.mark.browser\n"
+        "@pytest.mark.xfail(strict=True, reason='known')\n@pytest.mark.parametrize('url', ['http://example.test/'])\n"
+        "def test_url(url): assert False\n@pytest.mark.skip(reason='missing')\ndef test_skip(): pass\n"
+        "@pytest.mark.xfail(strict=True, reason='fixed')\ndef test_fixed(): pass\n", encoding="utf-8")
+    target = module + "::test_url[http://example.test/]"
+    code, _, said = _ask(cli, capsys, "--screens", "./" + target, module + "::test_skip")
+    assert code == 0 and "1 Python tests ran (including 1 XFAIL), 1 skipped" in said, said
+    result = json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))
+    assert (result["ran"], result["xfailed"], result["skipped"]) == (1, 1, 1)
+    code, reds, said = _ask(cli, capsys, "--screens", module + "::test_fixed")
+    assert code == 1 and reds["broken"] == [module + "::test_fixed"], said
+
+
+def test_named_web_titles_need_their_own_node_receipt(cli, capsys, monkeypatch):
+    from tests._preflight_gate import _usable_node
+
+    if not _usable_node():
+        pytest.skip("needs the gate's Node")
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
+    module = "web/tests/x.test.js"
+    (cli.REPO / "web/tests").mkdir()
+    (cli.REPO / module).write_text("require('node:test')('opens http://example.test/::x', () => {});\n", encoding="utf-8")
+    missing = module + "::opens http://example.test/"
+    code, _, said = _ask(cli, capsys, LEAF, module, missing + "::x", missing)
+    assert code == 1 and "1 Python tests ran" in said, said
+    assert json.loads((cli.evidence / "whose.json").read_text(encoding="utf-8"))["unfinished"] == [f"{missing} was not collected"]
 
 
 def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests_and_those_asked_beside_them(cli, monkeypatch, capsys):
@@ -255,6 +355,15 @@ def test_every_leg_asks_whose_a_red_is_against_the_same_base():
     runs = [step["run"] for step in STEPS["check"].values() if "run_tests.py" in step.get("run", "")]
     assert len(runs) == 2 and all('--whose' in run and '--base "$BASE"' in run and "$TESTS" in run for run in runs)
     assert "browser_select.py --base" in STEPS["plan"]["Name the starting commit and what to run"]["run"]
+
+
+def test_the_screens_job_keeps_each_pass_and_can_repeat_its_fixture_setup():
+    steps = STEPS["check"]
+    assert "OUROBOROS_UI_EVIDENCE_DIR" not in TEXT
+    paths = steps["Upload the evidence"]["with"]["path"]
+    assert "change-check/*/ui/*.json" in paths and "change-check/*/results.json" in paths
+    setup = steps["Install Chromium and WebKit"]["run"]
+    assert "ip address replace " in setup and 'grep -Fxq "$fixture" /etc/hosts ||' in setup
 
 
 def test_the_censuses_no_import_leads_to_run_beside_the_affected_tests_on_one_system(tmp_path):

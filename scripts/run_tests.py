@@ -345,8 +345,8 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
     labels = sorted({"parallel", "serial", *(path.stem.removeprefix("inventory-") for path in root.glob("inventory-*.jsonl")
                                              if ".previous-" not in path.name)})
     paths = [root / "selection.json", root / "whose.json", *(root / f"inventory-{label}.jsonl" for label in labels),
-             *(root / label / name for label in labels for name in ("results.json", "events.jsonl", SESSION_UNAVAILABLE))]
-    previous = [path for path in paths if path.is_symlink() or path.is_file()]
+             *(root / label / name for label in labels for name in ("results.json", "events.jsonl", SESSION_UNAVAILABLE, "ui"))]
+    previous = [path for path in paths if path.is_symlink() or path.is_file() or (path.name == "ui" and path.is_dir())]
     if not previous:
         return
     while True:
@@ -604,9 +604,8 @@ def _change_passes(args, named, root) -> tuple:
     from ouroboros.preflight_node import candidate_node_tests
     from ouroboros.preflight_probe import write_worker_probe
     from ouroboros.test_selection import TestSelection, _git, policy_digest, select_from_paths, select_tests
+    from scripts import browser_select
 
-    if missing := [path for path in named if not (REPO / path.split("::", 1)[0]).is_file()]:
-        raise ValueError("this checkout has no " + ", ".join(missing))
     probe, notes = write_worker_probe(root), []
     base = _git(REPO, "merge-base", args.base or "HEAD", "HEAD").decode().strip()  # a branch means where this one left it
     if not named and not args.screens:
@@ -619,22 +618,21 @@ def _change_passes(args, named, root) -> tuple:
                                           test_reason=selection.test_reason, whole_node=True, escalate=False)
         return (selection, selection_passes(selection, probe_module=probe, temp_root=root),
                 candidate_node_tests(REPO) if selection.node_tests is None else list(selection.node_tests), notes)
-    tests = [path for path in named if not path.startswith("web/")]
-    web = sorted({path.split("::", 1)[0].removeprefix("web/") for path in named if path.startswith("web/") and not args.screens})
+    own = [path for path, jobs in named.items() if ("screens" if args.screens else "systems") in jobs]
+    tests = [path for path in own if not path.startswith("web/")]
+    web = sorted({path.split("::", 1)[0].removeprefix("web/") for path in own if path.startswith("web/")})
     if args.screens and not named:
-        from scripts import browser_select
-
         tests, notes = browser_select.plan(base)
     modules = tuple(sorted({path.split("::", 1)[0] for path in tests}))
     selection = TestSelection("selected", base, modules, (), (), policy_digest(), len(modules))
-    screens = ["tests/", "-m", "ui_browser", "--continue-on-collection-errors", "-p", "timeout", "--timeout=900", "-vv",
-               "--tb=short", "-p", ""]
+    screens = ["tests/", "-m", browser_select.SCREEN_EXPR, "--continue-on-collection-errors",
+               "-p", "timeout", "--timeout=900", "-vv", "--tb=short", "-p", ""]
     specs = [gate._make_pass("screens", screens)] if args.screens else selection_passes(selection, probe_module=probe)
     return selection, [repeat_pass(spec, tests, spec.label, alone=False, temp_root=root, inventory_dir=root)
                        for spec in specs if tests], web, notes
 
 
-def _whose(args, evidence, named) -> int:
+def _whose(args, evidence, names) -> int:
     """Run a change's tests and say whose each red is: the commit gate's own comparison (``ouroboros/preflight_whose.py``).
 
     What is red runs again alone, then on ``--base`` in a tree of its own, since this checkout is its author's. The last
@@ -647,9 +645,11 @@ def _whose(args, evidence, named) -> int:
     from ouroboros.preflight_lanes import Lanes, Stopped
     from ouroboros.preflight_node import run_node_tests
     from ouroboros.preflight_probe import probe_dir, record_admission
-    from ouroboros.test_evidence import CapturedPass, EVIDENCE_POINTER, TEST_DURATIONS_ENV
+    from ouroboros.test_evidence import CapturedPass, EVIDENCE_ENV, EVIDENCE_POINTER, TEST_DURATIONS_ENV
     from ouroboros.test_parallelism import reserve
     from ouroboros.test_selection import NOT_CHOSEN, _release_versions, _version_only_change
+    from scripts import browser_select
+    from tests.ci_verdicts import expected_failures, final
 
     for stream in (sys.stdout, sys.stderr):  # a Windows console's encoding lacks what a test may say
         if hasattr(stream, "reconfigure"):
@@ -659,6 +659,7 @@ def _whose(args, evidence, named) -> int:
     os.environ.pop(TEST_DURATIONS_ENV, None)  # a file asked only for its red tests is no weight
     try:
         _retain_selected_evidence(root)
+        named = browser_select.named_jobs(names)
         selection, passes, web, notes = _change_passes(args, named, root)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"nothing ran: {exc}", file=sys.stderr)
@@ -666,10 +667,20 @@ def _whose(args, evidence, named) -> int:
     print(f"=== whose: {len(selection.files)} Python modules, {len(web)} web test files; base {selection.base}", flush=True)
     scratch, unfinished = pathlib.Path(tempfile.mkdtemp(prefix="whose-")), []
     (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
+    ui_key = "OUROBOROS_UI_EVIDENCE_DIR"
+    ui, owner = os.environ.get(ui_key), os.environ.get(EVIDENCE_ENV)
+    # safe_test supplies <owner>/ui. Anchor explicit paths here even when the base runs in another checkout.
+    custom_ui = REPO / ui if ui and (not owner or pathlib.Path(ui) != pathlib.Path(owner) / "ui") else None
 
     python_stop = {}  # A stop ends the run. Only Node prints its own diagnosis.
 
     def run_pytest(spec, _left, node=""):
+        if args.screens:
+            directory = custom_ui or root / spec.label / "ui"
+            if custom_ui and spec.label != "screens":
+                directory /= spec.label
+            directory.mkdir(parents=True, exist_ok=True)
+            os.environ[ui_key] = str(directory)
         command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
         code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, node, python_stop)
         if python_stop:
@@ -704,9 +715,9 @@ def _whose(args, evidence, named) -> int:
 
     lanes = Beside({"path": root}, REPO, root, None, 20_000, run_pytest=run_pytest, run_web=run_web, run_git=None)
     lanes.shared = pathlib.Path(os.environ.get("OUROBOROS_TEST_TEMP_ROOT") or root)
-    outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR")}
+    outer = {key: os.environ.get(key) for key in ("PYTHONPATH", "OUROBOROS_REPO_DIR", ui_key)}
     red, inventory, record, node = [], {}, None, {}
-    ran, skipped, met = 0, 0, set()
+    ran, skipped, xfailed, met = 0, 0, 0, set()
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), outer["PYTHONPATH"])))
     try:
         if web:
@@ -716,8 +727,15 @@ def _whose(args, evidence, named) -> int:
                 # Only the diagnosis header belongs in whose.json and the job summary. The body names processes.
                 diagnosis = node.get("error") or f"the Node lane ended with {node.get('returncode')}"
                 raise Stopped(diagnosis, "memory_stop" if node.get("overload_stop") else "containment")
-            elif node.get("returncode") != 0:
-                found = whose.red_session(node.get("returncode"), node.get("journal"))
+            code = node.get("returncode")
+            found = whose.red_session(code, node.get("journal"))
+            if named:
+                met.update("web/" + path for path in node.get("ran", ()))
+                if code == 0 and node.get("journal"):
+                    found = whose.read_session(node["journal"], code)
+                if found and found.whole:
+                    met.update(found.expected, found.failures)  # a collector can report a module without titles
+            if code != 0:
                 if found:
                     red.append((None, found))
                 else:
@@ -727,7 +745,14 @@ def _whose(args, evidence, named) -> int:
             code = result[0]
             journal = root / f"inventory-{spec.label}.jsonl"
             session, (inventory[spec.label], problem) = whose.read_session(journal, code), read_inventory(root, spec.label)
-            ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
+            skips = session.skipped
+            if skips:
+                data, _ = final(root / spec.label, session=inventory[spec.label].get("session"))
+                xfails = skips & expected_failures(data.get("reports", ())).keys()
+                xfailed += len(xfails)
+                skips -= xfails
+            ran += len(session.finished - skips)
+            skipped += len(skips)
             met |= session.expected | session.skipped | session.failures.keys()
             if stop := getattr(result, "overload_stop", None):
                 if session.failures:
@@ -738,8 +763,9 @@ def _whose(args, evidence, named) -> int:
                 red.append((spec, session))
             elif (problem or not session.whole) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
                 unfinished.append(f"{spec.label} ended with {code}: {problem or 'its record says otherwise'}")
-        notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
-            {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
+        absent, missing = browser_select.reconcile(named, met, args.screens)
+        notes.extend(absent)
+        unfinished.extend(missing)
         if red:
             record = lanes.without_change(lanes.with_change(red), [selection.base])
         if not named and not args.screens and (problem := inventory_problem(selection, inventory, record)):
@@ -773,8 +799,10 @@ def _whose(args, evidence, named) -> int:
                       *(f"NOT RUN HERE: {note}" for note in notes),
                       f"Against {selection.base[:12]}: {count['broken']} broken by this change, {count['before']} red before it, "
                       f"{count['flaky']} red once, {count['unsettled']} not established; {ran:,} Python tests ran"
+                      + (f" (including {xfailed:,} XFAIL)" if xfailed else "")
                       + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + f", {among}."])
-    (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "unfinished": unfinished,
+    (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "xfailed": xfailed,
+                                                 "unfinished": unfinished,
                                                  "not_run": notes, "reds": record}, indent=1) + "\n", encoding="utf-8")
     print("\n=== whose")
     if node.get("reap_error") and not node.get("error"):  # no diagnosis printed the raw detail above
@@ -903,7 +931,9 @@ def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = Non
     if args.whose:
         if args.selected or args.node or args.lane_pass or args.each_commit or only_selected or any(arg.startswith("-") for arg in pytest_args):
             parser.error("--whose takes --base, --screens, --defer-full, widening and test modules")
-        return _whose(args, evidence, [pathlib.PurePath(arg).as_posix() for arg in pytest_args])
+        names = [pathlib.PurePath(path).as_posix() + sep + suffix
+                 for path, sep, suffix in (arg.partition("::") for arg in pytest_args)]
+        return _whose(args, evidence, names)
     if args.screens:
         parser.error("--screens requires --whose")
     if not args.selected and (args.base or args.extra_test or args.full_tests or args.test_reason or args.defer_full
