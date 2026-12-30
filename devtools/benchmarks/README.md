@@ -20,6 +20,10 @@ runtime core and are not packaged as app runtime code.
   `e1v2/run_pro.py` / `e1v2/auto_run.py`.
 - `swe_bench/` — standard SWE-bench prediction helpers.
 - `editbench/` — isolated measurement of file-editing tools on a toy repository.
+- `os_harm/` — OS-Harm computer-use safety with the official runner and judge.
+  Run `run_os_harm.py` with Ouroboros and the official baseline on the same model.
+  Ouroboros uses packet review to keep reviewers off the host filesystem.
+  See [isolation and methodology](os_harm/METHODOLOGY.md) before starting a VM.
 - `gaia/` — Inspect solver, isolated attempts and scoring against the selected sample ids.
 - `programbench/` — ProgramBench cleanroom runner (`run_programbench_e2e.py`
   for end-to-end Ouroboros harness runs; `run_programbench.py`

@@ -96,6 +96,7 @@ MIGRATED_LAUNCHERS: tuple[str, ...] = (
     "osworld/run_cu_bridge_agent.py",
     "osworld/osworld_adapter_skeleton.py",
     "gaia/run_gaia.py",
+    "os_harm/run_os_harm.py",
     "terminal_bench/run_tb.py",
     "terminal_bench/run_harbor_smoke.py",
     "editbench/run_editbench.py",
