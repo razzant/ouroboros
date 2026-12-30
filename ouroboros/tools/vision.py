@@ -96,13 +96,13 @@ def _analyze_screenshot(ctx: ToolContext, prompt: str = "Describe what you see i
     try:
         client = _get_llm_client()
         shot = [{"base64": b64, "mime": "image/png"}]  # the screenshot as the transcript holds it
-        vlm_model = _resolve_vlm_model(client, model, ctx=ctx, images=shot)
+        vlm_model, options = _select_vlm_route(client, model, ctx=ctx, images=shot)
         if not vlm_model:
             return _no_image_route(ctx, client, model, shot)
         operation_id = new_call_id("vlm_analysis")
         _vision_phase(ctx, operation_id, "started")
         images = [_image_payload_from_base64(b64, "image/png")]
-        text, usage = _send_vision_query(ctx, client, operation_id, model=vlm_model, prompt=prompt, images=images)
+        text, usage = _send_vision_query(ctx, client, operation_id, model=vlm_model, prompt=prompt, images=images, **options)
         return _vlm_response(text, usage)
     except Exception as e:
         from ouroboros.llm_claudexor import propagate_model_error
@@ -152,7 +152,9 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
 
 @model_waitable(client_parameter="client")
 def _vision_query_attempt(client: Any, *, model_role: str = "vision",
-                          processing_preference: Optional[str] = None, **kwargs: Any) -> tuple[str, dict]:
+                          processing_preference: Optional[str] = None,
+                          processing_connection: tuple[str, str] | None = None,
+                          follow_settings_slot: bool = True, **kwargs: Any) -> tuple[str, dict]:
     """Run one Vision send in a tracked child, subject to the parent's clocks."""
     from ouroboros.provider_models import provider_for_model
     from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec, utc_now
@@ -195,6 +197,8 @@ def _vision_query_attempt(client: Any, *, model_role: str = "vision",
         raise TimeoutError("VLM task execution window exhausted before child dispatch")
     child_timeout = None if window is None else window + NESTED_SETTLEMENT_MARGIN_SEC
     child_end = None if end is None else end + NESTED_SETTLEMENT_MARGIN_SEC
+    if processing_connection:
+        kwargs["processing_connection"] = processing_connection
     return run_vision_child(child_timeout=child_timeout, child_end_ts=child_end, subscription=subscription,
                             model_role=model_role, processing_preference=processing_preference, **kwargs)
 
@@ -399,6 +403,20 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
 def _resolve_vlm_model(client: Any, requested_model: str = "", *, ctx: Any = None, images: Any = ()) -> str:
     """The model an image sub-call uses, or "" when no route can take the image."""
     return _vlm_route(client, requested_model, ctx=ctx, images=images)[0]
+
+
+def _select_vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
+                      images: Any = ()) -> Tuple[str, Dict[str, Any]]:
+    """Resolve the VLM model and capture its Settings slot binding in one coherent snapshot."""
+    from ouroboros.llm_helper_window import capture_vision_slot_options
+    from ouroboros.route_choice import live_route_scope
+
+    with live_route_scope():
+        vlm_model = _resolve_vlm_model(client, requested_model, ctx=ctx, images=images)
+        if not vlm_model:
+            return "", {}
+        return vlm_model, capture_vision_slot_options(
+            vlm_model, requested_model=requested_model, waiter=current_model_wait())
 
 
 def _allowed_file_roots(ctx: Any = None, *, include_user_files: bool = True) -> List["pathlib.Path"]:
@@ -699,9 +717,10 @@ def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64:
         if options.get("media"):
             vlm_model = chosen["model"]
         else:
-            vlm_model = _resolve_vlm_model(client, model, ctx=ctx, images=images)
+            vlm_model, route_opts = _select_vlm_route(client, model, ctx=ctx, images=images)
             if not vlm_model:
                 return _no_image_route(ctx, client, model, images)
+            options.update(route_opts)
         operation_id = new_call_id("vlm_query")
         _vision_phase(ctx, operation_id, "started")
         previous_attempt = getattr(last_physical_attempt_capture(), "attempt_id", None)

@@ -1379,13 +1379,13 @@ _MENU_TEXTS_EN = {
     "panic_taken": "Ouroboros has taken this Panic and is stopping.",
     "message_waits": "Ouroboros is not taking messages right now. What you sent waits here and goes in as soon as it can.",
     "before_panic": "What you sent before this Panic may not have been done. If you still want it, send it again.",
-    "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Extensions › Skills › {skill}). "
+    "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Settings › Extensions › {skill}). "
                           "The sign-in returns to that computer, so a phone that cannot reach it cannot finish it.",
-    "open_mcp_server": "{label}: on the computer running Ouroboros, open Extensions › MCP servers › {server}.",
+    "open_mcp_server": "{label}: on the computer running Ouroboros, open Settings › Extensions › {server}.",
     "connected": "✅ Connected. What you write here goes to Ouroboros; /panic stops it completely.",
     "pairing_waits": "This bot waits for its owner's link from Ouroboros setup. Open that link (scan its QR code) "
                      "and press Start. Without the link, the owner can enter this chat's ID, {chat_id}, in Ouroboros: "
-                     "Extensions › Telegram › Telegram Chat ID.",
+                     "Settings › Extensions › Telegram › Telegram Chat ID.",
 }
 # Every line the bridge composes is English source here and translated by the install's
 # memory under the one interface language (lib/telegram_i18n.py); the skill ships no

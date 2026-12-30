@@ -64,6 +64,7 @@ export class NodeStub {
     get firstChild() { return this.children[0] || null; }
     get lastChild() { return this.children.at(-1) || null; }
     get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1]; }
+    get previousElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) - 1]; }
     get textContent() { return this._text + this.children.map((child) => child.textContent).join(''); }
     set textContent(text) { this._text = String(text); this.children = []; }
     // escapeHtmlText's round trip (text written as textContent reads back escaped); markup

@@ -1086,8 +1086,8 @@ test('returning after Telegram setup reopens Add once with its original circle a
     await view.press('[data-circles-act="add-place"][data-circle="team"]');
     const draft = { words: 'Answer when asked.', description: 'Group plans', branch: 'separate' };
     view.connects[0].onTelegramSetup(draft);
-    view.state.activePage = 'skills';
-    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'skills' } }));
+    view.state.activePage = 'settings';
+    view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'settings' } }));
     assert.equal(view.connects.length, 1);
     view.state.activePage = 'circles';
     await shownAgain(view);

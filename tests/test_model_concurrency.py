@@ -17,6 +17,9 @@ from tests._platform_locks import refuse_creates, refuse_evictions
 
 # Spawned processes race real file locks inside CI's parallel xdist pass: owned children under a private root take no
 # `serial` mark (DEVELOPMENT "Parallel CI and the `serial` marker"). Host load may delay a child: bounds stay generous.
+# Where no send may time out, its caller's deadline only ends a hang: three to ten seconds measured the disk (#6268).
+# A thread that holds a slot outlasts the 30 s waits around it together, and not by much: it is no daemon.
+HANG_GUARD_SEC, HOLD_SEC = 240, 120
 
 ROUTE = {"provider": "test", "base_url": "https://provider.invalid/v1", "api_key": "fake-secret"}
 
@@ -64,7 +67,7 @@ def _worker(root, cap, name, entered, release, leave=None, counts=None, route=RO
                     counts[0] += 1
                     counts[1] = max(counts[0], counts[1])
             entered.put((name, "entered"))
-            assert release.wait(60), "parent did not release owned child"
+            assert release.wait(HANG_GUARD_SEC), "parent did not release owned child"
             if counts is not None:
                 with counts.get_lock():
                     counts[0] -= 1
@@ -110,7 +113,7 @@ def test_processes_share_default_three_slots(isolated_queue, processes):
     release.set()
     assert all(entered.get(timeout=30)[1] == "entered" for _ in range(3))
     for child in children:
-        child.join(5)
+        child.join(30)
         assert child.exitcode == 0
     assert counts[:] == [0, 3]
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
@@ -162,7 +165,7 @@ def test_fifo_across_processes_and_dead_waiter(isolated_queue, processes):
         assert _next_report(entered, owing) == (index, "entered")
         releases[index].set()
     for child in children.values():  # the first holder included
-        child.join(5)
+        child.join(30)
         assert child.exitcode == 0
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
 
@@ -182,11 +185,12 @@ def test_killed_holder_reclaimed_but_live_holder_never_expires(isolated_queue, p
     with pytest.raises(queue.Empty):
         entered.get(timeout=0.15)
     holder.kill()
-    holder.join(5)
+    holder.join(30)
+    assert holder.exitcode is not None and holder.exitcode < 0
     assert entered.get(timeout=30) == ("waiter", "entered")
     assert len(_records(isolated_queue, "slot")) == 1
     release.set()
-    waiter.join(5)
+    waiter.join(30)
     assert waiter.exitcode == 0
     assert not _records(isolated_queue, "slot")
 
@@ -200,12 +204,13 @@ def test_a_waiter_whose_check_ends_its_wait_releases_its_ticket(isolated_queue, 
     _until(lambda: len(_records(isolated_queue, "ticket")) == 1)
     leave.set()
     assert entered.get(timeout=30) == ("waiter", "left")
-    waiter.join(5)
+    waiter.join(30)
     assert waiter.exitcode == 0
     assert not _records(isolated_queue, "ticket")
     assert len(_records(isolated_queue, "slot")) == 1
     release.set()
-    holder.join(5)
+    holder.join(30)
+    assert holder.exitcode == 0
     with mc.model_call_slot("model", route=ROUTE):
         assert len(_records(isolated_queue, "slot")) == 1
 
@@ -251,7 +256,7 @@ def test_a_waiter_without_a_deadline_keeps_its_place_until_a_slot_frees(monkeypa
         assert not entered.is_set() and thread.is_alive()
         assert len(_records(isolated_queue, "ticket")) == 1 and len(notes) == 1
         assert notes[0][0] >= 0 and notes[0][1] is False
-    thread.join(10)
+    thread.join(30)
     assert entered.is_set() and not thread.is_alive() and not _records(isolated_queue, "ticket")
     assert len(notes) == 2 and notes[1][1] is True and notes[1][0] >= 0.3  # the whole time in line, once
     quiet = []
@@ -337,18 +342,20 @@ def test_cap_changes_drain_existing_holders_and_wake_old_waiters(isolated_queue,
     # This process inherited cap=3, so only the shared setting can narrow it.
     children.append(start(isolated_queue, 3, 3, entered, releases[3]))
     _until(lambda: len(_records(isolated_queue, "ticket")) == 1)
-    releases[0].set()
-    children[0].join(5)
-    releases[1].set()
-    children[1].join(5)
+    for i in (0, 1):
+        releases[i].set()
+        children[i].join(30)
+        assert children[i].exitcode == 0
     with pytest.raises(queue.Empty):
         entered.get(timeout=0.15)
+    ticket, = _records(isolated_queue, "ticket")
+    assert f"-{children[3].pid}-" in ticket.name and len(_records(isolated_queue, "slot")) == 1
     atomic_write_json(settings, {"OUROBOROS_MODEL_MAX_CONCURRENCY": 2})
     assert entered.get(timeout=30) == (3, "entered")
     releases[2].set()
     releases[3].set()
-    for child in children:
-        child.join(5)
+    for child in children[2:]:
+        child.join(30)
         assert child.exitcode == 0
 
 
@@ -460,7 +467,7 @@ def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypat
             raise ValueError("fake 429")
         return "response"
 
-    with mc.model_call_scope("model", deadline_ts=time.time() + 3):
+    with mc.model_call_scope("model", deadline_ts=time.time() + HANG_GUARD_SEC):
         assert not _records(isolated_queue, "slot")
         wrapped = mc.limit_physical_send(ROUTE, send)
         with pytest.raises(ValueError):
@@ -659,7 +666,7 @@ def test_api_connections_only_queue_with_a_chosen_cap(isolated_queue, no_control
     atomic_write_json(path, {KEY: 2})
     with mc.model_call_slot(direct["usage_model"], route=direct), mc.model_call_slot(alias["usage_model"], route=alias):
         assert slots() == 2
-        with mc.model_call_scope("test", deadline_ts=time.time() + 5):
+        with mc.model_call_scope("test", deadline_ts=time.time() + HANG_GUARD_SEC):
             for other in ({"base_url": resolve_zai_base_url("payg")}, {"provider": "openai-compatible"},
                           {"resolved_model": "glm-5.3"}, {"api_key": "another"}):
                 assert mc.limit_physical_send({**alias, **other}, slots)() == 3
@@ -696,7 +703,7 @@ def test_one_api_destination_shares_capacity_despite_alias_and_request_options(
             atomic_write_json(settings, {KEY: 2})
 
     with mc.model_call_slot(direct["usage_model"], route=direct):
-        with mc.model_call_scope("test", deadline_ts=time.time() + 5):
+        with mc.model_call_scope("test", deadline_ts=time.time() + HANG_GUARD_SEC):
             for endpoint in ("https://saved.example:8443/v1", "https://saved.example/other/v1",
                              "https://saved.example/v1?tenant=other", "https://saved.example/v1?"):
                 with mc.model_call_slot(alias["usage_model"], route={**alias, "base_url": endpoint}):
@@ -733,14 +740,14 @@ def test_api_slots_follow_the_adapter_destination_and_active_account(isolated_qu
     alias = {**direct, "connection": "two", **equivalent}
     atomic_write_json(isolated_queue / "settings.json", {KEY: 1})
     with mc.model_call_slot("one", route=direct):
-        with mc.model_call_scope("test", deadline_ts=time.time() + 5):
+        with mc.model_call_scope("test", deadline_ts=time.time() + HANG_GUARD_SEC):
             for other in separate:
                 with mc.model_call_slot("two", route={**alias, **other}):
                     assert len(_records(isolated_queue, "slot")) == 2
             with pytest.raises(mc.ModelSlotTimeout), mc.model_call_slot("two", route=alias, deadline_ts=time.time() + 0.3):
                 pytest.fail("a second alias entered while its only slot was held")
         assert not _records(isolated_queue, "ticket")
-    with mc.model_call_slot("two", route=alias, deadline_ts=time.time() + 5):
+    with mc.model_call_slot("two", route=alias, deadline_ts=time.time() + HANG_GUARD_SEC):
         assert len(_records(isolated_queue, "slot")) == 1
 
 
@@ -777,7 +784,8 @@ def test_capacity_matches_the_sdk_query_destination(isolated_queue, no_controls,
         if not admitted:
             atomic_write_json(settings, {KEY: 2})
 
-    with mc.model_call_slot('a', route=target(first)), mc.model_call_scope('guard', deadline_ts=time.time() + 10):
+    guard = time.time() + HANG_GUARD_SEC
+    with mc.model_call_slot('a', route=target(first)), mc.model_call_scope('guard', deadline_ts=guard):
         with mc.model_call_slot('other', route=target(other)):
             assert len(_records(isolated_queue, 'slot')) == 2
         with mc.slot_wait_notes(release), mc.model_call_slot('b', route=target(same)):
@@ -1308,37 +1316,56 @@ class _FakeCut:
         self.done.set()
 
 
-def _hold(name, cut, entered, release, errors, route=ENGINE):
+@pytest.fixture
+def start_held(isolated_queue):
+    """Release every holder even on a failed assertion, before resetting the queue."""
+    owned = []
+
+    def start(thread, release):
+        thread.start()
+        owned.append((thread, release))
+
+    yield start
+    for _, release in owned:
+        release.set()
+    for thread, _ in owned:
+        thread.join(HOLD_SEC + 30)
+    assert not [t.name for t, _ in owned if t.is_alive()]
+
+
+def _hold(name, cut, entered, release, errors, route=ENGINE, *, queued=False):
     try:
-        with mc.model_call_slot("model", route=route, cut=cut):
+        with mc.model_call_slot("model", route=route, cut=cut, deadline_ts=time.time() + HOLD_SEC):
+            assert release.is_set() is queued, name
             entered.put(name)
-            release.wait(30)
+            assert release.wait(HOLD_SEC), name
     except BaseException as error:  # pragma: no cover - reported to the test
         errors.append(error)
 
 
-def test_a_background_holder_gives_its_slot_to_a_turn_the_owner_awaits(monkeypatch, isolated_queue):
+def test_a_background_holder_gives_its_slot_to_a_turn_the_owner_awaits(start_held, monkeypatch, isolated_queue):
     """One slot: a background call holds it with a cut; a call of a turn the owner awaits arrives and waits; the
     holder's watch cuts its send (the event), and the awaited call takes the slot once the holder lets go."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
     cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
-    holder.start()
+    start_held(holder, release)
     assert entered.get(timeout=30) == "background"
     assert not cut.done.wait(0.3)  # alone, the holder keeps its slot
-    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner-1")
-    owner.start()
-    assert cut.done.wait(10), "the background holder was not cut"
+    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors), kwargs={"queued": True}, name="owner-1")
+    start_held(owner, release)
+    assert cut.done.wait(30), "the background holder was not cut"
     assert entered.empty()  # the owner's call waits until the holder lets go of the slot
     release.set()
     assert entered.get(timeout=30) == "owner"
     for thread in (holder, owner):
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
 
 
-def test_an_awaited_holder_and_a_free_slot_take_no_cut(monkeypatch, isolated_queue):
+def test_an_awaited_holder_and_a_free_slot_take_no_cut(start_held, monkeypatch, isolated_queue):
     """An awaited holder never yields; with a free slot the owner's call takes it and nothing is cut."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
     monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
@@ -1346,32 +1373,34 @@ def test_an_awaited_holder_and_a_free_slot_take_no_cut(monkeypatch, isolated_que
     threads = [threading.Thread(target=_hold, args=(name, cut, entered, release, errors), name=name)
                for name, cut in (("owner-holder", cuts[0]), ("background", cuts[1]))]
     for thread in threads:
-        thread.start()
+        start_held(thread, release)
         entered.get(timeout=30)
-    late = threading.Thread(target=_hold, args=("owner-late", None, entered, release, errors), name="owner-late")
-    late.start()
+    late = threading.Thread(target=_hold, args=("owner-late", None, entered, release, errors), kwargs={"queued": True}, name="owner-late")
+    start_held(late, release)
     _until(lambda: len(_records(isolated_queue, "ticket")) == 1)  # both slots are held: it waits
-    assert cuts[1].done.wait(10) and not cuts[0].done.is_set()  # the background holder yields, the owner's never
+    assert cuts[1].done.wait(30) and not cuts[0].done.is_set()  # the background holder yields, the owner's never
     release.set()
     assert entered.get(timeout=30) == "owner-late"
     for thread in (*threads, late):
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
     release.clear()
     cut = _FakeCut()
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
-    holder.start()
+    start_held(holder, release)
     entered.get(timeout=30)
     owner = threading.Thread(target=_hold, args=("owner-free", None, entered, release, errors), name="owner-free")
-    owner.start()
+    start_held(owner, release)
     assert entered.get(timeout=30) == "owner-free" and not cut.done.wait(0.3)  # a slot was free
     release.set()
     for thread in (holder, owner):
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
 
 
-def test_with_every_slot_held_only_the_latest_started_background_holders_yield(monkeypatch, isolated_queue):
+def test_with_every_slot_held_only_the_latest_started_background_holders_yield(start_held, monkeypatch, isolated_queue):
     """Two slots held by background calls, one owner's call waiting: the one that started last yields."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
     monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
@@ -1379,18 +1408,20 @@ def test_with_every_slot_held_only_the_latest_started_background_holders_yield(m
     threads = []
     for name, cut in (("background-1", first), ("background-2", second)):
         threads.append(threading.Thread(target=_hold, args=(name, cut, entered, release, errors), name=name))
-        threads[-1].start()
+        start_held(threads[-1], release)
         assert entered.get(timeout=30) == name
-    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
-    threads[-1].start()
-    assert second.done.wait(10) and not first.done.wait(0.3)
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), kwargs={"queued": True}, name="owner"))
+    start_held(threads[-1], release)
+    assert second.done.wait(30) and not first.done.wait(0.3)
     release.set()
+    assert entered.get(timeout=30) == "owner"
     for thread in threads:
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
 
 
-def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue):
+def test_only_a_holder_that_can_give_way_is_asked_to(start_held, monkeypatch, isolated_queue):
     """Two background holders at a limit of two: an earlier one whose send can be cut, and a later one under one strict
     send (``transport_custody.single_physical_send``), which is never cut and holds ``.held``. A call of a turn the
     owner awaits arrives: the one that can give way yields, never the held one, which admission still counts as a
@@ -1410,16 +1441,18 @@ def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue
                                 name="background-armed"),
                threading.Thread(target=strict, args=("background-strict",), name="background-strict")]
     for thread in threads:
-        thread.start()
+        start_held(thread, release)
         entered.get(timeout=30)
-    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
-    threads[-1].start()
-    assert armed.done.wait(10), "the holder that can give way was not asked to"
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), kwargs={"queued": True}, name="owner"))
+    start_held(threads[-1], release)
+    assert armed.done.wait(30), "the holder that can give way was not asked to"
     assert entered.empty() and len(_records(isolated_queue, "ticket")) == 1  # the held slot still counts
     assert len(_records(isolated_queue, "slot")) == len(_records(isolated_queue, "held")) == 1
     release.set()
+    assert entered.get(timeout=30) == "owner"
     for thread in threads:
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors and not _records(isolated_queue, "held")
     [directory] = (isolated_queue / "state" / "model_concurrency").iterdir()
     gone = directory / f"{mc._BACKGROUND + 1:020d}-999999-left.held"
@@ -1984,7 +2017,7 @@ def test_a_cut_keeps_a_tls_record_that_arrived_readable(tmp_path, monkeypatch):
                 sock.close()
 
 
-def test_after_the_cap_is_lowered_every_background_holder_the_owners_call_needs_yields(monkeypatch, isolated_queue):
+def test_after_the_cap_is_lowered_every_background_holder_the_owners_call_needs_yields(start_held, monkeypatch, isolated_queue):
     """Two background calls hold two slots, the owner lowers the limit to one, and a call of a turn the owner awaits
     arrives: it needs both slots given up (``live slots + waiting awaited calls - cap``), so both yield at once."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
@@ -1994,20 +2027,21 @@ def test_after_the_cap_is_lowered_every_background_holder_the_owners_call_needs_
     for index, cut in enumerate(cuts):
         threads.append(threading.Thread(target=_hold, args=(f"background-{index}", cut, entered, release, errors),
                                         name=f"background-{index}"))
-        threads[-1].start()
+        start_held(threads[-1], release)
         assert entered.get(timeout=30) == f"background-{index}"
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
-    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
-    threads[-1].start()
-    assert all(cut.done.wait(10) for cut in cuts)
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), kwargs={"queued": True}, name="owner"))
+    start_held(threads[-1], release)
+    assert all(cut.done.wait(30) for cut in cuts)
     release.set()
     assert entered.get(timeout=30) == "owner"
     for thread in threads:
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
 
 
-def test_an_awaited_ticket_whose_process_ended_cuts_no_one(monkeypatch, isolated_queue):
+def test_an_awaited_ticket_whose_process_ended_cuts_no_one(start_held, monkeypatch, isolated_queue):
     """The ticket of an owner's call whose process died (a crashed worker) is no waiting call: the background holder
     keeps its slot, and the next admission sweeps the file."""
     import subprocess
@@ -2016,7 +2050,7 @@ def test_an_awaited_ticket_whose_process_ended_cuts_no_one(monkeypatch, isolated
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
-    holder.start()
+    start_held(holder, release)
     assert entered.get(timeout=30) == "background"
     ended = subprocess.Popen([sys.executable, "-c", "pass"])
     ended.wait(30)
@@ -2025,33 +2059,34 @@ def test_an_awaited_ticket_whose_process_ended_cuts_no_one(monkeypatch, isolated
     assert not cut.done.wait(0.5)
     release.set()
     holder.join(30)
+    assert not holder.is_alive()
     assert not errors
 
 
-def _awaited_worker(root, entered, release):
+def _awaited_worker(root, entered, release, holder_release):
     from ouroboros import config
     config.SETTINGS_PATH = root / "settings.json"
     os.environ["OUROBOROS_DATA_DIR"] = str(root)
     os.environ["OUROBOROS_MODEL_MAX_CONCURRENCY"] = ""
     mc._owner_awaits = lambda: True  # a call of a turn the owner awaits, in its own process
     with mc.model_call_slot("local-model", True, route=ENGINE):
-        entered.put("owner")
-        assert release.wait(60), "parent did not release owned child"
+        entered.put(("owner", holder_release.is_set()))
+        assert release.wait(HANG_GUARD_SEC), "parent did not release owned child"
 
 
-def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_background_holder(isolated_queue,
+def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_background_holder(start_held, isolated_queue,
                                                                                             monkeypatch, processes):
     """No number chosen: the built-in model computes one request at a time. A background call of this process holds
     its slot; a call of a turn the owner awaits from another process waits in the same queue (the server's address
     names it), the holder is cut, and the owner's call takes the slot once the holder lets go."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
     ctx, _start = processes
-    cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+    cut, entered, release, errors = _FakeCut(), queue.Queue(), ctx.Event(), []
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors), name="background")
-    holder.start()
+    start_held(holder, release)
     assert entered.get(timeout=30) == "background"
     child_entered, child_release = ctx.Queue(), ctx.Event()
-    child = ctx.Process(target=_awaited_worker, args=(isolated_queue, child_entered, child_release))
+    child = ctx.Process(target=_awaited_worker, args=(isolated_queue, child_entered, child_release, release))
     child.start()
     try:
         assert cut.done.wait(30), "the background holder was not cut"
@@ -2059,8 +2094,10 @@ def test_a_call_the_owner_awaits_in_another_process_takes_the_slot_from_a_backgr
             child_entered.get(timeout=0.3)  # it waits until the holder lets go
         release.set()
         holder.join(30)
-        assert child_entered.get(timeout=30) == "owner"
+        assert not holder.is_alive()
+        assert child_entered.get(timeout=30) == ("owner", True)
     finally:
+        release.set()
         child_release.set()
         child.join(30)
         if child.is_alive():
@@ -2149,7 +2186,7 @@ def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_r
     assert not stated_local_engine(unloaded)
 
 
-def test_an_unloaded_native_ollama_model_queues_and_yields_and_a_cloud_one_does_not(monkeypatch, isolated_queue):
+def test_an_unloaded_native_ollama_model_queues_and_yields_and_a_cloud_one_does_not(start_held, monkeypatch, isolated_queue):
     """No number chosen. Native Ollama whose record says its model runs here, unloaded or not: one request at a time,
     and a background call yields to the owner's. A cloud model on the same server: no queue, nothing to yield."""
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
@@ -2159,15 +2196,16 @@ def test_an_unloaded_native_ollama_model_queues_and_yields_and_a_cloud_one_does_
     cloud = {**local, "resolved_model": "gpt-oss:120b-cloud", "ollama_record": {"protocol": "ollama", "local_model": False}}
     cut, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
     holder = threading.Thread(target=_hold, args=("background", cut, entered, release, errors, local), name="background")
-    holder.start()
+    start_held(holder, release)
     assert entered.get(timeout=30) == "background" and len(_records(isolated_queue, "slot")) == 1
-    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors, local), name="owner-1")
-    owner.start()
-    assert cut.done.wait(10), "the background holder was not cut"
+    owner = threading.Thread(target=_hold, args=("owner", None, entered, release, errors, local), kwargs={"queued": True}, name="owner-1")
+    start_held(owner, release)
+    assert cut.done.wait(30), "the background holder was not cut"
     release.set()
     assert entered.get(timeout=30) == "owner"
     for thread in (holder, owner):
         thread.join(30)
+        assert not thread.is_alive()
     assert not errors
     other = _FakeCut()
     with mc.model_call_slot("gpt-oss", route=cloud, cut=other) as admission:
@@ -2198,30 +2236,48 @@ def _two_sends(route, root):
     from ouroboros import net_transport
 
     holding, release, cuts = threading.Event(), threading.Event(), {}
+    errors, second_after = [], []
 
     def send(name):
         def body():
             cuts[name] = net_transport._SEND_CUT.get()
             if name == "first":
                 holding.set()
-                release.wait(30)
+                assert release.wait(HOLD_SEC)
+            else:
+                second_after.append(release.is_set())
             return name
         return body
 
-    first = threading.Thread(target=mc.limit_physical_send(route, send("first")), name="background-first")
-    first.start()
+    def launch(name):
+        dispatch = mc.limit_physical_send(route, send(name))
+
+        def run():
+            try:
+                with mc.model_call_scope("test", test_timeout=HOLD_SEC):
+                    assert dispatch() == name
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run, name=f"background-{name}")
+        thread.start()
+        return thread
+
+    first = launch("first")
     second = None
     try:
         assert holding.wait(30)
-        second = threading.Thread(target=mc.limit_physical_send(route, send("second")), name="background-second")
-        second.start()
+        second = launch("second")
         _until(lambda: not second.is_alive() or _records(root, "ticket"))
-        return second.is_alive(), cuts
+        held = second.is_alive()
     finally:
         release.set()
         for thread in (first, second):
             if thread is not None:
                 thread.join(30)
+    assert not first.is_alive() and not second.is_alive() and not errors, errors
+    assert list(cuts) == ["first", "second"] and second_after == [held]
+    return held, cuts
 
 
 @pytest.mark.parametrize("base_url, proxy_for, forked, engine", [

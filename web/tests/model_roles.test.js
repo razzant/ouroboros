@@ -5,7 +5,7 @@ import '../modules/settings_models.js';
 import { CLAUDE_MAIN_NOTE, MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTargetOf,
     modelContextNote, modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
-import { markChosenTiers, modelRoleRows as roleRows, retainedTierOf, roleBody, setupTiers,
+import { markChosenTiers, modelRoleRows as roleRows, modelRoleOption, retainedTierOf, roleBody, setupTiers,
     tierMapKey } from '../modules/model_role_values.js';
 import { settingsTitle } from '../modules/settings_home.js';
 import { pendingMisses } from '../modules/i18n.js';
@@ -125,6 +125,10 @@ test('role pins and context survive a no-edit save, including identical model na
 // (model_role_values.retainedTierOf). The roles without a new tier choice keep the old tier where it applied.
 const TIERS = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES';
 const keptTier = (chosen = []) => ({ tier: 'fast', chosen });
+function resolvedTier(draft, role, retained = null, slots = contract.modelSlots) {
+    const rows = markChosenTiers(roleRows(draft, slots), retained);
+    return modelRoleOption(rows.find(row => row.slot.slot === role), rows, 'processing_preference', null, retained);
+}
 const draftOf = (light, tiers = { main: 'standard' }, more = {}) => ({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_LIGHT: light,
     OUROBOROS_MODEL_FALLBACKS: '', [TIERS]: tiers, ...more });
 
@@ -139,23 +143,22 @@ test('a kept old tier fills Main and a role that serves itself at once, never a 
     assert.equal(tierOf(draftOf('openai::own'), 'light'), 'fast', 'on its own model, before any preview answers');
     assert.equal(tierOf(draftOf('openai::own', { main: 'standard', light: '' }), 'light', ['light']), '', 'Default picked there stays');
     assert.equal(tierOf(draftOf('', {}, { OUROBOROS_MODEL_FALLBACKS: 'openai::spare' }), 'fallback'), '');
+    assert.equal(resolvedTier(draftOf('openai::own'), 'light', keptTier()), 'fast');
+    assert.equal(resolvedTier(draftOf(''), 'light', keptTier()), 'standard');
+    assert.equal(resolvedTier(draftOf('openai::own', { main: 'standard', light: '' }), 'light', keptTier(['light'])), '');
 });
 
 // A checker a deployment manages (setup contract `managed`) keeps its policy's entry: a map holding another one there is
 // refused (deployment_policy._keep_raw_entry), so no reader of the kept old tier puts it there.
-test('a kept old tier never fills a checker a deployment manages: not as shown, at Start or in a Settings Save', () => {
+test('a managed checker keeps its policy tier on Start and a Settings Save', () => {
     const managed = contract.modelSlots.map((slot) => (slot.slot === 'safety' ? { ...slot, managed: true } : slot));
-    const draft = draftOf('', { main: 'standard' }, { OUROBOROS_MODEL_SAFETY: 'openai::checker' });
-    const shown = (slots) => {
-        const rows = markChosenTiers(roleRows(draft, slots), keptTier());
-        return retainedTierOf(rows.find((row) => row.slot.slot === 'safety'), rows, keptTier());
-    };
-    assert.equal(shown(contract.modelSlots), 'fast', 'a checker on a model the owner set serves itself');
-    assert.equal(shown(managed), '', 'a managed one shows no tier its policy does not hold');
-    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const draft = draftOf('', {}, { OUROBOROS_MODEL_SAFETY: 'openai::checker' });
+    const retained = { tier: 'fast', launch: { main: 'ultrafast' } };
+    assert.equal(resolvedTier(draft, 'safety', keptTier(['main'])), 'fast');
+    assert.equal(resolvedTier(draft, 'safety', keptTier(['main']), managed), '');
     const start = (slots) => setupTiers(draft, slots, null, { token: 'tiers-read', base: tierMapKey(retained.launch), retained, chosen: ['main'] })[TIERS];
-    assert.deepEqual(start(contract.modelSlots), { main: 'standard', safety: 'fast' });
-    assert.deepEqual(start(managed), { main: 'standard' });
+    assert.deepEqual(start(contract.modelSlots), { safety: 'fast' });
+    assert.deepEqual(start(managed), {});
     // Settings: Main's pick from the read whose contract marks the checker.
     const main = contract.modelSlots.find((slot) => slot.slot === 'main');
     const pick = { slot: main, value: 'openai::main', account: '', context: 0, processing: 'economy', local: false, tierChosen: true };
@@ -164,26 +167,20 @@ test('a kept old tier never fills a checker a deployment manages: not as shown, 
     assert.deepEqual(save(managed), { main: 'economy' });
 });
 
-test('setup sends a tier map only once the owner chose one, always beside the read its roles were drawn from', () => {
-    const token = 'tiers-read', base = tierMapKey({ main: 'standard', light: 'fast' });
-    const retained = { tier: 'fast', launch: { main: 'standard' } };
-    const send = (draft, chosen = [], kept = null) => setupTiers(draft, contract.modelSlots, null, { token, base, retained: kept, chosen });
-    // The blanks added fallbacks pad the list with, in any order, are no choice: the map stays out, the read goes.
-    const padded = draftOf('openai::own', { light: 'fast', main: 'standard', vision: '', fallback: ['', ''] });
-    const { [TIERS]: _padding, ...rest } = padded;
-    assert.deepEqual(send(padded), { ...rest, role_tiers_if_unchanged: token });
-    // A tier a fallback carries, moved or removed with it, is one.
-    const carried = tierMapKey({ main: 'standard', light: 'fast', fallback: ['fast', ''] });
-    assert.notEqual(carried, tierMapKey({ main: 'standard', light: 'fast', fallback: ['', 'fast'] }));
-    assert.notEqual(carried, base);
-    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: 'fast', fallback: ['fast'] }))[TIERS].fallback, ['fast']);
-    // A pick, Default too, sends the map even where it equals the read. Beside a kept old tier the roles it fills
-    // hold it in that map, so they keep it once the old tier retires.
-    const mainPicked = send(draftOf('openai::own'), ['main'], retained);
-    assert.deepEqual([mainPicked[TIERS], mainPicked.role_tiers_if_unchanged], [{ main: 'standard', light: 'fast' }, token]);
-    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: '' }), ['light'], retained)[TIERS], { main: 'standard', light: '' });
-    // A bootstrap without the read (an older core): the draft goes as drafted.
-    assert.deepEqual(setupTiers(padded, contract.modelSlots, null, { token: undefined, base }), padded);
+test('Setup echoes the tier read and keeps other roles when Review resets Main', () => {
+    const token = 'tiers-read', launch = { main: 'ultrafast', light: 'fast' };
+    const base = tierMapKey(launch), draft = draftOf('openai::own', launch);
+    const { [TIERS]: _map, ...rest } = draft;
+    const send = (value, chosen = []) => setupTiers(value, contract.modelSlots, null, { token, base, chosen });
+    assert.deepEqual(send(draft), { ...rest, role_tiers_if_unchanged: token });
+    const reset = { ...rest, [TIERS]: { light: 'fast' } };
+    assert.deepEqual(send(reset, ['main']), { ...reset, role_tiers_if_unchanged: token });
+    assert.deepEqual(setupTiers(draft, contract.modelSlots, null, { base }), draft);
+});
+
+test('tier comparison ignores padding and distinguishes fallback positions', () => {
+    assert.equal(tierMapKey({ light: 'fast', vision: '', fallback: ['', ''] }), tierMapKey({ light: 'fast' }));
+    assert.notEqual(tierMapKey({ fallback: ['fast', ''] }), tierMapKey({ fallback: ['', 'fast'] }));
 });
 
 test('a role\'s Save writes the tier map for a pick, Default too, and never for a tier it only shows', () => {
@@ -1341,6 +1338,28 @@ test('after a refused pinned Ultrafast the page asks again, and the yes stands o
     assert.deepEqual([page.editor.ultrafastUnasked(asRead), page.seen.questions.length], [false, 2]);
 });
 
+test('a role and More show the same Fast quote on its named connection, only with complete prices', async t => {
+    const provider = 'openrouter@team', value = provider + '::vendor/blue';
+    const detail = { state: 'ok', complete: true, modes: new Set(['standard', 'fast']),
+        endpoints: [{ mode: 'fast', price: { input: 19, output: 23 } }] };
+    const page = await rolePage(t, 'light', { OUROBOROS_MODEL_LIGHT: value,
+        _meta: { connections: [{ id: provider, name: 'team', configured: true }] } },
+        { detail: route => route.model === value ? detail : null });
+    page.editor.adoptCatalog({ api_sources: [{ id: provider, processing_transport: ['standard', 'fast'] }],
+        items: [{ id: 'vendor/blue', value, provider_id: provider, price: { input: 1, output: 2 } }] });
+    const status = () => page.host.querySelector('[data-model-role-status]').textContent;
+    await page.tier('fast');
+    assert.equal(status(), 'Listed at $19 in / $23 out per 1M tokens');
+    assert.ok(page.note().includes(status()));
+    await page.tier('');
+    assert.match(status(), /Catalog rate · \$1 in \/ \$2 out/);
+    assert.match(page.note(), /No tier requested.*Price unknown/);
+    detail.complete = false;
+    await page.tier('fast');
+    assert.equal(status(), 'Price unknown');
+    assert.match(page.note(), /Price unknown/);
+});
+
 test('Settings confirms a key model after its priced detail answers, not after the picker moves away', async (t) => {
     const first = 'fixture/first', second = 'fixture/second';
     const reads = new Map();
@@ -1449,6 +1468,102 @@ test('a full route over a role\'s model leaves the account and window of the sou
     assert.deepEqual(await type('gpt-6-sol'), ['claudexor@vps::codex=gpt-6-sol', 'remote-pin']);
     assert.deepEqual([...await paste(here), ...held()], [here, ...own]);
     assert.deepEqual([...await paste(there), ...held()], [there, 'remote-pin', 0, '']);
+});
+
+test('a role draft keeps Fast on the same key and restores it on return until another tier is chosen', async (t) => {
+    const here = 'openai@one::blue', away = 'openai@two::blue';
+    const page = await rolePage(t, 'main', { OUROBOROS_MODEL: here, OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
+    const type = typingInto(page);
+    const note = page.host.querySelector('[data-fast-reset]');
+    assert.equal(note.closest('details'), null, 'the reset is visible with More closed');
+    for (const [route, wanted] of [['openai@one::red', 'fast'], [away, ''], [here, 'fast'], [away, '']]) {
+        await type([route, { inputType: 'insertFromPaste' }]);
+        assert.equal(page.editor.entry().processing, wanted);
+        assert.equal(note.hidden, Boolean(wanted));
+    }
+    assert.match(note.textContent, /Fast.*connection.*More.*Processing/);
+    await page.tier('standard');
+    assert.ok(note.hidden);
+    await type([here, { inputType: 'insertFromPaste' }]);
+    assert.equal(page.editor.entry().processing, 'standard');
+});
+
+test('the source picker and Local move Fast independently of a dormant subscription pin', async (t) => {
+    const page = await rolePage(t, 'main', { ...MAIN_ON_CODEX, [TIERS]: { main: 'fast' }, OPENAI_API_KEY: '***set***' });
+    const state = () => [page.editor.entry().processing, page.editor.entry().account];
+    const local = page.host.querySelector('[data-model-local]');
+    for (const checked of [true, false]) {
+        local.checked = checked;
+        await local.fire('change', { target: local });
+        assert.deepEqual(state(), [checked ? '' : 'fast', 'work']);
+    }
+    await page.put('[data-model-role-source]', 'api:openai');
+    assert.deepEqual(state(), ['', '']);
+    assert.match(page.host.querySelector('[data-fast-reset]').textContent, /Fast.*connection/);
+    await page.put('[data-model-role-source]', 'subscription:codex');
+    assert.deepEqual(state(), ['fast', ''], 'the picker still clears the account');
+});
+
+test('an API model id containing :: stays on its own key while edited', async (t) => {
+    for (const id of ['vendor::a', 'openai::a']) {
+        const page = await rolePage(t, 'main', { OUROBOROS_MODEL: `openai@one::${id}`, [TIERS]: { main: 'fast' } });
+        const [route] = await typingInto(page)(`${id}2`);
+        assert.deepEqual([route, page.editor.entry().processing], [`openai@one::${id}2`, 'fast']);
+        assert.equal(page.editor.collect().OUROBOROS_MODEL, route);
+    }
+});
+
+test('an untiered fallback shows Fast on the same connection and Ultrafast on the same model, and saves no copy', async (t) => {
+    for (const tier of ['fast', 'ultrafast', 'economy']) {
+        const page = await rolePage(t, 'fallback', { OUROBOROS_MODEL: 'openai@one::a',
+            OUROBOROS_MODEL_FALLBACKS: 'openai@one::b', [TIERS]: { main: tier } });
+        const summary = () => page.host.querySelector('[data-processing-summary]').textContent;
+        assert.match(summary(), tier === 'ultrafast' ? /Route default/ : tier === 'fast' ? /Fast/ : /Flex/);
+        const type = typingInto(page);
+        await type('openai@one::a');
+        assert.match(summary(), tier === 'ultrafast' ? /Ultrafast/ : tier === 'fast' ? /Fast/ : /Flex/);
+        await type('openai@two::a');
+        assert.match(summary(), tier === 'economy' ? /Flex/ : /Route default/);
+        assert.equal(page.editor.entry().processing, '');
+        assert.deepEqual(page.editor.collect()[TIERS], { main: tier });
+    }
+});
+
+test('an inherited connection is named as it appears in Settings', async t => {
+    const page = await rolePage(t, 'light', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_LIGHT: '', _meta: { role_fast_withheld: [] } });
+    assert.match(page.note(), /^Applies to Codex\./);
+    assert.doesNotMatch(page.note(), /subscription:codex/);
+});
+
+test('Main Ultrafast follows the subscription pin and prices only the confirmed API destination', async t => {
+    const pin = await rolePage(t, 'fallback', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_FALLBACKS: MAIN_ON_CODEX.OUROBOROS_MODEL,
+        [TIERS]: { main: 'ultrafast' } });
+    for (const account of ['', 'work', 'home']) {
+        await pin.account(account);
+        assert.match(pin.host.querySelector('[data-processing-summary]').textContent, account === 'work' ? /Ultrafast/ : /Route default/);
+    }
+    const first = 'fixture/first', second = 'fixture/second';
+    const page = await rolePage(t, 'fallback', { OUROBOROS_MODEL: first, OUROBOROS_MODEL_FALLBACKS: first, OPENROUTER_API_KEY: 'set', [TIERS]: { main: 'ultrafast' } },
+        { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard', 'ultrafast']),
+            endpoints: [{ mode: 'ultrafast', price: { input: 19, output: 23 } }] }) });
+    page.editor.adoptCatalog({ api_sources: [{ id: 'openrouter', label: 'Fixture key', processing_transport: ['standard', 'ultrafast'] }],
+        items: [first, second].map(value => ({ id: value, value, price: { input: 1, output: 2 } })) });
+    await page.settle();
+    assert.match(page.note(), /Listed at \$19 in \/ \$23 out/);
+    await typingInto(page)(second);
+    assert.doesNotMatch(page.note(), /\$19|\$23/);
+    assert.match(page.host.querySelector('[data-model-role-status]').textContent, /Catalog rate · \$1 in \/ \$2 out/);
+});
+
+test('clearing Safety onto Light drops its own Fast on a different key and shows Flex from Light', async (t) => {
+    const page = await rolePage(t, 'safety', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_LIGHT: 'openai@two::b',
+        OUROBOROS_MODEL_SAFETY: 'openai@one::a', [TIERS]: { safety: 'fast', light: 'economy' } });
+    const type = typingInto(page);
+    await type('');
+    assert.equal(page.editor.entry().processing, '');
+    assert.match(page.host.querySelector('[data-processing-summary]').textContent, /Flex/);
+    await type('openai@one::c');
+    assert.equal(page.editor.entry().processing, 'fast');
 });
 
 test('an optional role emptied onto another source drops its own account and window; on the same one it keeps them', async (t) => {
@@ -2199,4 +2314,24 @@ test('a saved account that no model source can use says so', async (t) => {
         answer: () => ({ items: [], model_sources: NO_CLAUDE, read_state: 'ok' }) });
     assert.equal(page.status(), 'Work key is not signed in through Claudexor, so a model cannot use it. Choose another account.');
     assert.equal(page.host.querySelector('[data-model-role-status]').dataset.tone, 'warn');
+});
+
+
+test('Settings binds a fresh Fast pick to the displayed connection even when the saved tier was held', async t => {
+    const settings = { OUROBOROS_MODEL: 'openai::a', OUROBOROS_MODEL_LIGHT: 'openai::b',
+        [TIERS]: { light: 'fast' }, _meta: { role_fast_withheld: ['light'] } };
+    assert.equal(resolvedTier(settings, 'safety'), '');
+    const page = await rolePage(t, 'light', settings);
+    assert.equal(page.editor.entry().tierChosen, false);
+    await page.tier('fast');
+    assert.equal(page.editor.entry().tierChosen, true);
+    assert.equal(page.editor.entry().processing, 'fast');
+    const type = typingInto(page);
+    await type(['openai@two::b', { inputType: 'insertFromPaste' }]);
+    assert.equal(page.editor.entry().processing, '');
+    await type([settings.OUROBOROS_MODEL_LIGHT, { inputType: 'insertFromPaste' }]);
+    assert.equal(page.editor.entry().processing, 'fast');
+    assert.equal(page.editor.entry().tierChosen, true);
+    await page.tier('standard');
+    assert.equal(page.editor.entry().processing, 'standard');
 });

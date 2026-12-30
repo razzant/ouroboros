@@ -219,6 +219,77 @@ def test_a_projection_that_fails_part_way_leaves_the_arrival_unknown_and_disclos
     assert healed["window"]["latest_message"] == {"history_id": room.row_id("reply 3"), "out_of_order": False}
 
 
+def test_a_move_missing_from_the_display_map_invalidates_arrival_and_filtered_reads(room, monkeypatch):
+    from ouroboros import chat_chain, store_bindings
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.store import StoreBusy
+
+    room.deliver("old answer", 1)
+    ds.append(room.root, "chat", {"chat_id": 1, "ts": ts(2), "direction": "out",
+                                  "task_id": "moved", "text": "latest answer"})
+    before = store_bindings.projection(room.root)
+    with monkeypatch.context() as writer:  # an independent worker moved the task
+        writer.setattr(store_bindings, "_HELD", {})
+        bind_task_to_project(room.root, "moved", "racer", origin={"absent": "system"})
+    assert store_bindings.last_known(room.root) is before and "moved" not in before
+
+    def busy(*_args):
+        raise StoreBusy("busy", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        gaps = set()
+        rows = chat_chain.room_rows(room.root, 1, only_tasks=["moved"], gaps=gaps)
+        assert next(rows).row["text"] == "latest answer"
+        assert "rooms_unreadable_bindings" in gaps, "a caller may stop at the first hit"
+        partial = room.read()
+        assert "chat_projection_failed" in partial["window"]["truncated_by"] and "after_cursor" not in partial
+        assert partial["window"]["latest_message"] is None
+        assert not {"latest_absent", "latest_before"} & partial["window"].keys()
+    assert not list(chat_chain.room_rows(room.root, 1, only_tasks=["moved"]))
+    assert room.read()["window"]["latest_message"]["history_id"] == room.row_id("latest answer")
+
+
+def test_a_stale_map_cannot_continue_a_search_for_the_latest_arrival(room, narrow_recent, monkeypatch):
+    from ouroboros import store_bindings
+    from ouroboros.store import StoreBusy
+
+    child_words(room, 8)
+    monkeypatch.setattr(history_paging, "_READ_CEILING_ROWS", 1)
+    complete = room.read(n_human="2")
+    assert complete["window"]["latest_before"] > 0
+    tail = follow(room, complete["next_cursor"])[-1]
+    assert tail["window"]["latest_absent"]
+
+    def busy(*_args):
+        raise StoreBusy("busy", reason="contention")
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    for page in (room.read(n_human="2"), room.read(cursor=tail["page_cursor"])):
+        assert page["window"]["latest_message"] is None
+        assert not {"latest_absent", "latest_before"} & page["window"].keys()
+        assert "chat_projection_failed" in page["window"]["truncated_by"]
+        assert not page.get("after_cursor") and not page.get("next_cursor")
+
+
+def test_an_unfinished_appearance_pass_interrupts_a_quiet_search_at_its_actual_range(room, narrow_recent, monkeypatch):
+    child_words(room, 8)
+    monkeypatch.setattr(history_paging, "_READ_CEILING_ROWS", 1)
+    recent = room.read(n_human="2")
+    tail = follow(room, recent["next_cursor"])[-1]
+    assert tail["window"]["latest_absent"]
+    # The oldest range is still waiting for the older writer's cross-room Reply keys.
+    upper = tail["coverage"]["spans"]["chat"]["to"]
+    with ds.transaction(room.root, write=True) as conn:
+        ds._set_meta(conn, ds.APPEARANCES_CONTACT_REPLIES, {"next": 0, "upper": upper})
+    retry = room.read(cursor=tail["page_cursor"])["window"]
+    assert "chat_appearances_deriving" in retry["truncated_by"]
+    assert retry["latest_message"] is None and "latest_absent" not in retry
+    # A fresh, independently proved arrival above that gap can still be named.
+    room.deliver("newer", 55)
+    assert room.read(n_human="1")["window"]["latest_message"]["history_id"] == room.row_id("newer")
+
+
 def test_a_progress_row_that_fails_hides_no_other_and_a_busy_store_is_asked_again(room, monkeypatch):
     from ouroboros.store import StoreBusy
 
@@ -498,6 +569,40 @@ def test_a_legacy_child_final_its_task_result_names_is_never_the_newest_message(
     (child,) = [row for row in recent["messages"] if row.get("text") == "legacy child final"]
     assert child["delegation_role"] == "subagent" and child["parent_task_id"] == "root-1", "shown in the child's card"
     assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": False}
+
+
+@pytest.mark.parametrize("older, missing", [(False, False), (True, False), (False, True)],
+                         ids=["recent", "bounded-search", "document-missing"])
+def test_a_failed_speaker_read_cannot_make_a_legacy_child_the_latest_message(
+        room, narrow_recent, monkeypatch, older, missing):
+    from ouroboros import task_reads, task_store
+
+    room.deliver("root answer", 5)
+    legacy_child_final(room, "child report", 6)
+    if older:
+        child_words(room, 3)
+    read, failures = task_store.display_documents, []
+
+    def unavailable(root, task_ids, *args, **kwargs):
+        tasks = list(task_ids)
+        if "kid-old" in tasks:
+            failures.append(tasks)
+            if missing:
+                return read(root, set(tasks) - {"kid-old"}, *args, **kwargs)
+            raise StoreError("speaker unavailable")
+        return read(root, tasks, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(task_store, "display_documents", unavailable)
+        if getattr(task_reads, "display_documents", None) is read:
+            fault.setattr(task_reads, "display_documents", unavailable)
+        page = room.read(n_human="2")
+        assert failures and page["window"]["latest_message"] is None
+        assert "chat_projection_failed" in page["window"]["truncated_by"]
+        assert not {"latest_absent", "latest_before"} & page["window"].keys()
+        assert not page.get("after_cursor") and not page.get("next_cursor")
+    recovered = room.read(n_human="2")
+    assert recovered["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": older}
 
 
 @pytest.mark.parametrize("old_result", [False, True], ids=["missing-result", "pre-upgrade-result"])

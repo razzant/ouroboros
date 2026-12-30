@@ -465,7 +465,7 @@ test('a Calls form kept for Back says a word scoped to its page again when that 
     const enumerate = h.env.navigator.mediaDevices.enumerateDevices;
     h.env.navigator.mediaDevices.enumerateDevices = () => { scans += 1; return enumerate(); };
     const section = h.doc.createElement('div'), level = h.doc.createElement('section');
-    section.id = 'page-skills';
+    section.id = 'page-settings';
     level.dataset.settingsPage = 'skill/live_conversation';
     level.append(h.form); section.append(level); h.doc.body.append(section);
     let mounted;
@@ -482,7 +482,7 @@ test('a Calls form kept for Back says a word scoped to its page again when that 
         level.remove();  // Back holds the page aside: the same nodes, with their bindings
         await speak(h.doc, h.env, { language: 'ru', entries: {
             'System default': { text: 'Системное по умолчанию' },
-            'System default\u001f#page-skills [data-call-device="mic"]': { text: 'Микрофон системы', provenance: 'owner' },
+            'System default\u001f#page-settings [data-call-device="mic"]': { text: 'Микрофон системы', provenance: 'owner' },
         } });
         assert.equal(first('mic'), 'Системное по умолчанию');  // nothing scoped to its page can answer out there
         section.append(level);

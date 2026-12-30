@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from tests._shell_navigation import open_nav, rest
 from tests.settings_browser_helpers import open_entry, open_settings, settings_page
 from tests.settings_section_helpers import lead_name
 
@@ -423,7 +424,7 @@ def test_ui_smoke_list_editor_remove_hands_the_caret_on(direct_server_with_data,
             page.route("**/api/settings", delayed_settings)
             page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
             page.wait_for_selector("#page-chat", timeout=30_000)
-            page.click('[data-nav-page="settings"]')
+            open_nav(page, 'settings')
             page.wait_for_selector(".settings-shell", timeout=15_000)
 
             def remove(buttons, index, target, value=None):
@@ -435,7 +436,12 @@ def test_ui_smoke_list_editor_remove_hands_the_caret_on(direct_server_with_data,
                     expect(page.locator(":focus")).to_have_value(value)
 
             if surface == 'fallbacks':
-                open_settings(page, 'models')
+                # The page stands at once from the last read and is drawn anew by its own: a key pressed between them
+                # goes to a row that is gone.
+                with page.expect_response(lambda answer: answer.url.endswith('/api/settings')) as own:
+                    open_settings(page, 'models')
+                own.value.finished()
+                rest(page)
                 fallbacks = page.locator('[data-fallback-remove]')
                 refused = []
 

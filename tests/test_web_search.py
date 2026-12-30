@@ -842,9 +842,13 @@ def test_r3_openrouter_error_finish_is_not_a_search_summary(ctx, monkeypatch):
     from ouroboros import llm
 
     body = {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}], "usage": {"cost": 0}}
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", "openrouter::test-model")
     monkeypatch.setattr(search_module, "_search_target", lambda *_args: {"api_key": "test-key"})
-    monkeypatch.setattr(llm, "openrouter_web_search_server_tool", lambda **_kwargs: body)
+    send = MagicMock(return_value=body)
+    monkeypatch.setattr(llm, "openrouter_web_search_server_tool", send)
     result = json.loads(search_module._web_search_openrouter(ctx, "once", model="openrouter::test-model"))
+    assert send.call_args.kwargs["processing_preference"] == ""
     assert result["reason_code"] == "provider_outcome_unknown"
     assert "answer" not in result
     assert (ctx.pending_events[-1]["cost"], ctx.pending_events[-1]["cost_final"]) == (None, False)

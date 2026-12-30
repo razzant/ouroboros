@@ -39,6 +39,7 @@ from ouroboros.task_results import (
     task_result_ended,
     write_task_result,
 )
+from ouroboros.terminal_time import source_task_attempt
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -81,6 +82,38 @@ def post_task_synthesis_is_terminal(value: Any) -> bool:
 def post_task_synthesis_is_paused(value: Any) -> bool:
     """A Pause an earlier version saved: owed until the maintenance pass ends it, never run."""
     return str(value or "") == "paused"
+
+
+def result_placement(env, task):
+    """Mark only the executor's actual new root ending. Its replica carries no publication authority."""
+    from ouroboros.install_identity import layout_root
+    from ouroboros.obligations import owe_project_letters
+    from ouroboros.project_admission import host_unscoped
+    from ouroboros.project_facts import sanitize_project_id
+
+    root = task.get("budget_drive_root") or layout_root(env.drive_root)
+    split = pathlib.Path(root).resolve() != pathlib.Path(env.drive_root).resolve()
+    attempt = source_task_attempt(task)
+    admitted = sanitize_project_id(task.get("project_id"))
+
+    def accept(txn, current, document):
+        if (task_result_ended(current) or (attempt is not None and _named_attempt(current) not in (None, attempt))
+                or task.get("started_at") and current.get("started_at") and task["started_at"] != current["started_at"]):
+            return None
+        if document["status"] in ("completed", "failed") and is_root_post_task(document):
+            document["project_id"] = admitted or current.get("project_id") or ""
+            if host_unscoped(task):
+                document["_project_scope_none"] = True
+            if document.get("chat_id") is None and task.get("chat_id") is not None:
+                document["chat_id"] = task["chat_id"]
+            checkpoint = document.get("root_phase_checkpoint")
+            document["root_phase_checkpoint"] = {"post_task_synthesis": "pending_once",
+                **(checkpoint if isinstance(checkpoint, dict) else {}), "project_result": None}
+            if not split:
+                owe_project_letters(txn, current, document)
+        return document
+
+    return accept
 
 
 def late_phase_state(drive_root: Any, task_id: str) -> str:
@@ -443,7 +476,8 @@ def project_replica_task_result_fields(
     A terminal canonical post-task checkpoint owns its synthesis fields and
     accounting snapshot. Canonical custody also retains non-regressing delegation
     receipts and canonical-if-present reconciliation disclosures under the narrow
-    rules below, and a titled record's name (``canonical_name_fields``). A
+    rules below, a titled record's name (``canonical_name_fields``), and the work's
+    model and tier choices (``owner_model.preserve_carrier``). A
     replica of the same attempt supplies result and trace unless canonical keeps its ending
     (``canonical_keeps_replica_ending``). Then none of the rejected ending fields are applied,
     including fields absent from canonical. A foreign attempt lends only metadata and mail;
@@ -451,6 +485,7 @@ def project_replica_task_result_fields(
     verification ledger stays canonical while the replica carries the same capture.
     ``updated_at`` is monotonic metadata only; it never selects field authority.
     """
+    from ouroboros.owner_model import preserve_carrier
     from ouroboros.terminal_time import preserve_terminal_attempt, replica_terminal_time
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
@@ -484,6 +519,9 @@ def project_replica_task_result_fields(
             overlay["metadata"] = {**{k: v for k, v in replica_meta.items() if k not in TASK_ROOT_FIELDS}, **roots}
         elif roots:
             overlay.pop("metadata")
+    # The replica keeps the model and tier its attempt started on; a later choice changes CURRENT alone. A client sends
+    # each value back beside its request id (``if_current``), so both come from CURRENT, as in every stored write.
+    overlay = preserve_carrier(canonical_fields, overlay)
     for field in canonical_name_fields(canonical_fields):
         overlay.pop(field, None)
         if field == "suggested_name":  # title words and proof come from one record
@@ -526,6 +564,18 @@ def project_replica_task_result_fields(
             and overlay["verification_ledger"].get("created_at") == ledger["created_at"]):
         overlay.pop("verification_ledger")
     canonical_checkpoint = canonical_fields.get("root_phase_checkpoint")
+    if canonical_fields.get("project_id") and not overlay.get("project_id"):
+        overlay.pop("project_id", None)
+    if task_result_ended(canonical_fields):
+        # A replica cannot reopen the canonical publication or change its audience.
+        fixed = isinstance(canonical_checkpoint, dict) and "project_result" in canonical_checkpoint
+        if fixed:
+            for field in ("project_id", "_is_direct_chat", "chat_id"):
+                overlay.pop(field, None)
+        if isinstance(checkpoint := overlay.get("root_phase_checkpoint"), dict):
+            overlay["root_phase_checkpoint"] = {k: v for k, v in checkpoint.items() if k != "project_result"}
+            if fixed:
+                overlay["root_phase_checkpoint"]["project_result"] = canonical_checkpoint["project_result"]
     canonical_post_task = (
         str(canonical_checkpoint.get("post_task_synthesis") or "")
         if isinstance(canonical_checkpoint, dict)
@@ -661,6 +711,8 @@ def project_root_post_task_checkpoint_fields(
         # This writer enriches the current lifecycle record; it never owns a
         # possibly stale pre-lock lifecycle transition.
         overlay["status"] = canonical_fields["status"]
+        if canonical_fields.get("project_id") or task_result_ended(canonical_fields):
+            overlay.pop("project_id", None)  # a phase refresh owns neither admission nor placement
     canonical_checkpoint = canonical_fields.get("root_phase_checkpoint")
     patch_checkpoint = overlay.get("root_phase_checkpoint")
     current = dict(canonical_checkpoint) if isinstance(canonical_checkpoint, dict) else {}
@@ -821,12 +873,7 @@ def set_root_post_task_checkpoint(
                     "accounted_upper_bound_usd_with_children": None,
                     "cost_presentation": None,
                 })
-        # SSOT cost naming (C2/F12/ABI-3): every branch above writes the honest
-        # names directly onto the honest-named `reconstruct_task_cost` fields
-        # (Ф3.1 fix-round — producers no longer touch the retired spellings);
-        # the seam stays as the LAST step as the idempotent invariant guard —
-        # it re-normalizes amounts and would strip any retired key a future
-        # mutation leaked, so this producer can never persist a diverged pair.
+        # Normalize aliases last so no later producer can persist divergent totals.
         cost_fields = with_cost_aliases(cost_fields)
         checkpoint_patch = {"post_task_synthesis": effective_status}
         if accounting is not None:
@@ -834,6 +881,11 @@ def set_root_post_task_checkpoint(
         if stop_reason:
             checkpoint_patch["post_task_stop_reason"] = str(stop_reason)
         stored: Dict[str, Any] | None = None
+        # The parent may have only the phase while its execution drive holds the actual result.
+        child = task.get("child_drive_root") or task.get("drive_root")
+        split = not existing and child and pathlib.Path(child).resolve() != authority_root
+        attempt = source_task_attempt(task) if split else None
+
         def project(current, patch):
             if expected is not None and post_task_checkpoint_witness(current) != expected:
                 raise PostTaskCheckpointChanged(f"post-task checkpoint changed for {task_id}")
@@ -842,12 +894,13 @@ def set_root_post_task_checkpoint(
             stored = write_task_result(
                 authority_root,
                 task_id,
-                str(existing.get("status") or task.get("status") or STATUS_COMPLETED),
+                str(existing.get("status") or ("running" if split else task.get("status") or STATUS_COMPLETED)),
                 _field_projector=project,
                 root_task_id=str(task.get("root_task_id") or task_id),
                 parent_task_id=task.get("parent_task_id"),
                 budget_drive_root=str(authority_root),
-                child_drive_root=task.get("child_drive_root") or task.get("drive_root"),
+                child_drive_root=child,
+                **({"task_attempt": attempt} if attempt is not None else {}),
                 project_id=str(task.get("project_id") or ""),
                 root_phase_checkpoint=checkpoint_patch,
                 **cost_fields,

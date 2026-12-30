@@ -105,6 +105,10 @@ def _public_start(tmp_path, monkeypatch, engine_factory, task_id=TASK, *, prefer
     harness = {**src, "subagent_id": "different-harness",
                "route": {**src["route"], "target_id": "other-route=weak-model"}}
     settings = _settings(src, alternate, model, harness)
+    if preference == "fast":
+        from ouroboros.remote_placement import bind_agent_fast
+
+        bind_agent_fast(settings, "original", {})
     monkeypatch.setattr(runtime, "runtime_subagent_settings", lambda **_kw: settings)
     import ouroboros.tools.delegate as delegate
     from ouroboros.gateways import claudexor as gw

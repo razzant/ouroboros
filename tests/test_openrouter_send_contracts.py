@@ -1137,7 +1137,8 @@ def test_raised_flex_offer_compares_and_sends_at_the_exclusive_prompt_band(route
 def test_switch_route_options_compares_offers_on_the_work_tier_and_dispatch_connection(routed, monkeypatch,
                                                                                        connection_matches):
     from ouroboros.provider_connections import api_connection_for_model
-    from ouroboros.tools.control_route_options import apply_switch_model_route_options
+    from ouroboros.route_choice import processing_carrier
+    from ouroboros.tools.control_route_options import _active_processing_mode, apply_switch_model_route_options
 
     saved_settings(monkeypatch, routed.root, OUROBOROS_MODEL=ROUTE,
                    OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "standard"})
@@ -1154,11 +1155,16 @@ def test_switch_route_options_compares_offers_on_the_work_tier_and_dispatch_conn
     monkeypatch.setattr("ouroboros.provider_connections.live_connection_account", lambda _model: confirmed)
     _raised_main(target, monkeypatch, maximum)
     ctx = _work_ctx(routed.root)
-    ctx.task_metadata["processing"] = {"source": "room", "tier": "fast"}
-
     fast = {"only": ["fast"]}
+    ctx.task_metadata["processing"] = processing_carrier("room", "fast")
+    assert _active_processing_mode(ctx, target, ROUTE) == "standard"
+    ctx.task_metadata["processing"] = processing_carrier("room", "fast", [ROUTE, False], connection=confirmed)
+    assert _active_processing_mode(ctx, target, ROUTE) == ("fast" if connection_matches else "standard")
     receipt, err = apply_switch_model_route_options(ctx, route_options=fast, dry_run=True)
-    assert not err and receipt["effective_routing"] == fast  # Fast on this work, Standard for Main in Settings
+    if connection_matches:
+        assert not err and receipt["effective_routing"] == fast  # Fast on this work, Standard for Main in Settings
+    else:
+        assert receipt is None and err  # Standard cannot use the Fast-only pool
 
     ctx.task_metadata["processing"] = {"source": "owner", "tier": "ultrafast", "route": [ROUTE, False, ""],
                                       "connection": confirmed}

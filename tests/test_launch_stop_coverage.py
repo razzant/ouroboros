@@ -3,15 +3,17 @@
 A stop's input (what an earlier pass of this process retained in memory) is what it may discharge, not proof that any
 store names it. So every retained member and every member only a parent chain reached needs a successful write before
 any signal that could break the chain, on the first attempt and on each retry, native fallback included. Real
-consumers over a real runner L and its server C in another session (``_launch_stop_shared``); faults are injected at the
-write the stop publishes through. Immediate Panic stays what it was: no table, no custody read, one native kill.
+consumers stop a server directly or through its runner, in the same group or another session
+(``_launch_stop_shared``). Immediate Panic stays what it was: no table, no custody read, one native kill.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -22,6 +24,7 @@ from tests._launch_stop_shared import (
     _deny_signals_to,
     _end,
     _executor_ctx,
+    _order_spy,
     _owed,
     _payload,
     _registry,
@@ -29,10 +32,12 @@ from tests._launch_stop_shared import (
     _same_process_alive,
     _server,
     _settle,
-    _start,
+    _view,
     write_scripts,
 )
-from tests.test_launch_stop_contract import BACKENDS, HIDDEN, _block_registration, _leader_gone, _roots_unknown
+from tests.test_launch_stop_contract import (
+    BACKENDS, HIDDEN, _block_registration, _leader_gone, _roots_unknown, _signals_see_custody,
+)
 
 pytestmark = [
               pytest.mark.skipif(os.name == "nt", reason="the measured stop is POSIX; Windows keeps its native kill")]
@@ -338,31 +343,143 @@ def test_a_contended_retry_the_ledger_already_covers_writes_no_copy(tmp_path, mo
         release_exclusive_file_lock(lock_path, holder)
 
 
-def test_a_retained_leader_alone_needs_no_write(tmp_path, monkeypatch, scripts):
-    """Its row names it, and nothing hangs from a chain here (everything is in its group): a stop whose writes fail
-    still ends a leader an earlier stop retained, and owes nothing afterwards."""
+@contextmanager
+def _running_server(tmp_path, monkeypatch, scripts, *, runner):
+    from ouroboros import platform_layer
     from ouroboros.tools import services
 
-    data = tmp_path / "data"
     registry = _registry(tmp_path, monkeypatch)
-    leader = _start(registry, scripts, tmp_path / "a.port", "a", mode="same")["pid"]
-    port, pid, birth = _server(tmp_path / "a.port")
-    record = services._SERVICES[services._service_key(registry._ctx, "a")]
-    undeny = _deny_signals_to(monkeypatch, {leader})
-    writes = _writes_fail(monkeypatch, data)
+    key, port_file = services._service_key(registry._ctx, "a"), tmp_path / "a.port"
+    cmd = (_runner_cmd(scripts, port_file, "same") if runner
+           else [sys.executable, str(scripts / "server.py"), str(port_file)])
+    record, children = None, []
     try:
-        first = _payload(services._stop_service(registry._ctx, name="a"))
-        assert first["stop_failed"] is True and record.proc.poll() is None, first
-        assert leader in [item["pid"] for item in record.known_members], record.known_members
-        undeny()
+        started = _payload(registry.execute("start_service", {"name": "a", "cmd": cmd, "readiness": {}}))
+        record = services._SERVICES[key]
+        leader = record.proc.pid
+        assert started["state"] == "running" and started["pid"] == leader
+        port, pid, birth = _server(port_file)
+        assert (pid != leader) is runner
+        if runner:
+            children.append((pid, birth))
+        assert platform_layer.process_group_id(pid) == platform_layer.process_group_id(leader) == leader
+        assert _same_process_alive(leader, record.leader_birth) and _answers(port)
 
-        retried = _payload(services._stop_service(registry._ctx, name="a"))
+        def debt():
+            return _launch_debt(tmp_path / "data", record)
 
-        assert retried["process_cleanup"]["exit_confirmed"] is True, retried
-        assert record.proc.poll() is not None and not _answers(port) and not _same_process_alive(pid, birth)
+        assert debt() == (set(), set())
+        yield registry._ctx, record, (port, pid, birth), debt
+        children.clear()  # The test confirmed exit independently of the Stop result.
     finally:
-        writes["failing"] = False
-        _settle(record.proc, identities=[(pid, birth)])
+        # Even a failure before the port file appears can leave the runner's child alive.
+        record = record or services._SERVICES.get(key)
+        if record and getattr(record.proc, "_ouroboros_group_held", False):
+            requested = platform_layer.retained_child_group(record.proc, kill=True)
+            _settle(record.proc, identities=() if requested else children)
+            platform_layer.retained_child_group(record.proc, release=True)
+        elif record:
+            _settle(record.proc, identities=children)
+        if record and services._SERVICES.get(key) is record:
+            services._release_name(record)
+
+
+def _launch_debt(data, record):
+    """Check the launch identity and what both stores name before the first signal."""
+    from ouroboros.process_census import member_key
+    from ouroboros.process_custody import custody_record_id
+
+    rows, copies = _view(data)
+    [row] = [entry for entry in rows if entry.get("scope_marker") == record.scope_marker]
+    copy = copies.get(custody_record_id(row))
+
+    def debt(entry):
+        assert (entry["pid"], entry["scope_birth"]) == (record.proc.pid, record.leader_birth)
+        return {member_key(item) for item in entry.get("known_members", [])}
+
+    return debt(row), debt(copy["ledger_entry"]) if copy else None
+
+
+def test_a_retained_leader_alone_needs_no_write(tmp_path, monkeypatch, scripts):
+    """The server itself leads the launch. Its original row covers the retry even while every write fails."""
+    from ouroboros.tools import services
+
+    with _running_server(tmp_path, monkeypatch, scripts, runner=False) as (ctx, record, (port, pid, birth), debt):
+        _writes_fail(monkeypatch, tmp_path / "data")
+        with monkeypatch.context() as denied:
+            _deny_signals_to(denied, {pid})
+            first = _payload(services._stop_service(ctx, name="a"))
+        assert first["stop_failed"] is True and first["process_cleanup"]["exit_confirmed"] is False
+        assert first["process_cleanup"]["unverified"] == [{"pid": pid, "birth": birth, "reason": "signal_denied"}]
+        assert [(m["pid"], m["birth"]) for m in record.known_members] == [(pid, birth)]
+        assert record.proc.poll() is None and _answers(port) and _same_process_alive(pid, birth)
+        assert debt() == (set(), set())
+
+        retried = _payload(services._stop_service(ctx, name="a"))
+
+        assert retried["process_cleanup"]["exit_confirmed"] is True and "stop_failed" not in retried
+        assert retried["process_cleanup"]["ended"] == [pid]
+        assert record.proc.poll() is not None and not _answers(port) and record.service_id not in services._SERVICES
+        assert not record.known_members and _owed(tmp_path / "data", pid) == ([], [])
+
+
+@pytest.mark.parametrize("observed", [False, True], ids=["marker-unread", "marker-observed"])
+def test_same_group_server_needs_durable_identity_unless_its_marker_is_observed(
+        tmp_path, monkeypatch, scripts, observed):
+    """The group number stops proving membership when the runner dies. Only a visible launch marker lets the
+    stop proceed without first recording the server's identity. The server inherits the marker in both cases."""
+    from ouroboros import process_census, process_scope
+    from ouroboros.tools import services
+
+    with _running_server(tmp_path, monkeypatch, scripts, runner=True) as (ctx, record, (port, pid, birth), debt):
+        leader = record.proc.pid
+        real, sightings = process_scope.census, []
+
+        def census(markers, **kwargs):
+            # Ask for the child's actual environment even when macOS would omit it under an older ancestor.
+            if observed and (select := kwargs.get("env_rows")):
+                kwargs["env_rows"] = lambda rows: [*select(rows), pid]
+            rows = real(markers, **kwargs)
+            if rows and pid in rows and rows[pid].state == process_census.IDENTITY_ALIVE:
+                row = rows[pid]
+                if not observed and row.markers is not None:
+                    row.markers = None  # same unread observation on hosts that could see the marker
+                assert (row.ppid, row.pgid, row.birth) == (leader, leader, birth)
+                sightings.append(record.scope_marker in (row.markers or ()))
+            return rows
+
+        monkeypatch.setattr(process_scope, "census", census)
+        writes = _writes_fail(monkeypatch, tmp_path / "data")
+        signals = _signals_see_custody(monkeypatch, debt)
+        identity = process_census.read_identities([pid])[pid]
+        assert identity.state == process_census.IDENTITY_ALIVE and identity.birth == birth
+        child = {"pid": pid, "birth": birth, "linux_birth": identity.linux_birth}
+        key = process_census.member_key(child)
+        if not observed:
+            events = _order_spy(monkeypatch)  # includes the retained group fallback on Linux without pidfds
+            for _ in range(2):
+                stopped = _payload(services._stop_service(ctx, name="a"))
+                facts = stopped["process_cleanup"]
+                assert stopped["stop_failed"] is True and facts["exit_confirmed"] is False
+                assert facts["custody"] == "unavailable" and sightings and not any(sightings)
+                sightings.clear()
+                assert {(m["pid"], m["reason"]) for m in facts["unverified"]} == {
+                    (leader, "custody_unwritten"), (pid, "custody_unwritten")}
+                assert key in {process_census.member_key(m) for m in record.known_members}
+                assert not signals and not any(kind == "kill" and abs(target) in {leader, pid} for kind, target in events)
+                assert record.proc.poll() is None and _answers(port) and _same_process_alive(pid, birth)
+                assert debt() == (set(), set())
+            writes["failing"] = False
+
+        finished = _payload(services._stop_service(ctx, name="a"))
+
+        assert set(sightings) == {observed}
+        owed = set() if observed else {key}
+        assert signals and signals[0][0] in {leader, pid} and signals[0][1] == (owed, owed)
+        assert finished["process_cleanup"]["exit_confirmed"] is True and "stop_failed" not in finished
+        assert record.proc.poll() is not None and not _answers(port) and record.service_id not in services._SERVICES
+        assert process_scope.gone_identities([child]) == [child]
+        assert not record.known_members and _owed(tmp_path / "data", leader) == ([], [])
 
 
 def test_a_row_the_ledger_no_longer_holds_is_no_durable_coverage(tmp_path, monkeypatch):

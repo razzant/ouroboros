@@ -635,9 +635,11 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         _consciousness = None
     prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
-    def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
-        return (stop.is_set() or (body_stop is not None and body_stop.is_set())
-                or _boot_stopping(include_restart=include_restart))
+    def server_stopping(*, include_restart=True) -> bool:
+        return (body_stop is not None and body_stop.is_set()) or _boot_stopping(include_restart=include_restart)
+
+    def stop_requested(*, include_restart=True) -> bool:
+        return _watchdog_stop.is_set() or server_stopping(include_restart=include_restart)
     bootstrap_ok = None
     try:
         _apply_settings_to_env(settings)
@@ -692,7 +694,8 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             terminalized=interrupted_running, waiting=saved_queue, stop_requested=stop_requested))
         if restored_pending is None or stop_requested():  # the restore may already own the saved rows
             return server_boot.stopped_before_init(_watchdog_stop, BOOT)
-        _start_preparation_generation(stop=stop_requested)
+        # A failed pool start ends the watchdog, but the Host still serves Presence on the restored queue.
+        _start_preparation_generation(stop=stop_requested, host_stop=server_stopping)
         run_startup_phase(_loop_liveness, "startup:old_workers_stop", lambda: kill_workers(preserve_pending=True, startup=True))
         run_startup_phase(_loop_liveness, "startup:worker_spawn", lambda: None if stop_requested() else spawn_workers())
         if stop_requested():
@@ -1078,10 +1081,12 @@ async def lifespan(app):
     display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
     _dialogue_bridge = None
     lifespan_drive_root = pathlib.Path(getattr(getattr(app, "state", None), "drive_root", DATA_DIR))
+    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     pytest_default_real_data_dir = unisolated_test_root(lifespan_drive_root)
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
+        server_boot.begin_settings_tier_boot(lifespan_drive_root, body_stop)
         server_boot.prepare_process_scope(lifespan_drive_root)
     _event_loop = asyncio.get_running_loop()
     ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
@@ -1115,7 +1120,6 @@ async def lifespan(app):
     if not _exit_signalled.is_set():
         _supervisor_stop.clear()  # symmetric with teardown
     from ouroboros.gateway.update_progress import finalizer_retired, finalizer_started
-    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     def stopping() -> bool:
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(

@@ -39,7 +39,7 @@ CHANGE_HEADER = "[CAPABILITY CHANGES]"
 _TOLD = "_capability_breakage_told"  # on the work's ToolContext: the broken facts it was last told, and its reach
 MAIN_TOLD = "capability_breakage_main.json"  # under state/: what Main was last told, for its next turn
 _UNSENT = "unsent"  # in Main's told record: its latest facts sit in a row no send has carried yet (``held``)
-_PAGE = "Extensions → MCP servers"
+_PAGE = "Settings → Extensions"
 # The health record's own codes for an extension that is not meant to run (extension_liveness), with the words that
 # close a line it was broken on: off, not an extension, or no such skill (extension_loader.reconcile_extension).
 _NOT_MEANT_TO_RUN = {"disabled": "switched off", "not_extension": "no longer an extension", "missing": "uninstalled"}

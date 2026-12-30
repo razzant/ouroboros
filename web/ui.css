@@ -1071,7 +1071,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .section-place .section-shell .section-rail .section-pane .section-lead .section-lead-col .section-lead-page
      .section-lead-rail .section-list .section-group .section-group-title .section-rows .section-row .section-row-glyph
      .section-row-words .section-row-title .section-row-answer .section-row-end — a place's own pages (Settings,
-     Dashboard, Extensions): one list whose layout the place's box decides (one column below 40rem, from it the rail
+     Dashboard): one list whose layout the place's box decides (one column below 40rem, from it the rail
      beside the page, where the chosen row is the soft crimson). A page never measures or re-lays it.
    - .ui-chip .status-badge .mcp-server-status — a status chip, .ui-chip[data-tone]: the tone's full triple, for the
      chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
@@ -1389,7 +1389,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
     overflow-wrap: anywhere;
 }
 
-/* === The section list: a place's own pages (Settings, Dashboard, Extensions) ========================================
+/* === The section list: a place's own pages (Settings, Dashboard) ====================================================
    A place that has pages draws one list of them, and the place's box decides the layout. The place element is
    `.section-place` (the container `sectionplace`); in it, `.section-shell[data-section-view]` holds the list's column
    `.section-rail` and the page's column `.section-pane`, and the header's lead `.section-lead` follows the same
@@ -1414,7 +1414,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
     --section-rail-start: var(--page-header-padding-x);
     --section-rail-end: var(--space-3);
     /* Where both columns start under the band: the rail's first row and the open page's first card stand on one line
-       (Settings' and Extensions' pages, settings.css; the Dashboard's, style.css). */
+       (Settings' pages, settings.css; the Dashboard's, style.css). */
     --section-top: var(--space-3);
 }
 @container sectionplace (max-width: 865.98px) {

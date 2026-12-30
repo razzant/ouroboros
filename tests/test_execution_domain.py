@@ -28,6 +28,7 @@ from ouroboros import platform_layer
 from ouroboros.gateways import claudexor as wire
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._bound_registration import BoundRegistry, owner_facts
+from tests._docker_group import held_docker_member
 from tests._safety_fixtures import disable_safety
 from tests._store_shared import seed_result
 from tests._workspace_executor_shared import fake_docker_cli
@@ -1277,14 +1278,16 @@ def fake_docker(env, monkeypatch, network="bridge"):
         folder.mkdir()
     cli, log, mode = bin_dir / "docker", env.root / "docker.jsonl", env.root / "network-mode"
     mode.write_text(network, encoding="utf-8")
-    cli.write_text(f"#!{sys.executable}\nLOG, CONTAINER_TMP, NETWORK = {str(log)!r}, {str(container_tmp)!r}, "
+    cli.write_text(f"#!{sys.executable} -IS\nLOG, CONTAINER_TMP, NETWORK = {str(log)!r}, {str(container_tmp)!r}, "
                    f"{str(mode)!r}\n" + FAKE_DOCKER, encoding="utf-8")
     cli.chmod(0o755)
     if not shutil.which("setsid"):
-        (bin_dir / "setsid").write_text(f"#!{sys.executable}\n" + SETSID_SHIM, encoding="utf-8")
+        (bin_dir / "setsid").write_text(f"#!{sys.executable} -IS\n" + SETSID_SHIM, encoding="utf-8")
         (bin_dir / "setsid").chmod(0o755)
     if not os.path.isdir("/proc/self"):
         monkeypatch.setattr(workspace_executor, "_docker_proc_observer_function", lambda: PS_OBSERVER.strip())
+    # Each group check and receipt removal starts a fresh Python CLI on the test host.
+    monkeypatch.setattr(workspace_executor, "_DOCKER_EXEC_SETTLE_TIMEOUT_SEC", 30)
     monkeypatch.setattr(platform_layer, "_PATH_BOOTSTRAPPED", True)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("DOCKER_HOST", f"unix://{env.root}/no-daemon.sock")
@@ -1963,20 +1966,17 @@ def test_an_attached_launch_keeps_custody_of_its_group_until_every_member_ended(
     """The leader exits while a member of its group still runs: settlement does not take the leader's end for the
     group's. The executor's bounded group stop ends the member and only then is the record retired, so nothing the
     launch started outlives its custody (critic probe attached-lifetime)."""
-    import time
-
     from ouroboros.tools import skill_exec
 
     env.manage(section(env))
     docker = fake_docker(env, monkeypatch)
     skill, later = env.work / "skills" / "probe", env.work / "helper-ran-after-settle"
     skill.mkdir(parents=True)
-    rc, _out, err, _ = skill_exec._run_skill_subprocess(  # the helper detaches its streams, so the CLI ends first
-        ["sh", "-c", f"(sleep 3; touch {later}) </dev/null >/dev/null 2>&1 & exit 0"], cwd=str(skill), env={},
-        timeout_sec=20, stdout_cap=4096, stderr_cap=4096)
+    with held_docker_member(later) as (cmd, _):
+        rc, _out, err, _ = skill_exec._run_skill_subprocess(
+            cmd, cwd=str(skill), env={}, timeout_sec=60, stdout_cap=4096, stderr_cap=4096)
     assert rc == 0, err
     assert not docker.records() and not list(docker.tmp.glob("*.pid"))  # retired only after the group ended
-    time.sleep(3.5)
     assert not later.exists()  # the member was stopped at settlement, never left running outside custody
 
 
@@ -1988,7 +1988,7 @@ def test_skill_bookkeeping_failure_stops_the_backend_or_retains_uncertainty(env,
 
     env.manage(section(env))
     docker = fake_docker(env, monkeypatch)
-    began, later = env.work / "began", env.work / "later"
+    later = env.work / "later"
     real_settle, pending = domain.AttachedLaunch.settle, []
     if uncertain:
         def unconfirmed(launch):
@@ -1996,23 +1996,26 @@ def test_skill_bookkeeping_failure_stops_the_backend_or_retains_uncertainty(env,
             return False
         monkeypatch.setattr(domain.AttachedLaunch, "settle", unconfirmed)
     def failed_bookkeeping():
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while not began.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert began.exists(), "the backend must actually start before the injected bookkeeping error"
         raise OSError("injected accounting failure")
-    try:
-        with pytest.raises(WorkDomainUnsettled if uncertain else OSError) as failure:
-            skill_exec._run_skill_subprocess(["sh", "-c", f"touch {began}; sleep 3; touch {later}"],
-                cwd=str(env.work), env={}, timeout_sec=10, stdout_cap=4096, stderr_cap=4096,
-                on_spawn=failed_bookkeeping)
-        assert bool(docker.records()) == uncertain
-        if uncertain:
-            assert "unconfirmed" in str(failure.value) and "accounting failure" in str(failure.value.__context__)
-    finally:
-        for launch in pending:
-            assert real_settle(launch), "restore the actual bounded cleanup after the simulated unconfirmed read"
-    time.sleep(3.2)
+    with held_docker_member(later, keep_leader=True) as (cmd, began):
+        try:
+            with pytest.raises(WorkDomainUnsettled if uncertain else OSError) as failure:
+                skill_exec._run_skill_subprocess(
+                    cmd, cwd=str(env.work), env={}, timeout_sec=10, stdout_cap=4096, stderr_cap=4096,
+                    on_spawn=failed_bookkeeping)
+            assert bool(docker.records()) == uncertain
+            if uncertain:
+                assert pending
+                assert "unconfirmed" in str(failure.value) and "accounting failure" in str(failure.value.__context__)
+        finally:
+            for launch in pending:
+                assert real_settle(launch), "restore the actual bounded cleanup after the simulated unconfirmed read"
+    if not uncertain:
+        assert str(failure.value) == "injected accounting failure"
     assert not later.exists() and not docker.records()
 
 

@@ -63,7 +63,18 @@ function fakeServer(routes, values = {}) {
     route('/api/owner/safety-mode', ({ mode, kind }) => ({ ok: true, safety_mode: mode,
         changes: write({ [kind === 'consciousness' ? 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE' : 'OUROBOROS_SAFETY_MODE']: mode }) }));
     route('/api/owner/safety-rules', ({ rules }) => ({ ok: true, rules, changes: write({ OUROBOROS_SAFETY_OWNER_RULES: rules }) }));
-    route('/api/owner/safety-model', ({ settings }) => ({ ok: true, changes: write(settings || {}) }));
+    route('/api/owner/safety-model', ({ settings, role_options }) => {
+        if (role_options === 'safety_recheck') server.fastProof = 'confirmed';
+        if (settings && 'OUROBOROS_MODEL_SAFETY_RECHECK' in settings && server.values.OUROBOROS_SUBAGENTS) {
+            const raw = server.values.OUROBOROS_SUBAGENTS;
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : structuredClone(raw);
+            if (Array.isArray(parsed?.items)) {
+                parsed.items = parsed.items.map(({ rechecks_flags, ...rest }) => rest);
+                server.values.OUROBOROS_SUBAGENTS = typeof raw === 'string' ? JSON.stringify(parsed) : parsed;
+            }
+        }
+        return { ok: true, changes: write(settings || {}) };
+    });
     route('/api/owner/auto-grant', ({ enabled }) => ({ ok: true, enabled, changes: write({ OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: String(enabled) }) }));
     server.revealed = [];
     routes.set('/api/settings/secret', async (_url, init) => {
@@ -401,7 +412,7 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
-async function openHeldSecondCheck(t, { initial = {} } = {}) {
+async function openHeldSecondCheck(t, { initial = {}, connections, withheld = [], subagentsFast } = {}) {
     const { Stub, world, settle } = await import('./helpers/settings_dom.js');
     const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
     const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
@@ -410,6 +421,8 @@ async function openHeldSecondCheck(t, { initial = {} } = {}) {
     const catalog = createModelCatalogStore();
     const ceiling = deferred();
     const server = fakeServer(env.routes, initial);
+    server.connections = connections;
+    server.subagentsFast = subagentsFast;
     const calls = [];
     env.routes.set('/api/model-catalog?view=sources', () => {
         calls.push('/api/model-catalog?view=sources');
@@ -417,13 +430,22 @@ async function openHeldSecondCheck(t, { initial = {} } = {}) {
     });
     const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => {
         const doc = server.document();
+        if (server.connections) doc._meta.connections = structuredClone(server.connections);
+        doc._meta.role_fast_withheld = [...withheld];
         doc._meta.setup_contract = { scopedModelCatalogs: true };
+        doc._meta.tokens = Object.fromEntries(Object.keys(secondCheckSettings()).map(key => [key, `read-${doc[key] || ''}`]));
+        if (doc.OUROBOROS_SUBAGENTS !== undefined) {
+            const rawSub = typeof doc.OUROBOROS_SUBAGENTS === 'string' ? doc.OUROBOROS_SUBAGENTS : JSON.stringify(doc.OUROBOROS_SUBAGENTS);
+            doc._meta.tokens.OUROBOROS_SUBAGENTS = `read-${rawSub}`;
+        }
+        if (server.subagentsFast) doc._meta.available_subagents = { fast: structuredClone(server.subagentsFast) };
+        if (server.fastProof) doc._meta.tokens.OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING += '-' + server.fastProof;
         return doc;
     } }, catalog });
     t.after(() => editor.unmount());
     await settle();
     const find = (selector) => host.querySelector(`[data-${selector}]`);
-    return { editor, catalog, server, ceiling, calls, writes: () => server.writes('/api/owner/safety-model').map(({ settings }) => settings),
+    return { editor, host, catalog, server, ceiling, calls, writes: () => server.writes('/api/owner/safety-model').map(({ settings }) => settings),
         source: find('recheck-source'), model: find('recheck-model'), account: find('recheck-account'),
         tier: find('recheck-processing'), save: find('editor-save'), off: find('recheck-off') };
 }
@@ -432,6 +454,117 @@ function secondCheckSettings(model, account, tier) {
     return { OUROBOROS_MODEL_SAFETY_RECHECK: model, OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: account,
         OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: tier };
 }
+
+test('Second check keeps Fast within a key, restores it on return and clears it on a new source', async (t) => {
+    const { source, model, tier, host, save, writes, server } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai@one::a', '', 'fast'),
+    });
+    const note = host.querySelector('[data-fast-reset]');
+    for (const [value, expected] of [['b', 'fast'], ['openai@two::b', ''], ['openai@one::c', 'fast']]) {
+        model.value = value;
+        await model.fire('input', { target: model });
+        assert.deepEqual([tier.value, note.hidden], [expected, Boolean(expected)]);
+    }
+    model.value = 'c';
+    await model.fire('input', { target: model });
+    source.value = 'anthropic';
+    await source.fire('change', { target: source });
+    assert.equal(tier.value, '');
+    assert.equal(note.hidden, false);
+    await save.fire('click');
+    assert.deepEqual(writes(), [secondCheckSettings('anthropic::c', '', '')]);
+    assert.ok(!('role_options' in server.writes('/api/owner/safety-model')[0]));
+    assert.equal(note.hidden, true);
+});
+
+test('Second check shows the pasted key before Fast is picked again on it', async (t) => {
+    const connections = ['one', 'two'].map(name => ({ id: 'openai@' + name, kind: 'openai', name, configured: true,
+        revision: 'openai@' + name + '#' + 'a'.repeat(24) }));
+    const { source, model, tier, host, save, server } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai@one::a', '', 'fast'), connections,
+    });
+    model.value = 'openai@two::b';
+    await model.fire('input', { target: model, inputType: 'insertFromPaste' });
+    assert.deepEqual([source.value, model.value, tier.value], ['openai@two', 'b', '']);
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.ok(host.querySelector('[data-fast-reset]').hidden);
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await save.fire('click');
+    const endpoint = '/api/owner/safety-model';
+    assert.deepEqual(server.writes(endpoint), [{
+        settings: secondCheckSettings('openai@two::b', '', 'fast'), role_options: 'safety_recheck',
+        if_unchanged: { ...secondCheckSettings('read-openai@one::a', 'read-', 'read-fast'), connection: connections[1].revision },
+    }]);
+    model.value = 'c';
+    await model.fire('input', { target: model });
+    await save.fire('click');
+    assert.deepEqual(server.writes(endpoint)[1], {
+        settings: secondCheckSettings('openai@two::c', '', 'fast'),
+        if_unchanged: { ...secondCheckSettings('read-openai@two::b', 'read-', 'read-fast-confirmed'), connection: connections[1].revision },
+    });
+});
+
+test('Second check marks Fast picked from Default on a subscription with only the three field guards', async (t) => {
+    const route = 'claudexor::codex=fixture';
+    const { tier, save, server, ceiling } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings(route, 'first', ''),
+    });
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    await save.fire('click');
+    assert.deepEqual(server.writes('/api/owner/safety-model'), [{
+        settings: secondCheckSettings(route, 'first', 'fast'), role_options: 'safety_recheck',
+        if_unchanged: secondCheckSettings('read-' + route, 'read-first', 'read-'),
+    }]);
+});
+
+test('an unchanged active Fast cannot settle a lost Second check reselection', async t => {
+    const { tier, save, server, editor, host } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai::a', '', 'fast'),
+        connections: [{ id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) }],
+    });
+    for (const value of ['', 'fast']) {
+        tier.value = value;
+        await tier.fire('change', { target: tier });
+    }
+    server.refuse.set('/api/owner/safety-model', [{ saved: null, error: 'reply lost' }, 502]);
+    await save.fire('click');
+    assert.equal(server.writes('/api/owner/safety-model')[0].role_options, 'safety_recheck');
+    assert.match(host.querySelector('[data-editor-result]').textContent, /Outcome unknown/);
+    assert.ok(editor.unsaved());
+});
+
+test('a stale Second check save keeps the draft and its original guards until Discard', async (t) => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const { host, editor, server, model, tier, save } = await openHeldSecondCheck(t, {
+        initial: secondCheckSettings('openai::a', '', 'fast'), connections: [key],
+    });
+    const endpoint = '/api/owner/safety-model';
+    model.value = 'b';
+    await model.fire('input', { target: model });
+    Object.assign(server.values, secondCheckSettings('anthropic::other', '', 'economy'));
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    server.refuse.set(endpoint, [{ error: 'changed', code: 'settings_changed_elsewhere', saved: false }, 409]);
+    await save.fire('click');
+    assert.deepEqual(server.writes(endpoint)[0].if_unchanged, { ...secondCheckSettings('read-openai::a', 'read-', 'read-fast'),
+        connection: key.revision });
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'fast']);
+    assert.match(host.querySelector('[data-editor-result]').textContent, /Changed elsewhere/);
+    server.connections = [{ ...key, revision: 'openai#' + 'b'.repeat(24) }];
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await save.fire('click');
+    assert.match(host.querySelector('[data-editor-result]').textContent, /API key changed/);
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'fast']);
+    await host.querySelector('[data-editor-discard]').fire('click');
+    assert.deepEqual([editor.unsaved(), model.value, tier.value], [false, 'other', 'economy']);
+    assert.equal(server.writes(endpoint).length, 1);
+});
 
 test('Second check uses fresh subscription source evidence at selection and at Save', async (t) => {
     const { source, model, tier, save, ceiling, calls, writes } = await openHeldSecondCheck(t);
@@ -694,7 +827,7 @@ test('Second check left half made comes back as it was left, and so does what be
     forgetSettingRows();
     const env = setup(t), server = fakeServer(env.routes, { OUROBOROS_MODEL_SAFETY_RECHECK: '' });
     const path = 'permissions/second-check', pane = new NodeStub(), save = '/api/owner/safety-model';
-    const levels = createSectionLevels({ place: 'settings', pane, shown: () => true, ctx: { readSettings } });
+    const levels = createSectionLevels({ pane, shown: () => true, ctx: { readSettings } });
     t.after(() => levels.destroy());
     const show = async () => { levels.open(path); levels.showTop(); levels.announce(); await settle(); };
     const leave = () => levels.closeLevels(0);
@@ -2035,20 +2168,30 @@ test('Safety says its models, accounts and refusals inside its own sentences: th
         route: { kind: 'api_model', target_id: 'quill/quill-large' }, ...row }] });
     const lines = [safetyFacts({ OUROBOROS_MODEL_LIGHT: 'quill/quill-small' }).supervisor, safetyFacts({ OUROBOROS_MODEL: 'quill/quill-big', USE_LOCAL_MAIN: true }).supervisor,
         safetyFacts({ OUROBOROS_SUBAGENTS: roster({}) }).secondCheck,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({ processing_preference: 'fast' }), _meta: { available_subagents: { fast: { quill: 'active' } } } }).secondCheck,
+        safetyFacts({ OUROBOROS_SUBAGENTS: roster({ processing_preference: 'fast' }), _meta: { available_subagents: { fast: { quill: 'held' } } } }).secondCheck,
         secondCheckWords(null, { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai::quill-1', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: 'quill-01', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'flex' }),
         spareWords([{ answered: { model: 'quill/quill-spare' } }, { answered: null }], 4, 'in the last 24 h'),
         rulesSaveWords({ state: 'saved', message: 'Quill could not write its audit.' }).text];
-    assert.deepEqual(lines.slice(0, 4), ['Uses Light: quill/quill-small', 'Uses Main (via Light): quill/quill-big (local)', 'quill/quill-large (from Agents)', 'quill-1 · account quill-01 · flex']);
+    assert.deepEqual(lines.slice(0, 6), [
+        'Uses Light: quill/quill-small',
+        'Uses Main (via Light): quill/quill-big (local)',
+        'quill/quill-large (from Agents)',
+        'quill/quill-large · Fast (from Agents)',
+        'quill/quill-large · Fast · inactive (from Agents)',
+        'quill-1 · account quill-01 · flex',
+    ]);
     const host = new Stub();
     env.document.body.append(host);
-    const settings = { OUROBOROS_SUBAGENTS: roster({ effort: 'medium' }), _meta: { tokens: {} } };
+    const settings = { OUROBOROS_SUBAGENTS: roster({ effort: 'medium', processing_preference: 'fast' }),
+        _meta: { tokens: {}, available_subagents: { fast: { quill: 'active' } } } };
     let answer = null;
     const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => settings }, save: async () => { throw answer; },
         catalog: { index: () => ({ tiers: () => null, omits: () => false }), subscribe: () => () => {}, readSources: async () => {} } });
     t.after(() => editor.unmount());
     await settle();
     lines.push(host.querySelector('[data-recheck-legacy]').textContent);
-    assert.match(lines.at(-1), /^Currently using legacy Agents mark \(quill\/quill-large, medium effort\)/);
+    assert.match(lines.at(-1), /^Currently using legacy Agents mark \(quill\/quill-large, Fast, medium effort\)/);
     for (const [status, body] of [[400, { error: 'No key named quill' }], [409, { error: 'quill saved first', code: 'settings_changed_elsewhere' }], [500, { error: 'quill is read-only', saved: true }]]) {
         answer = Object.assign(new Error(body.error), { status, body });
         await host.querySelector('[data-editor-save]').fire('click');
@@ -2058,8 +2201,308 @@ test('Safety says its models, accounts and refusals inside its own sentences: th
     assert.deepEqual(lines.slice(-3), ['Not saved. No key named quill', 'Changed elsewhere. quill saved first', 'Saved, with a follow-up error: quill is read-only']);
     const templates = pendingMisses();
     assert.deepEqual(templates.filter((said) => /quill/i.test(said)), []);
-    for (const words of ['Uses Light: {model}', 'Uses Main (via Light): {model} (local)', '{agent} (from Agents)', '{model} · account {account} · flex', 'Not saved. {message}',
+    for (const words of ['Uses Light: {model}', 'Uses Main (via Light): {model} (local)', '{agent} (from Agents)',
+        '{agent} · Fast (from Agents)', '{agent} · Fast · inactive (from Agents)',
+        '{model} · account {account} · flex', 'Not saved. {message}',
         'Changed elsewhere. {message}', 'Saved, with a follow-up error: {message}']) assert.ok(templates.includes(words), words);
     // What reaches the page is one finished phrase each: the overlay asks for its words alone, never for the line.
     assert.deepEqual(overlaid(() => lines.map((words) => `<p>${words}</p>`).join('')).asked.filter((said) => !templates.includes(said)), []);
+});
+
+
+test('Second check can reconfirm the same Fast and keeps that draft after a conflict', async t => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const initial = secondCheckSettings('openai::a', '', 'fast');
+    const { editor, server, tier, save } = await openHeldSecondCheck(t, { initial, connections: [key], withheld: ['safety_recheck'] });
+    assert.equal(tier.value, 'withheld');
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{ error: 'changed', code: 'settings_changed_elsewhere', saved: false }, 409]);
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.equal(sent.role_options, 'safety_recheck');
+    assert.deepEqual(sent.settings, initial);
+    assert.equal(sent.if_unchanged.connection, key.revision);
+    assert.deepEqual([editor.unsaved(), tier.value], [true, 'fast']);
+});
+
+for (const proven of [false, true]) test(`Second check reads back Fast after saved:true, confirmed: ${proven}`, async t => {
+    const key = { id: 'openai', kind: 'openai', configured: true, revision: 'openai#' + 'a'.repeat(24) };
+    const initial = secondCheckSettings('openai::a', '', 'fast'), withheld = ['safety_recheck'];
+    const { editor, host, server, tier, save } = await openHeldSecondCheck(t, { initial, connections: [key], withheld });
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{ error: 'Follow-up failed', status: 'saved_with_post_commit_error', post_commit_failed: 'Fast confirmation', saved: true }, 500]);
+    if (proven) {
+        server.fastProof = 'confirmed';
+        withheld.length = 0;
+    }
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.deepEqual(sent.if_unchanged, { ...secondCheckSettings('read-openai::a', 'read-', 'read-fast'), connection: key.revision });
+    assert.equal(editor.unsaved(), !proven);
+    assert.match(host.querySelector('[data-editor-result]').textContent, proven
+        ? /Saved, with a follow-up error/ : /Settings saved.*Fast could not be confirmed/);
+    if (!proven) {
+        assert.equal(tier.value, 'fast');
+        withheld.length = 0;
+        await save.fire('click');
+        assert.deepEqual(server.writes(endpoint)[1], sent);
+        assert.equal(editor.unsaved(), false);
+        assert.match(host.querySelector('[data-editor-result]').textContent, /Saved · applies from the next task/);
+    }
+});
+
+test('Second check shows active confirmed Fast on a legacy Agents mark and requires reselecting Fast for dedicated', async (t) => {
+    const { recheckFromSettings } = await import('../modules/consciousness_api.js');
+    const { secondCheckWords } = await import('../modules/settings_safety.js');
+    const route = 'claudexor::codex=gpt-6.3-astra';
+    const legacyRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'checker', enabled: true, rechecks_flags: true, delivery: 'packet', effort: 'high',
+        processing_preference: 'fast', route: { kind: 'api_model', target_id: route, credential_profile_id: 'work' },
+    }] });
+    const initial = { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: legacyRoster };
+    const { editor, host, server, tier, save, ceiling } = await openHeldSecondCheck(t, {
+        initial, subagentsFast: { checker: 'active' },
+    });
+    const doc = { ...server.document(), _meta: { available_subagents: { fast: { checker: 'active' } } } };
+    assert.equal(secondCheckWords(recheckFromSettings(doc), doc), 'gpt-6.3-astra · Fast (from Agents)');
+    const legacyNote = host.querySelector('[data-recheck-legacy]');
+    assert.match(legacyNote.textContent, /^Currently using legacy Agents mark \(gpt-6\.3-astra, Fast\)\./);
+    assert.doesNotMatch(legacyNote.textContent, /inactive/i);
+    assert.equal(tier.value, 'withheld');
+    assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · saved');
+    const resetNote = host.querySelector('[data-fast-reset]');
+    assert.equal(resetNote.hidden, false);
+    assert.equal(resetNote.textContent, 'Choose Fast again to use it on a dedicated Second check.');
+
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.equal(resetNote.hidden, true);
+    assert.equal(editor.unsaved(), true);
+    await save.fire('click');
+    const sent = server.writes('/api/owner/safety-model')[0];
+    assert.deepEqual(sent, {
+        settings: secondCheckSettings(route, 'work', 'fast'),
+        role_options: 'safety_recheck',
+        if_unchanged: { ...secondCheckSettings('read-', 'read-', 'read-'), OUROBOROS_SUBAGENTS: `read-${legacyRoster}` },
+    });
+    assert.equal(editor.unsaved(), false);
+    assert.equal(tier.value, 'fast');
+    assert.equal(legacyNote.hidden, true);
+    assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+});
+
+for (const fastState of ['held', 'unbound']) {
+    test(`Second check marks withheld legacy Fast (${fastState}) as inactive`, async (t) => {
+        const { recheckFromSettings } = await import('../modules/consciousness_api.js');
+        const { secondCheckWords } = await import('../modules/settings_safety.js');
+        const legacyRoster = JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'checker', enabled: true, rechecks_flags: true, delivery: 'packet',
+            processing_preference: 'fast', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' },
+        }] });
+        const { host, server, tier } = await openHeldSecondCheck(t, {
+            initial: { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: legacyRoster },
+            subagentsFast: { checker: fastState },
+        });
+        const doc = { ...server.document(), _meta: { available_subagents: { fast: { checker: fastState } } } };
+        assert.equal(secondCheckWords(recheckFromSettings(doc), doc), 'gpt-5.6 · Fast · inactive (from Agents)');
+        assert.match(host.querySelector('[data-recheck-legacy]').textContent, /gpt-5\.6, Fast · inactive, low effort/);
+        assert.equal(tier.value, 'withheld');
+        assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · inactive');
+        const resetNote = host.querySelector('[data-fast-reset]');
+        assert.equal(resetNote.hidden, false);
+        assert.equal(resetNote.textContent, 'Choose Fast again to use it on this connection.');
+    });
+}
+
+test('Second check retains a scoped Fast draft on 409 when a legacy mark is added after an initially empty roster', async (t) => {
+    const emptyRoster = JSON.stringify({ enabled: true, items: [] });
+    const { editor, host, server, source, model, tier, save, ceiling } = await openHeldSecondCheck(t, {
+        initial: { ...secondCheckSettings('', '', ''), OUROBOROS_SUBAGENTS: emptyRoster },
+    });
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'codex', processingPreferences: ['fast'] }] }));
+    await settle();
+    source.value = 'subscription:codex';
+    await source.fire('change', { target: source });
+    model.value = 'gpt-6.3-astra';
+    await model.fire('input', { target: model });
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+
+    const lateRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'late', enabled: true, rechecks_flags: true, delivery: 'packet',
+        processing_preference: 'fast', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' },
+    }] });
+    server.values.OUROBOROS_SUBAGENTS = lateRoster;
+    server.subagentsFast = { late: 'active' };
+    const endpoint = '/api/owner/safety-model';
+    server.refuse.set(endpoint, [{
+        error: 'Reload Settings before saving the second checker.',
+        code: 'settings_changed_elsewhere',
+        saved: false,
+    }, 409]);
+
+    await save.fire('click');
+    const sent = server.writes(endpoint)[0];
+    assert.equal(sent.role_options, 'safety_recheck');
+    assert.equal('OUROBOROS_SUBAGENTS' in sent.if_unchanged, false);
+    assert.deepEqual([editor.unsaved(), source.value, model.value, tier.value],
+        [true, 'subscription:codex', 'gpt-6.3-astra', 'fast']);
+    assert.equal(host.querySelector('[data-editor-result]').textContent,
+        'Changed elsewhere. Discard changes to see the saved settings.');
+    assert.match(host.querySelector('[data-recheck-legacy]').textContent,
+        /^Currently using legacy Agents mark \(gpt-5\.6, Fast, low effort\)/);
+
+    await host.querySelector('[data-editor-discard]').fire('click');
+    assert.deepEqual([editor.unsaved(), source.value, model.value, tier.value],
+        [false, 'openai', 'gpt-5.6', 'withheld']);
+    assert.equal(tier.querySelector('option[value="withheld"]').textContent, 'Fast · saved');
+});
+
+test('Second check guards non-Fast, Default and Turn off saves against a concurrent legacy mark while avoiding false conflicts', async (t) => {
+    const unmarkedRoster = (extra = []) => JSON.stringify({ enabled: true, items: [
+        { subagent_id: 'rev1', enabled: true, review_eligible: true, delivery: 'packet', route: { kind: 'api_model', target_id: 'openai::gpt-5.6' } },
+        ...extra,
+    ] });
+    const { editor, host, server, model, tier, save, off } = await openHeldSecondCheck(t, {
+        initial: { ...secondCheckSettings('openai::a', '', 'standard'), OUROBOROS_SUBAGENTS: unmarkedRoster() },
+    });
+    const endpoint = '/api/owner/safety-model';
+
+    // Unmarked roster changes elsewhere do not reject dedicated Default saves when originally unmarked.
+    tier.value = '';
+    await tier.fire('change', { target: tier });
+    server.values.OUROBOROS_SUBAGENTS = unmarkedRoster([
+        { subagent_id: 'rev2', enabled: true, review_eligible: true, delivery: 'packet', route: { kind: 'api_model', target_id: 'anthropic::claude-a' } },
+    ]);
+    await save.fire('click');
+    assert.equal('OUROBOROS_SUBAGENTS' in server.writes(endpoint)[0].if_unchanged, false);
+    assert.equal(editor.unsaved(), false);
+    assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+
+    // Clear dedicated to Off so a concurrent legacy mark becomes visible on 409 conflict while preserving draft.
+    await off.fire('click');
+    assert.equal(editor.unsaved(), false);
+
+    model.value = 'b';
+    await model.fire('input', { target: model });
+    tier.value = 'standard';
+    await tier.fire('change', { target: tier });
+    const markedRoster = JSON.stringify({ enabled: true, items: [{
+        subagent_id: 'late', enabled: true, rechecks_flags: true, delivery: 'packet',
+        route: { kind: 'api_model', target_id: 'anthropic::claude-checker' },
+    }] });
+    server.values.OUROBOROS_SUBAGENTS = markedRoster;
+    for (const control of [save, off]) {
+        server.refuse.set(endpoint, [{
+            error: 'Reload Settings before saving the second checker.',
+            code: 'settings_changed_elsewhere',
+            saved: false,
+        }, 409]);
+        await control.fire('click');
+        const sent = server.writes(endpoint).at(-1);
+        assert.equal('role_options' in sent, false);
+        assert.equal('OUROBOROS_SUBAGENTS' in sent.if_unchanged, false);
+        assert.deepEqual(Object.keys(sent.if_unchanged).sort(), Object.keys(secondCheckSettings()).sort());
+        assert.deepEqual([editor.unsaved(), model.value, tier.value], [true, 'b', 'standard']);
+        assert.equal(host.querySelector('[data-editor-result]').textContent,
+            'Changed elsewhere. Discard changes to see the saved settings.');
+        assert.match(host.querySelector('[data-recheck-legacy]').textContent,
+            /^Currently using legacy Agents mark \(claude-checker, low effort\)/);
+    }
+});
+
+test('Second check confirms Fast across a minted connection revision only from a verified writer receipt', async (t) => {
+    const revA = 'openai#' + 'a'.repeat(24);
+    const revB = 'openai#' + 'b'.repeat(24);
+    const revC = 'openai#' + 'c'.repeat(24);
+    const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+
+    for (const mode of ['unknown', 'noop', 'concurrent_destination', 'mismatched_tier_token', 'verified']) {
+        const { env } = world(t);
+        const host = new Stub();
+        env.document.body.append(host);
+        let values = secondCheckSettings('openai::a', '', 'fast');
+        let currentRev = revA;
+        let withheld = ['safety_recheck'];
+        let tierStamp = '0';
+        const posted = [];
+        const editor = mountSecondCheckPage(host, {
+            catalog: createModelCatalogStore(),
+            ctx: {
+                readSettings: async () => ({
+                    ...structuredClone(values),
+                    _meta: {
+                        connections: [{ id: 'openai', kind: 'openai', configured: true, revision: currentRev }],
+                        role_fast_withheld: [...withheld],
+                        setup_contract: { scopedModelCatalogs: true },
+                        tokens: {
+                            OUROBOROS_MODEL_SAFETY_RECHECK: `m-${values.OUROBOROS_MODEL_SAFETY_RECHECK}`,
+                            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: `a-${values.OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT}`,
+                            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: `p-${tierStamp}`,
+                        },
+                    },
+                }),
+            },
+            save: async (payload, options) => {
+                posted.push({ payload, options });
+                if (mode === 'unknown') {
+                    currentRev = revB;
+                    withheld = [];
+                    tierStamp = '1';
+                    throw Object.assign(new Error('reply lost'), { status: 502, body: { saved: null, error: 'reply lost' } });
+                }
+                if (mode === 'noop') {
+                    currentRev = revB;
+                    withheld = [];
+                    tierStamp = '1';
+                    return {
+                        ok: true,
+                        no_changes: true,
+                        changes: {},
+                        connection_revisions: { openai: { old: revA, new: revB } },
+                    };
+                }
+                values = { ...payload };
+                tierStamp = mode === 'mismatched_tier_token' ? '2' : '1';
+                withheld = [];
+                currentRev = mode === 'concurrent_destination' ? revC : revB;
+                return {
+                    ok: true,
+                    changes: { OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: { old: 'fast', new: 'fast', token: 'p-1' } },
+                    connection_revisions: { openai: { old: revA, new: revB } },
+                };
+            },
+        });
+        t.after(() => editor.unmount());
+        await settle();
+        const tier = host.querySelector('[data-recheck-processing]');
+        const model = host.querySelector('[data-recheck-model]');
+        const save = host.querySelector('[data-editor-save]');
+        tier.value = 'fast';
+        await tier.fire('change', { target: tier });
+        await save.fire('click');
+        await settle();
+        assert.equal(posted[0].options.ifUnchanged.connection, revA, mode);
+        if (mode === 'verified') {
+            assert.equal(editor.unsaved(), false, mode);
+            assert.equal(host.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task');
+            model.value = 'next';
+            await model.fire('input', { target: model });
+            await save.fire('click');
+            await settle();
+            assert.equal(posted[1].options.ifUnchanged.connection, revB, 'subsequent edits use the minted revision');
+        } else {
+            assert.equal(editor.unsaved(), true, mode);
+            assert.match(host.querySelector('[data-editor-result]').textContent,
+                mode === 'unknown' ? /Outcome unknown/ : /Fast could not be confirmed/, mode);
+        }
+    }
 });

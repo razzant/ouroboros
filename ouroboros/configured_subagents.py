@@ -383,15 +383,14 @@ def engine_identity(row: ConfiguredSubagent, settings: Mapping[str, Any]) -> dic
     (the row's own value, else the inherited one) and a session's access is
     explicit, so a live row, its snapshot and its history row share one identity.
     """
-    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.supervisor_route import row_processing
 
     return {
         "kind": row.route.kind,
         "target_id": row.route.target_id,
         "credential_profile_id": row.route.credential_profile_id,
         "effort": row.effort,
-        "processing_preference": resolve_processing_preference(
-            override=row.processing_preference or None, settings=dict(settings)),
+        "processing_preference": row_processing(row, settings)["processing_preference"],
         **({"access": row.access} if row.route.is_session else {}),
         # Where a session runs is execution identity; a local row's identity keeps its old shape.
         **{key: value for key, value in (("engine", row.route.engine), ("workspace", row.route.workspace)) if value},
@@ -612,11 +611,11 @@ def resolve_configured_subagents(
     default_candidate: Optional[ConfiguredSubagents] = None,
 ) -> ConfiguredSubagentsResolution:
     """Read new config first, then the bounded singleton/Heavy/Light migration."""
-    raw_new = settings.get(SUBAGENTS_SETTING)
+    from ouroboros.remote_placement import agent_catalog_view, with_computers
+
+    raw_new = agent_catalog_view(settings).get(SUBAGENTS_SETTING)
     if raw_new not in (None, ""):
         try:
-            from ouroboros.remote_placement import with_computers
-
             config = with_computers(parse_configured_subagents(raw_new), settings)
             return ConfiguredSubagentsResolution(
                 config,

@@ -850,3 +850,126 @@ def test_old_rows_under_marks_are_named_from_one_read_and_an_unreadable_part_cos
     assert view.active and speakers(view) == {**named, "old answer 0": "[speaker not read",
                                               "old answer 3": "[outgoing, author not recorded"}
     assert alone == ["lookup"] * 4  # each task of a placed row by itself
+
+
+# --- choosing the room a focus reads ---------------------------------------------------------------------------
+# Four doors choose it before any view is read. The choice needs the reserved chats and the lineage's binding, never
+# where another Project's opening message lies in the dialogue.
+
+
+def _room_by(door, root, room):
+    """What ``door`` chooses now for a root work written in ``room``, with nothing kept of an earlier answer."""
+    from ouroboros import held_note_relay as relay
+    from ouroboros.memory_view_events import helper_names
+    from ouroboros.subagent_work_order import session_memory_references
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="tb", current_chat_id=room)
+    return {"view": lambda: mv.view_spec_for_task({"id": "tb", "chat_id": room}, root).room_id,
+            "helper": lambda: helper_names(ctx, root),
+            "held notes": lambda: relay._names(ctx, root, relay._read(ctx)),
+            "session": lambda: session_memory_references(ctx)}[door]()
+
+
+@pytest.mark.parametrize("door", ["view", "helper", "held notes", "session"])
+def test_a_focus_finds_its_room_without_another_projects_opening_message(tmp_path, monkeypatch, door):
+    from ouroboros import project_dialogue
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.store import StoreBusy
+
+    rooms = shared.world(tmp_path)
+    beta = rooms["beta"]
+    ChronicleStore(tmp_path).mark({"kind": "task", "task_id": "tb"}, "Watch beta", shared.MIND, room_id=str(beta))
+    healthy, asked = _room_by(door, tmp_path, beta), []
+    assert str(beta) in str(healthy)
+    if door == "session":
+        assert "Watch beta" in healthy
+
+    def busy(_root, refs):
+        asked.extend(refs)
+        raise StoreBusy("another writer holds the row")
+
+    monkeypatch.setattr(project_dialogue, "owner_message_entries", busy)
+    assert _room_by(door, tmp_path, beta) == healthy and asked == []  # Alpha's binding kept only a partial address
+    with pytest.raises(StoreBusy):  # who shows Alpha still looks for its opening
+        project_dialogue.source_refs_for_project(tmp_path, rooms["alpha"])
+    path = registry_path(tmp_path)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["projects"].append({"id": "broken", "chat_id": "no room"})
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert _room_by(door, tmp_path, beta) == healthy  # a malformed neighbour takes no healthy room away
+    path.write_text("{torn", encoding="utf-8")  # no room can be vouched for: said, never answered as Main
+    if door == "session":
+        gap = _room_by(door, tmp_path, beta)
+        assert "JSONDecodeError" in gap and "Watch beta" not in gap
+    else:
+        with pytest.raises(json.JSONDecodeError):
+            _room_by(door, tmp_path, beta)
+
+
+def test_a_ready_empty_set_of_projects_is_an_answer_and_a_carried_room_hides_no_unreadable_registry(tmp_path, monkeypatch):
+    from ouroboros import store_bindings
+    from ouroboros.memory_view_events import CARRIED_NAMES
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.projects_registry import create_project
+    from tests._bindings import save_bindings
+
+    beta = shared.world(tmp_path)["beta"]
+    own = {"id": "tb", "chat_id": beta}
+    place = {"id": "p1", "chat_id": 777, "metadata": {"focus": {"room_chat_id": 777}}}
+    assert mv.view_room_id(own, None, tmp_path, project_chat_ids=(beta,)) == str(beta)
+    assert mv.view_room_id(own, None, tmp_path, project_chat_ids=()) == "1"  # taken as given, not read again
+    assert [mv.view_room_id(place, None, tmp_path, project_chat_ids=(), presence=presence)
+            for presence in (True, False)] == ["777", "1"]
+    helper = {"id": "h1", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "tb", "root_task_id": "tb",
+              "metadata": {CARRIED_NAMES: [f"room:{beta}"]}}
+    save_bindings(tmp_path, {"bindings": {}})
+    reads = _counted(monkeypatch, store_bindings, "_current")
+    assert mv.view_spec_for_task(helper, tmp_path).room_id == str(beta)
+    assert len(reads) == 1  # the store answered with an empty map
+    with cs.capture(tmp_path):
+        held = memory_inventory.membership_facts(tmp_path)
+        gamma = create_project(tmp_path, "gamma")["chat_id"]
+        task = {"id": "tg", "chat_id": gamma}
+        assert gamma not in held.project_chat_ids and mv.view_spec_for_task(task, tmp_path).room_id == "1"
+    with cs.capture(tmp_path):
+        assert mv.view_spec_for_task(task, tmp_path).room_id == str(gamma)
+    registry_path(tmp_path).write_text("{torn", encoding="utf-8")
+    assert mv.view_room_id(own, None, tmp_path, project_chat_ids=None) == "1"
+    for task in (helper, {"id": "t1", "chat_id": 1}):  # neither a carried room nor Main answers for it
+        with pytest.raises(json.JSONDecodeError):
+            mv.view_spec_for_task(task, tmp_path)
+
+
+def test_an_integrating_view_lists_its_projects_without_the_dialogues_room_facts(tmp_path, monkeypatch):
+    from ouroboros.projects_registry import list_projects
+
+    rooms, read = shared.world(tmp_path), _counted(monkeypatch, ds, "rooms")
+    view = mv.capture_memory_view(tmp_path, {"id": "turn", "chat_id": 1}, mv.ViewSpec("integrator", room_id="1"))
+    assert view.active and "project_registry" not in view.store_status and read == []
+    assert {str(chat) for chat in rooms.values()} <= {item["room_id"] for group in view.conversations
+                                                      for item in group["rooms"]}
+    assert list_projects(tmp_path) and read  # a list that states dialogue facts still reads them
+
+
+def test_naming_many_rooms_builds_the_projects_once_and_never_asks_for_an_ambiguous_one(tmp_path, monkeypatch):
+    from ouroboros.dialogue_provenance import RoomLabelResolver
+
+    built, asked = [], []
+
+    class Watched(RoomLabelResolver):
+        def __getattribute__(self, name):
+            value = super().__getattribute__(name)
+            if name == "project_chat_ids":
+                built.append(value)  # held, so a set built again is another object
+            return value
+
+    monkeypatch.setattr(ds, "latest_inbound_transport", lambda _root, chats: asked.append(set(chats)) or {})
+    projects = [{"id": name, "chat_id": chat, "name": name} for name, chat in (("a", 7), ("b", 7), ("c", 8))]
+    builds = []
+    for outside in (range(100, 102), range(100, 300)):
+        built.clear()
+        Watched(tmp_path, projects=projects, places={}).warm([7, 8, *outside])  # 7 is two Projects' chat
+        builds.append(len({id(chats) for chats in built}))
+        assert asked.pop() == set(outside) and not asked
+    assert builds[0] == builds[1], builds

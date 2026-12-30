@@ -1279,7 +1279,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, target_role=t_role, **ro_kw)
             if ro_err:
                 return refuse(ctx, ro_err)
-        changes.append(primary_action(ctx, requested_primary))
+        changes.append(primary_action(ctx, requested_primary, target=(t_model, t_local, t_role)))
         ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label

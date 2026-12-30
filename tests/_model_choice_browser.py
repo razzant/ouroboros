@@ -22,6 +22,18 @@ QUEUED_SCOPE = "for this work when it starts, and its new subagents without a ti
 ROOM_SCOPE = ROOM_SCOPE_OWN = "for new work here and its new subagents without a tier of their own; running work keeps its own"
 
 
+def save_provider_settings(data_dir, settings, *, main_fast=False):
+    """The loopback API needs the same durable connection revision as a saved owner choice."""
+    import pytest
+    from ouroboros import config
+    from tests._task_settings_helpers import save_role_choices
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "DATA_DIR", data_dir)
+        patch.setattr(config, "SETTINGS_PATH", data_dir / "settings.json")
+        save_role_choices({"main": (MAIN, False)} if main_fast else {}, **settings)
+
+
 class Provider:
     """The loopback provider: every request it was sent, and the marked ones it holds until released.
 

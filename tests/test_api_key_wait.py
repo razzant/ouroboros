@@ -52,7 +52,7 @@ def scenario(tmp_path, monkeypatch):
     def run(rows, *, fallback="", task_type="", explicit_model="", on_wait=None, wait_primary=False,
             stop_transport_recovery=False, exact=False, stream=False, named_profile="", on_post=None, real_wait=False,
             prepare_settings=None, place_work=False, real_fit=False, prior_switch="", switch_role="main",
-            primary=PRIMARY):
+            primary=PRIMARY, recorded=None):
         sent, waits = [], []
 
         def from_provider(request):
@@ -136,7 +136,7 @@ def scenario(tmp_path, monkeypatch):
         task = {"id": TASK, "_attempt": 1, "drive_root": str(tmp_path),
                 **({"_presence_turn": True} if task_type == "presence" else {}),
                 **({"metadata": {"presence_binding_authority": {"binding_id": "test-place"}}} if place_work else {})}
-        write_task_result(tmp_path, TASK, "running")
+        write_task_result(tmp_path, TASK, "running", **({"metadata": recorded} if recorded else {}))
         registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
         if real_fit:
             from tests._context_fit_fixtures import _plan
@@ -1223,6 +1223,52 @@ def test_lost_fallback_keeps_a_partial_key_refusal_until_the_owner_chooses(monke
     assert skipped() and usage["_last_llm_error_kind"] == "quota_exhausted"
     loop_routes.note_owner_choice(usage, model, False, ts="2026-10-03")
     assert not skipped() and loop._recap_uses_refused_key(ctx)
+
+
+@pytest.mark.parametrize("switch,chosen,row,expected", [
+    (False, "first", "", ["priority", None]),
+    (False, "first", "economy", ["priority", "flex"]),
+    (False, "second", "economy", [None, "priority"]),
+    (False, "legacy", "", [None, None]),
+    (False, "legacy-raw", "", [None, None]),
+    (True, "first", "", ["priority", None]),
+    (True, "second", "", [None, "priority"]),
+    (True, "legacy", "", [None, None]),
+])
+def test_work_fast_at_the_wire_after_a_refusal(scenario, choose_wait_card, monkeypatch, switch, chosen, row, expected):
+    """The same provider, two payers. A fallback and a Switch both consult the original choice."""
+    from ouroboros.provider_connections import live_connection_account, live_processing_revision
+
+    first, second = "openai::primary", "openai@work::work-model"
+    recorded = {"lead": {"source": "main"}, "processing": route_choice.processing_carrier("owner", "fast")}
+    sent = []
+    for key in ("OPENAI_API_KEY", "OUROBOROS_CONNECTIONS", "OPENAI_BASE_URL", "OPENAI_API_SURFACE",
+                "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer ignored\naUtHoRiZaTiOn: Bearer duplicate\nX-Trace: kept")
+
+    def prepare(path):
+        _write_recorded_settings({**json.loads(path.read_text("utf-8")), "OPENAI_API_KEY": "fixture-first",
+            "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": [row]},
+            "OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "label": "Work", "api_key": "fixture-second"}]})
+        if chosen != "legacy":
+            model = second if chosen == "second" else first
+            revision = live_connection_account(model) if chosen == "legacy-raw" else live_processing_revision(model)
+            assert revision.startswith("api:")
+            recorded["processing"] = route_choice.processing_carrier("owner", "fast", [model, False], connection=revision)
+
+    if switch:
+        choose_wait_card("switch", model=second, use_local=False, credential_profile_id="")
+    posts, waits, text, _usage = scenario(
+        {"primary": (401, _error(401))}, primary=first, fallback="" if switch else second,
+        recorded=recorded, prepare_settings=prepare, wait_primary=switch, real_wait=switch,
+        on_post=lambda request, _post: sent.append(request))
+    assert text == ANSWER and len(waits) == int(switch)
+    assert [post.model for post in posts] == ["primary", "work-model"]
+    assert [json.loads(request.content).get("service_tier") for request in sent] == expected
+    assert [request.headers.get_list("authorization") for request in sent] == [
+        ["Bearer fixture-first"], ["Bearer fixture-second"]]
+    assert all(request.headers["x-trace"] == "kept" for request in sent)
 
 
 @pytest.mark.parametrize("change,origin,key", [

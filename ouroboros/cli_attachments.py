@@ -15,6 +15,7 @@ from ouroboros.cli_interactive_view import ATTACH_HELP, one
 @dataclass(frozen=True)
 class PendingUpload:
     receipt: wire.Upload
+    view: Any
     socket: Any
     profile: str
 
@@ -70,14 +71,17 @@ class Attachments:
             session.term.say(ATTACH_HELP)
             try:
                 upload = await session.gateway.upload(path, selected)
-            except wire.WrongProfile:
-                session.term.say("Nothing attached. The room connection changed before upload.", "system")
+            except wire.WrongProfile as exc:
+                if selected():
+                    session.profile_lost(exc, view, ws)
+                else:  # the transport also uses WrongProfile when the draft cancelled the upload
+                    session.term.say("Nothing attached. The room connection changed before upload.", "system")
                 return
             except (wire.WireError, OSError) as exc:
                 session.term.say(f"Upload not confirmed: {one(exc)}. A server copy may remain.", "system")
                 return
 
-            pending = PendingUpload(upload, ws, profile)
+            pending = PendingUpload(upload, view, ws, profile)
             if selected():
                 self.unsent[upload.attachment["filename"]] = pending
                 view.staged.append(upload.attachment)
@@ -126,6 +130,9 @@ class Attachments:
                     continue
                 try:
                     receipt = await session.gateway.delete_upload(item.receipt, allowed, timeout=timeout)
+                except wire.WrongProfile as exc:
+                    if allowed() and not self.closing:
+                        session.profile_lost(exc, item.view, item.socket)
                 except wire.WireError as exc:
                     if exc.status == 409:
                         kept += 1

@@ -1040,6 +1040,10 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
     local_git = source.get("kind") == "git_tree" and not physical.get("remote")
     if prior.get("status") in _RECEIPTED:
+        # Pruning can leave a visible Skills receipt after a failed sync. Let it verify the files before release.
+        if (task_id == "api_skill_review" and source.get("kind") == "directory"
+                and not (thread_seat or physical.get("remote"))):
+            return prior
         return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker, home,
                                                                       local_git=local_git)
     if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
@@ -1515,8 +1519,13 @@ def prepare_legacy_successor_capture(data_root: Any, task_id: str, operation_id:
                 raise CheckingAreaUnavailable("the legacy successor does not descend from this capture generation")
         if not run_id or not _checking_area_present(area):
             raise CheckingAreaUnavailable("the legacy successor's checking copy is unavailable; copy not restored")
-        atomic_write_json(marker_path, {**{k: v for k, v in marker.items() if k not in {"held_for_continuation", "allocated_by"}},
-                                        "legacy_run_id": run_id, "capture_id": uuid.uuid4().hex})
+        _bind_legacy_capture_locked(marker_path, marker, run_id)
+
+
+def _bind_legacy_capture_locked(marker_path: pathlib.Path, marker: Mapping[str, Any], run_id: str) -> None:
+    """Start a fresh generation for a proven successor under the physical seat lock."""
+    current = {k: v for k, v in marker.items() if k not in {"held_for_continuation", "allocated_by"}}
+    atomic_write_json(marker_path, {**current, "legacy_run_id": run_id, "capture_id": uuid.uuid4().hex})
 
 
 def terminal_seat_evidence(data_root: Any, task_id: str, operation_id: str,

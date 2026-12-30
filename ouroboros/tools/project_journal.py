@@ -14,6 +14,7 @@ project (e.g. when curating from the штаб).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import pathlib
 from contextlib import nullcontext
@@ -259,19 +260,18 @@ def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "")
 def append_journal_milestone(
     project_id: str, kind: str, text: str, task_id: str = "", extra: dict | None = None,
 ) -> bool:
-    """Append an AUTOMATIC project journal milestone (e.g. task-completion 'letters
-    home'), enforcing the SAME durable per-row contract as the journal_write tool.
-
-    The tool REJECTS over-limit input (it teaches the agent to keep milestones
-    short); an automatic milestone MUST be recorded, so when the composed text
-    exceeds ``_MAX_TEXT_CHARS`` it is bounded with a VISIBLE pointer instead of
-    being silently sliced or dropped (the full text always survives in the task's
-    task_results). Centralizing here keeps every
-    project-journal append on one bounded path (no raw append_jsonl elsewhere).
-    Returns whether a row was confirmed as recorded."""
+    """Append a host milestone. Excess text stays available through the task's reader."""
     pid = sanitize_project_id(project_id)
-    if not pid:
+    row = _milestone(pid, kind, text, task_id, extra)
+    if not pid or not row:
         return False
+    recorded = _append_row(pid, row)
+    if not recorded:
+        log.warning("append_journal_milestone: %s row not confirmed (project=%s, task=%s)", row["kind"], pid, task_id)
+    return recorded
+
+
+def _milestone(pid, kind, text, task_id="", extra=None):
     raw_kind = str(kind or "").strip().lower()
     kind_norm = raw_kind or "note"
     if kind_norm not in _JOURNAL_KINDS:
@@ -289,7 +289,7 @@ def append_journal_milestone(
     if len(body) > _MAX_TEXT_CHARS:
         keep = _MAX_TEXT_CHARS - 80
         body = body[:keep] + f"… [+{len(body) - keep} chars; full text in this task's task_results]"
-    recorded = _append_row(pid, {
+    return {
         "ts": utc_now_iso(),
         "kind": kind_norm,
         "text": body,
@@ -298,22 +298,11 @@ def append_journal_milestone(
         # the reserved row keys always win.
         **{k: v for k, v in dict(extra or {}).items()
            if k not in {"ts", "kind", "text", "task_id"}},
-    })
-    if not recorded:
-        log.warning("append_journal_milestone: %s row not confirmed (project=%s, task=%s)",
-                    kind_norm, pid, str(task_id or ""))
-    return recorded
+    }
 
 
-def _record_work_location(project_id: str, task: dict) -> None:
-    """Q8: ONE typed "work lives at <path> @ <sha>" row when the finished task's
-    effective working tree is NOT the project's registered working_dir (or the
-    registry has none). Continuation promotions read the registry/journal —
-    without this row an off-registry tree is invisible to every later task (the
-    saga rebuilt a finished game because nothing durable said where the first
-    build lived). Uses only facts the task record already holds; never spawns git.
-    The sha, when present, is the admission-time preflight head — a tree
-    identifier, not a claim about the final commit."""
+def _record_work_location(project_id: str, task: dict, *, append=None) -> None:
+    """Record off-registry workspaces so later tasks can find them. The optional revision is the preflight head."""
     meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     workspace = str(task.get("workspace_root") or meta.get("workspace_root") or "").strip()
     if not workspace:
@@ -323,11 +312,13 @@ def _record_work_location(project_id: str, task: dict) -> None:
         from ouroboros.config import DATA_DIR
         from ouroboros.projects_registry import get_project
 
-        registered = str(
-            (get_project(pathlib.Path(DATA_DIR), sanitize_project_id(project_id)) or {})
-            .get("working_dir") or ""
-        ).strip()
+        options = {"strict": True, "dialogue_facts": False} if append else {}
+        root = task.get("budget_drive_root") if append else None
+        registered = str((get_project(pathlib.Path(root or DATA_DIR), sanitize_project_id(project_id), **options)
+                          or {}).get("working_dir") or "").strip()
     except Exception:
+        if append:
+            raise
         log.debug("work-location registry lookup failed", exc_info=True)
     try:
         same = bool(registered) and (
@@ -341,7 +332,7 @@ def _record_work_location(project_id: str, task: dict) -> None:
     preflight = meta.get("workspace_preflight") if isinstance(meta.get("workspace_preflight"), dict) else {}
     git = preflight.get("git") if isinstance(preflight.get("git"), dict) else {}
     sha = str(git.get("head") or "").strip()
-    append_journal_milestone(
+    (append or append_journal_milestone)(
         project_id,
         "note",
         f"work lives at {workspace}" + (f" @ {sha}" if sha else ""),
@@ -352,14 +343,7 @@ def _record_work_location(project_id: str, task: dict) -> None:
 
 
 def record_project_last_result(project_id: str, task_id: str, drive_root: Any) -> None:
-    """Stamp the project's durable last-result pointer (read first by
-    ``_latest_project_task_result``). THE one writer of that pointer, shared by the
-    pooled-task finalization below and the project room's direct-chat root - which
-    writes a durable result carrying ``project_id`` but no letters home, so without
-    this the per-project fallback for "continue from this result" stayed empty.
-
-    A split-drive task's canonical copy-back may land moments later; the reader
-    validates the pointed file and falls back to the scan. Fail-soft."""
+    """A room turn and a pooled root both advance the room's pointer. A split result may still await copy-back."""
     if drive_root is None or not str(task_id or "").strip() or not str(project_id or "").strip():
         return
     try:
@@ -370,20 +354,27 @@ def record_project_last_result(project_id: str, task_id: str, drive_root: Any) -
         log.debug("project last-task-result pointer update failed", exc_info=True)
 
 
+def completion_note(axes: dict) -> tuple[str, str]:
+    """The journal kind and execution word shared by a live finish and recovery."""
+    from ouroboros.outcomes import EXECUTION_BEST_EFFORT, EXECUTION_OK
+
+    status = str((axes.get("execution") or {}).get("status") or "unknown")
+    return ("done" if status in (EXECUTION_OK, EXECUTION_BEST_EFFORT) else "blocked"), status
+
+
 def record_task_finalization(
     project_id: str, task: dict, *, kind: str, exec_status: str,
     drive_root: Any = None,
 ) -> None:
-    """One seam for a project root's durable "letters home" at finalization:
-    the task-finished milestone, the off-registry work-location row (Q8), the
-    registry last-result pointer, and — for the swarm ROOT (no parent) — the
-    ephemeral tree-ledger coordination mirror (see
-    mirror_tree_coordination_to_journal). Fail-soft per row.
+    """A live completion is best effort per milestone. Only roots can be offered as predecessors."""
+    is_root = not str(task.get("parent_task_id") or "").strip() and task.get("delegation_role") != "subagent"
+    _finalization_notes(project_id, task, kind, exec_status, is_root)
+    if is_root:
+        record_project_last_result(project_id, str(task.get("id") or ""), drive_root)
 
-    The milestone names the execution status, the work's presentation name (its
-    title, else the request's first line, as its card shows it) and the task's
-    exact readers, never the assignment text: the task result keeps that whole
-    with the outcome, and an owner-typed start also stands in the room."""
+
+def _finalization_notes(project_id, task, kind, exec_status, is_root, append=None):
+    """Name the assignment by its title or first line and refer to the task for the complete source."""
     tid = str(task.get("id") or "")
     try:
         from ouroboros.projects_registry import task_presentation_name
@@ -391,29 +382,111 @@ def record_task_finalization(
         name = task_presentation_name(task, {"objective": task.get("text")}, fallback="")
         reader = (f" Result: get_task_result(task_id='{tid}'); assignment: "
                   f"get_task_result(task_id='{tid}', authority_fields=['objective'])." if tid else "")
-        append_journal_milestone(project_id, kind, f"Task finished ({exec_status}){': ' + name if name else ''}.{reader}",
-                                 task_id=tid)
+        text = f"Task finished ({exec_status}){': ' + name if name else ''}.{reader}"
+        (append or append_journal_milestone)(project_id, kind, text, task_id=tid)
     except Exception:
+        if append:
+            raise
         log.debug("project journal task-done entry failed", exc_info=True)
-    is_root = not str(task.get("parent_task_id") or "").strip() and str(
-        task.get("delegation_role") or "") != "subagent"  # the door's own child predicate
-    if is_root:
-        # The pointer answers "continue from here" for the ROOM, so only a ROOT may
-        # stamp it: a child finalizing after its root moved the room's single
-        # candidate onto work no owner ever addressed - a helper the hint never
-        # offers (the mirror below is root-only for the same reason).
-        record_project_last_result(project_id, tid, drive_root)
     try:
-        _record_work_location(project_id, task)
+        _record_work_location(project_id, task, append=append)
     except Exception:
+        if append:
+            raise
         log.debug("project journal work-location entry failed", exc_info=True)
     if is_root:
         try:
             mirror_tree_coordination_to_journal(
-                project_id, str(task.get("root_task_id") or tid), task_id=tid,
+                project_id, str(task.get("root_task_id") or tid), task_id=tid, append=append,
             )
         except Exception:
+            if append:
+                raise
             log.debug("project journal swarm-coordination mirror failed", exc_info=True)
+
+
+def publish_project_letters(root, stored, letters):
+    """Publish the placed root's notes and pointer under its terminal publication lock."""
+    from ouroboros import store
+    from ouroboros.obligations import PROJECT_LETTERS
+    from ouroboros.projects_registry import update_project
+    from ouroboros.task_custody import fence_publication
+
+    tid, pid = stored["task_id"], letters["placement"]["project_id"]
+
+    def save(position=None):
+        nonlocal letters
+        fence_publication()
+        with store.open_store(root, write=True, wait_sec=0) as txn:
+            if (txn.get_row(PROJECT_LETTERS, tid) != letters or
+                    txn.row(tid, "status", "ts", "project_id") != (letters["status"], letters["ts"], pid)):
+                raise store.StoreError("Project result changed during publication")
+            if position is None:
+                txn.delete_row(PROJECT_LETTERS, tid)
+            else:
+                letters = {**letters, "journal": position}
+                txn.put_row(PROJECT_LETTERS, tid, letters)
+
+    if not letters["direct"]:
+        position = letters.get("journal")
+        if position is None:
+            rows = []
+
+            def collect(*args, **kwargs):
+                rows.append(_milestone(*args, **kwargs))
+
+            kind, status = completion_note(stored.get("outcome_axes") or {})
+            _finalization_notes(pid, {**stored, "id": tid, "budget_drive_root": root}, kind, status, True, collect)
+        else:
+            rows = position["rows"]  # even a changed folder or tree cannot change a started append
+        from ouroboros.config import DATA_DIR
+        path = pathlib.Path(root) / project_journal_path(pid).relative_to(DATA_DIR)
+        _resume_journal(path, rows, position, save)
+    fence_publication()
+    update_project(root, pid, last_task_result_id=tid, recovered_result_at=letters["ts"], lock_wait_sec=0,
+                   **({} if letters["direct"] else {"last_active_at": letters["ts"]}))
+    save()
+
+
+def _resume_journal(path, rows, position, save):
+    """Save the exact adjacent rows and offset under the append lock before the first write.
+    After an unconfirmed append, only this prefix can have landed. Another writer can
+    append after it, so save a fresh offset for the remainder before continuing.
+    """
+    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+    from ouroboros.utils import jsonl_append_lock_path
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = jsonl_append_lock_path(path)
+    fd = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=10.0, owner_aware_stale=True)
+    if fd is None:
+        raise TimeoutError("Project journal is busy")
+    try:
+        index = 0
+        with path.open("a+b") as source:
+            end = source.seek(0, 2)
+            if position is not None:
+                offset = position["offset"]
+                if offset > end:
+                    raise OSError("Project journal shorter than its saved position")
+                source.seek(offset)
+                for expected in rows:
+                    line = source.readline()
+                    if line == b"\n":  # append_jsonl closed an unfinished previous line
+                        line = source.readline()
+                    try:
+                        if json.loads(line) != expected:
+                            break
+                    except ValueError:
+                        break
+                    index += 1
+        if index < len(rows):
+            save({"offset": end, "rows": rows[index:]})
+            for row in rows[index:]:
+                if not append_jsonl(path, row, ensure_record_boundary=True, lock_held=True):
+                    raise OSError("Project journal append unconfirmed")
+    finally:
+        release_exclusive_file_lock(lock, fd)
 
 
 _TREE_MIRROR_KINDS = {
@@ -428,10 +501,11 @@ _TREE_MIRROR_KINDS = {
 }
 
 
-def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: str = "") -> None:
+def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: str = "", *, append=None) -> None:
     """At root completion, preserve attention beacons and contracts before ledger retirement."""
     pid = sanitize_project_id(project_id)
     rid = str(root_id or "").strip()
+    append = append or append_journal_milestone
     if not pid or not rid:
         return
     try:
@@ -439,7 +513,7 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
         rows = tree_ledger_rows(rid)
     except Exception:
         log.debug("Swarm mirror could not read ledger", exc_info=True)
-        append_journal_milestone(pid, "note", f"[swarm mirror gap] ({rid}): the coordination ledger "
+        append(pid, "note", f"[swarm mirror gap] ({rid}): the coordination ledger "
                                  "could not be read at root completion; entries were not mirrored.", task_id=task_id)
         return
     for r in rows:
@@ -451,7 +525,7 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
         if not text:
             continue
         who = str(r.get("role") or "") or str(r.get("task_id") or "")[:8]
-        append_journal_milestone(pid, journal_kind, f"[swarm {kind}] ({who}): {text}", task_id=task_id)
+        append(pid, journal_kind, f"[swarm {kind}] ({who}): {text}", task_id=task_id)
 
 
 @completed_local_read

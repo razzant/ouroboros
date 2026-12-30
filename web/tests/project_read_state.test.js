@@ -675,6 +675,9 @@ test('a message that stands as a line on screen is not read; a long answer folde
     const at = (folded) => isAtNewestMessage({ history_id: 'chat:9', out_of_order: true }, { delivered: () => true, atBottom: () => true,
         viewport: { ...box, getBoundingClientRect: () => ({ top: 0, bottom: 300 }) }, nodes: () => [{ ...box, matches: (selector) => selector === folded }] });
     assert.deepEqual([at('.chat-earlier.is-folded'), at('.project-answer.is-folded'), at('')], [false, true, true]);
+    const growing = (inside) => isAtNewestMessage({ history_id: 'chat:9', out_of_order: true }, { delivered: () => true, atBottom: () => true,
+        viewport: { ...box, getBoundingClientRect: () => ({ top: 0, bottom: 300 }) }, nodes: () => [{ ...box, closest: (selector) => (inside && selector === '[data-growing]' ? {} : null) }] });
+    assert.deepEqual([growing(true), growing(false)], [false, true], 'nor is one in a row that still grows out of the dots');
 });
 
 // The landing moves the feed by the named message's distance in the feed's own pixels: a room scaled while it moves

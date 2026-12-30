@@ -444,10 +444,13 @@ def _register_own_process(wid: int, drive_root: str) -> None:
 
     if multiprocessing.parent_process() is None:
         return
+    from ouroboros.config import WORKER_READY_MAX_ATTEMPTS, WORKER_READY_WINDOW_SEC
     from ouroboros.process_custody import record_process
 
+    # Leave time to boot even if the parent never saw worker_starting and grants no extension.
     record_process(pathlib.Path(drive_root), pid=os.getpid(), cmd=f"ouroboros-worker-{wid}", purpose=f"worker:{wid}",
-                   scope="session", reap_process_group=False)
+                   scope="session", reap_process_group=False,
+                   lock_timeout_sec=WORKER_READY_WINDOW_SEC / WORKER_READY_MAX_ATTEMPTS)
 
 
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
@@ -769,7 +772,7 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         runner.tools = catalog.copy_for(catalog._ctx)
     from ouroboros import memory_view_job
 
-    memory_view_job.bind_turn(task.get("id"))
+    memory_view_job.bind_turn(task.get("id"), lambda: runner._emit_task_heartbeat(str(task.get("id") or ""), "running"))
     try:
         try:
             with store_timing.metered() as meter:

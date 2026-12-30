@@ -105,7 +105,7 @@ def test_telegram_says_where_to_finish_a_sign_in_instead_of_a_dead_button():
     assert buttons == [("Docs", "https://example.com/docs")] and places == [("Sign in to Google", "calendar")]
     line = telegram_places.finish_lines(places, _LOCALIZED_TEXTS["en"])
     assert line.startswith("Sign in to Google: finish this on the computer running Ouroboros")
-    assert "Extensions › Skills › calendar" in line
+    assert "Settings › Extensions › calendar" in line
 
 
 def test_a_replayed_return_never_answers_a_newer_offer(world, monkeypatch):  # noqa: F811

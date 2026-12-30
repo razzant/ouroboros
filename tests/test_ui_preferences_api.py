@@ -253,6 +253,131 @@ def test_ui_preferences_concurrent_paint_acks_are_monotonic(tmp_path):
     assert stored["project_seen_revision"]["race"] == 5
 
 
+def test_project_acks_include_closed_active_rooms_and_preserve_cursor_order_at_the_bound(tmp_path):
+    from starlette.testclient import TestClient
+
+    from ouroboros import projects_registry as registry
+
+    for pid in ("open", "closed", "deleting", "gone", "third"):
+        registry.create_project(tmp_path, pid)
+        advance_room_revision(tmp_path, project_id=pid)
+    longest = "x" * 64
+    registry.create_project(tmp_path, longest)
+    registry.update_project(tmp_path, "closed", closed={"at": "2026-10-30T12:00:00Z", "by": "owner", "note": ""})
+    registry.begin_project_deletion(tmp_path, "deleting")
+    registry.begin_project_deletion(tmp_path, "gone")
+    registry.complete_project_deletion(tmp_path, "gone")
+    path = tmp_path / "state/ui_preferences.json"
+    prior = {f"older-{n}": 1 for n in range(998)}
+    path.write_text(json.dumps({"project_seen_revision": prior}), encoding="utf-8")
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    with TestClient(app) as client:
+        asked = {"closed": 99, "gone": 99, "deleting": 99, "unknown": 99, longest + "-other": 99, "third": 99, "open": 99}
+        response = client.post("/api/ui/preferences", json={"project_seen_revision": asked})
+        assert response.status_code == 200, response.text
+        seen = response.json()["project_seen_revision"]
+        # 998 + 3 evicts just the oldest. Request order differs from registry order.
+        expected = [*list(prior)[1:], "closed", "third", "open"]
+        assert list(seen.items()) == [(pid, 1) for pid in expected]
+        assert list(client.get("/api/ui/preferences").json()["project_seen_revision"].items()) == list(seen.items())
+        stale = client.post("/api/ui/preferences", json={"project_seen_revision": {"closed": 0, "unknown": 1}})
+        assert stale.json()["project_seen_revision"] == seen
+        assert list(client.get("/api/ui/preferences").json()["project_seen_revision"]) == expected
+
+
+def test_cancelled_write_settles_once_and_does_not_block_a_conditional_get(tmp_path, monkeypatch):
+    """While a cancelled write settles, GET sees the last commit and successive reorders wait their turn."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from ouroboros.gateway import ui_preferences as prefs, ws
+
+    url = "/api/ui/preferences"
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    path = tmp_path / "state/ui_preferences.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b'{"sidebar_width":300}')
+    read, lock, write = prefs._read_preferences_bytes, prefs._preferences_lock, prefs.atomic_write_json
+    reads, locks, writes, frames = [], [], [], []
+    entered, release = threading.Event(), threading.Event()
+
+    def read_file(target):
+        reads.append(threading.get_ident())
+        return read(target)
+
+    @contextmanager
+    def tracked_lock(target):
+        with lock(target):
+            locks.append(threading.get_ident())
+            yield
+        locks.append(threading.get_ident())
+
+    def hold_write(*args, **kwargs):
+        writes.append(threading.get_ident())
+        entered.set()
+        assert release.wait(5), "the request blocked its event loop"
+        write(*args, **kwargs)
+
+    def notify(frame):
+        frames.append((threading.get_ident(), frame, json.loads(path.read_bytes())["contributions"]["hidden"]))
+
+    monkeypatch.setattr(prefs, "_read_preferences_bytes", read_file)
+    monkeypatch.setattr(prefs, "_preferences_lock", tracked_lock)
+    monkeypatch.setattr(prefs, "atomic_write_json", hold_write)
+    monkeypatch.setattr(ws, "broadcast_ws_sync", notify)
+
+    async def scenario():
+        accepted = asyncio.Queue()
+        parse = prefs.request_json_or
+        dispatch = AsyncMock(wraps=prefs.run_sync_to_completion)
+
+        async def read_body(request, default):
+            body = await parse(request, default)
+            if "widget_order" in body:
+                accepted.put_nowait(body["widget_order"])
+            return body
+
+        monkeypatch.setattr(prefs, "request_json_or", read_body)
+        monkeypatch.setattr(prefs, "run_sync_to_completion", dispatch)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            tag = (await client.get(url)).headers["etag"]
+            pending = asyncio.create_task(client.post(url, json={
+                "main_seen_revision": 0, "contributions": {"hide": ["menu"]}}))
+            orders = [["a", "b"], ["b", "a"]]
+            queued = []
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                pending.cancel()
+                for order in orders:
+                    queued.append(asyncio.create_task(client.post(url, json={"widget_order": order})))
+                    assert await asyncio.wait_for(accepted.get(), 5) == order
+                pending.cancel()
+                held = await asyncio.wait_for(client.get(url, headers={"If-None-Match": tag}), 5)
+                assert (held.status_code, held.content, held.headers["etag"]) == (304, b"", tag)
+                assert not pending.done() and not frames
+                assert dispatch.await_count == 1, "both reorders must wait before taking a worker"
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(pending, *queued, return_exceptions=True), 5)
+            with pytest.raises(asyncio.CancelledError):
+                pending.result()
+            assert [task.result().json()["widget_order"] for task in queued] == orders
+            assert len(writes) == 3 and locks[::2] == locks[1::2] == writes
+            assert frames == [(writes[0], {"type": "ui_preferences_changed", "keys": ["contributions"]}, ["menu"])]
+            current = await client.get(url, headers={"If-None-Match": tag})
+            assert current.status_code == 200 and current.headers["etag"] != tag
+            assert current.json()["widget_order"] == orders[-1]
+            assert current.json()["main_seen_revision"] == 0
+            assert current.json()["sidebar_width"] == 300 and current.json()["contributions"]["hidden"] == ["menu"]
+            assert len(reads) == 3 and threading.get_ident() not in [*reads, *writes]
+
+    asyncio.run(scenario())
+
+
 def test_ui_preferences_widget_start_mode_override(tmp_path):
     """Owner per-card launch-policy override: bounds only, whole-map replace, stale keys kept."""
     from starlette.testclient import TestClient
@@ -463,14 +588,14 @@ def test_corrupt_stored_preferences_read_as_defaults(tmp_path, monkeypatch):
             assert client.get("/api/ui/preferences").json() == {**defaults, "unreadable": True}
         # A non-regular entry at the saved path is neither opened nor treated as absent.
         path.mkdir()
-        read_bytes = pathlib.Path.read_bytes
+        open_file = pathlib.Path.open
 
-        def only_regular(target):
+        def only_regular(target, *args, **kwargs):
             assert target != path, "a non-regular preferences entry was opened"
-            return read_bytes(target)
+            return open_file(target, *args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(pathlib.Path, "read_bytes", only_regular)
+            patch.setattr(pathlib.Path, "open", only_regular)
             read = client.get("/api/ui/preferences")
             assert read.json() == {**defaults, "unreadable": True} and "etag" not in read.headers
         path.rmdir()
@@ -518,10 +643,25 @@ def test_get_of_a_saved_document_answers_its_etag_and_an_empty_304_when_it_is_he
         def never(*_args, **_kwargs):
             raise AssertionError("a held document was parsed or normalized again")
 
+        open_file = type(path).open
+        attempts = 0
+
+        def across_replace(target, *args, **kwargs):
+            nonlocal attempts
+            if target == path:
+                attempts += 1
+                if attempts == 1:
+                    raise PermissionError("Windows sharing violation")
+            return open_file(target, *args, **kwargs)
+
         with monkeypatch.context() as patch:
             patch.setattr(ui_preferences, "json", SimpleNamespace(loads=never))
             patch.setattr(ui_preferences, "_normalize_preferences", never)
             assert client.get("/api/ui/preferences", headers={"If-None-Match": tag}).status_code == 304
+            patch.setattr(ui_preferences, "IS_WINDOWS", True)
+            patch.setattr(type(path), "open", across_replace)
+            held = client.get("/api/ui/preferences", headers={"If-None-Match": tag})
+            assert (attempts, held.status_code, held.content, held.headers["etag"]) == (2, 304, b"", tag)
 
         # A same-length replacement is a new document whatever its mtime and size say.
         path.write_bytes(b'{"widget_order":["b"]}')
@@ -684,22 +824,29 @@ def test_a_write_over_preferences_that_were_not_read_changes_none_of_them(tmp_pa
 
     from starlette.testclient import TestClient
 
+    from ouroboros.gateway import ws
     from ouroboros.gateway.ui_preferences import record_model_recent
 
     app = Starlette(routes=collect_routes(data_dir=tmp_path))
     app.state.drive_root = tmp_path
     path, real = tmp_path / "state" / "ui_preferences.json", Path.read_text
     with TestClient(app) as client:
-        assert client.post("/api/ui/preferences", json={"sidebar_width": 250}).status_code == 200
+        welcome = {"mode": "custom", "text": "Welcome back"}
+        assert client.post("/api/ui/preferences", json={"sidebar_width": 250, "welcome": welcome}).status_code == 200
         before = path.read_bytes()
+        frames = []
         with monkeypatch.context() as patch:
+            patch.setattr(ws, "broadcast_ws_sync", frames.append)
             patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
                           if self == path else real(self, *a, **k))
-            refused = client.post("/api/ui/preferences", json={"nested_subagents_expanded": True})
+            refused = client.post("/api/ui/preferences", json={
+                "nested_subagents_expanded": True, "main_seen_revision": 10, "contributions": {"hide": ["menu"]}})
             with pytest.raises(OSError, match="injected"):
                 record_model_recent(tmp_path, "vendor/model")
         assert refused.status_code == 503 and "injected" in refused.json()["error"] and path.read_bytes() == before
-        assert client.post("/api/ui/preferences", json={"nested_subagents_expanded": True}).json()["sidebar_width"] == 250
+        assert not frames
+        saved = client.post("/api/ui/preferences", json={"nested_subagents_expanded": True, "main_seen_revision": 0}).json()
+        assert saved["sidebar_width"] == 250 and saved["welcome"] == welcome
 
 
 def test_model_recents_are_bounded_deduplicated_and_server_written(tmp_path):

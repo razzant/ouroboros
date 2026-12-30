@@ -56,7 +56,7 @@ from ouroboros.subagent_runtime import (  # noqa: F401 - shared primitive re-exp
     delegate_start_entry as _delegate_start_entry,
     exact_start,
 )
-from ouroboros.remote_placement import computer_request_parameters
+from ouroboros.remote_placement import computer_request_parameters, session_on_engine
 from ouroboros.subagent_runtime import prepare_delegate_start_actor
 from ouroboros.subagent_history import session_request_facts
 # Re-exports (F401): clusters the size gate moved into their own modules stay importable on THIS surface as the
@@ -482,6 +482,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         resolution = resolve_subagent_executor("harness", route=route, unavailable_reason=exc.code)
         return _fail("delegate_start", exc.code, str(exc), executor=resolution.executor,
                      **({"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **service_gap_fact(beside)} if recovering else {"definitely_unrun": True} if exc.code == "computer_recipient_changed" else {}))
+    actor = actor if recovering else session_on_engine(actor, engine)
     history_facts = session_request_facts(
         request_body if recovering else {"model": route.model, "credentialProfileId": route.profile_id,
                                         "effort": route.effort, "access": authority.access},
@@ -584,8 +585,6 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             instructions += references
             held = getattr(ctx, "_session_held_heads", None)  # a continuation's prompt prints them, after its instructions are whole
             if continuation.facts:
-                # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
-                # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
                 continuation, instructions = bind_continuation_memory(ctx, drive, continuation, authority, run_binding, instructions,
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
                 start_prompt = continuation.prompt
@@ -593,6 +592,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                                           0, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           directory_options=directory_options)
             request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, catalog, route)
+            if actor.get("processing_source") and processing_info.get("requested") in ("fast", "ultrafast"):
+                processing_info["choice"] = actor["processing_source"]
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below
@@ -786,6 +787,7 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
         payload["pending_invocation_id"] = str(invocation_id or "")
     # Optional receipts expose the captured processing, continuation and snapshot
     # facts; copy the continuation binding before publishing it to the nanny.
+    processing = {key: value for key, value in (processing or {}).items() if key != "choice"}
     for key, value in (("processing", processing), ("prompt_cache_ttl", prompt_cache_ttl), ("persistent", persistent),
                        ("continuation", dict(continuation or {})), ("snapshot", snapshot_facts), ("documents", documents),
                        ("named_notes", facts.get("knowledge_notes")), ("service_gap", facts.get("service_gap")),

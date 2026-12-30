@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place, rest
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _emit_ws_frame
 from tests.ui_console_errors import PageErrors
 
@@ -176,11 +177,9 @@ def test_successful_recheck_keeps_release_tags_and_the_last_attempt(direct_serve
 
 
 def _sidebar(page, width):
-    """The sidebar the indicator lives in: always there on a desk, the open drawer on a phone."""
+    """The sidebar the indicator lives in: always there on a desk, the open drawer on a phone; an open place lies over both."""
+    close_place(page)
     if width < 720 and not page.evaluate("document.body.classList.contains('nav-drawer-open')"):
-        back = page.locator('.page.active [data-shell-back]:visible')
-        if back.count():
-            back.click()
         page.locator(".page.active [data-mobile-nav-toggle]:visible").click()
         page.wait_for_function("document.getElementById('content').inert === true")
 
@@ -523,12 +522,9 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             restart = _drawn(page, "restart")
             assert restart["picture"] != stage["picture"], (restart, stage)
             page.locator("#primary-sidebar .sidebar-foot-meta").screenshot(path=str(evidence / f"update-foot-{engine}-{width}-restart.png"))
-            # A failed retention write remains visible in the preserved Dashboard record, including after restart is needed.
-            if width < 720:
-                page.keyboard.press("Escape")
-                page.wait_for_function("document.getElementById('content').inert === false")
-                # The section's Back led to its list before navigation; its selected row reopens the record.
-                page.click('[data-dashboard-tab="updates"]')
+            # A failed retention write remains visible in the Dashboard record, including after restart is needed: the
+            # Dashboard, closed for the sidebar, comes back on the page it was left at.
+            page.click('[data-nav-page="dashboard"]')
             status['update_progress']['retention_unconfirmed'] = True
             _emit_ws_frame(page, {'type': 'update_progress_changed'})
             expect(page.locator('#btn-update-primary')).to_have_text('Restart now')
@@ -563,12 +559,11 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             expect(page.locator("#updates-summary")).to_have_text("An update attempt stopped mid-flight and needs recovery.")
             expect(page.locator("#updates-hint")).to_contain_text("Quit and reopen the desktop app")
             expect(page.locator("#btn-update-primary")).to_have_text("Check again")
-            # On a phone the drawer closes and the room hands over to the Dashboard first: the headline is measured on
-            # screen once that motion is over.
+            # The Dashboard's window comes, on a phone after the drawer has closed: the headline is measured on screen
+            # once that motion is over.
             page.wait_for_function("() => !document.body.classList.contains('nav-drawer-open')"
-                                   " && document.getElementById('content').inert === false"
                                    " && document.querySelector('.page.active')?.id === 'page-dashboard'")
-            _rested(page, "#content")
+            rest(page)
             headline = page.locator("#updates-summary").bounding_box()
             assert headline and headline["x"] >= 0 and headline["x"] + headline["width"] <= width + 0.5, headline
             assert 0 <= headline["y"] and headline["y"] + headline["height"] <= 750, headline
@@ -594,7 +589,7 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             expect(page.locator("#updates-summary")).to_have_text("An update is waiting for a restart to finish.")
             expect(page.locator("#btn-update-primary")).to_have_text("Restart now")
             expect(page.locator("#updates-attempt-headline")).to_be_hidden()
-            _rested(page, "#content")
+            rest(page)
             page.screenshot(path=str(evidence / f"update-panel-{engine}-{width}-assisted-restart.png"), full_page=True)
             # Its local work awaiting recovery defers that restart: the bell again, no close.
             _sidebar(page, width)

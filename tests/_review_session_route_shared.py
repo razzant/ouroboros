@@ -10,10 +10,12 @@ against instead of silently reaching a real one.
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import delegate_custody as custody
+from ouroboros.owner_continue import binding_sha
 from ouroboros.review_execution import (
     REVIEW_SESSION_ROUTE_ENV,
     ReviewRouteKind,
@@ -22,6 +24,9 @@ from ouroboros.review_substrate import (
     ReviewRequest,
     ReviewSlot,
 )
+from ouroboros.task_results import write_task_result
+from ouroboros.task_store import patch_document
+
 
 @pytest.fixture(autouse=True)
 def _owned_gateway_uses_each_test_transport(monkeypatch):
@@ -329,3 +334,35 @@ def _record_pending_review_invocation(
         project_owned=True, route=route_id, surface="scope_review",
         slot_id="scope_slot_1", **facts,
     )
+
+
+def _deciding_operation(**facts):
+    """The bound review operation of a selected continuation: the deciding task owns its controls."""
+    author = SimpleNamespace(task_id="deciding-task", root_task_id="deciding-task", drive_root=facts.pop("root"))
+    return SimpleNamespace(continuation_author=author, continuation_pause_seen=facts.get("paused", False),
+                           control_state=facts.get("state", ""),
+                           control=lambda *, strict_current=False, propagate_busy=False: facts.get("control"))
+
+
+SUCCESSOR = "synthetic-successor"
+
+
+def _child(canonical, task):
+    root = canonical / "state" / "headless_tasks" / task / "data"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _successor(a, canonical, predecessor, root, *, separate=True, link="valid", successor=SUCCESSOR):
+    write_task_result(canonical, predecessor, "completed", chat_id=7)
+    write_task_result(canonical, successor, "running", chat_id=7)
+    binding = {"successor_task_id": successor}
+    patch_document(canonical, successor, lambda row: {**row, "metadata": {**(row.get("metadata") or {}),
+        "continuation": {"predecessor_task_id": predecessor}}})
+    if link != "missing":
+        patch_document(canonical, predecessor, lambda row: {**row, "continued_by": {
+            "successor_task_id": successor, "binding": binding,
+            "binding_sha256": binding_sha(binding) if link == "valid" else "tampered", "state": "admitted"}})
+    a.ctx.task_id = successor
+    a.ctx.drive_root = _child(canonical, successor) if separate else root
+    return a.ctx.drive_root

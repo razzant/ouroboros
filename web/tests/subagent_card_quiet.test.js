@@ -130,7 +130,9 @@ test('the intent word is the read\'s fact: Automatic, Generated draft, Saved, an
 });
 
 test('fields are labelled Source and wide Model, then Account, Effort and Access; Description, meta, Processing, Details follow', () => {
-    const html = availableSubagentRowMarkup(session({ route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-test', credential_profile_id: 'lagoon' } }), QUIET, 0);
+    const row = session({ route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-test', credential_profile_id: 'lagoon' } });
+    assert.doesNotMatch(availableSubagentRowMarkup(row, QUIET, 0), /data-processing-details/, 'a draft with no payer read cannot offer Processing');
+    const html = availableSubagentRowMarkup(row, { ...QUIET, fastRead: { statuses: {} } }, 0);
     const grid = html.slice(html.indexOf('class="available-subagent-route"'), html.indexOf('available-subagent-purpose'));
     const labels = [...grid.matchAll(/class="ui-field available-subagent-field[^"]*">(\w[\w ]*?) </g)].map((m) => m[1]);
     assert.deepEqual(labels, ['Source', 'Model', 'Account', 'Reasoning effort', 'Access']);
@@ -139,22 +141,24 @@ test('fields are labelled Source and wide Model, then Account, Effort and Access
     assert.match(grid, />lagoon \(not checked\)</, 'the labelled field names the account alone and keeps the saved pin');
     const order = ['available-subagent-route', 'available-subagent-purpose', 'data-subagent-meta', 'data-processing-details', 'data-subagent-details']
         .map((marker) => html.indexOf(marker));
+    assert.ok(order.every((index) => index >= 0));
     assert.deepEqual(order, [...order].sort((a, b) => a - b));
     assert.equal(profileOptionsFor([], '', { labelled: false })[0].label, 'Account: automatic rotation', 'unlabelled consumers keep the prefix');
     assert.equal(profileOptionsFor([], '', { labelled: true })[0].label, 'Automatic rotation');
 });
 
 test('Details & history keeps review cost, both histories, the stored spelling, origin and access help', () => {
-    const state = { ...QUIET, reviewPool: { pool: [{ subagent_id: 'scout', last_execution: {
+    const state = { ...QUIET, apiModels: [], reviewPool: { pool: [{ subagent_id: 'scout', last_execution: {
         effective: { route: 'api_model', model: 'gpt-x' }, review_record_id: 'rev_9' } }] } };
     const html = availableSubagentRowMarkup(api({ review_eligible: true, minted_from: 'factory_default' }), state, 0);
     const details = html.slice(html.indexOf('data-subagent-details'));
     assert.match(details, /<summary>Details &amp; history<\/summary>/);
     assert.match(details, /<div hidden><dt>Review cost<\/dt><dd data-subagent-review-facts><\/dd><\/div>/, 'unsaved: no cost is promised');
-    const measured = new Map([[JSON.stringify([ROUTE_KIND_API_MODEL, 'openai::gpt-x', '']),
+    const measured = new Map([[JSON.stringify(['scout', ROUTE_KIND_API_MODEL, 'openai::gpt-x', 'standard', '']),
         { usd_per_review: 0.5, basis: 'observed_reviews', reviews: 1, low: 0.5, high: 0.5 }]]);
-    assert.match(availableSubagentRowMarkup(api({ review_eligible: true }), { ...state, reviewCosts: measured }, 0),
+    assert.match(availableSubagentRowMarkup(api({ review_eligible: true, processing_preference: 'standard' }), { ...state, reviewCosts: measured }, 0),
         /<div><dt>Review cost<\/dt><dd data-subagent-review-facts>≈\$0\.50 per review \(1 measured\)<\/dd><\/div>/);
+    assert.doesNotMatch(availableSubagentRowMarkup(api({ review_eligible: true, processing_preference: 'fast' }), { ...state, reviewCosts: measured }, 0), /\$0\.50 per review/);
     assert.match(details, /<div data-subagent-last-review><dt>Last review<\/dt><dd data-i18n-authored>API model · gpt-x · record rev_9<\/dd>/);
     assert.match(details, /<div hidden data-subagent-last-task><dt>Last task run<\/dt>/, 'no receipt, nothing claimed');
     assert.match(details, /<dt>Stored as<\/dt><dd data-i18n-authored>openai::gpt-x<\/dd>/);
@@ -162,6 +166,23 @@ test('Details & history keeps review cost, both histories, the stored spelling, 
     assert.doesNotMatch(html.slice(0, html.indexOf('data-subagent-details')), /rev_9|openai::gpt-x<|Factory reviewer/);
     const sessionHtml = availableSubagentRowMarkup(session(), QUIET, 0);
     assert.match(sessionHtml, /<dd id="actor-builder-access-help">Full system access \(the default\) can reach outside the working folder/);
+});
+
+test('the engine\'s own reason waits in Details, as written', () => {
+    const said = 'every enabled account has reached its saved quota reserve (<88%>)';
+    const held = (reason) => ({ ...QUIET, catalogKnown: true, accountsKnown: true, quotaKnown: true, snapshot: {
+        harnesses: [{ id: 'codex', status: 'ok', enabled: true, models: [{ id: 'gpt-test' }] }], quota: [],
+        profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'work', enabled: true }, status: { verification: 'passed' } }],
+            accountPools: [{ harness_id: 'codex', next_up: { kind: 'none', reason } }] } } });
+    const html = availableSubagentRowMarkup(session(), held(said), 0);
+    const [card, details] = [html.slice(0, html.indexOf('data-subagent-details')), html.slice(html.indexOf('data-subagent-details'))];
+    assert.match(card, /accounts are signed in, but none is offered now · see Details &amp; history/);
+    assert.doesNotMatch(card, /quota reserve/, 'the card says the state; its cause is a detail');
+    assert.match(details, /<div data-subagent-engine-reason><dt>Engine’s reason<\/dt><dd data-i18n-authored>every enabled account has reached its saved quota reserve \(&lt;88%&gt;\)<\/dd>/);
+    assert.match(availableSubagentRowMarkup(session(), QUIET, 0), /<div hidden data-subagent-engine-reason>/, 'nothing to quote, nothing shown');
+    const { asked } = overlaid(() => availableSubagentRowMarkup(session(), held('a quill is busy'), 0));
+    assert.ok(asked.includes('{agent} · accounts are signed in, but none is offered now · see Details & history'));
+    assert.deepEqual(asked.filter((key) => /quill/.test(key)), [], 'its words stay its own in every language');
 });
 
 test('a status reason line says only what the head word does not', () => {

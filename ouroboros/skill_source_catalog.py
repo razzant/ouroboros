@@ -765,13 +765,13 @@ def _installed_names(loaded: Any, connector: Dict[str, Any], entry: Optional[Dic
                      catalog_id: Optional[str]) -> Dict[str, Any]:
     """The names of one ``GET /api/extensions`` row: those its manifest gives it (``title``, ``widget_title``, the
     other full names as ``search_names``), the ``catalog_id`` of its detail sheet (null for none) and the
-    ``catalog_title`` of the entry that presents it; a card shows that title only where the skill has none of
-    its own."""
-    title = str((entry or {}).get("title") or "")
+    ``catalog_title`` and ``catalog_pitch`` of the entry that presents it; a card shows that title only where the
+    skill has none of its own."""
+    title, pitch = (str((entry or {}).get(word) or "") for word in ("title", "pitch"))
     names = _other_names(connector["search_names"], connector["title"], connector["widget_title"], title, loaded.name)
     return {**{key: value for key, value in connector.items() if key != "search_names"},
             **({"search_names": names} if names else {}), "catalog_id": catalog_id,
-            **({"catalog_title": title} if title else {})}
+            **({"catalog_title": title} if title else {}), **({"catalog_pitch": pitch} if pitch else {})}
 
 
 def add_search_names(row: Dict[str, Any], *names: Any) -> None:
@@ -822,12 +822,16 @@ def install_listing(drive_root: pathlib.Path, loaded: Any, snapshots: Dict[str, 
     record = read_install_record(pathlib.Path(drive_root), loaded.name)
     removal = removal_action(loaded, record)
     from ouroboros.extension_registry_state import live_host_asset
+    from ouroboros.extension_ui_validation import destination_problem
 
     connector = _connector_facts(getattr(loaded, "manifest", None),
                                  icon_source=live_host_asset(loaded.name, getattr(loaded, "content_hash", ""), "ui/icon.svg"))
     published = _published_titles(live_widget_titles() if live is None else live, loaded.name,
                                   getattr(loaded, "skill_dir", None))
     connector["search_names"] = [*connector["search_names"], *published]
+    destination = getattr(getattr(loaded, "manifest", None), "raw_extra", {}).get("destination")
+    if destination is not None and not destination_problem(destination):
+        connector["destination"] = destination
     if record is None:
         builtin, entry = snapshots.get("builtin"), None
         if builtin and builtin[1] and getattr(loaded, "source", "") == "native":

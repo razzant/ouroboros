@@ -15,21 +15,22 @@ disclosed as ``capability_delta``.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 from types import SimpleNamespace
-from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
+from ouroboros.delegate_engine_claims import first_handoff, ordinary_sender, start_claim_policy
 from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
 from ouroboros.delegate_resume import unsent_proof
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
+from ouroboros.model_slots import ACCELERATED_TIERS
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
@@ -250,12 +251,37 @@ class ReviewSlotExecutor:
     route: ClassVar[ReviewRouteKind]
 
     def __init__(self, assignment: ReviewAssignment, *, llm: Any = None):
+        # A bare API assignment may not have passed through the pool's delivery builder.
+        slot = assignment.slot
+        if (self.route == ReviewRouteKind.API_CHAT and slot.processing_preference in ACCELERATED_TIERS
+                and not slot.held_processing):
+            from ouroboros.review_records import review_processing
+
+            assignment = replace(assignment, slot=replace(slot, **review_processing(slot, slot.model, slot.use_local)))
         self.assignment = assignment
         self.llm = llm
         self.attempt_costs = ReviewAttemptCosts()
         self.usage_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         self.answer_observer: Optional[Callable[[], None]] = None
         self.progress_observer: Optional[Callable[[str], None]] = None
+
+    def _api_binding(self) -> dict:
+        return self.assignment.slot.api_binding()
+
+    def _prepare_api_slot(self, start: ReviewSlot, values: dict) -> ReviewSlot:
+        """WaitTier owns the active tier of this chat. Only a chat begun away needs its seat to restore it."""
+        from ouroboros.review_records import apply_review_model_override
+
+        slot = self.assignment.slot
+        updated = apply_review_model_override(slot, {slot.model_role: {
+            "model": values["model"], "use_local": values.get("use_local", False),
+            "model_account_override": values.get("model_account_override", slot.session_profile)}})
+        if updated.processing_preference is not None:
+            if (start.processing_preference in ACCELERATED_TIERS and updated.processing_preference
+                    and values.get("processing_preference") == ""):
+                updated = replace(updated, processing_preference="", held_processing=None)
+            values["processing_preference"] = updated.processing_preference
+        return updated
 
     def _observe_usage(self, usage: Optional[Dict[str, Any]]) -> None:
         self.attempt_costs.observe(usage, self.usage_observer)
@@ -295,6 +321,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
 
     def __init__(self, assignment: ReviewAssignment, *, llm: Any = None):
         super().__init__(assignment, llm=llm)
+        self._selected_slot = self.assignment.slot
         self._messages: List[Dict[str, Any]] | None = None
         self._chat_kwargs: Dict[str, Any] | None = None
 
@@ -320,9 +347,8 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 "model": slot.model,
                 "chat_conversation_id": self.assignment.call_id,
                 "model_role": slot.model_role,
-                "model_account_override": slot.session_profile,
+                **self._api_binding(),
                 "reasoning_effort": slot.effort,
-                "processing_preference": slot.processing_preference,
                 "max_tokens": int(request.max_tokens or slot.max_tokens),
                 "temperature": request.temperature if request.temperature is not None else slot.temperature,
                 "no_proxy": bool(request.no_proxy),
@@ -361,7 +387,17 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
             raise _deadline_exhausted_error()
         from ouroboros.remote_recipients import seated_review
 
-        with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), seated_review(self.assignment.slot):
+        slot, waiter = self.assignment.slot, current_model_wait()
+
+        def reprepare(values):
+            # Retry on the acting route. Keep the original catalog seat for seated_review.
+            self.assignment = replace(self.assignment, slot=self._prepare_api_slot(slot, values))
+            self._chat_kwargs = None
+            return values
+
+        preparation = (waiter.register_reprepare(slot.model_role, reprepare)
+                       if waiter and slot.held_processing else nullcontext())
+        with bind_api_review_paid_stamp(self.assignment.dispatch_stamp), preparation, seated_review(self._selected_slot):
             try:
                 msg, usage = chat(**chat_kwargs)
             except BaseException as exc:
@@ -662,6 +698,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     delivery_facts = invocation.source_delivery if invocation.source_delivery is not None else {}
     continuations, session_usages = [], []
     start_attempted = remote_unrun = claimed = fresh_credit = False  # handoff and proven non-admission are separate facts
+    reserved = False
     author = continuation_send_source(invocation)
     launch_source = author or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
     registration_resolution = None
@@ -680,6 +717,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 record, run_request, started_custody, root=root, prompt=review_rejoin_prompt(prompt, run_request, source_request),
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
+            reserved = not run_id and first_handoff(record)  # A preparation failure leaves this seat's claim open.
             delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
             state.update(service_gap_fact(source_request))
             shape = recorded_review_shape(run_request)  # replay original rights and checking copy
@@ -764,7 +802,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                         work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
                         **review_prepaid_start(invocation, run_request, first=unrequested and not recovering),
                         **usage_custody, **checking.get("custody", {}), **seat_engine, **claim_fields)
-                except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
+                except BillingAuthorityUnavailable as exc:  # before this write or POST; a reservation may already exist
                     raise ReviewRouteUnavailable(f"{exc}; the delegated review session was NOT started",
                                                  code="billing_authority_unavailable") from exc
                 except BaseException as exc:  # an ambiguous write can be replayed; a registry refusal preceded the write
@@ -889,7 +927,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         }
     except BaseException as failure:
         registry_preparation.close()
-        exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
+        exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering, reserved=reserved,
                                          claimed=claimed, attempted=start_attempted, run_id=run_id, unrequested=unrequested)
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""

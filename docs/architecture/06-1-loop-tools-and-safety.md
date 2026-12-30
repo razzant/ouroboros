@@ -27,7 +27,7 @@ Code: `loop.py`, `agent.py`, `agent_task_pipeline.py`, `post_task_synthesis.py` 
 
 **When I must choose.** Most other holds end only when I call `finish_task` with `finish` or `stop` and the whole `answer` or its `answer_sha256`. The host asks for this when, among other things, the evidence has changed, a skill of mine is not ready, or another model took over my work. Other calls in the same reply all run; the finish stands only if none of their results has to be read first.
 
-**The last read of the evidence** comes just before an ordinary finish goes out. If the effects of my calls, plan reviews, helpers' results or checks have changed since the answer was kept, the host hands it back to me. A forced ending, as at a limit, keeps the text but records it as not accepted. An effect counts only from a recorded tool result or an exact reference, never from my words.
+**The last read of the evidence** comes just before an ordinary finish goes out. If the effects of my calls, plan reviews, helpers' results or checks have changed since the answer was kept, the host hands it back. A forced ending, as at a limit, keeps the text but records it as not accepted. An effect counts only from a recorded tool result or an exact reference, never from my words.
 
 **My own stop** delivers the unfinished work I chose. The host buys no review and no model call for it and leaves my helpers running. The goal is recorded as failed, with my reason. New words of my human can still hand it back.
 
@@ -39,15 +39,15 @@ Code: `loop_delivery.py`, `outcomes.py` (what an ending means), `loop_nudges.py`
 
 ### What the host tells me each round
 
-A row of facts closes each ordinary request, such as the room, the model, money, clocks and my focus line. As a rule a notice comes when 50, 25 or 10 percent of a time or money limit is left, and never buys a round of its own. The host adds no regular questions, self-checks or advice, because they would break the cache and leave useless records.
+A row of facts closes each ordinary request, such as the room, money, clocks, my focus line and the model with who chose it: the host as a fallback, even one on trial, my human on a card, or I, citing them or not. For a chat's saved model it names nobody. As a rule a notice comes when 50, 25 or 10 percent of a time or money limit is left, and never buys a round of its own. The host adds no regular questions, self-checks or advice: they would break the cache and leave useless records.
 
-Code: `task_pacing.py`.
+Code: `task_pacing.py`, `lead_fact.py`.
 
 ### When a provider or a limit ends the work
 
-**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown`; to repeat it could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota that last text is as a rule not used, because my human can continue such work only from the host's notice.
+**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown`; to repeat it could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota that text is as a rule not used: my human can continue such work only from the host's notice.
 
-**One last answer.** At a round limit, in the grace before a time limit, at a Wrap up (a Stop with one last turn) or after a failed provider the host asks me for one last answer without tools, if the call can still succeed: not after a refusal for quota or sign-in, or while a request is still unknown. A spent budget pauses the work instead where that is possible (§6.8). My reply counts if it is plain text or one `finish_task`; if it asks for another tool, nothing in it is carried out. Words of my human that arrive meanwhile normally bring one more call. Stop now allows no such call and takes precedence.
+**One last answer.** At a round limit, in the grace before a time limit, at a Wrap up (a Stop with one last turn) or after a failed provider the host asks me for one without tools, if the call can still succeed: not after a refusal for quota or sign-in, or while a request is unknown. A spent budget pauses the work instead where possible (§6.8). My reply counts if it is plain text or one `finish_task`; if it asks for another tool, nothing in it is carried out. New words of my human normally bring one more call. Stop now allows no such call and takes precedence.
 
 **Whose words the result holds** is in `terminal_origin`: `model_final` for mine, `host_salvage` for unfinished text of mine, `host_notice` for the host's own. Only `model_final` can be spoken in an outside chat.
 
@@ -192,7 +192,7 @@ The host counts imports, knowledge changes and unlisted direct turns. To fit 512
 
 **All skip** starting or resuming helpers, taking their patches, messages between works or to my human in the app, browser clicks (even Submit), fills and selections, and reads declared by a reviewed skill manifest or configured MCP server. `readOnlyHint: true` is the server's claim.
 
-**Outside Cyber Pro** only my human changes levels, checkers and rules. Browser pages cannot post to these controls. In Cyber Pro I may change them, usually for later work.
+**Outside Cyber Pro** only my human changes levels, rules, checkers and whose Fast each uses. Browser pages cannot set them. In Cyber Pro I may, usually for later work.
 
 Code: `safety.py` (`TOOL_POLICY`), `safety_evidence.py`, `safety_wake.py`, `owner_citation.py`, `safety_config.py`.
 
@@ -220,6 +220,6 @@ A deployment can disable the card and DANGEROUS repeat. That repeat alerts my hu
 
 **No verdict** normally holds the call (`SAFETY_UNAVAILABLE`), including failed masks, unverifiable wake records and overflow. The checker may have a smaller window. Arguments stay whole. My human's card can release an unflagged message or MCP call. In Cyber Pro other unflagged calls, even GitHub comments, usually run with `SAFETY_NOTE`. A missing checker or failed local stand-in can let even unflagged messages pass with that note, except on wake views, an explicit checker or my own life at "+ Commands".
 
-**After a flag** an optional second checker (`OUROBOROS_MODEL_SAFETY_RECHECK`, absent on managed checks) reads the same brief without the verdict. Its verdict, if any, replaces the first.
+**After a flag** the optional unmanaged second checker (`OUROBOROS_MODEL_SAFETY_RECHECK`, else a marked agent here) reads the same brief blind at its own tier (§6.2). Its verdict wins if it answers.
 
 Code: `prompts/SAFETY.md` (rules), `safety.py`, `safety_records.py` (work flags).

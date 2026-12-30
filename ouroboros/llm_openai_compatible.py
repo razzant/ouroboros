@@ -947,7 +947,7 @@ def openrouter_web_search_server_tool(
     the server tool's per-use charge leaves the reservation unknown (``llm_routing.carries_add_on_charge``)."""
 
     from ouroboros.net_transport import web_search_openai_client
-    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.search_routes import search_processing_preference
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
@@ -956,10 +956,10 @@ def openrouter_web_search_server_tool(
 
     include_metadata = target is not None
     target = dict(target) if target is not None else {
-        "provider": "openrouter", "usage_model": model, "resolved_model": model,
+        "provider": "openrouter", "usage_model": model, "resolved_model": model, "_explicit_settings": True,
         "api_key": api_key, "base_url": PUBLIC_OPENROUTER_BASE_URL}
     target.update(openrouter_transport(target["base_url"], include_metadata=include_metadata))
-    target["processing_preference"] = resolve_processing_preference("websearch", override=processing_preference)
+    target["processing_preference"] = search_processing_preference(target, model, processing_preference)
 
     client = web_search_openai_client(
         api_key=target["api_key"],

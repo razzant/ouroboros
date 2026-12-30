@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from ouroboros import claudexor_daemon, server_restart, store_switch, update_impact, update_qualification
+from ouroboros import claudexor_daemon, server_restart, store, store_switch, update_impact, update_qualification
 from ouroboros.gateway import control
 from supervisor import git_ops, update_merge
 from tests.test_git_lock_owners import _commit, _repo
@@ -131,18 +131,32 @@ def test_merge_and_replacement_disclose_their_own_pin(scene, monkeypatch):
 def test_the_live_pin_read_keeps_stop_aware_git(scene, monkeypatch):
     """Astra C10: Apply's and Restore's pin read runs through the tracked Git runner (Stop refuses or ends it), parsed
     by the one parser; a refused admission leaves the pin unknown, never invented."""
-    _repo, plan, _stops = scene
+    from ouroboros import config
+    from ouroboros.gateway import engine_connections
+
+    repo, plan, _stops = scene
+    monkeypatch.setattr(config, "REPO_DIR", repo)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
     real, ran = git_ops._run_git_process_bounded, []
 
     def tracked(cmd, **kw):
-        ran.append(cmd[1:3])
+        env = kw["env"]
+        ran.append((cmd[1:3], env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_ALLOW_PROTOCOL")))
         return real(cmd, **kw)
 
     monkeypatch.setattr(git_ops, "_run_git_process_bounded", tracked)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: Gateway(("4.5.0", "b" * 40)))
+    restore = engine_connections._remote_impact("HEAD", engine=True)
+    assert restore["target"] == plan["target_sha"] and restore["engine"]["target"]["version"] == "4.6.0"
+    assert (["rev-parse", "--verify"], "1", "") in ran
+    assert (["cat-file", "-p"], "1", "") in ran
+    ran.clear()
     assert update_impact.update_effects(plan)["engine"]["target"]["version"] == "4.6.0"
-    assert ["cat-file", "-p"] in ran, "the pin is read through the tracked runner"
+    assert (["cat-file", "-p"], None, "file") in ran, "Apply keeps its own transport"
     monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda *_a, **_kw: (127, b"", "admission closed by Stop"))
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert impact["target"] is None and impact["action"] == "unknown" and impact["lines"]
     effects = update_impact.update_effects(plan)
     assert effects["engine"]["target"] is None and effects["engine"]["action"] == "unknown"
 
@@ -332,7 +346,7 @@ def test_an_engine_in_journal_recovery_is_never_said_to_be_serving(scene, monkey
 def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, monkeypatch, remote_lines):
     from types import SimpleNamespace
 
-    from ouroboros import config, remote_engines
+    from ouroboros import config, maintenance_jobs, remote_engines
     from ouroboros.gateway import engine_connections
 
     repo, plan, _stops = scene
@@ -354,11 +368,23 @@ def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, 
     assert unresolved["source_sha"] == "" and "no-such-ref did not resolve to a commit" in unresolved["error"]
     assert unresolved["lines"][0].startswith("The engine effect of this change could not be checked: the selected "
                                              "version could not be resolved.")
+    # The saved calls a version from before their dense form cannot read, once there are any: said with their number.
+    impact = lambda sha: engine_connections._remote_impact(sha, engine=True)["records"]["lines"]  # noqa: E731
+    with store.open_store(config.DATA_DIR, write=True) as txn:
+        maintenance_jobs.forget_in(txn, "call_records", "began", "totals")
+    assert impact(plan["target_sha"]) == []
+    maintenance_jobs.record(config.DATA_DIR, "call_records", began="2026-12-30T00:00:00Z")  # a walk that died before it counted
+    assert ["saved model and tool calls of finished tasks until" in line for line in impact(plan["target_sha"])] == [True]
+    maintenance_jobs.record(config.DATA_DIR, "call_records", totals={"calls": {"compressed": 4100, "saved_bytes": 7}})
+    assert ["4,100 finished tasks" in line for line in impact(plan["target_sha"])] == [True]
+    assert ["could not be checked" in line for line in impact("no-such-ref")] == [True]
+    assert impact(_commit(repo, "knows the dense form", {"ouroboros/task_source_dense.py": "SCHEMA_VERSION = 2\n"})) == []
     # Update and Replace say the engine from their own preflight: without engine=1 no handshake and no field (C9).
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("Update pays no handshake"))
     request = SimpleNamespace(query_params={"target": plan["target_sha"]})
     answer = json.loads(asyncio.run(engine_connections.api_update_remote_impact(request)).body)
     assert "engine" not in answer and (answer["supported"], answer["lines"]) == (not remote_lines, remote_lines)
+    assert "4,100 finished tasks" in answer["records"]["lines"][0], "Replace lands on that version exactly and says it"
 
 
 def test_an_inspection_tells_a_fresh_home_from_one_that_could_not_be_examined(tmp_path, monkeypatch):

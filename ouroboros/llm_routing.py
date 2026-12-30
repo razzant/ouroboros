@@ -133,13 +133,14 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
             "supports_generation_cost": False, "connection": route.connection,
             **({"_density_engine": engine_scope} if engine_scope else {}),
         }
-    # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
-    overridden = explicit_settings or api_key_override is not None
     from ouroboros.route_choice import witnessed_settings_snapshot
 
-    witnessed = None if overridden else witnessed_settings_snapshot()
-    if provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None:
+    # A client key replaces only built-in OpenRouter's runtime key. Other routes retain their own witness.
+    use_client_key = provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None
+    if use_client_key:
         snapshot["OPENROUTER_API_KEY"] = api_key_override
+    overridden = explicit_settings or use_client_key
+    witnessed = None if overridden else witnessed_settings_snapshot()
     rows = connection_rows(configured(CONNECTIONS_KEY, None))
     get = connection_values(route, configured, rows)
     if provider == "anthropic":
@@ -174,8 +175,9 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         **({"profile": target["profile"]} if kimi_code.is_kimi_profile(target) else {})}
     if include_queue_aliases and provider == "openai-compatible" and (aliases := _queue_aliases(target, configured, rows)):
         target["_queue_aliases"] = aliases
-    if witnessed is not None:
-        proven = settings_snapshot() == witnessed  # every read above was of that one document
+    if witnessed is not None or (not overridden and witnessed_settings_snapshot() is not None):
+        # A first save during an environment read is also a mixed reading.
+        proven = witnessed is not None and settings_snapshot() == witnessed
         if account := (connection_dispatch_account(route, witnessed) if proven else ""):
             target["dispatch_account"] = account
         elif proven:
@@ -520,6 +522,7 @@ class _ProviderRoutingMixin:
         model_turn_state: Any = None,
         stream: bool = False,
         tools_optional: bool = False,
+        follow_settings_slot: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send remote chat. ``no_proxy`` asks for a client of this one call, closed after it, with no live catalogue or
         tariff read beside it; the way to the provider is the process's (``net_transport.reaches_directly``).
@@ -539,6 +542,7 @@ class _ProviderRoutingMixin:
                 model_operation_observer=model_operation_observer,
                 model_account_override=model_account_override,
                 model_turn_state=model_turn_state,
+                **({"follow_settings_slot": False} if not follow_settings_slot else {}),
             )
         if target.get("provider") == "anthropic":
             return self._chat_anthropic(
@@ -747,7 +751,7 @@ class _ProviderRoutingMixin:
     ) -> Dict[str, Any]:
         target = resolve_target(model, settings, api_key_override=self._api_key_override)
         expected = _EXPECTED_CONNECTION.get()
-        if (expected is not None and settings is None and self._api_key_override is None
+        if (expected is not None and settings is None and not target.get("_explicit_settings")
                 and expected[0] == str(model)):
             if target_connection_identity(target) != expected[1]:
                 from ouroboros.llm_attempt import ConnectionUnavailable

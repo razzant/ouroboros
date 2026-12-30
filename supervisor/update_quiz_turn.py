@@ -1,4 +1,4 @@
-"""A late quiz answer with a proven pre-admission Apply refusal: queue its original first turn."""
+"""Keep a late answer and its original conversation together across an update or Restart."""
 
 from __future__ import annotations
 
@@ -149,52 +149,69 @@ def _opening(root, task: dict):
     from ouroboros.owner_relay import owner_row_source
 
     ref = task.get("origin_message_ref") or {}
-    chat, message = task["chat_id"], ref.get("client_message_id")
+    chat, message = ref.get("chat_id"), ref.get("client_message_id")
     stored = accepted_row(root, chat, message) if message else None
     late = late_answer_ref(task["metadata"].get("late_answer")) or {}
     if (stored is None or not late.get("answer_snapshot") or not ref.get("row_sha256")
             or proven_publication(late["answer_snapshot"]["quiz"]) != chat
             or owner_row_source(stored.row)[0] != ref or late_answer_ref(stored.row.get("late_answer")) != late):
         raise ValueError("the accepted quiz opening does not match")
+    if chat != task["chat_id"]:
+        from ouroboros.project_placement import applied_placement
+        from ouroboros.projects_registry import project_binding_for_task
+
+        binding = project_binding_for_task(root, task["id"], strict=True) or {}
+        if (not binding.get("placement_admission") or binding.get("source_ref") != ref
+                or binding["bound_at"] != applied_placement(task)
+                or (binding["project_id"], binding["project_chat_id"]) != (task.get("project_id"), task["chat_id"])):
+            raise ValueError("the quiz turn has no matching Project move")
     return stored
+
+
+def remember_answer(root, task: dict, opening) -> None:
+    """Before publication, outside Q. The task can move to another room before its first step."""
+    from ouroboros.owner_relay import source_words
+
+    metadata = task["metadata"]
+    if words := source_words(opening.row):
+        metadata["origin_message_text"] = words  # the cross-room binding requires the verified original
+    metadata[WINDOW] = opening.seq
+    # An accepted withdrawal survives the owner turning off the bridge before the next boot.
+    try:
+        metadata[_MIRRORS] = list(_owner_phone_rooms(root).items())
+    except (OSError, RuntimeError, ValueError):
+        metadata[_MIRRORS] = None  # still queue the answer; no inference from an incomplete interval
+
+
+def prepare_quiz_intake(root, task: dict, *, live: bool = False) -> bool:
+    """The same interval follows an assisted turn whether a worker takes it here or after Restart."""
+    from ouroboros.server_control import panic_termination_requested
+    from supervisor.active_activity import reply_expected
+    from supervisor.conversation_lane import prepare_waiting_project, stamp_conversation_seed
+
+    opening = None
+    try:
+        opening = _opening(root, task)
+        if not live:
+            prepare_waiting_project(root, task)
+            task["drive_root"] = str(root)
+            stamp_conversation_seed(task, opening.row["client_message_id"], quiet=False,
+                                    reply_expected=reply_expected(task), census={})
+        remember_answer(root, task, opening)
+        return True
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        log.warning("Update quiz %s: opening not confirmed", task["id"], exc_info=True)
+        if not panic_termination_requested():
+            _notice(root, task, verified_opening=opening is not None)
+        return False
 
 
 def defer_quiz_turn(root, task: dict, return_id: str | None) -> None:
     """Enter normal durable queue custody once, never replaying an uncertain save or an already-entered turn."""
     from ouroboros.server_control import panic_termination_requested
     from supervisor import queue
-    from supervisor.active_activity import reply_expected
-    from supervisor.conversation_lane import stamp_conversation_seed
 
-    opening = None
-    try:
-        opening = _opening(root, task)
-        if pid := task.get("project_id"):
-            from ouroboros.project_admission import project_admission_view
-            from ouroboros.workspace_admission import room_lens_applies
-
-            # Check the saved answer's actual room before Q. The queue checks the same basis at append,
-            # then freezes it, including the empty folder. No fallback to a legacy or re-derived basis.
-            basis = project_admission_view(root, pid, frozen=not room_lens_applies(task))
-            if basis["project"]["chat_id"] != task["chat_id"]:
-                raise ValueError("The Project does not match the accepted answer's room.")
-            task["_project_admission"] = basis
-        metadata = task["metadata"]
-        metadata[WINDOW] = opening.seq
-        # An accepted withdrawal survives the owner turning off the bridge before the next boot.
-        try:
-            metadata[_MIRRORS] = list(_owner_phone_rooms(root).items())
-        except (OSError, RuntimeError, ValueError):
-            metadata[_MIRRORS] = None  # still queue the answer; no inference from an incomplete interval
-        task["drive_root"] = str(root)
-        stamp_conversation_seed(task, opening.row["client_message_id"], quiet=False,
-                                reply_expected=reply_expected(task), census={})
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-        log.warning("Update quiz %s: queue admission refused before saving", task["id"], exc_info=True)
-        if not panic_termination_requested():
-            _notice(root, task, verified_opening=opening is not None)
-        return
-    if panic_termination_requested():
+    if not prepare_quiz_intake(root, task) or panic_termination_requested():
         return
     try:
         row = queue.enqueue_with_admission_receipt(task, durable=True, update_return_id=return_id or "")
@@ -368,7 +385,7 @@ def post_answer_context(root: Any, task: dict) -> list[dict]:
     opening = _opening(root, task)
     if opening.seq != task["metadata"][WINDOW]:
         raise ValueError("the accepted quiz position changed")
-    chat = task["chat_id"]
+    chat = opening.row["chat_id"]
     late = opening.row["late_answer"]
     block = late["answer_snapshot"]["quiz"]
     start = block.get("answer_chat_start")
@@ -489,7 +506,9 @@ def append_post_answer_context(ctx, messages: list) -> None:
     else:
         try:
             rows = post_answer_context(canonical_data_root(ctx), {
-                "id": binding["task_id"], "metadata": metadata, "origin_message_ref": origin, "chat_id": origin["chat_id"],
+                "id": binding["task_id"], "metadata": metadata, "origin_message_ref": origin,
+                "chat_id": getattr(ctx, "current_chat_id", None) or origin["chat_id"],
+                "project_id": getattr(ctx, "project_id", None),
             })
             ctx._update_quiz_post_answer = _retain_interval(ctx, binding, rows)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
@@ -522,7 +541,9 @@ def _retain_interval(ctx, binding: dict, rows: list) -> dict:
     def retain(current):
         metadata = current.get("metadata") or {}
         origin = current.get("origin_message_ref") or metadata.get("origin_message_ref")
-        if (current.get("status") != STATUS_RUNNING or current.get("task_attempt") != ctx.task_attempt
+        # An initial direct carrier has no queue attempt on its input and records physical attempt zero.
+        attempt = 0 if ctx.task_attempt is None else ctx.task_attempt
+        if (current.get("status") != STATUS_RUNNING or current.get("task_attempt") != attempt
                 or WINDOW not in metadata or waiting_answer_binding(ctx.task_id, metadata, origin) != binding):
             raise ValueError("the waiting answer's own task or attempt is not current")
         return None if current.get(ANSWER_INTERVAL) == saved else {**current, ANSWER_INTERVAL: saved}

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from functools import wraps
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -11,7 +12,8 @@ from prompt_toolkit.utils import get_cwidth
 
 from ouroboros import cli_interactive as cli
 from ouroboros import cli_interactive_wire as wire
-from ouroboros.cli_rooms import Room
+from ouroboros.cli_rooms import ROOM_OPTIONS, Placement, Room
+from ouroboros.cli_work_controls import Control
 from tests._terminal_gateway import Gateway as LoopbackGateway
 from tests._terminal_gateway import Pty
 
@@ -30,6 +32,9 @@ class Editor:
         self.choice = "1"
 
     def refresh(self):
+        pass
+
+    def open_room(self, _chat):
         pass
 
     def say(self, text, _tone=""):
@@ -335,6 +340,10 @@ async def test_send_rechecks_the_addressed_project_without_a_socket_signal(attac
     assert not ws.frames and not any("You:" in line for line in session.term.lines)
     assert view.staged == [FILE] and view.reply == REPLY and session.term.draft == "The intended message"
     assert gateway.reads("projects") == [{"id": "notes"}]
+    if fault == "profile":
+        assert session.ws is None and not session.online and not session.profile_heard.is_set()
+    else:
+        assert session.ws is ws and session.online
 
 
 @run_async
@@ -423,6 +432,183 @@ async def test_delayed_project_read_never_sends_after_socket_change_panic_or_exi
     assert not ws.frames and not session.ws.frames
     if during == "new-socket":
         assert session.term.draft == "Must not leave this editor"
+
+
+MOVED = "This installation no longer owns the recorded address. Reopen the terminal."
+OTHER_WORDS = {**page(row("Words of another profile", 1)), "profile_scope": "another-profile"}
+
+
+async def first_choice(session, monkeypatch, placement):
+    """A started session chooses its first room: its socket is open and has named the data profile."""
+    session.view, session.rooms, session.profile = None, {}, ""
+    session.ready = session.online = session.baseline = False
+    session.first_connection.set()
+    session.net_task = asyncio.create_task(asyncio.Event().wait())  # the socket's own reader
+    monkeypatch.setattr(cli.cli_rooms, "place", lambda *_: placement)
+    session.start_modal(session.choose_room(first=True))
+    await asyncio.wait_for(session.modal, 1)
+
+
+async def assert_reopen_only(session, ws):
+    """The socket is left and carries nothing more, the words stay in the editor, and the reason was said once."""
+    await asyncio.gather(session.net_task, return_exceptions=True)
+    assert session.net_task.cancelled() and session.ws is None and not (session.ready or session.online)
+    assert not session.profile_heard.is_set() and not session.socket_profile
+    session.new_send("Unsent words")
+    assert session.term.draft == "Unsent words" and not session.writes and not ws.frames
+    assert "Reopen the terminal" in session.status(80)
+    assert sum("Reopen the terminal" in line for line in session.term.lines) == 1
+    assert "Words of another profile" not in session.term.lines
+
+
+@run_async
+@pytest.mark.parametrize("placement", [
+    Placement(room=PROJECT, profile="another-profile"),
+    Placement(note="No open Project matches.", options=ROOM_OPTIONS, profile="another-profile"),
+], ids=["its-room", "an-offer"])
+async def test_a_folder_answer_of_another_profile_neither_opens_nor_asks(attached, monkeypatch, placement):
+    session, _, gateway, ws = attached()
+    await first_choice(session, monkeypatch, placement)
+    assert session.view is None and not gateway.requests and len(session.term.lines) == 1
+    await assert_reopen_only(session, ws)
+
+
+@run_async
+async def test_a_room_opens_only_on_the_profile_that_answered_about_its_folder(attached, monkeypatch):
+    session, _, gateway, ws = attached()
+
+    async def reconnected():  # since that answer the address serves other data, with a Project at the same address
+        session.socket_profile = "another-profile"
+        return {"profile_scope": "another-profile", "projects": [gateway.project.copy()]}
+
+    gateway.project_hook, gateway.history = reconnected, OTHER_WORDS
+    await first_choice(session, monkeypatch, Placement(room=PROJECT, profile=PROFILE))
+    await asyncio.wait_for(session.sync_task, 1)
+    await assert_reopen_only(session, ws)
+
+
+@run_async
+@pytest.mark.parametrize("scope", ["", PROFILE], ids=["unscoped", "scoped"])
+@pytest.mark.parametrize("change, opens", [({}, True), ({"name": "Renamed"}, True), ({"routing_generation": 8}, False)],
+                         ids=["as-answered", "renamed", "rebound"])
+async def test_an_answered_room_opens_while_it_keeps_its_binding(attached, monkeypatch, scope, change, opens):
+    session, _, gateway, _ = attached()
+    named = {"profile_scope": scope} if scope else {}
+    session.socket_profile = scope
+    if not scope:
+        session.profile_heard.clear()  # a server without a data profile names none on its socket either
+    gateway.project_hook = AsyncMock(return_value={"projects": [{**gateway.project, **change}], **named})
+    gateway.history = {**page(row("Saved words", 1)), "profile_scope": scope}
+    await first_choice(session, monkeypatch, Placement(room=PROJECT, profile=scope))
+    await asyncio.wait_for(session.sync_task, 1)
+    assert session.ready is opens and session.outage == ("" if opens else "Room not ready")
+    assert ("Saved words" in session.term.lines) is opens and session.profile == scope
+    assert session.view.room.name == change.get("name", PROJECT.name)
+
+
+@run_async
+@pytest.mark.parametrize("where", ["older-history", "heartbeat", "control", "room-list", "room-profile",
+                                   "reused-room-number"])
+async def test_a_profile_lost_while_the_old_socket_is_open_leaves_nothing_ready_to_send(attached, where):
+    session, view, gateway, ws = attached(PROJECT)
+    session.net_task = asyncio.create_task(asyncio.Event().wait())
+    moved = wire.WrongProfile(MOVED)
+    gateway.state_hook = AsyncMock(side_effect=moved)
+    if where == "older-history":
+        view.older, gateway.history = "older-page", OTHER_WORDS
+        await session.history("")
+    elif where == "heartbeat":
+        await tick(session)
+    elif where == "control":  # the offer is read again first, so no action is posted
+        await session.work_actions.run(session, view, ws, Control("work", "desk", "resume", ("desk",), "", ""), "Work")
+    else:
+        offered = {"projects": [{**gateway.project, "id": "another"}], "complete": True, "basis": "message",
+                   "next_key": None, "total": 1, "remaining": 0, "catalog_revision": None,
+                   "profile_scope": "another-profile" if where == "room-profile" else PROFILE}
+        gateway.request = Mock(side_effect=[moved if where == "room-list" else offered])
+        session.term.ask = AsyncMock(side_effect=["2", "1"])
+        session.submit("/room", None)
+        await asyncio.wait_for(session.modal, 1)
+        gateway.request.assert_called_once_with("POST", "/api/projects/page", {"mode": "cli", "limit": 30})
+        assert session.term.ask.await_count == (2 if where == "reused-room-number" else 1)
+    await assert_reopen_only(session, ws)
+    assert session.view is view and view.room == PROJECT
+
+
+@run_async
+async def test_profile_error_cannot_interrupt_an_outstanding_panic_receipt(attached):
+    session, _, gateway, ws = attached(PROJECT)
+
+    async def lost():
+        session.special("/panic")  # the result arrives just as the ordinary read is cancelled
+        raise wire.WrongProfile(MOVED)
+
+    session.net_task = asyncio.create_task(asyncio.Event().wait())
+    gateway.project_hook = lost
+    gateway.panic = AsyncMock(return_value=None)
+    session.sync()
+    await asyncio.gather(session.sync_task, return_exceptions=True)
+    assert session.ws is ws and not session.net_task.done()
+    gateway.panic.assert_awaited_once_with(ws)
+    session.receive({"type": "panic_accepted", "persisted": True})
+    await asyncio.wait_for(session.panic_task, 1)
+    assert session.panic_saved and any("Panic accepted" in line for line in session.term.lines)
+    session.net_task.cancel()
+
+
+@run_async
+@pytest.mark.parametrize("entry", ["room", "url", "unknown-folder"])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_picker_checks_the_socket_before_showing_any_project(attached, entry, monkeypatch, legacy):
+    session, _, gateway, ws = attached()
+    other = {"projects": [{**gateway.project, "name": "Private name"}],
+             "profile_scope": "another-profile", "complete": True}
+    if legacy:
+        contract = {"abi_version": "7.0", "http": [{"method": "GET", "path": "/api/projects"}]}
+        gateway.request = Mock(side_effect=[wire.WireError("Missing", 404), contract, other])
+    else:
+        gateway.request = Mock(return_value={**other, "basis": "message", "next_key": None, "total": 1,
+                                             "remaining": 0, "catalog_revision": None})
+    session.term.ask = AsyncMock(side_effect=["2", None])
+    if entry == "room":
+        session.net_task = asyncio.create_task(asyncio.Event().wait())
+        session.submit("/room", None)
+        await asyncio.wait_for(session.modal, 1)
+    else:
+        placement = cli.cli_rooms.place(gateway, "" if entry == "url" else os.getcwd())
+        assert placement.profile is None
+        await first_choice(session, monkeypatch, placement)
+    assert session.term.ask.await_count == 1  # neither the title nor the folder reached the second prompt
+    await assert_reopen_only(session, ws)
+
+
+@run_async
+@pytest.mark.parametrize("read", ["older-history", "state", "send", "sync"])
+@pytest.mark.parametrize("left", ["socket", "room"])
+async def test_a_late_profile_error_of_a_left_socket_or_room_keeps_the_current_one(attached, read, left):
+    session, view, gateway, _ = attached(PROJECT if read in ("send", "sync") else Room())
+    view.older = "older-page"
+
+    async def late(*_query):
+        if left == "socket":
+            session.ws = Socket()
+        else:
+            session.view = cli.RoomView(PROJECT)
+        raise wire.WrongProfile(MOVED)
+
+    gateway.history_hook = gateway.state_hook = gateway.project_hook = late
+    if read == "send":
+        session.new_send("Keep my draft")
+        await asyncio.gather(*session.writes)
+        assert session.term.draft == "Keep my draft" or view.recoveries
+    elif read == "sync":
+        session.sync()
+        await session.sync_task
+    else:
+        await (session.history("") if read == "older-history" else session.read_state(report=False))
+    assert session.ready and session.online and not session.outage
+    if read != "send":
+        assert not session.term.lines
 
 
 @run_async

@@ -72,11 +72,29 @@ def _owner_revision(ctx: Any) -> int:
     return owner_input_revision(ctx.tools._ctx)
 
 
-def binding(ctx: Any) -> list:
+def binding(ctx: Any, *, failed_call: Mapping[str, Any] | None = None) -> list:
     from ouroboros.lead_fact import named_route_binding
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.provider_models import provider_for_model
     waiter = current_model_wait()
     role = ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main"
+    model, use_local = str(ctx.active_model or ""), bool(ctx.active_use_local)
+    if failed_call is not None and not use_local and provider_for_model(model, use_local=False) == "claudexor":
+        from ouroboros.compatible_profiles import _same_route_dest
+        req = None
+        if (isinstance(failed_call, Mapping) and isinstance(failed_call.get("requested_profile"), str)
+                and (not failed_call.get("model") or _same_route_dest((failed_call.get("model"), bool(failed_call.get("use_local"))), (model, False)))):
+            req = failed_call["requested_profile"].strip()
+        if req is None and (chk := getattr(ctx, "checked_account", None)) is not None and not getattr(chk, "unresolved_hold", False):
+            req = str(chk).strip()
+        if (req is None and (failed_call is not None or role.startswith("fallback:"))
+                and (plan := getattr(ctx, "context_fit_plan", None)) is not None
+                and hasattr(plan, "account_pin") and plan.account_pin is not None and not getattr(plan, "account_pin_unverified", False)
+                and (not getattr(plan, "model", "") or _same_route_dest((plan.model, False), (model, False)))
+                and (not getattr(plan, "model_role", "") or plan.model_role == role)):
+            req = str(plan.account_pin).strip()
+        if req is not None:
+            return [model, False, req]
     return list(named_route_binding(ctx.active_model, ctx.active_use_local, role,
                               overrides=waiter.overrides if waiter else None, tool_ctx=ctx.tools._ctx))
 
@@ -633,7 +651,7 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     if record is None:
         first_call = usage.get("_last_llm_failure") or {}
         usage[KEY] = {"stage": "informed", "owner_revision": _owner_revision(ctx),
-                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
+                      "tried": [binding(ctx, failed_call=first_call)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
         _save_step(ctx)  # facts and allowance are one saved transition

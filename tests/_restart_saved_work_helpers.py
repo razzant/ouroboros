@@ -39,6 +39,15 @@ def _ack(root, transaction_id):
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
+    host = restart_runtime(tmp_path, monkeypatch)
+    monkeypatch.setattr(host.queue, "prepare_root_billing", lambda task: None)
+    monkeypatch.setattr(host.workers, "repo_writer_admission_closed", lambda: "")
+    monkeypatch.setattr(host.workers, "repo_writer_task_allowed", lambda task: True)
+    return host
+
+
+def restart_runtime(tmp_path, monkeypatch):
+    """Isolate the queue and requester, keeping real billing and writer admission."""
     import server
     from ouroboros import server_restart
     from ouroboros.task_results import write_task_result
@@ -55,9 +64,6 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(server_restart, "_restart_requested", threading.Event())
     monkeypatch.setattr(control_runtime, "run_cmd", lambda *a, **k: "a" * 40)
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 10.0)
-    monkeypatch.setattr(queue, "prepare_root_billing", lambda task: None)
-    monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
-    monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)
     task = {"id": "requester", "root_task_id": "requester", "type": "task", "_attempt": 1}
     workers.RUNNING["requester"] = {"task": task, "attempt": 1, "last_heartbeat_at": time.time()}
     write_task_result(tmp_path, "requester", "running", task_attempt=1)

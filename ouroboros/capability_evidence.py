@@ -1415,22 +1415,12 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
 
 def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None,
           include_response_limit: bool = True, **route) -> CapabilityEvidence:
-    """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
+    """A window acknowledgement precedes metadata and the pool minimum and leaves output discovery independent.
+    Role declarations apply in ``response_limits.resolve_role_window``, then observations in ``context_window.window_authority``.
 
-    The route's acknowledgement precedes fresh metadata and a failed Auto read's pool minimum. Role declarations
-    apply in ``response_limits.resolve_role_window``; ``context_window.window_authority`` combines the chosen
-    declaration with serving facts and settled observations.
-
-    One catalog read serves both: a read that answered also states the output limit, and a read that failed (live, its
-    ten-minute record, or a live failure that kept an exact prior record stale) is named by it, so neither is
-    repeated. After a failed read a fetching probe of an unpinned
-    Auto route plans by the pool's smallest fresh statement (``_pool_bound``); a reader that may not fetch keeps it unknown.
-    A pin keeps the fresh record of its profile and account fingerprint instead (``_pinned_record``), and that
-    account's output limit only from its own records: the failed read is the pin's, never written as that account's.
-
-    ``ask``: the route's own question (Auto, or the pin) when ``options`` name the exact account a send will prefer
-    (its identity). That account's fresh record answers without a question; otherwise ``ask`` is asked, so a
-    preference never becomes a pin, and the pool bound or the pin's record follow that question.
+    One catalog read serves both limits. On failure only a fetching probe can borrow Auto's smallest
+    fresh statement or the pinned profile's own account record. Its failure stays with the question.
+    With a preferred identity in ``options``, a miss returns to the original ``ask`` (Auto or pin).
     """
     from ouroboros.response_limits import probe_response_limit
 
@@ -1455,11 +1445,7 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     catalog = route.get("catalog_window")
     stated = dict((catalog if catalog and catalog.route_fp == evidence.route_fp else evidence).response_limit or {})
     read_failed = read == "failed" or evidence.status == STATUS_FAILED
-    if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
-        evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
-                                      source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
-                                      instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
-                                      sequence_route=evidence.window_sequence_route)
+    keep_server_window(evidence)
     lent = None  # the pin's own record after a failed read: that account's output is read only from its records
     if read_failed and route.get("allow_fetch", True):  # after the server's word: the pool's bound or the pin's record
         pool = _pool_bound(drive_root, evidence, route)
@@ -1470,7 +1456,25 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             and all((evidence.route_fp, evidence.source_id, evidence.credential_profile_id, evidence.account_fingerprint))):
         # The accepted catalog identity and its original date survive either owner override, even at equal sizes.
         evidence.account_window = (evidence.route_fp, evidence.window_tokens, evidence.window_kind, evidence.ts)
-    ack = stored_window_ack(_read(drive_root), evidence.route_fp, **{
+    evidence = apply_window_ack(evidence, route, _read(drive_root))
+    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
+        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
+            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
+    evidence.read = read
+    return evidence
+
+
+def keep_server_window(evidence):
+    if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
+        evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
+            source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
+            instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
+            sequence_route=evidence.window_sequence_route)
+
+
+def apply_window_ack(evidence, route, data):
+    """Apply only the exact route's acknowledgement, also when inspecting a saved snapshot."""
+    ack = stored_window_ack(data, evidence.route_fp, **{
         key: route[key] for key in ("provider", "base_url", "model", "headers", "options") if key in route})
     options = {**(route.get("options") or {}), **{key: getattr(evidence, key)
                for key in _ACCOUNT_BINDING_FIELDS if getattr(evidence, key)}}
@@ -1484,10 +1488,6 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}", route_facts=(
                 {**evidence.route_facts, "ack_window": asserted} if evidence.route_facts.get("requested_load") else evidence.route_facts),
             **{key: str(options.get(key) or "") for key in _ACCOUNT_BINDING_FIELDS})
-    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
-        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
-    evidence.read = read
     return evidence
 
 

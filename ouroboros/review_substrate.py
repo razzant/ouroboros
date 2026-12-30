@@ -319,20 +319,31 @@ class ReviewCoordinator:
         self.usage_ctx = usage_ctx
         # This call's own ledger (``review_price.note_send``), held now with its stamp: a worker admitted later, after
         # mail released its author or an identical reissue installed another, still notes into this call's.
-        self._continuation_sends = getattr(usage_ctx, "_review_continuation_sends", None)
-        paid_stamp = getattr(usage_ctx, "_review_paid_stamp", None)
-        self._review_paid_stamp = (
-            paid_stamp
-            if isinstance(paid_stamp, ReviewPaidStamp) or not callable(paid_stamp)
-            else ReviewPaidStamp(
-                paid_stamp,
-                fail_closed=bool(getattr(paid_stamp, "fail_closed", False)),
-            )
-        )
+        self._continuation_sends = getattr(self.usage_ctx, "_review_continuation_sends", None)
+        stamp = getattr(usage_ctx, "_review_paid_stamp", None)
+        self._review_paid_stamp = (stamp if isinstance(stamp, ReviewPaidStamp) or not callable(stamp)
+                                   else ReviewPaidStamp(stamp, fail_closed=bool(getattr(stamp, "fail_closed", False))))
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
             bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
             reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
+        from ouroboros.review_wave import return_review_call, review_call
+
+        # A panel is prepared once for all its seats. A direct caller has no outer panel.
+        inputs = dict(bind_pending_invocation=bind_pending_invocation, reserved_operations=reserved_operations)
+        if self.usage_ctx is None or hasattr(self.usage_ctx, "_review_author"):
+            return self._run_impl(request, slots, **inputs)
+        producer = copy.copy(self)
+        producer.usage_ctx = review_call(self.usage_ctx)
+        result = None
+        try:
+            result = producer._run_impl(request, slots, **inputs)
+            return result
+        finally:
+            return_review_call(self.usage_ctx, producer.usage_ctx, result.actors if result else ())
+
+    def _run_impl(self, request: ReviewRequest, slots: List[ReviewSlot], *,
+                  bind_pending_invocation=None, reserved_operations=None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -444,8 +455,11 @@ class ReviewCoordinator:
             )
             else self.usage_ctx
         )
-        # A known attempt's ID travels with its producers, even after the caller's next invocation.
+        # Only a rejoin has a prior START. Plan carries its own record on the request.
         record_id = self._rejoined_record_id(request)
+        if (not request.reconcile_only and request.retry_key
+                and request.retry_key == getattr(self.usage_ctx, "_current_review_retry_key", "")):
+            record_id = getattr(self.usage_ctx, "_current_review_record_id", "")
         actors = run_custodied_review_slots(
             request=request, slots=slots,
             usage_ctx=custody_usage_ctx, reserved_operations=reserved_operations,
@@ -864,8 +878,10 @@ class ReviewCoordinator:
             publish_seat_execution(request, slot, actor, self.usage_ctx,
                                    fallback_root=self._custody_drive_root(), record_id=record_id)
         else:
+            from ouroboros.review_wave import observe_review_execution
             from ouroboros.subagent_metric_events import review_execution
             try:  # a measurement never decides a pending drain
+                observe_review_execution(self.usage_ctx, request.surface, slot, actor, record_id)
                 review_execution(request, slot, actor, self.usage_ctx, fallback_root=self._custody_drive_root())
             except Exception:
                 log.debug("review measurement unavailable", exc_info=True)

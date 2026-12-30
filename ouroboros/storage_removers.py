@@ -33,7 +33,7 @@ from ouroboros import maintenance_jobs, store
 # shrink its bytes (job rows), and ``engine``. Every server retirer of a disposable plane is named here, so
 # a pass that keeps everything is a fact the page shows, never a silent no-op.
 PLACE_REMOVERS: Dict[str, tuple] = {
-    "model_calls": (),
+    "model_calls": ("call_records",),
     "engine": ("engine",),
     "task_results": ("record_compression", "runtime_retirement", "saved_states"),
     "archives": ("record_compression",),
@@ -48,10 +48,12 @@ PLACE_REMOVERS: Dict[str, tuple] = {
 ENGINE_RECORD_JOB = "engine_retention"  # the engine's last pass as the copy-retirement pass recorded it (no engine call)
 # The retirer passes (``maintenance_jobs.record_pass`` rows): released count, typed holds since when.
 PASS_JOBS = ("drive_settlement", "copy_retirement", "review_checkout_prune", "session_scratch_release", "engine_runtime_prune")
-# record_compression's plane in a place: task evidence in Task results, reviewer seat homes in App state, closed
-# log segments in Archives. The job's typed holds are its log plane's (``_COMPRESSION_HOLDS``), read there alone.
-_COMPRESSION_PLANES = {"task_results": "evidence", "app_state": "seats", "archives": "logs"}
-_COMPRESSION_HOLDS = "logs"
+# The two compressions, by their plane in a place: record_compression's task evidence in Task results, reviewer seat homes
+# in App state and closed log segments in Archives, whose typed holds are its log plane's, read there alone; and finished
+# tasks' call records in Model call records (``call_record_fold``), a job of one plane with its own holds.
+_COMPRESSIONS = ("record_compression", "call_records")
+_COMPRESSION_PLANES = {"task_results": "evidence", "app_state": "seats", "archives": "logs", "model_calls": "calls"}
+_COMPRESSION_HOLDS = ("logs", "calls")
 # The retirement job's closed recovery gate keeps task_trees/ and services/, both in the data root's other place.
 _RETIREMENT_JOB, _RETIREMENT_HOLDS = "runtime_retirement", "data_other"
 ENGINE_READ_SEC = 2.0  # the answer: connect and read together, in wall time (a later record fills the reuse slot)
@@ -64,12 +66,12 @@ _recent_lock = threading.Lock()
 class StorageRemover(TypedDict):
     """One remover of a place: a maintenance job's row, a server retirer pass's row or the engine's last retention pass."""
 
-    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune | body_git
+    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune | body_git | call_records
     state: str  # a job: pending | running | done | failed | never | unsupported | unavailable; the engine: completed | held | truncated | failed | none | unavailable | unsupported
     at: Optional[str]  # the job row's last write; the engine pass's end
     last_error: NotRequired[Dict[str, str]]  # a job whose last run threw: {class, at}, until a run returns normally
-    compressed: NotRequired[int]  # record_compression: files compressed so far in this place's plane
-    saved_bytes: NotRequired[Optional[int]]  # record_compression: that plane's allocation saved; null where unreported
+    compressed: NotRequired[int]  # record_compression: files compressed so far in this place's plane; call_records: finished tasks
+    saved_bytes: NotRequired[Optional[int]]  # a compression: that plane's allocation saved; null where unreported
     freed_bytes: NotRequired[int]  # the engine pass
     released: NotRequired[int]  # a retirer pass: items it released; absent from a job that keeps no such count
     holds: NotRequired[List[Dict[str, Any]]]  # a retirer pass, a job or the engine pass: typed holds {class, count, example, since}; count null: not counted
@@ -108,7 +110,7 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> St
     error = row.get("last_error")
     if isinstance(error, dict):
         fact["last_error"] = {"class": str(error.get("class") or ""), "at": str(error.get("at") or "")}
-    plane = _COMPRESSION_PLANES.get(place, "") if name == "record_compression" else None
+    plane = _COMPRESSION_PLANES.get(place, "") if name in _COMPRESSIONS else None
     totals = row.get("totals") if plane and isinstance(row.get("totals"), dict) else {}
     total = totals.get(plane) or {}
     if "compressed" in total:  # this place's own plane, never a job-wide sum under two places
@@ -116,7 +118,7 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> St
     # A retirer pass (maintenance_jobs.record_pass), the trash job, the retirement job's closed gate (beside the place
     # whose task trees and service logs it keeps alone) or compression's log plane (beside Archives alone): what it
     # holds, since when, and what it released where it counts that.
-    if "holds" in row and plane in (None, _COMPRESSION_HOLDS) and (name != _RETIREMENT_JOB or place == _RETIREMENT_HOLDS):
+    if "holds" in row and fact["state"] != "unsupported" and plane in (None, *_COMPRESSION_HOLDS) and (name != _RETIREMENT_JOB or place == _RETIREMENT_HOLDS):
         holds = [dict(hold) for hold in row.get("holds") or () if isinstance(hold, dict)]
         fact["holds"] = holds
         if all(hold.get("count") is not None for hold in holds):  # an uncounted hold has no sum: unknown, never zero

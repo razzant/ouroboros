@@ -257,6 +257,40 @@ def test_late_upload_does_not_enter_another_draft(change, tmp_path, monkeypatch)
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("during", ["current", "clear", "socket", "cleanup"])
+def test_upload_profile_loss_leaves_only_its_current_connection(during, tmp_path, monkeypatch):
+    file = source_file(tmp_path)
+
+    async def check():
+        async with connected(monkeypatch) as (session, _):
+            session.online = True
+            session.term.keep("An unsent draft")
+            replacement = Socket()
+
+            async def moved(*args, **kwargs):
+                if during == "clear":
+                    session.submit("/attach clear", None)
+                elif during == "socket":
+                    session.ws = replacement
+                raise wire.WrongProfile("The server changed. Reopen the terminal.")
+
+            if during == "cleanup":
+                await attach(session, file)
+                monkeypatch.setattr(session.gateway, "delete_upload", moved)
+                session.submit("/attach clear", None)
+                await asyncio.gather(*session.attachments.cleaning)
+            else:
+                monkeypatch.setattr(session.gateway, "upload", moved)
+                await attach(session, file)
+            assert session.term.draft == "An unsent draft" and not session.view.staged
+            if during in ("current", "cleanup"):
+                assert session.ws is None and not session.online and not session.ready
+            else:
+                assert session.ready and session.online and (during != "socket" or session.ws is replacement)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("status", [409, 503, None])
 def test_exit_reports_refused_or_unconfirmed_cleanup_without_retry(status, tmp_path, monkeypatch):
     file = source_file(tmp_path)

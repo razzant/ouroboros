@@ -1705,8 +1705,9 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
 
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
-    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was.
-    sources = {**{f"pillar{i}": _PILLAR for i in range(3)}, "status": _CHANGES_LATER}
+    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was. A
+    # pillar for each of the four columns the board's window has room for here.
+    sources = {**{f"pillar{i}": _PILLAR for i in range(4)}, "status": _CHANGES_LATER}
     probe = _write_modules(data_dir, "board_fold_probe", sources, dict.fromkeys(sources, "retain"))
     status = f'[data-widget-key="{probe}:status"]'
     shots = evidence_dir(data_dir)
@@ -1743,7 +1744,7 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: true}),
             })).status""", probe) == 200
             page.click('[data-nav-page="widgets"]')
-            for tab in ("pillar0", "pillar1", "pillar2", "status"):
+            for tab in sources:
                 page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
                                        arg=f'[data-widget-key="{probe}:{tab}"]', timeout=30_000)
             inner = page.locator(f"{status} iframe").element_handle().content_frame()

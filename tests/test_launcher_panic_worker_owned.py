@@ -61,13 +61,16 @@ def _process_state(identity):
 def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
     from ouroboros.process_census import is_scope_name
     from ouroboros.process_containment import ProcessContainer
-    from ouroboros.test_environment import isolated_environment, retain_tree
+    from ouroboros.test_environment import isolated_environment, owned_process_temp, retain_tree
     from tests._shared import suite_python
 
     repo = Path(__file__).resolve().parents[1]
     # A fresh source prevents live scope markers, engine homes or credentials
     # from reaching this disposable installation. Container custody is inherited.
-    env = isolated_environment(tmp_path, repo, source={"PATH": os.environ.get("PATH", os.defpath)})
+    # Only the forkserver's temp needs a shorter path than the case folder under xdist.
+    process_temp = owned_process_temp()
+    env = isolated_environment(tmp_path, repo, source={"PATH": os.environ.get("PATH", os.defpath)},
+                               process_temp=process_temp)
     assert not any(is_scope_name(key) or key.startswith("CLAUDEXOR_") for key in env)
     root = Path(env["OUROBOROS_DATA_DIR"])
     container, launcher = ProcessContainer(), None
@@ -98,13 +101,27 @@ def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
         assert all(state in {"exited", "reused"} for state in states.values()), f"{states}\n{logs}"
     finally:
         # Includes forkserver/resource-tracker and failures before work.json.
-        problem = container.reap()
-        if launcher is not None:
-            launcher.wait(timeout=5)
+        body_error = sys.exc_info()[1]
+        problem = "launcher teardown did not finish"
+        try:
+            reap_error = container.reap()
+            if launcher is not None:
+                problem = reap_error or problem
+                try:
+                    launcher.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    reap_error = "; ".join(filter(None, [reap_error, str(exc)]))
+            problem = reap_error
+        finally:
+            if problem:
+                retain_tree(tmp_path, problem)
+                if process_temp is not None:
+                    retain_tree(process_temp, problem)
         _write(root, "cleanup", {"problem": problem})
-        if problem:
-            retain_tree(tmp_path, problem)
-        assert not problem, problem
+        if problem and body_error is not None:
+            print(problem, file=sys.stderr)
+        else:
+            assert not problem, problem
 
 
 def _worker(wid, in_q, out_q, repo_dir, drive_root, custody_session_id="", stop_socket=None, transport_no_proxy=None,

@@ -635,16 +635,20 @@ def test_only_a_complete_default_run_with_a_root_and_a_baseline_becomes_durable(
         "focused_args": {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate"}}[case]
 
 
-@pytest.mark.parametrize("outcome", ["red", "timeout", "containment", "workers_lost", "parallel_empty"])
+@pytest.mark.parametrize("outcome", ["red", "timeout", "containment", "memory_stop", "workers_lost", "parallel_empty"])
 def test_a_red_hung_leaking_or_partial_run_never_mints(tmp_path, monkeypatch, outcome):
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.test_evidence import CapturedPass
     from tests._shared import retire_synthetic_gate_hold
     from tests.test_preflight_runner import _pin_preflight_root
 
     receipts.capture_executing_source_baseline()
     repo = _tiny_repo(tmp_path)
     canonical = tmp_path / "canonical"
+    stop = OverloadStop("low memory", 9 << 30, 6 << 30, 1 << 29, 2 << 30, MemberMemory(7, 5 << 30, "worker"))
     fixed = {"red": {"parallel": (1, "1 failed", "")}, "timeout": {"parallel": (None, "partial", "")},
              "containment": {"serial": (0, "green", "pid 4242 is still alive")},
+             "memory_stop": {"serial": CapturedPass(0, "green", "", overload_stop=stop)},
              "workers_lost": {}, "parallel_empty": {"parallel": (5, "no tests ran", "")}}[outcome]
     monkeypatch.setattr(pr, "_execute_pytest_pass", lambda python, worktree, temp, args, timeout: fixed.get(
         "parallel" if "-n" in args else "serial", (0, "green", "")))
@@ -670,6 +674,9 @@ def test_a_red_hung_leaking_or_partial_run_never_mints(tmp_path, monkeypatch, ou
             assert (receipt["status"], receipt["reason"]) == ("declined", "the parallel pass collected no tests")
         else:
             assert error and not getattr(ctx, "_preflight_test_proof", None)
+            if outcome == "memory_stop":
+                assert "PREFLIGHT_MEMORY_STOP" in error and not ctx._preflight_tests_passed
+                assert ctx._preflight_test_disclosure["outcome"] == "interrupted"
             if outcome == "workers_lost":
                 assert "PREFLIGHT_PARALLELISM_LOST" in error, error
         assert temp_root.exists() is (outcome == "containment")

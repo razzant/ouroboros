@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Extensions, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
+My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`)
@@ -18,7 +18,7 @@ Replies, search and actions on a message
   routing_receipt.js, text_fit.js — where a message went; fitting text
 Writing
   composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js — the input and its choices
-  swarm_presentation.js, window_file_drop.js — the label Swarm; dropped files
+  swarm_presentation.js, window_file_drop.js, composer_paste.js — the label Swarm; dropped and pasted files
   contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — what skills add; modules held after a crash
 Voice
   media_capture.js — microphone, camera, shared screen
@@ -42,8 +42,8 @@ Pages
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
   costs*.js, cost_month.js, cost_levels.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
-  extensions.js, section_levels.js, skills.js, skill_*.js — Extensions
-  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers
+  extensions_sheet.js, connections.js, service_*.js, section_levels.js, skills.js, skill_*.js — Extensions
+  mcp_*.js — MCP servers
   widgets.js, widget_*.js, masonry.js — Widgets
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, search and saving
@@ -80,7 +80,7 @@ Code: `web/app.js`, `i18n.js`, `i18n_memory.py`, `ui_translation.py`, `launcher.
 
 ### Navigation and shared UI contracts
 
-The sidebar gets a limited number of Projects from `/api/state`, always with pinned rooms and rooms that wait for my human; older ones load on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
+The sidebar gets a limited number of Projects from `/api/state`, always with pinned rooms and rooms that wait for my human; `project_catalog.js` pages older ones on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
 
 **What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page each time a window opens. On macOS the data also belongs to the identity of the app, so newer launcher code must keep that identity (§2).
 
@@ -88,7 +88,7 @@ The sidebar gets a limited number of Projects from `/api/state`, always with pin
 
 The Restart buttons warn, among other things, of an outside conversation that would be cut off; Restart in Updates sends its command without this dialog (§9). An unconnected page never sends such a press later, but a typed `/restart` can wait and be sent.
 
-Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.css`, `web/ui.css` (design tokens); `launcher_window_chrome.py`, `launcher_appearance.py`; `confirm_dialog.js`, `layers.js`, `ui_interactions.js`; `chat_activity.js` (Restart); `api_types.js`, `ui_helpers.js`, `desktop_shell.js`, `chat_markdown.js`.
+Code: `pages.js`, `projects_nav.js`, `project_catalog.js`, `panel_widths.js`, `layout.js`, `web/style.css`, `web/ui.css` (design tokens); `launcher_window_chrome.py`, `launcher_appearance.py`; `confirm_dialog.js`, `layers.js`, `ui_interactions.js`; `chat_activity.js` (Restart); `api_types.js`, `ui_helpers.js`, `desktop_shell.js`, `chat_markdown.js`.
 
 ### Theme, frames and alerts
 
@@ -110,11 +110,11 @@ Code: `files.js`, `files_say.js`.
 
 ### Extensions and Widgets
 
-**Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
+**Extensions** in Settings is one sheet of what I am connected to. A service is one row there: the skills and MCP servers that name it in their `destination`, or belong to such a skill, with its sign-ins and its chats; nothing joins by a title alone. Its page switches all of them off and on, one part after another. The skills have a page of their own beside *Browse*, which shows a saved catalog and live registries and leads to Sources; the row *All MCP servers* leads to their list. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
 
-Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
+Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. So does my page's switch when it turns a skill on, and its Uninstall, which is sent when its notice leaves, so `Undo` on that notice sends nothing; from elsewhere both may name only the skill, and Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
 
-Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
+Code: `extensions_sheet.js`, `connections.js` (which parts are one service), `service_switch.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
 
 #### Widgets page
 

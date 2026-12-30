@@ -95,6 +95,7 @@ _READINESS_SCAN_CHUNK_BYTES = 64 * 1024
 _PROCESS_STATE_DIR = "workspace_executor_processes"
 _PROCESS_RECORD_OWNER = "ouroboros_workspace_executor"
 _PROCESS_RECORD_SCHEMA_VERSION = 1
+_DOCKER_EXEC_SETTLE_TIMEOUT_SEC = 5
 
 
 def executor_ref_from_ctx(ctx: Any) -> ExecutorRef | None:
@@ -400,7 +401,7 @@ def _retire_docker_completion(record_path: pathlib.Path | None) -> bool:
             return False  # Backend completion does not join a still-live CLI.
         proc = subprocess.run(["docker", "exec", record["container_name"], "sh", "-lc",
             "rm -f -- " + shlex.quote(record["backend_pidfile"])],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            capture_output=True, text=True, timeout=_DOCKER_EXEC_SETTLE_TIMEOUT_SEC)
         if proc.returncode != 0:
             return False
         record_path.unlink(missing_ok=True)
@@ -418,11 +419,10 @@ def _cleanup_docker_exec_timeout(container_name: str, pidfile: str, *, guard: st
         bootstrap_process_path()
         proc = subprocess.run(
             ["docker", "exec", container_name, "sh", "-lc", shell],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             errors="replace",
-            timeout=5,
+            timeout=_DOCKER_EXEC_SETTLE_TIMEOUT_SEC,
         )
         return proc.returncode == 0 and proc.stdout == "completed"
     except Exception:

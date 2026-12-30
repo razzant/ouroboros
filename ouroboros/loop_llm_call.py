@@ -61,13 +61,14 @@ from ouroboros.task_custody import canonical_owner_root
 from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
                                         TIMEOUT_REPEAT_KEY, _capture_on_chain, _unsent_call, attempt_custody_event_fields,
                                         claim_timeout_repeat, connection_failed, exact_repeat_admission,
+                                        LegacyResumeSend, legacy_resume_send, legacy_resume_send_available,
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
                                        TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer, refusal_failure_payload,
                                        reply_usability, response_finish_reason, typed_values, usage_reply_usability)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
-from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
+from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch, with_queue_wait_admission, with_wire_admission
 from ouroboros.effort_evidence import asked_and_confirmed_cache_ttl, asked_and_sent_effort
 from ouroboros.transcript_prefix import note_prefix_answer, own_change_fields, refresh_attempt_prefix, served_account_fields
 from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
@@ -1309,10 +1310,9 @@ def call_llm_with_retry(
     ``max_tokens`` bounds the ask (a strict shrink takes the failed send's allowance). The candidate holds the sent
     value. Each send asks ``tools_optional`` whether it may omit its catalogue (``loop_routes.catalogue_optional``)."""
     from ouroboros.model_slots import resolve_processing_preference
-    from ouroboros.physical_attempt_context import with_queue_wait_admission, with_wire_admission
-    from ouroboros.transport_custody import LegacyResumeSend, legacy_resume_send, legacy_resume_send_available
-    send_options = send_binding_options(model_account_override, resolve_processing_preference(model_role, override=processing_preference),
-                                        processing_connection)
+    send_options = send_binding_options(model_account_override, processing_preference, processing_connection)
+    send_options["processing_preference"] = resolve_processing_preference(
+        model_role, override=processing_preference, model=model, use_local=use_local, options=send_options)
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
     execution_id, round_id = _init_call_round_usage(accumulated_usage, round_idx)

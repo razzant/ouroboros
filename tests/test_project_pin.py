@@ -14,6 +14,7 @@ from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros import projects_registry as registry
 from tests._bindings import load_bindings
+from tests._client_contract import assert_bound
 
 WEB_MODULES = pathlib.Path(__file__).resolve().parents[1] / "web" / "modules"
 
@@ -186,6 +187,10 @@ def test_pin_contract_is_optional_and_update_is_partial(pin_client):
         assert entry["properties"]["choice_generation"] == {"type": "integer"}
         assert entry["properties"]["processing_choice_cleared"] == {"type": "boolean"}
         assert entry["properties"]["processing_choice_copied"] == {"type": "boolean"}
+        assert entry["properties"]["processing_target"] == {"type": "string"}
+        assert set(entry["properties"]["processing_withheld"]["enum"]) == {"fast", "ultrafast"}
+        assert set(entry["properties"]["processing_main_route"]["required"]) == {"model", "use_local"}
+        assert {"processing_target", "processing_withheld", "processing_main_route"}.isdisjoint(entry.get("required", ()))
     assert len(answered) == 1
     update = schemas["ProjectUpdateRequest"]
     assert update["properties"] == {"name": {"type": "string"}, "pinned": {"type": "boolean"}, "closed": {"type": "boolean"}}
@@ -268,7 +273,8 @@ def test_complete_list_and_exact_id_reach_every_room_beyond_both_caps(pin_client
         exact = client.get(f"/api/projects?id={ids[role]}").json()["projects"]
         assert [(row["id"], row["chat_id"], row["lifecycle"]) for row in exact] == [
             (ids[role], listed[ids[role]]["chat_id"], "active")]
-        assert exact[0] == listed[ids[role]]  # the same compact row the list carries
+        assert set(exact[0].pop("processing_main_route")) == {"model", "use_local"}
+        assert exact[0] == listed[ids[role]]  # every other field matches the list
     assert [row["lifecycle"] for row in client.get(f"/api/projects?id={ids['deleting']}").json()["projects"]] == ["deleting"]
     for absent in (ids["tombstoned"], "never-created", "", "../state"):
         assert client.get("/api/projects", params={"id": absent}).json() == {"projects": []}, absent
@@ -277,14 +283,92 @@ def test_complete_list_and_exact_id_reach_every_room_beyond_both_caps(pin_client
     assert client.get("/api/projects?chat_id=30002").json()["projects"][0]["id"] == ids["deep"]
 
 
-def test_unreadable_registry_is_an_error_for_the_complete_list_and_the_exact_id(pin_client):
+def _projects_response(client, suffix, status=200):
+    response = client.get(f"/api/projects{suffix}")
+    assert response.status_code == status, suffix
+    assert_bound("GET /api/projects", response)
+    return response.json()
+
+
+def test_unreadable_registry_is_an_error_for_lists_and_both_lookups(pin_client):
     client, root = pin_client
-    registry.create_project(root, "room-002", name="Neutral room 002", origin="owner_ui")
-    assert len(client.get("/api/projects?all=1").json()["projects"]) == 1
+    project = registry.create_project(root, "room-002", name="Neutral room 002", origin="owner_ui")
+    assert len(_projects_response(client, "?all=1")["projects"]) == 1
     (root / "state/projects.json").write_text("{not json")
-    for suffix in ("", "?all=1", "?id=room-002"):
-        response = client.get(f"/api/projects{suffix}")
-        assert response.status_code == 500 and set(response.json()) == {"error"}, suffix
+    for suffix in ("", "?all=1", "?id=room-002", f"?chat_id={project['chat_id']}"):
+        assert set(_projects_response(client, suffix, 500)) == {"error"}, suffix
+
+
+def test_foreign_route_damage_allows_exact_project_hits_and_misses(pin_client):
+    client, root = pin_client
+    legacy = registry.create_project(root, "legacy", origin="owner_ui")
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    [closed] = data["projects"]
+    del closed["chat_id"]  # the reservation still uses the id derived at creation
+    closed["closed"] = {"at": "2026-02-01T00:00:00Z", "by": "owner", "note": "Done"}
+    data["projects"].extend([
+        {"id": "healthy", "name": "Healthy", "chat_id": 42, "origin": "owner_ui", "delete_error": 7},
+        {"id": "other", "chat_id": 8, "working_dir": 7},
+        {"id": "broken-generation", "chat_id": 10, "routing_generation": "broken"},
+    ])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for pid, chat in (("healthy", 42), ("legacy", legacy["chat_id"])):
+        by_id = _projects_response(client, f"?id={pid}")
+        by_chat = _projects_response(client, f"?chat_id={chat}")
+        assert by_chat == by_id
+        [row] = by_chat["projects"]
+        assert (row["id"], row["chat_id"], row["lifecycle"]) == (pid, chat, "active")
+        if pid == "legacy":
+            assert row["closed"] == closed["closed"]
+        else:
+            assert row["delete_error"] == "7"
+    for suffix in ("?id=missing", "?chat_id=9"):
+        assert _projects_response(client, suffix) == {"projects": []}
+
+
+@pytest.mark.parametrize("lifecycle", ["active", "deleting", "tombstoned"])
+def test_both_lookups_check_the_matched_route_before_filtering_lifecycle(pin_client, lifecycle):
+    client, root = pin_client
+    chat = registry.create_project(root, "target", origin="owner_ui")["chat_id"]
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    [target] = data["projects"]
+    target["lifecycle"] = lifecycle
+    path.write_text(json.dumps(data), encoding="utf-8")
+    queries = ("?id=target", f"?chat_id={chat}")
+    by_id, by_chat = [_projects_response(client, query) for query in queries]
+    assert [row["lifecycle"] for row in by_id["projects"]] == ([] if lifecycle == "tombstoned" else [lifecycle])
+    assert by_chat == (by_id if lifecycle == "active" else {"projects": []})
+
+    for damage in ({"working_dir": 7}, {"routing_generation": "broken"}):
+        data["projects"] = [{**target, **damage}]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        for query in queries:
+            _projects_response(client, query, 500)
+
+
+@pytest.mark.parametrize("neighbor", [
+    pytest.param({"id": "other", "chat_id": 9}, id="duplicate-project"),
+    pytest.param({"id": "third", "chat_id": 8}, id="duplicate-chat"),
+    pytest.param({"id": "third", "chat_id": 0}, id="invalid-chat"),
+    pytest.param({"chat_id": 9}, id="missing-project"),
+])
+def test_invalid_neighbor_identity_blocks_both_lookups_even_on_a_miss(pin_client, neighbor):
+    client, root = pin_client
+    chat = registry.create_project(root, "healthy", origin="owner_ui")["chat_id"]
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"].append({"id": "other", "chat_id": 8})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    queries = {"?id=healthy": ["healthy"], f"?chat_id={chat}": ["healthy"], "?id=missing": [], "?chat_id=10": []}
+    for query, expected in queries.items():
+        rows = _projects_response(client, query)["projects"]
+        assert [row["id"] for row in rows] == expected
+    data["projects"].append(neighbor)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for query in queries:
+        _projects_response(client, query, 500)
 
 
 @pytest.mark.parametrize("url", ["/api/projects", "/api/projects?all=1"])

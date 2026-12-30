@@ -25,7 +25,8 @@ from ouroboros.skill_loader import (
     save_enabled,
     save_review_state,
 )
-from tests.test_extensions_api import _make_client, _stop_patches, _write_ext
+from tests._extension_dispatch_harness import _make_client, _stop_patches
+from tests.test_extensions_api import _write_ext
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 

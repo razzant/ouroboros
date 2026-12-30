@@ -30,7 +30,7 @@ For a plan that changes my body the host adds `BIBLE.md`, the invariants (§10),
 
 **Live files or a copy.** A reviewer that may write gets a private copy of a Git folder, frozen for this ask. Any other reviewer with tools, and in a folder without Git every reviewer with tools, reads the live files, so what I change meanwhile reaches it. While a reviewer may still be working in its copy, a new ask that would let it write skips this reviewer and records it as not sent.
 
-**The room:** a reviewer gets the newest rows that fit, with my human's answers on cards. Other rooms are only named, and I may attach one. In a managed deployment the host copies the room, the evidence and the books to the engine, but only for the reviewers that it sends there.
+**The room:** chat, progress, retained openings and my human's Project words share one placement read. Live chat attachments use the same checks. An unverified address leaves a gap beside the confirmed rows. The positions of those rows establish authorship without a second room selection. `chat:<id>@<sha256>` reads the saved copy. Reviewers get the newest rows that fit, including card answers. Other rooms are named unless attached. Managed engines get the room, evidence and books only for their reviewers.
 
 **Independent first.** Nobody sees what others answered to the current ask; the next ask carries the replies that a reviewer has not had yet. A reviewer may have lost what it was told before, so I repeat what matters.
 
@@ -76,7 +76,7 @@ Code: `deep_self_review.py`, `tools/review_change.py`.
 
 I write my lessons myself, and the host writes none. I put a lesson where it acts: into a test, a tool, a prompt, a setting, a skill, a note or a mark tied to an action. Nothing after a task buys a reflection, rewrites my notes, or ranks or closes entries of the `improvement-backlog`. The accepted price: an experience may stay unrecorded after a crash or while my wakes are off.
 
-**The late phase of a root** begins when its result is saved. The host writes a free row of facts, and up to two paid stages follow:
+**The late phase of a root** begins when its result is saved. The host writes a free row of facts. If the talk new to my memory has outgrown its room, it also puts a work about that into the schedule (§6.11 "How memory is digested"). Up to two paid stages follow:
 
 - Unless background consciousness is known to be on, the Light model may draft one piece of memory (§6.11 "The older kinds, and what the host writes").
 - If my human switched on evolution after tasks, a chooser may propose one improvement (§6.13 "Evolution").

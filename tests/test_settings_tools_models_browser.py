@@ -1,4 +1,4 @@
-"""Extensions › MCP servers and Settings › Models in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
+"""MCP servers and Models, two pages of Settings, in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
 settings_models.js, model_roles.js, settings_local_model.js).
 
 Both lists and their editors are opened by path at the owner's window (1087 x 740) and at a phone's (320 x 640), dark
@@ -22,7 +22,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
     HOME, HOLD_ROLE_SAVE, LANGUAGES, commit_row, go_back, install_language, open_entry, open_settings, press_editor_save,
     search_settings, setting_row, settings_page, top_path, wait_language)
-from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
+from tests.settings_section_helpers import extensions_door, header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -53,7 +53,8 @@ def _effect(key):
 class FakeSettings:
     """The settings document behind the pages: reads, both write endpoints with their receipt, the tool status."""
 
-    def __init__(self, ui, **values):
+    def __init__(self, ui, *, fast_meta=None, **values):
+        self.fast_meta = fast_meta or {}
         self.posts = []          # (path, settings, if_unchanged)
         self.stale_next = False  # the next write finds the list changed by another device
         self.versions = {}
@@ -80,7 +81,7 @@ class FakeSettings:
 
     def document(self):
         return {**json.loads(json.dumps(self.values)), "_meta": {
-            "setup_contract": self.setup_contract, "effects": {key: _effect(key) for key in self.values},
+            **self.fast_meta, "setup_contract": self.setup_contract, "effects": {key: _effect(key) for key in self.values},
             "role_options_saved": {key: list(value) for key, value in self.values.items() if key in ROLE_MAPS},
             "tokens": {key: self._token(key) for key in self.values if not key.endswith("_API_KEY")}}}
 
@@ -113,6 +114,7 @@ class FakeSettings:
             return
         body = request.post_data_json or {}
         role = body.pop("role_options", None)
+        fast = body.pop("role_fast", None)
         settings = body.get("settings") if path == "/api/owner/safety-model" else {key: value for key, value in body.items() if key != "if_unchanged"}
         held = body.get("if_unchanged") or {}
         self.posts.append((path, settings, held))
@@ -120,11 +122,16 @@ class FakeSettings:
             self.stale_next = False
             self.values["MCP_SERVERS"][0]["enabled"] = not self.values["MCP_SERVERS"][0]["enabled"]
             self.versions["MCP_SERVERS"] = self.versions.get("MCP_SERVERS", 0) + 1
-        stale = [key for key, token in held.items() if token != self._token(key)]
+        revisions = {row["revision"] for row in self.fast_meta.get("connections", [])}
+        stale = [key for key, token in held.items() if (token not in revisions if key == "connection" else token != self._token(key))]
         if stale:
             route.fulfill(status=409, content_type="application/json", body=json.dumps(
                 {"saved": False, "code": "settings_changed_elsewhere", "error": f"{stale[0]} changed on another device."}))
             return
+        if fast:
+            assert role == fast and settings["OUROBOROS_MODEL_PROCESSING_PREFERENCES"][role] == "fast"
+            assert held["connection"] in revisions
+            self.fast_meta["role_fast_withheld"].remove(role)
         changes = {}
         for key, value in settings.items():
             old = self.values.get(key)
@@ -239,12 +246,12 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
     line's start (#4373 item 10: one control at the row's end), in either reading direction, as an install's language
     sets it."""
     page, _server = _page(both_engines_ui, 390, 844, language=LANGUAGES[direction])
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator('#page-skills [data-extensions-open="tools"]').click()
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    extensions_door(page, "tools").click()
     level = _settled(page, "tools")
     level.locator('[data-entry-id="journalbox"] [data-entry-sign-in]').wait_for(state="visible")
     # Playwright considers a level visible even at opacity zero, before its entrance starts moving it.
-    level = page.locator('#page-skills [data-settings-page="tools"]:not([data-settings-arrive])')
+    level = page.locator('#page-settings [data-settings-page="tools"]:not([data-settings-arrive])')
     level.wait_for(state="visible")
     ends = level.evaluate(ENDS)
     end, start = (0, 1) if ends["rtl"] else (1, 0)  # a side's x: left is [0], right is [1]
@@ -258,9 +265,9 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
 @pytest.mark.parametrize("width,height", SIZES)
 def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refused(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)
-    # MCP servers is a page of Extensions: Settings' one door leads there, and the list's row opens it.
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator('#page-skills [data-extensions-open="tools"]').click()
+    # MCP servers lies over Extensions, a page of Settings: the list's row opens that, and its search finds this.
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    extensions_door(page, "tools").click()
     level = _settled(page, "tools")
     journalbox = level.locator('[data-entry-id="journalbox"]')
     journalbox.wait_for(state="visible")
@@ -286,7 +293,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # Another device changed the list meanwhile: the write is refused, said, and the list shows what the server holds.
     server.stale_next = True
     level.locator('[data-entry-id="github"] .ui-switch').click()
-    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-skills [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-settings [data-entry-result]')?.textContent || '')")
     assert len(server.writes()) == 2, "one attempt, never a silent retry"
     assert level.locator('[data-entry-id="github"] [data-entry-switch]').is_checked(), "its own switch is back at the stored value"
     assert not level.locator('[data-entry-id="journalbox"] [data-entry-switch]').is_checked(), "the other device's change is shown"
@@ -294,7 +301,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # The client's switch is a plain row that acts at once; the fold holds the two waits.
     assert commit_row_quiet(page, "MCP_ENABLED") == ""
     assert server.writes()[-1] == {"MCP_ENABLED": False}
-    page.wait_for_function("() => /All MCP servers are off/.test(document.querySelector('#page-skills [data-mcp-global]')?.textContent || '')")
+    page.wait_for_function("() => /All MCP servers are off/.test(document.querySelector('#page-settings [data-mcp-global]')?.textContent || '')")
     level.locator("details[data-settings-fold] > summary").click()
     assert commit_row(page, "MCP_TOOL_TIMEOUT_SEC", 90).startswith("Saved · was 60")
     page.close()
@@ -349,7 +356,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     name.fill("GitHub (work)")
     # A status read lands while the form holds typed text: the text stays, and so does the caret.
     page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/github' } }))")
-    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=name]').value === 'GitHub (work)'")
+    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=name]').value === 'GitHub (work)'")
     assert editor.locator("[data-editor-discard]").is_visible()
     assert press_editor_save(page) == "Saved"
     [written] = server.writes()
@@ -361,10 +368,10 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor = settings_page(page, "tools/github")
     editor.locator('[data-mcp-field="transport"]').select_option("stdio")
     editor.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-skills [data-editor-result]')?.textContent || '')")
+    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-settings [data-editor-result]')?.textContent || '')")
     assert len(server.writes()) == 1
     editor.locator("[data-editor-discard]").click()
-    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=transport]').value === 'streamable_http'")
+    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=transport]').value === 'streamable_http'")
     # Remove asks first; declining keeps the server, accepting removes it and returns to the list.
     editor.locator("[data-editor-remove]").click()
     dialog = page.locator(".confirm-dialog-backdrop")
@@ -376,7 +383,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor.locator("[data-editor-remove]").click()
     dialog.wait_for(state="visible")
     dialog.get_by_role("button", name="Remove").click()
-    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert top_path(page) == "tools"
     assert [entry["id"] for entry in server.writes()[-1]["MCP_SERVERS"]] == ["journalbox", "browser"]
     # Add opens an unsaved server; its Save appends it, off, and the list says so.
@@ -385,7 +392,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     new.locator('[data-mcp-field="name"]').fill("Docs")
     new.locator('[data-mcp-field="url"]').fill("https://docs.example.com/mcp")
     new.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert [(entry["id"], entry["enabled"]) for entry in server.writes()[-1]["MCP_SERVERS"]] == [("journalbox", True), ("browser", False), ("docs", False)]
     page.close()
 
@@ -679,7 +686,7 @@ def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door
     # of the home's reads is the catalogue.
     show_card(page)
     page.evaluate(_RECORD_CATALOGUE_READERS)
-    show_page(page, "skills")
+    show_page(page, "widgets")
     subscription_ui["reads"].clear()
     show_page(page, "settings")
     for _ in range(200):  # its storage read, one of the answers it reads each time, has reached the server
@@ -837,10 +844,15 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     elsewhere while the page waited (Main from the composer, another device) stays."""
     from playwright.sync_api import expect
 
-    page, server = _page(subscription_ui, 1087, 740, OUROBOROS_MODEL_VISION="openai::gpt-vision-old")
+    connection = {"id": "openai", "kind": "openai", "configured": True, "revision": "openai#" + "a" * 24}
+    page, server = _page(subscription_ui, 1087, 740, OUROBOROS_MODEL_VISION="openai::gpt-vision-old",
+                         OUROBOROS_MODEL_PROCESSING_PREFERENCES={"vision": "fast"},
+                         fast_meta={"connections": [connection], "role_fast_withheld": ["vision"], "fast_bind_ids": {"roles": {}}})
     editor = _open_role(page, "vision")
     expect(editor.locator("[data-model-role-model]")).to_have_value("gpt-vision-old")
     editor.locator(".model-role-details > summary").click()  # processing and window wait behind More
+    expect(editor.locator("[data-model-role-processing]")).to_have_value("withheld")
+    expect(editor.locator("[data-fast-reset]")).to_contain_text("Fast is inactive")
     editor.locator("[data-model-role-processing]").select_option("fast")
     go_back(page)
     server.values["OUROBOROS_MODEL_VISION"] = "openai::gpt-vision-new"  # chosen elsewhere while the page waited aside
@@ -848,7 +860,10 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     editor.locator(".model-role-details").evaluate("node => { node.open = true; }")
     assert editor.locator("[data-model-role-processing]").input_value() == "fast", "the typed field stays"
     assert press_editor_save(page).startswith("Saved")
-    path, written, _held = server.posts[-1]
+    expect(editor.locator("[data-fast-reset]")).to_be_hidden()
+    expect(editor.locator("[data-editor-discard]")).to_be_hidden()
+    path, written, held = server.posts[-1]
+    assert held["connection"] == connection["revision"] and server.fast_meta["role_fast_withheld"] == []
     assert "OUROBOROS_MODEL_VISION" not in written, written
     assert written.get("OUROBOROS_MODEL_PROCESSING_PREFERENCES", {}).get("vision") == "fast", written
     assert server.values["OUROBOROS_MODEL_VISION"] == "openai::gpt-vision-new"
@@ -1613,7 +1628,6 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
             }
         };
         const capture = (event) => {
-            if (event.detail?.place !== 'settings') return;
             if (event.detail.path === `models/role/${entry}`) probe.opened = true;
             if (!probe.opened || event.detail.path !== 'models' || page.hidden) return;
             probe.restored = {...observe(), atFocus: probe.atFocus};

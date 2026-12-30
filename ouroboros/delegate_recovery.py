@@ -1,4 +1,4 @@
-"""Narrow successor proofs for configured-session worker/restart recovery.
+"""Restart receipts for saved work and successor proofs for configured sessions.
 
 Schema-2 ``holders`` (``delegate_recovery_holders``) keep independent bindings,
 checkpoints and adopted/deferred/refused status. Transaction/generation/attempt/
@@ -18,6 +18,7 @@ import pathlib
 import threading
 import uuid
 from dataclasses import asdict
+from functools import partial
 from typing import Any, Mapping, Optional
 
 from ouroboros import delegate_custody as custody
@@ -30,9 +31,10 @@ from ouroboros.delegate_restart_records import matches as _restart_matches
 from ouroboros.delegate_restart_records import read as _read_restart_transaction
 from ouroboros.delegate_restart_records import transaction_path as _restart_transaction_path
 from ouroboros.delegate_restart_records import write as _write_restart_transaction
+from ouroboros.installation_stop import confirm_absent
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.subagent_work_order import work_order_fingerprint
-from ouroboros.utils import atomic_write_json, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -109,8 +111,6 @@ def _read(drive_root: Any, task_id: str, *, strict: bool = False) -> dict[str, A
         return holders.read_view(json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         if strict:
-            from ouroboros.installation_stop import confirm_absent
-
             confirm_absent(path)
         return {}
     except (OSError, ValueError):
@@ -274,8 +274,6 @@ def prepare_owner_restart(root: Any, *, legacy: bool = False, carried: Optional[
 def _legacy_look(path: pathlib.Path, look: Any) -> Any:
     """``look(path)``: ``None`` for a file confirmed absent, ``False`` for one it cannot look at, which is unknown,
     never absent (#5015)."""
-    from ouroboros.installation_stop import confirm_absent
-
     try:
         try:
             return look(path)
@@ -449,25 +447,26 @@ def acknowledge_observed_restart_exit(
     ):
         return False
     records.record_launcher_exit(drive_root, row, bind_successor=bind_successor)
-    custody.emit(drive_root, "delegate_restart_transaction_acknowledged", {
-        "restart_transaction_id": row["transaction_id"],
-        "supervisor_pid": int(supervisor_pid), "exit_code": 42,
-        "task_ids": list(row.get("task_ids") or []), "ack_source": records.LAUNCHER_ACK,
-        "receipt_status": row["status"],
-    })
+    # History only. The custody store's lazy imports could now belong to a different checkout.
+    try:
+        event = custody._event_row("delegate_restart_transaction_acknowledged", {
+            "restart_transaction_id": row["transaction_id"], "receipt_status": row["status"],
+            "supervisor_pid": int(supervisor_pid), "exit_code": 42,
+            "task_ids": row.get("task_ids", []), "ack_source": records.LAUNCHER_ACK,
+        })
+        append_jsonl(custody.event_log_path(drive_root), event, ensure_record_boundary=True,
+                     require_lock=True, lock_timeout_sec=0, live=False)  # logs an unconfirmed append itself
+    except Exception:
+        log.warning("Could not record launcher restart acknowledgement in the event log", exc_info=True)
     return True
 
 
 def launcher_acknowledger(repo_dir: pathlib.Path):
     """The launcher can keep its writer across a downgrade. Use Restore's witness for the target reader."""
-    from functools import partial
-
     reader = repo_dir / "ouroboros" / "delegate_restart_records.py"
     try:
         reader.stat()
     except FileNotFoundError:
-        from ouroboros.installation_stop import confirm_absent
-
         confirm_absent(reader)
         return acknowledge_observed_restart_exit
     return partial(acknowledge_observed_restart_exit, bind_successor=True)

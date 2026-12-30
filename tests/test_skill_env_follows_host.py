@@ -349,7 +349,8 @@ def test_the_repair_probe_proves_the_python_runs_as_this_environment(skill, monk
 def test_skill_exec_never_runs_a_package_skill_on_another_python(tmp_path, monkeypatch):
     """The refusal rests on the facts, not on the dependency probe (which reads as ready when it fails)."""
     from ouroboros.tools import skill_exec as skill_exec_mod
-    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
     skills_root = tmp_path / "skills"
     manifest = _valid_script_manifest("alpha").replace("scripts:\n", "install_specs:\n  - kind: pip\n    package: wheel\nscripts:\n")
@@ -375,7 +376,8 @@ def test_python_packages_for_other_platforms_never_block_a_skill(tmp_path, monke
     """The installer skips a spec whose ``platforms`` excludes this host; the refusal counts it the same way."""
     from ouroboros.skill_loader import find_skill
     from ouroboros.tools import skill_exec as skill_exec_mod
-    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
     ctx, skills_root = _make_ctx(tmp_path), tmp_path / "skills"
     elsewhere = "darwin" if sys.platform == "win32" else "win32"

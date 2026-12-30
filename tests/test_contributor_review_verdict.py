@@ -160,12 +160,14 @@ def _packet(tmp_path, *, outcome, exit_code, review_record, receipts=(), mismatc
         return code, final, json.loads(archive.read("review-evidence.json")), json.loads(archive.read("outcome.json"))
 
 
-def test_the_freeze_keeps_each_seat_as_configured(monkeypatch):
+@pytest.mark.parametrize("stored,applied", [("standard", "standard"), ("fast", "")])
+def test_the_freeze_keeps_each_seat_as_configured(monkeypatch, stored, applied):
     """The frozen catalog the review runs keeps every seat's catalog id, a session's rights and the effective
     processing; a catalog that lost them would run a session with the catalog's full default, so the freeze
     refuses it."""
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", pool_roster(
-        pool_seat("writer", "codex=test", kind="agent_session", access="workspace_write", processing_preference="fast"),
+        pool_seat("writer", "codex=test", kind="agent_session", access="workspace_write", processing_preference=stored),
         pool_seat("reader", "codex=test", kind="agent_session", access="readonly"),
         pool_seat("native", "openrouter::openai/test", delivery="native", processing_preference="economy")))
     monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "blocking")
@@ -175,12 +177,12 @@ def test_the_freeze_keeps_each_seat_as_configured(monkeypatch):
     rows = {row["slot_id"]: row for row in frozen["pool_slots"]}
     assert {slot: row.get("subagent_id") for slot, row in rows.items()} == {
         "writer": "writer", "reader": "reader", "native": "native"}
-    assert (rows["writer"]["access"], rows["writer"]["processing_preference"]) == ("workspace_write", "fast")
+    assert (rows["writer"]["access"], rows["writer"].get("processing_preference", "")) == ("workspace_write", applied)
     assert rows["reader"]["access"] == "readonly" and "access" not in rows["native"]
     assert rows["native"]["processing_preference"] == "economy"
     with task_settings_scope(runner._review_view(catalog=runner._frozen_pool_catalog(frozen))):
         ran = {row.slot_id: row for row in review_pool_rows()}
-    assert (ran["writer"].access, ran["writer"].processing_preference) == ("workspace_write", "fast")
+    assert (ran["writer"].access, ran["writer"].processing_preference) == ("workspace_write", applied)
     assert ran["reader"].access == "readonly"
 
     lossless = runner._frozen_pool_catalog
@@ -194,6 +196,75 @@ def test_the_freeze_keeps_each_seat_as_configured(monkeypatch):
     monkeypatch.setattr(runner, "_frozen_pool_catalog", lossy)
     with pytest.raises(RuntimeError, match="freeze changed the resolved plan"):
         runner._freeze_contributor_slots(config)
+
+
+def test_contributor_freeze_preserves_only_document_confirmed_fast(tmp_path, monkeypatch):
+    from ouroboros.remote_placement import AGENT_FAST, bind_agent_fast
+    from ouroboros.settings_integrity import settings_read_environ
+
+    roster = "OUROBOROS_SUBAGENTS"
+    raw = pool_roster(*(pool_seat(key, CODEX, kind="agent_session", access="readonly",
+                                  processing_preference="fast", marked=key != "adviser")
+                        for key in ("reader", "legacy", "adviser")))
+    document = {roster: raw}
+    bind_agent_fast(document, "reader", {})
+    bind_agent_fast(document, "adviser", {})
+    choice = document[AGENT_FAST]["reader"]
+    document[AGENT_FAST]["legacy"] = choice  # stale companion beside a bare Fast
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(host_config, "SETTINGS_PATH", settings)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv(SETTINGS_INTEGRITY_ENV, hashlib.sha256(settings.read_bytes()).hexdigest())
+    monkeypatch.setenv(roster, raw)
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
+    monkeypatch.setenv("OUROBOROS_OBSERVABILITY_KEEP_RAW", "0")
+    monkeypatch.setattr(runner, "isolate_review_data", lambda **kw: shared.isolation_record(tmp_path / "drive"))
+    monkeypatch.setattr(runner, "_contributor_proposal", lambda *args: {})
+    monkeypatch.setattr(runner, "_keys_file", lambda: None)
+    args = SimpleNamespace(contributor=True, drive_root="", run_cap_usd=5, attach_host_engine=True,
+                           base_ref="base", head_ref="proposal")
+    _, plan, launch, _ = runner._prepare_review_configuration(args)
+    assert [(row["slot_id"], row.get("processing_preference", "")) for row in plan["pool_slots"]] == [
+        ("reader", "fast"), ("legacy", "")]
+    assert launch.settings[AGENT_FAST] == {"reader": {"processing_chosen_on": choice["processing_chosen_on"]}}
+    assert json.loads(launch.settings[roster])["items"][0]["processing_preference"] == ""
+    with task_settings_scope(launch), settings_read_environ(launch.environ):
+        assert [(row.slot_id, row.processing_preference) for row in review_pool_rows()] == [
+            ("reader", "fast"), ("legacy", "")]
+    public = json.dumps(plan) + runner._frozen_pool_catalog(plan)
+    assert all(key not in public for key in (AGENT_FAST, "processing_chosen_on", "choice_id", choice["choice_id"]))
+
+
+def test_external_review_catalog_overlay_cannot_borrow_fast(tmp_path, monkeypatch):
+    from ouroboros.remote_placement import AGENT_FAST, bind_agent_fast
+
+    roster = "OUROBOROS_SUBAGENTS"
+    document = {roster: pool_roster(pool_seat("reader", CODEX, kind="agent_session", processing_preference="fast"))}
+    bind_agent_fast(document, "reader", {})
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(host_config, "SETTINGS_PATH", settings)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(settings))
+    monkeypatch.delenv(SETTINGS_INTEGRITY_ENV, raising=False)
+    monkeypatch.delenv(roster, raising=False)
+    original = runner._review_view()
+    assert review_pool_rows(original.settings)[0].processing_preference == "fast"
+    overlay = runner._review_view(original, catalog=document[roster])
+    monkeypatch.setenv(roster, document[roster])
+    monkeypatch.setenv(AGENT_FAST, json.dumps(document[AGENT_FAST]))
+    shell = runner._review_view()
+    monkeypatch.delenv(roster)
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(other))
+    for view in (overlay, shell, runner._review_view()):
+        assert AGENT_FAST not in view.settings
+        assert not review_pool_rows(view.settings)[0].processing_preference
+    forged = runner._resolved_review_config(profile=runner._CONTRIBUTOR_PROFILE, view=overlay)
+    forged["pool_slots"][0].update(processing_preference="fast", **document[AGENT_FAST]["reader"])
+    with pytest.raises(RuntimeError, match="freeze changed the resolved plan"):
+        runner._freeze_contributor_slots(forged, view=overlay)
 
 
 def test_a_session_seats_engine_rides_its_frozen_catalog_row():
@@ -820,7 +891,7 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
     def run(access="full", engine="", goal="same review", *, expect_packet=True):
         catalog = pool_roster(pool_seat("critic", f"claude={CLAUDE if fault == 'cold_rejoin' else WINDOW}",
                                       kind="agent_session", effort="high",
-                                      profile_id=PROFILE, access=access, processing_preference="fast"))
+                                      profile_id=PROFILE, access=access, processing_preference="standard"))
         settings.write_text(json.dumps({"OUROBOROS_SUBAGENTS": catalog, "OUROBOROS_CONTEXT_MODE": "max",
                                        "OUROBOROS_SUBAGENT_COMPUTERS": {"critic": engine} if engine else {}}),
                             encoding="utf-8")
@@ -1001,7 +1072,7 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
     assert (code, outcome["result"], outcome["review_verdict"]["aggregate"]) == (0, "READY_FOR_INTEGRATION", "PASS"), report
     [seat] = report["review_execution"]["receipts"]
     assert (seat["dispatched"]["subagent_id"], seat["dispatched"]["processing_preference"], seat["access_verification"],
-            seat["model_verification"]) == ("critic", "fast", "private_checking_copy", "requested_window_unverified")
+            seat["model_verification"]) == ("critic", "standard", "private_checking_copy", "requested_window_unverified")
     first = outcome["review_verdict"]["record_id"]
     assert report["cost_report"]["reported_actor_cost_usd"] == 0.125
     assert report["cost_report"]["reported_cost_slots"] == ["critic"]

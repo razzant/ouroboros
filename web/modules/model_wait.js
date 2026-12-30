@@ -190,7 +190,7 @@ const requestIdentity = () => globalThis.crypto?.randomUUID?.()
 const signInEngine = row => routeModelFields({ target_id: row.model }).engine;
 
 /** The wait card changes only the model. Moving Main's Ultrafast needs a confirmed destination. */
-export const MAIN_KEEPS_TIER = "Main keeps its tier. To move Ultrafast to another model or account, confirm it in Settings › Models. Uncheck this option to switch only this task.";
+export const MAIN_KEEPS_TIER = "Changing connections clears Main's Fast setting. To move Ultrafast to another model or account, confirm it in Settings › Models. Uncheck this option to leave Settings unchanged.";
 
 const CHOICE_NOT_ACCEPTED = 'Your choice was not accepted.';
 const CHOICE_NOT_SENT = 'Your choice was not sent.';
@@ -579,7 +579,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         persist.disabled = pending || taskOnlyLocal || ownModel;
         if (taskOnlyLocal || ownModel) persist.checked = false;
         const keepsTier = (row.role === 'main' || row.role === 'reviewer:main') && persist.checked && !persist.disabled;
-        view.scopeWords = ownModel ? 'This changes this work\'s model only; a room\'s own model is set in its composer.' : taskOnlyLocal
+        view.scopeWords = pending ? '' : ownModel ? 'This changes this work\'s model only; a room\'s own model is set in its composer.' : taskOnlyLocal
             ? 'Local applies to all fallbacks in Settings. This change is task-only; edit Models for a permanent change.'
             : keepsTier ? MAIN_KEEPS_TIER : row.review_operation ? 'This role changes for this review operation.'
                 : 'This role changes until the task ends.';

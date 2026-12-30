@@ -15,6 +15,7 @@ LABELS = {"stop": "Stop", "stop_earlier": "Stop earlier work", "wrap_up": "Wrap 
           "pause": "Pause", "resume": "Resume", "hurry": "Hurry up", "close": "Close",
           "model": "Change this task’s model in the app"}
 STOPS = {"stop", "stop_earlier"}
+NOT_SENT = "not sent; the room connection changed"
 UNCONFIRMED = "outcome unconfirmed"
 STOPPED = "stopped"
 RETRY_PAUSE = "Use Retry Pause in Actions when offered to check this same request."
@@ -281,8 +282,7 @@ class WorkActions:
         stopped = 0
         for target in choice.targets:
             # Preserve the confirmed order (held Continue first). Never add new roots or replay a POST in this loop.
-            words = (await self._post(session.gateway, choice, target, one(view.room.title)) if session.same(view, ws)
-                     else "not sent; the room connection changed")
+            words = await self._post(session, view, ws, choice, target)
             subject = f"  {one(target)}" if len(choice.targets) > 1 else label
             if len(choice.targets) == 1:
                 subject += f" (task {one(target)})"
@@ -290,9 +290,13 @@ class WorkActions:
             stopped += words == STOPPED
         if len(choice.targets) > 1:
             term.say(f"{stopped} of {len(choice.targets)} task trees confirmed stopped.")
-        session.refresh_state()
+        if session.same(view, ws):
+            session.refresh_state()
 
-    async def _post(self, gateway: wire.Gateway, choice: Control, target: str, room: str) -> str:
+    async def _post(self, session: Any, view: Any, ws: Any, choice: Control, target: str) -> str:
+        if not session.same(view, ws):
+            return NOT_SENT
+        gateway, room = session.gateway, one(view.room.title)
         action = choice.action
         previous = self.pauses.get(target) if action == "pause" else None
         nonce = previous or self.new_id()
@@ -300,6 +304,8 @@ class WorkActions:
         try:
             receipt = await gateway.call("POST", path, body)
         except wire.WireError as exc:
+            if session.profile_lost(exc, view, ws):
+                return NOT_SENT
             words, unknown = _failed(action, exc)
             if action == "resume" and exc.status == 409 and (
                 choice_words := _resume_choice_words(exc.payload, target, room, gateway.base_url)

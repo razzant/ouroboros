@@ -178,18 +178,20 @@ def _handle_multi_model_review(ctx: ToolContext, content: str = "",
     if models is None:
         models = []
     try:
-        from ouroboros.review_wave import ReviewCallView, detach_review_call, run_review_coroutine
+        from ouroboros.review_wave import detach_review_call, return_review_call, review_call, run_review_coroutine
 
-        # The loop runs in its own thread under a copy of the caller's context (its usage scope:
-        # the fence the wave was admitted with); an interrupted caller never joins the wave and
-        # leaves the started run its own call, apart from the next call on this ctx.
-        call = ReviewCallView(ctx) if ctx is not None else None
-        result = run_review_coroutine(_multi_model_review_async(
-            content, prompt, models, call, stable_prefix_len, routes, session_task, session_root, row_plan,
-            surface, session_policy, usage_attribution, retry_key, task_evidence, layer=layer,
-            checking_source=checking_source, preflight_execution=preflight_execution, authored_frames=authored_frames),
-            leave=None if call is None else (
-                lambda run: detach_review_call(call, review_request_task_id(ctx), str(session_root or ""), run)))
+        call = review_call(ctx)
+        result = {}
+        try:
+            result = run_review_coroutine(_multi_model_review_async(
+                content, prompt, models, call, stable_prefix_len, routes, session_task, session_root, row_plan,
+                surface, session_policy, usage_attribution, retry_key, task_evidence, layer=layer,
+                checking_source=checking_source, preflight_execution=preflight_execution, authored_frames=authored_frames),
+                leave=None if call is None else (
+                    lambda run: detach_review_call(call, review_request_task_id(call), str(session_root or ""), run)))
+        finally:
+            # A failed drain can already have detached seats. Only returned actors attest an execution.
+            return_review_call(ctx, call, result.get("results", []))
         text = json.dumps(result, ensure_ascii=False)
         if "error" in result:
             from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -221,7 +223,7 @@ async def _query_model(
     session_access: str = "", checking_source: dict = None, preflight_execution: dict = None,
     processing_preference: str | None = None, parts: Any = None,
     additional: bool = False, severity_policy: dict = None, engine: str = "", authored_frames: dict = None,
-    host_sources: dict = None,
+    host_sources: dict = None, held_processing: tuple | None = None,
 ):
     slot = None
     try:
@@ -300,7 +302,7 @@ async def _query_model(
             route=slot_route,
             session_target=session_target if delegated else "",
             session_profile=session_profile,
-            processing_preference=processing_preference,
+            processing_preference=processing_preference, held_processing=held_processing,
             subagent_id=str(subagent_id or ""),
             # Explicit both ways for an api row: the slot's own delivery fact.
             native_retrieval_override=None if delegated else bool(native_retrieval),
@@ -378,6 +380,7 @@ async def _multi_model_review_async(content: str, prompt: str,
     row_local = _row_vector("use_local", lambda idx: None)
     # None is an unbound historical row; a captured empty preference stays empty.
     row_processing = _row_vector("processing_preferences", lambda idx: None)
+    row_held = _row_vector("held_processing", lambda idx: None)
     row_access = _row_vector("session_accesses", lambda idx: "")
     row_engines = _row_vector("engines", lambda idx: "")  # '' = the owned engine (an absent tail too)
     # One brief per seat (PR-3 B): a retrieving row carries ITS OWN two-part
@@ -444,7 +447,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      session_root=row_roots[idx] or session_root,
                      effort=row_efforts[idx], session_target=row_targets[idx],
                      session_profile=row_profiles[idx], surface=surface,
-                     processing_preference=row_processing[idx],
+                     processing_preference=row_processing[idx], held_processing=row_held[idx],
                      session_policy=row_policies[idx] or session_policy, usage_attribution=usage_attribution,
                      parts=_row_vector("parts", lambda idx: ())[idx],
                      additional=_row_vector("additional", lambda idx: False)[idx],

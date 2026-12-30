@@ -70,6 +70,32 @@ def _hand_over(lane, source_event_id):
     return workers.RUNNING[turn_id]
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_presence_retries_during_drain_before_the_update_takes_its_list(lane, monkeypatch, stale):
+    from supervisor import restart_retention, update_merge
+
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(workers, "_repo_writer_gate_owner", None)
+    monkeypatch.setattr(workers, "_repo_writer_boot_quiz_proof", None)
+    undo = workers.begin_repo_writer_drain("managed_update:smart", "update")
+    with monkeypatch.context() as closed:
+        if stale:  # gate closed between the off-Q read and admission
+            closed.setattr(workers, "repo_writer_admission_fact", lambda **kw: ("", "absent", {}))
+        with pytest.raises(presence_runner.PresenceTurnNotStarted):
+            _hand_over(lane, "during-drain")
+        assert not conversation_lane.awaiting_turns() and lane.spare.in_q.empty()
+    undo()
+    tx = {"task_id": "resolver", "phase": "assisted_resolution", "attempt_id": "one"}
+
+    def read():
+        assert not workers._queue_lock._is_owned()
+        return "valid", tx
+
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", read)
+    monkeypatch.setattr(workers, "_repo_writer_gate_reason", update_merge.assisted_writer_gate_reason(tx))
+    assert _hand_over(lane, "during-drain")["worker_id"] == lane.spare.wid
+
+
 def test_the_host_dispatches_the_body_as_a_presence_lane_row(lane):
     admission, event = _admission(), _event()
     registry = PresenceTurnExecutions()
@@ -197,6 +223,50 @@ def test_a_remote_author_accepts_mail_only_while_its_durable_intake_is_open(tmp_
 _REAL_THREAD = __import__("threading").Thread  # the pool fixture stubs the lifecycle's threads; the inline carrier needs one
 
 
+def _failed_pool_boot(root, monkeypatch):
+    """Keep the supervisor's own generation, initializer failure and watchdog exit."""
+    import threading
+    import server
+    from ouroboros import server_control
+    from supervisor import queue, workspace_preparation
+
+    watches, body = [], threading.Event()
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [None])
+    monkeypatch.setattr(server, "DATA_DIR", root)
+    monkeypatch.setattr(server, "REPO_DIR", root / "repo")
+    monkeypatch.setattr(server, "_consciousness", None)
+    monkeypatch.setattr(server, "_supervisor_error", None)
+    monkeypatch.setattr(server, "_bootstrap_ok", None)
+    monkeypatch.setattr(server, "_supervisor_thread", None)
+    monkeypatch.setattr(server, "BOOT", server.server_boot.BootDocument())
+    for flag in ("_supervisor_ready", "_supervisor_init_done", "_exit_signalled", "_supervisor_stop", "_restart_requested"):
+        monkeypatch.setattr(server, flag, threading.Event())
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server, "_start_supervisor_liveness_watchdog", lambda _, stop: watches.append(stop))
+    for name in ("_apply_settings_to_env", "_open_dialogue", "_startup_worker_pids", "_run_startup_task_recovery"):
+        monkeypatch.setattr(server, name, lambda *a, **kw: None)
+    monkeypatch.setattr(server, "_bootstrap_supervisor_repo", lambda _: (True, ""))
+    monkeypatch.setattr(server.server_boot, "wait_event_queue", lambda stop: True)
+    for path in ("ouroboros.usage_store.migrate_from_journal", "ouroboros.store_switch.require_published",
+                 "ouroboros.store_import.note_current_stamp", "supervisor.workers.init", "supervisor.workers.kill_workers"):
+        monkeypatch.setattr(path, lambda *a, **kw: None)
+    monkeypatch.setattr(queue, "restore_pending_from_snapshot", lambda **kw: 0)
+    monkeypatch.setattr(workers, "_CTX", None)
+    monkeypatch.setattr(workers, "mp", SimpleNamespace(get_context=lambda _: SimpleNamespace(Queue=InputQueue)))
+    monkeypatch.setattr("supervisor.update_merge.resolver_slot_owed", lambda: False)
+
+    def refuse(*args):
+        raise OSError("boot spawn refused")
+
+    monkeypatch.setattr("supervisor.worker_process.spawn_worker_process", refuse)
+    workers.WORKERS.clear()
+    workers.RUNNING.clear()
+    server._run_supervisor({}, body_stop=body)
+    assert server._supervisor_error == "Supervisor init failed: boot spawn refused" and watches[0].is_set()
+    assert conversation_lane.spawn_refusal() == "carrier_spawn_refused:OSError"
+    return body
+
+
 @pytest.mark.parametrize("server", [False, True], ids=["host_alone", "server_whose_boot_spawn_failed"])
 def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(pool, tmp_path, monkeypatch, server):
     """A Host serving without a supervisor queue of its own (no ``queue.init`` in this process) has no pool
@@ -211,7 +281,9 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)  # no generation is armed here
     monkeypatch.setattr(queue, "INITIALIZED", server)  # a Host serving alone owns no live queue
     monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
-    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError" if server else ""])
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", [""])
+    if server:
+        body = _failed_pool_boot(pool.root, monkeypatch)
     assert queue.owns_live_queue(pool.root) is server
     monkeypatch.setattr(workers, "_get_chat_agent", lambda: pytest.fail("a Presence body needs no native agent"))
     monkeypatch.setattr(inline_carrier, "threading", SimpleNamespace(Thread=_REAL_THREAD))
@@ -254,6 +326,29 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
         assert vitals["degraded_total"] == 1 and vitals["inline_executions"][-1]["reason"] == (
             "carrier_spawn_refused:OSError" if server else "pool_not_started")
         assert vitals["inline_executions"][-1]["task_id"] == turn_id
+        if server:
+            from supervisor import workspace_preparation
+            from ouroboros import server_control
+            generation = workspace_preparation.current_generation()
+            assert generation.launches_closed()  # supervisor jobs still have no running loop
+            with monkeypatch.context() as patch:
+                patch.setattr(workers, "_repo_writer_gate_reason", "restart:checkout_changed")
+                with pytest.raises(presence_runner.PresenceTurnNotStarted):
+                    _hand_over(pool, "changed-checkout")
+            with monkeypatch.context() as patch:
+                patch.setitem(queue.RETURNS_NAMED, "door", "planned_restart")
+                with pytest.raises(presence_runner.PresenceTurnNotStarted):
+                    _hand_over(pool, "named")
+            for block, release in ((generation.pause, lambda: generation.pause(resume=True)),
+                                   (body.set, body.clear)):
+                block()
+                with pytest.raises(presence_runner.PresenceTurnNotStarted):
+                    _hand_over(pool, "stopping")
+                release()
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+            with pytest.raises(presence_runner.PresenceTurnNotStarted):
+                _hand_over(pool, "panic")
+            assert len(ran) == 1 and not workers.RUNNING
     finally:
         presence_carrier.set_presence_runner(pool.root, None)
         for slot in list(workers.WORKERS.values()):
@@ -493,7 +588,8 @@ def test_a_stop_projection_change_during_first_presence_handoff(pool, monkeypatc
                 registry.settle_from_frame(later, result=None)
             return
         else:
-            assert handed == [(workers.RUNNING[tid], {"executor": "inline_degraded", "reason": "carrier_spawn_refused:OSError"})]
+            assert handed == [(workers.RUNNING[tid], {"executor": "inline_degraded", "reason": "carrier_spawn_refused:OSError",
+                                                       "gate": ("", "absent", {})})]
             registry.settle_from_frame(execution, result=None)
     assert len(reads) == (4 if busy else min(3, len(changes) + 1))
 

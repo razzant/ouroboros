@@ -18,7 +18,7 @@ Code: `supervisor/update_merge.py`, `update_qualification.py`; `tests/test_updat
 
 ### Stopping work and giving it back
 
-**Keep the order in `_stop_repo_writers`.** All three close the writer gate, drain server turns, let maintenance end its children, record which work returns, stop workers and services in that order and check for surviving writers. A turn or child timeout refuses the request before workers stop. Panic returns nothing.
+**Keep the order in `_stop_repo_writers`.** Close the gate, drain server turns and maintenance children. Refuse on timeout or if a conversation still awaits handoff under Q. Otherwise record returns, stop workers then services and check for survivors. Panic returns nothing.
 
 **One lock keeps two changes of the files apart.** Update, Replace, Restore, the factory Reset, saving a recovery point, Restart and Evolution's cleanup take `acquire_update_lock`, and refuse while a transaction is open; only the Restart that lands the change may pass.
 

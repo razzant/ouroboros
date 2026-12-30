@@ -5,6 +5,7 @@
 import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the drawer's own rule
 import { batch, trackScrollRebase } from './layout_batch.js';  // deferred reads run before the place is restored
 import { isCoarsePointer, isStackLayout } from './layout.js';
+import { rowsStand } from './motion.js';  // a hand on the feed, or a landing, ends what its rows ride on
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize). What then holds
 // HELD_FRAMES frames (about 200ms at 60Hz) has stopped: a width, laid out once even by a drag paused that long, and a feed
@@ -1140,6 +1141,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // starts where the reader is, with what that place reports (a read receipt) said. From rest only a size not
             // heard yet is settled: a change no size explains (a margin) is no debt of the reader's gesture, which keeps
             // the passage where it finds it.
+            rowsStand(feed);
             if (!keepOwed && scrollQueued) readFrame();
             catchUp();
             const busy = state.returning;
@@ -1221,6 +1223,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (event.type === 'pointerdown') {
                     pressed = feed.contains(event.target) ? event.target : null;
                     held = pressed !== feed ? pressed : null;
+                    if (pressed) rowsStand(feed);
                     // A primary mouse or pen button held on what the feed shows (text being selected, a box's own
                     // scrollbar) holds the rest as a still finger does, until that same pointer lets go.
                     if (held && event.button === 0 && event.pointerType !== 'touch') { presses.add(event.pointerId); grasp(); }
@@ -1491,6 +1494,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (!visible()) return;
             if (scrollQueued) readFrame();  // the reader's last scroll is read where it was, not at the landing
             put(feed.scrollHeight);
+            rowsStand(feed);
             const offset = measure();
             if (!offset) return;
             state.cancel();

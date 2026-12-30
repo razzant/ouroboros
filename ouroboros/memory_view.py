@@ -62,6 +62,7 @@ from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 log = logging.getLogger(__name__)
 
 MAIN_ROOM = str(WEB_UI_CHAT_ID)
+_READ_RESERVATIONS = object()
 ROLES = ("integrator", "consciousness", "presence", "child", "nanny")
 MARKS = ("all", "room_and_global", "none")
 LEGACY_FILE = "memory/dialogue_blocks.json"
@@ -196,16 +197,17 @@ def _task_ctx(task: Mapping[str, Any]) -> SimpleNamespace:
                            current_chat_id=task.get("chat_id"))
 
 
-def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_chat_ids: Any,
+def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_chat_ids: Any = _READ_RESERVATIONS,
                  presence: bool = False) -> str:
-    """The task's own room (``own_room_chat``): the internal Project it lives in, then a Presence
-    focus's own conversation, then any other own room; a helper reads the room its carried names name.
+    """A helper reads its carried room. Otherwise the task's own Project (``own_room_chat``) takes
+    precedence over a focus carried by value. Outside Projects, Presence keeps its conversation
+    or its own chat. Other tasks read Main, even with a hidden, external or missing address.
 
-    A result outside the Projects and Main, or none (the hidden partition, another
-    transport chat, a task without a chat), is Main, as the old focused view was; a
-    Presence turn keeps its own conversation. Work a focus started carries that focus by
-    value, and its Project is still its room: the stored focus never outranks it.
+    Explicit reservations, even None or empty, are the caller's answer.
     """
+    if project_chat_ids is _READ_RESERVATIONS:
+        project_chat_ids = memory_view_events.view_project_chat_ids(drive_root)
+
     from ouroboros.dialogue_evidence import own_room_chat  # D03->D06 is lazy-only
 
     if (carried := memory_view_events.carried_room(task)) is not None:
@@ -214,8 +216,7 @@ def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_
         own = own_room_chat(ctx if ctx is not None else _task_ctx(task), drive_root)
     except (TypeError, ValueError, OSError):
         own = None
-    projects = set(project_chat_ids or ())
-    if own is not None and int(own) in projects:
+    if own is not None and int(own) in (project_chat_ids or ()):
         return str(own)
     focus = _mapping(_mapping(task.get("metadata")).get("focus") or task.get("focus"))
     if presence and focus.get("room_chat_id") is not None:
@@ -245,9 +246,7 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
             spec = dataclasses.replace(spec, **dict(explicit))
     if spec.room_id is not None:
         return dataclasses.replace(spec, room_id=str(spec.room_id))
-    projects = memory_inventory.membership_facts(drive_root).project_chat_ids
-    return dataclasses.replace(spec, room_id=view_room_id(task, ctx, drive_root, project_chat_ids=projects,
-                                                          presence=spec.role == "presence"))
+    return dataclasses.replace(spec, room_id=view_room_id(task, ctx, drive_root, presence=spec.role == "presence"))
 
 
 # --- the captured facts ----------------------------------------------------------------------------
@@ -258,7 +257,7 @@ class MemoryViewSnapshot:
     plan holds is the one that form gives back (``memory_view_job.canonical_view``), so no reader changes it."""
     spec: ViewSpec
     store_status: Dict[str, Any]  # {"state": "active" | an import kind | "journal_unreadable" | "dialogue_unreadable" (what my
-    #   journal still gave: "held"), "reason"?, "tail_facts": "filling"?, "project_registry"?, "running_works"?: error types}
+    #   journal still gave: "held"), "reason"?, "tail_facts": "filling"?, "room_gap"?, "project_registry"?, "running_works"?: error types}
     frontier: Dict[str, Any]  # {"status", "pos"} of the legacy frontier
     story: Tuple[Dict[str, Any], ...] = ()  # legacy records, pages, parts and selected accounts; told_by keeps source addresses, in story order
     room: Optional[Dict[str, Any]] = None  # the current room's facts and texts
@@ -793,8 +792,6 @@ def _origins(root: pathlib.Path, room: str, lane_rows: List[Entry], *, gaps=None
     """The owner's words that started this Project, when no open row of the room carries them (``opening_view``)."""
     from ouroboros.project_dialogue import _source_ref_identity, opening_view, project_origin_rows  # D03->D17 is lazy-only
 
-    from ouroboros.store import StoreError
-
     present = {tuple(key) for _address, meta, _pos in lane_rows for key in meta.get("source_keys") or ()}
     try:
         origins = project_origin_rows(root, int(room), gaps=gaps)
@@ -811,7 +808,7 @@ def _origins(root: pathlib.Path, room: str, lane_rows: List[Entry], *, gaps=None
 def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, label: Callable[..., str],
                   entries: List[Entry], notes: Mapping[str, List[Dict[str, Any]]],
                   lineage: Mapping[str, Any], story: List[Dict[str, Any]] = (),
-                  gaps: Optional[Mapping[str, set]] = None, *, summaries: Mapping[str, Any]) -> Dict[str, Any]:
+                  gaps: Optional[set] = None, *, summaries: Mapping[str, Any], placement_gap=None) -> Dict[str, Any]:
     """The current room: head, standing facts, page (retold records, pages under parts, notes), origins, lanes. A record
     whole in my story is not retold; a selected account carries its records, a part its members, at their source readers
     (``told`` counts them, ``told_here`` names them, folded records too). A standing part (the mind's, or a helper's
@@ -829,10 +826,13 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     sample = next((meta for _address, meta, _pos in reversed(entries)
                    if meta.get("transport") or meta.get("presence_provenance")), None)
     facts: Dict[str, Any] = {"room_id": room, "label": label(room, sample), "head": store.room_head(room),
-                             "facts": _with_gaps(memory_inventory.room_facts(store, room, entries, lineage,
-                                                                             len(notes.get(room, ()))), gaps, room),
+                             "facts": memory_inventory.room_facts(store, room, entries, lineage, len(notes.get(room, ()))),
                              "legacy": [], "under_parts": [], "notes": [], "origins": [], "since": "",
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
+    if gaps:
+        facts["facts"]["gaps"] = sorted(gaps)
+    if placement_gap:
+        facts["facts"]["placement_incomplete"] = True  # the capture names the cause once for all rooms
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
         facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
     counts, facts["sealed_by"] = room_seals(store, room)
@@ -888,7 +888,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
 
         facts["project_words"] = annotate_unanswered_project_words(root, project_words(
-            root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT))
+            root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT, reported_gap=placement_gap))
     return facts
 
 
@@ -908,7 +908,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                   story: List[Dict[str, Any]], *, grouped: Callable[[], None]) -> tuple:
     """``(this room, my other conversations, marks, waiting, acting, lost)`` from the same captured rows, notes and
     active marks; ``acting`` is every room's acting marks as read here (None when this view reads none); ``lost`` names
-    by error type what my other conversations were read without (``store_status``): nothing where all was read."""
+    gaps in placement and the errors reading my other conversations (``store_status``): nothing where all was read."""
     from ouroboros import memory_view_conversations as conversations
 
     lineage = row_lineage(root)
@@ -923,8 +923,8 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.projects_registry import list_projects
 
         with conversations.named_in(lost, "project_registry"):  # it makes no readable room history unavailable
-            projects = list_projects(root, strict=True, oldest_first=True)
-        by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, ordered_seals=ordered_seals,
+            projects = list_projects(root, strict=True, oldest_first=True, dialogue_facts=False)
+        by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, lost=lost, ordered_seals=ordered_seals,
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows, its lanes drawn or not
         by_room = {spec.room_id: memory_inventory.open_room_rows(root, spec.room_id, gaps=gaps.setdefault(spec.room_id, set()))}
@@ -936,7 +936,8 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     from ouroboros.memory_view_work import bind, gists
     held = held_finishes(root, by_room) if spec.room_lanes or spec.other_conversations else {}
     summaries, proofs = gists(held, chat_chain.format_address, by_room, quiet, sealed)
-    room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
+    room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story,
+                          gaps.get(spec.room_id), summaries=summaries, placement_gap=lost.get("room_gap"))
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
@@ -1186,29 +1187,22 @@ def _facts_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
             f"{_minute(last_ts or '?')}: memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')")
 
 
-def _with_gaps(facts: Dict[str, Any], gaps: Optional[Mapping[str, set]], room: str) -> Dict[str, Any]:
-    """A room's standing facts with what its open rows may lack, when anything (``_facts_text`` names it)."""
-    kinds = sorted((gaps or {}).get(room) or ())
-    return {**facts, "gaps": kinds} if kinds else facts
-
-
-# What a room's open rows may lack, as its standing facts say it (``room_appearances.read_gaps`` kinds).
-_GAP_WORDS = {"appearances_deriving": "rows it shows from other rooms are still being indexed",
+# What a room's open rows may lack, including the room rule's gaps.
+_GAP_WORDS = {**chat_chain.ROOM_RULE_GAPS,
+              "appearances_deriving": "rows it shows from other rooms are still being indexed",
               "reply_target_unreadable": "a Reply whose target cannot be read may belong here"}
 
 
 def _facts_text(facts: Mapping[str, Any], of: str = "this room") -> str:
-    """A room's standing facts (``memory_inventory.room_facts``) as one phrase; the same words wherever a room is named.
-
-    The earliest open row and the last row a page covers stand side by side: a page covers a set of rows,
-    an earlier row can stay open, and the gap shows from the two facts without a frontier.
+    """The same wording of ``memory_inventory.room_facts`` wherever a room is named.
+    A page can leave earlier rows open, so show the earliest open row beside the last covered one.
     """
     reactions = f"reactions {facts['reactions']}, " if facts.get("reactions") else ""
     reactions += f"host notices {facts['host_notices']}, " if facts.get("host_notices") else ""
     reactions += f"author not recorded {facts['unattributed']}, " if facts.get("unattributed") else ""
     rows = (f"open {_minute(facts['earliest'])} → {_minute(facts['latest'])}; people {facts['people']}, "
             f"mine {facts['mine']}, {reactions}task facts {facts['task_facts']}, ~{facts['chars']} chars" if facts["rows"]
-            else "no open rows")
+            else "no open rows observed" if facts.get("gaps") or facts.get("placement_incomplete") else "no open rows")
     rows += "".join(f"; incomplete: {_GAP_WORDS.get(kind, kind)}" for kind in facts.get("gaps") or ())
     if facts.get("running_tasks"):
         rows += "; running work: " + ", ".join(f"get_task_result(task_id='{task}')" for task in facts["running_tasks"])
@@ -1222,9 +1216,10 @@ def _rooms_line(rooms: List[Dict[str, Any]]) -> str:
     """A bounded aggregate with a directory reader, regardless of the room count."""
     facts = [room["facts"] for room in rooms]
     summed = {key: sum(item.get(key, 0) for item in facts) for key in ("rows", "people", "mine", "reactions", "host_notices", "task_facts", "chars", "notes", "pages")}
-    summed.update(earliest=min((item["earliest"] for item in facts if item["earliest"]), default=""),
-                  latest=max((item["latest"] for item in facts), default=""),
-                  last_covered=max((item["last_covered"] for item in facts), default=""))
+    summed["earliest"] = min((item["earliest"] for item in facts if item["earliest"]), default="")
+    for key in ("latest", "last_covered"):
+        summed[key] = max((item[key] for item in facts), default="")
+    summed["placement_incomplete"] = any(item.get("placement_incomplete") for item in facts)
     return f"{len(rooms)} open rooms; {_facts_text(summed, 'these rooms')}; memory_read(room_id='*', start=0)"
 
 
@@ -1480,7 +1475,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
                 short = item.get("task") in folded
                 put(("task", n, short), lambda: [task_line(item, folded=short)], "task_fact", [item],
                     "without_gist" if short else "whole")
-    if drawn() == 1:
+    if drawn() == 1 and not (room["facts"].get("gaps") or room["facts"].get("placement_incomplete")):
         put(("nothing",), lambda: ["", "Nothing open, retold or noted in this room."])
     put(("now",), lambda: ["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
     if sealed := room.get("sealed_by"):
@@ -1525,6 +1520,9 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
     from ouroboros import memory_view_conversations as conversations
 
     parts = [piece(("owner_words",), lambda: snapshot.owner_words)]
+    if gap := snapshot.store_status.get("room_gap"):
+        parts.append(piece(("room_gap",), lambda: f"[Host fact: {_GAP_WORDS.get(gap, gap)}. "
+                           "Rows may be misplaced and entire rooms may be missing from this view.]"))
     room = snapshot.room if snapshot.spec.draws_room else None
     if room and not snapshot.holds("room"):
         parts.append(piece(("inactive_room",), lambda: (

@@ -94,7 +94,7 @@ def test_an_outcome_is_the_calls_own_record_never_a_word_in_what_it_read(tmp_pat
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
     header, lines = tools.splitlines()[0], tools.split("\n\n", 1)[1].splitlines()
-    assert "(10 rendered; of the 8 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in header
+    assert "(10 rendered; of the 8 before them only: a commit call that did not end well, a refused review, a commit kept with a test warning)" in header
     assert lines == ["review_blocked commit_reviewed commit_message=First Why.",  # one line a call, whatever it said
                      "· commit_reviewed commit_message=Red: ⚠️ TESTS_PREFLIGHT_BLOCKED: two tests fail",
                      "review_blocked review_change",  # the same words once, on the newest call that has them
@@ -102,17 +102,18 @@ def test_an_outcome_is_the_calls_own_record_never_a_word_in_what_it_read(tmp_pat
                      *(f"✓ read_file path=f{i}.md" for i in range(1, 5)), *(f"✓ search_code query=q{i}" for i in range(6))]
 
 
-def test_a_kept_commit_whose_tests_failed_says_so_wherever_it_stands(tmp_path):
-    """The commit answered well and its producer recorded the failed check beside it (``post_commit_tests``): the line
-    says both, with the words that name the failed tests once, among the newest ten and before them."""
+def test_a_kept_commit_reports_failed_or_interrupted_tests_wherever_it_stands(tmp_path):
+    """A kept commit's test warning survives the ten-call cutoff, even when the preview ends before the warning."""
     kept = {**_settled("commit_reviewed", "OK: committed\n\n⚠️ TESTS_FAILED (commit preserved): test_bar", commit_message="Kept"),
             "tool_result_meta": {"post_commit_tests": "failed"}}
-    rows = [kept, *(_settled("read_file", "ok", path=f"f{i}") for i in range(9)), kept, _settled("read_file", "ok", path="last")]
+    stopped = {**_settled("commit_reviewed", "OK: committed"), "tool_result_meta": {"post_commit_tests": "memory_stop"}}
+    rows = [kept, stopped, *(_settled("read_file", "ok", path=f"f{i}") for i in range(9)), kept, _settled("read_file", "ok", path="last")]
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
     lines = tools.split("\n\n", 1)[1].splitlines()
     said = "✓ commit_reviewed commit_message=Kept (commit kept, its tests failed)"
-    assert lines == [said, *(f"✓ read_file path=f{i}" for i in range(1, 9)),
+    assert lines == [said, "✓ commit_reviewed (commit kept, tests interrupted by low memory): OK: committed",
+                     *(f"✓ read_file path=f{i}" for i in range(1, 9)),
                      said + ": OK: committed ⚠️ TESTS_FAILED (commit preserved): test_bar", "✓ read_file path=last"]
 
 
@@ -273,7 +274,7 @@ def test_tools_header_says_how_many_rows_are_rendered(tmp_path):
             for i in range(30)]
     _write(tmp_path / "logs" / "tools.jsonl", rows)
     tools = _section(build_recent_sections(Memory(drive_root=tmp_path), env=None, task_id="task-a"), "## Recent tools")
-    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with a test warning)" in tools.splitlines()[0]
     assert tools.count("shell cmd=") == 10
 
 
@@ -310,7 +311,7 @@ def test_no_task_headers_do_not_overclaim_what_was_scanned(tmp_path):
     progress = _section(sections, "## Recent progress").splitlines()[0]
     assert "(newest 50 rendered of 200 loaded)" in progress and "before them" not in progress
     tools = _section(sections, "## Recent tools").splitlines()[0]
-    assert "(10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools and "190 before" not in tools
+    assert "(10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with a test warning)" in tools and "190 before" not in tools
 
 
 def _repo_and_drive(tmp_path):

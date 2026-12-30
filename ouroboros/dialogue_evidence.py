@@ -6,16 +6,17 @@ in the existing task source-handle custody, exactly like operative plan specs.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import cached_property
 from hashlib import sha256
 import json
 import pathlib
-from typing import Any
+import sqlite3
+from typing import Any, NamedTuple
 
-from ouroboros.project_dialogue import (
-    bound_room_chat, entry_matches_source_ref, opening_input, opening_view, project_origin_rows,
-    room_membership, source_refs_for_project,
-)
-from ouroboros.projects_registry import list_reserved_projects, RoomResolver
+from ouroboros.project_dialogue import entry_matches_source_ref, opening_input, opening_view, project_origin_rows
+from ouroboros.projects_registry import RoomResolver
+from ouroboros.store import StoreError, acquisition_budget
+from ouroboros.store_bindings import one_read
 from ouroboros.utils import utc_now_iso
 
 # Structural producer fields, not a semantic selection of what counts as an
@@ -30,13 +31,6 @@ _ROW_FACTS = (
     "reply_to", "relay", "reply_to_relay",  # the host-resolved relations: what a row replies to, the owner words a relay quotes
     "text_placeholder", "notice",  # a host notice's code, step and raw details (its text is only the phrase)
 )
-
-
-def _chat_id(row: dict) -> int:
-    try:
-        return int(row.get("chat_id", 1))
-    except (TypeError, ValueError):
-        return 1  # The same legacy missing-address convention as chat_history.
 
 
 def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, pos: int | None = None,
@@ -68,7 +62,12 @@ def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, p
         result["author"] = str(row.get("provenance") or f"{forwarded_by(row)}Owner")
     else:  # the epoch's rule needs the row's stream position; the places' owner snapshot never does
         keywords = dict(lineage or {}) if pos is not None else {"owner_accounts": (lineage or {}).get("owner_accounts")}
-        result["author"] = row_author(row, pos=pos, **keywords)["label"]
+        author = row_author(row, pos=pos, **keywords)
+        if pos == -1 and author.get("lineage") == "unrecorded":
+            from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
+            result["author"] = LINEAGE_UNREAD_AUTHOR
+        else:
+            result["author"] = author["label"]
     # Payload bytes are never interpreted as dialogue. Existing attachment
     # manifests carry the owner-visible file names alongside custody handles.
     attachments = row.get("attachment_manifest")
@@ -104,13 +103,45 @@ def _opening_evidence(result, typed):
         result["author"] = "host"
 
 
-def _progress_source(root: pathlib.Path, chat_id: int) -> tuple[list, dict]:
+class EvidenceRooms(RoomResolver):
+    """One lazy placement read for a capture, including its failure. A display's last
+    known map cannot prove that a task still belongs where its row was written."""
+
+    def __init__(self, root):
+        super().__init__(root, current=True, indexed=True)
+
+    @cached_property
+    def bindings(self):
+        if self.complete:
+            try:
+                with acquisition_budget(0):
+                    return super().bindings
+            except (StoreError, OSError, ValueError, sqlite3.Error):
+                self.complete = False
+        raise StoreError("Task bindings unavailable for this capture")
+
+    def binding_chat(self, task_id):
+        chat = super().binding_chat(task_id)
+        if not chat and task_id in self.bindings:
+            raise StoreError("Unconfirmed task binding")
+        return chat
+
+    def warm(self, task_ids):
+        try:
+            return self.complete and super().warm(task_ids)
+        except StoreError:
+            return False  # The rule can still prove individual rows, including direct bindings.
+
+
+def _progress_source(root: pathlib.Path, chat_id: int, rooms: RoomResolver) -> tuple[list, dict]:
     from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import room_rows
+    from ouroboros.chat_chain import ROOM_RULE_GAPS, room_rows
 
     upper = ds.stream_end(root, "progress")
     coverage = ds.range_coverage(root, "progress", upper=upper)
-    rows = [entry.row for entry in room_rows(root, chat_id, stream="progress", upper=upper)]
+    placement = set()
+    rows = [entry.row for entry in room_rows(root, chat_id, stream="progress", upper=upper,
+                                            gaps=placement, resolver=rooms)] if upper else []
     gaps = []
     if coverage["pending"]:
         gaps.append({"kind": "history_importing", "detail": "Dialogue history is still importing"})
@@ -118,6 +149,7 @@ def _progress_source(root: pathlib.Path, chat_id: int) -> tuple[list, dict]:
         gaps.append({"kind": "history_import_failed", "detail": "A segment could not be imported"})
     if coverage["gaps"]:
         gaps.append({"kind": "recorded_invalid_intervals", "count": coverage["gaps"]})
+    gaps.extend({"kind": kind, "detail": ROOM_RULE_GAPS.get(kind, kind)} for kind in sorted(placement))
     return rows, {"generations": ([{"path": str(ds.path(root)), "size": upper}] if upper else []),
                   "gaps": gaps, "snapshot_stable": coverage["imported"]}
 
@@ -207,41 +239,48 @@ def _letter_text(entry: dict, reader: str, asker: str, quiz_id: str, block: dict
     return f"[Host letter to task {reader}{about}]\n{text}"
 
 
+@one_read()
 def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
-                     mailbox_root: Any = None, with_rows: bool = True) -> dict | None:
+                     mailbox_root: Any = None, with_rows: bool = True, projects: dict | None = None,
+                     resolver: EvidenceRooms | None = None) -> dict | None:
     """Capture all retained room rows, independent of consolidation cursors.
 
     Each JSON record occupies one line even for readers that split on Unicode
     line endings. Decoding it recovers the original text.
     Missing generations remain explicit coverage facts, never invented history.
     ``with_rows=False`` (a Plan capture, which reads the text and its facts) skips
-    decoding the text back into ``rows``, which then stays the header's count.
+    decoding the text back into ``rows``, which then stays the header's count. A plan shares its
+    ``projects`` (reservations by chat) with its related-room pointers, and the resolver with its owner words.
     """
+    from ouroboros.chat_chain import ROOM_RULE_GAPS, format_address, lineage_positions, row_address  # D06->D15 is lazy-only
+    from ouroboros.chronicle_import import row_lineage
     from ouroboros.memory import Memory, _history_timestamp
 
     root, chat_id = pathlib.Path(drive_root), int(chat_id)
-    projects = {int(p["chat_id"]): p for p in list_reserved_projects(root)}
     if chat_id < 0:
         return None
-    refs = source_refs_for_project(root, chat_id) if chat_id in projects else []
-    matches = room_membership(chat_id, set(projects), refs, RoomResolver(root))
-    rows, coverage = Memory(root).read_chat_generations(room_id=chat_id, predicate=lambda row: matches(_chat_id(row), row))
-    if chat_id not in projects and chat_id not in {0, 1} and not rows and not coverage["gaps"]:
+    rooms = resolver if resolver is not None else EvidenceRooms(root)
+    if projects is None:
+        projects = rooms.index.by_chat
+    known = chat_id in projects or chat_id in {0, 1}
+    lineage = row_lineage(root) if known else None
+    coordinates = {} if lineage is None or lineage.get("lineage_epoch") else None
+    rows, coverage = Memory(root).read_chat_generations(room_id=chat_id, room_resolver=rooms, coordinates=coordinates)
+    if not known and not rows and not coverage["gaps"]:
         return None
+    if lineage is None:
+        lineage = row_lineage(root)
+    positions = {}
+    if coordinates and lineage.get("lineage_epoch"):
+        positions = lineage_positions(root, rows, coordinates, stable=coverage["snapshot_stable"])
+        if -1 in positions.values():
+            kind = "lineage_positions_unknown"
+            coverage["gaps"].append({"kind": kind, "detail": ROOM_RULE_GAPS[kind]})
+    del coordinates
     from ouroboros.chat_annotations import addressed_chat_annotations
     # Only rows needing the attachment fallback can use these receipts.
     annotations = addressed_chat_annotations(root, message_ids={_attachment_receipt_id(row) for row in rows} - {""},
                                              placement_gaps=coverage["gaps"])
-    from ouroboros.chat_chain import format_address, row_address, iter_room_rows  # D06->D15 is lazy-only
-    from ouroboros.chronicle_import import row_lineage
-    from ouroboros.store import StoreError
-
-    # An activated chronicle records the lineage epoch: an outgoing row before it is signed by
-    # its task result, never assumed mine. That rule needs each room row's stream position.
-    lineage, positions = row_lineage(root), {}
-    if lineage.get("lineage_epoch") and coverage["snapshot_stable"]:
-        for address, _row, pos in iter_room_rows(root, chat_id):
-            positions.setdefault(address["row_sha256"], pos)
     from ouroboros.chat_references import projected_reply_fields
     source_rows, visibility = [], {}
     physical, quiz_answers, owner_deliveries = {}, set(), {}
@@ -261,7 +300,7 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
             if answer in quiz_answers:
                 continue  # the canonical history still retains each physical write
             quiz_answers.add(answer)
-        pos = positions.get(address["row_sha256"]) if positions else None
+        pos = positions.get(id(row))
         display_address = format_address(address)
         if receipt_id := _attachment_receipt_id(row):
             annotation = annotations.get((address["chat_id"], receipt_id, display_address), {})
@@ -305,7 +344,8 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
 
     origin_gaps = set()
     try:
-        origins = project_origin_rows(root, chat_id, gaps=origin_gaps)
+        origins = (project_origin_rows(root, chat_id, snapshot=rooms.index.openings(root, chat_id), gaps=origin_gaps)
+                   if chat_id in projects and rooms.complete else [])
     except StoreError as exc:  # the retained openings cannot be read now: a named gap, never "none retained"
         origins = []
         origin_gaps.add(f"The Project's retained openings could not be read now ({type(exc).__name__}).")
@@ -332,7 +372,7 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     for projected, typed in (row for row in physical.values() if row is not None):
         _opening_evidence(projected, typed)
     coverage["gaps"].extend({"kind": "origin_omission", "detail": gap} for gap in sorted(origin_gaps))
-    progress, progress_coverage = _progress_source(root, chat_id)
+    progress, progress_coverage = _progress_source(root, chat_id, rooms)
     source_rows.extend(_row_projection(row, "progress", i, root) for i, row in enumerate(progress, 1))
     mailbox_coverage = {"included": bool(task_id), "complete": True}
     if task_id:
@@ -345,7 +385,6 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                                       kinds={KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_CARD_INPUT, KIND_TASK_MESSAGE},
                                       _read_status=mailbox_coverage)
         from ouroboros.project_dialogue import owner_message_ref_is_valid
-        from ouroboros.store import StoreError
         # One indexed uniqueness read for older id-only deliveries. The mailbox id is a delivery key,
         # never proof of which chat row supplied it. A partial view cannot pick the only row it happened to show.
         weak = {source["client_message_id"] for entry in entries if entry.get("kind") == KIND_OWNER_TEXT
@@ -417,7 +456,7 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
         source_coverage["room_gap"] = "no_retained_room_rows"
     if any(not row.get("ts") for row in unique):
         source_coverage["ordering_gap"] = "rows_without_timestamps_keep_source_order"
-    label = str(projects.get(chat_id, {}).get("name") or ("Main" if chat_id == 1 else f"Chat {chat_id}"))
+    label = str((projects.get(chat_id) or {}).get("name") or ("Main" if chat_id == 1 else f"Chat {chat_id}"))
     # Physical log growth/rotation and capture retries do not change this room.
     # Keep their audit facts outside the source bytes used by paid identity;
     # semantic gaps and stability still travel with every immutable snapshot.
@@ -447,32 +486,50 @@ def chat_evidence_reader(drive_root: Any):
     return read
 
 
-def task_room_record(drive_root: Any, task_id: str) -> dict:
-    """Read-only addressing projection; never quarantine/migrate a legacy result."""
+def task_room_record(drive_root: Any, task_id: str, *, gaps: set | None = None) -> dict:
+    """An absent record has no links. An unreadable record leaves the plan's pointers incomplete."""
     from ouroboros.task_store import read_document
 
     try:
-        return read_document(drive_root, task_id) or {}
-    except Exception:
+        row = read_document(drive_root, task_id)
+        if row is not None and not isinstance(row, dict):
+            raise ValueError("Invalid task room record")
+        return row or {}
+    except (StoreError, OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
+        if gaps is None:
+            raise
+        gaps.add("task_record")
         return {}
 
 
-def own_room_chat(ctx: Any, drive_root: Any) -> int | None:
-    """Use task/current-chat/lineage facts without guessing Main for children."""
+class WorkRoom(NamedTuple):
+    """The dialogue address and the Project proved for the work (0 outside Projects, None on failure).
+    A plan lends its Project's checked history to the two live readers for the duration of the capture."""
+    chat: int | None
+    project: int | None
+    history: EvidenceRooms | None = None
+
+
+def own_room_chat(ctx: Any, drive_root: Any, *, strict: bool = False) -> int | None:
+    return work_room(ctx, drive_root, strict=strict).chat
+
+
+def work_room(ctx: Any, drive_root: Any, *, strict: bool = False) -> WorkRoom:
+    """Resolve a live focus without borrowing history's stamps. Writers require current authority."""
     task_id = str(getattr(ctx, "task_id", "") or "")
-    stored = task_room_record(drive_root, task_id)
+    rooms = RoomResolver(drive_root, strict=strict)
     meta = getattr(ctx, "task_metadata", {}) or {}
-    task = {**stored, **meta, "task_id": task_id}
-    bound = bound_room_chat(RoomResolver(drive_root), task)
+    bound = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id"), history=False)
     if bound:
-        return bound
+        return WorkRoom(bound, bound)
+    task = {**rooms.lineage(task_id), **meta}
     for value in (getattr(ctx, "current_chat_id", None), task.get("chat_id")):
         if value is not None and value != "":
-            return int(value)
+            return WorkRoom(int(value), 0)
     for field in ("parent_task_id", "root_task_id"):
         ancestor = str(task.get(field) or "")
         if ancestor:
-            source = task_room_record(drive_root, ancestor)
+            source = rooms.lineage(ancestor)
             if source.get("chat_id") is not None:
-                return int(source["chat_id"])
-    return None
+                return WorkRoom(int(source["chat_id"]), 0)
+    return WorkRoom(None, 0)

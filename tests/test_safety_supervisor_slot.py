@@ -107,6 +107,21 @@ def test_inherited_options_are_owner_guarded_but_unrelated_light_options_are_not
     assert json.loads(json.loads(path.read_text())[key]) == {"light": value}
 
 
+def _physical_check(monkeypatch, tmp_path, values, model, local, **call):
+    """What one Supervisor call under these settings hands to the transport."""
+    from ouroboros import llm_observability, model_slots, safety
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": values.get(key, default))
+    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
+    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
+    calls = []
+    monkeypatch.setattr(llm_observability, "chat_observed", lambda _client, **kwargs: (
+        calls.append(kwargs) or {"content": '{"status":"SAFE","reason":"Fixture"}'}, {}))
+    safety._safety_model_call(client=object(), ctx=SimpleNamespace(task_id="fixture", drive_root=tmp_path),
+        tool_name="fixture", light_model=model, use_local=local,
+        call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _usage: None, **call)
+    return calls[0]
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("source, label, local, pinned", [
     ("claudexor::codex=", "", False, True), ("claudexor::codex=", " (local)", False, True),
@@ -116,32 +131,32 @@ def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_
     """The check carries the tier of the slot it runs and the account of the binding it sends: Light's pin when the
     Supervisor follows it on that subscription, a network id ending in `` (local)`` included; none on a key or on this
     computer's runtime, which have no accounts."""
-    from ouroboros import safety, model_slots, llm_observability
     light, checker = (f"{source}{name}{label}" for name in ("light", "checker"))
     values = {"OUROBOROS_MODEL_SAFETY": checker if explicit else "", "OUROBOROS_MODEL_LIGHT": light,
               "USE_LOCAL_LIGHT": str(local),
               "OUROBOROS_MODEL_ACCOUNTS": {"light": "light-account"},
               "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "economy", "safety": "standard" if explicit else ""}}
-    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": values.get(key, default))
-    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
-    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
-    calls = []
-    def capture(_client, **kwargs):
-        calls.append(kwargs)
-        return {"content": '{"status":"SAFE","reason":"Fixture"}'}, {}
-    monkeypatch.setattr(llm_observability, "chat_observed", capture)
-    safety._safety_model_call(client=object(), ctx=SimpleNamespace(task_id="fixture", drive_root=tmp_path),
-        tool_name="fixture", light_model=checker if explicit else light, use_local=local,
-        call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _usage: None)
-    assert calls[0]["model_role"] == "safety"
-    assert calls[0]["model_account_override"] == ("light-account" if pinned and not explicit else "")
-    assert calls[0]["processing_preference"] == ("standard" if explicit else "economy")
+    sent = _physical_check(monkeypatch, tmp_path, values, checker if explicit else light, local)
+    assert sent["model_role"] == "safety"
+    assert sent["model_account_override"] == ("light-account" if pinned and not explicit else "")
+    assert sent["processing_preference"] == ("standard" if explicit else "economy")
+
+
+@pytest.mark.parametrize("tier", ["economy", "standard"])
+@pytest.mark.parametrize("owner", ["light", "main"])
+def test_a_switched_checker_still_asks_for_the_portable_tier_it_inherits(monkeypatch, tmp_path, owner, tier):
+    """A wait card's Switch sends the check to another route. Economy and Standard are nobody's paid choice, so the
+    tier an empty Supervisor inherits goes with it, as Main's does; only Fast stays with its payer."""
+    values = {"OUROBOROS_MODEL": "vendor/main", "OUROBOROS_MODEL_LIGHT": "vendor/light" if owner == "light" else "",
+              "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {owner: tier}}
+    sent = _physical_check(monkeypatch, tmp_path, values, "openai::switched", False, account="")
+    assert (sent["processing_preference"], sent.get("processing_connection")) == (tier, None)
 
 
 def test_empty_safety_over_local_light_does_not_leak_cloud_main_options_through_safety_py(monkeypatch, tmp_path):
     """Parity test against protected ``safety.py:1024``: when empty Light uses the local model under a cloud Main,
     an empty Safety Supervisor follows Light's local lane and must NOT inherit cloud Main's window, pin, or tier."""
-    from ouroboros import llm_observability, model_slots, safety
+    from ouroboros import model_slots
 
     values = {
         "OUROBOROS_MODEL": "claudexor::codex=gpt-6-astra",
@@ -153,21 +168,9 @@ def test_empty_safety_over_local_light_does_not_leak_cloud_main_options_through_
         "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_000_000},
         "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
     }
-    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": values.get(key, default))
-    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
-    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
-    calls = []
-    monkeypatch.setattr(
-        llm_observability, "chat_observed",
-        lambda _client, **kwargs: (calls.append(kwargs) or {"content": '{"status":"SAFE","reason":"ok"}'}, {}),
-    )
-    safety._safety_model_call(
-        client=object(), ctx=SimpleNamespace(task_id="fixture", drive_root=tmp_path),
-        tool_name="fixture", light_model="claudexor::codex=gpt-6-astra", use_local=True,
-        call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _u: None,
-    )
-    assert calls[0]["processing_preference"] == ""
-    assert calls[0]["model_account_override"] == ""
+    sent = _physical_check(monkeypatch, tmp_path, values, "claudexor::codex=gpt-6-astra", True)
+    assert sent["processing_preference"] == ""
+    assert sent["model_account_override"] == ""
     assert model_slots.model_role_option(model_slots.MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=values) == 0
     assert model_slots.model_role_option(model_slots.MODEL_ACCOUNTS_KEY, "safety", settings=values) == ""
     assert model_slots.model_role_option(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, "safety", settings=values) == ""

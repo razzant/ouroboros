@@ -28,7 +28,8 @@ _DOORS = {
 _LOG = os.environ.get("STAND_DOOR_LOG", "")
 _REFUSE = os.environ.get("STAND_REFUSE_SPAWN", "")
 _WINDOW = os.environ.get("STAND_MARKER_WINDOW", "")
-_WINDOW_REASON = "stand_marker_window"
+_WINDOW_PHASE = "assisted_resolution"
+_WINDOW_REASON = f"managed_update_tx:{_WINDOW_PHASE}"
 _JOURNAL = os.environ.get("STAND_JOURNAL", "")
 _SAMPLES = os.environ.get("STAND_SAMPLE_LOG", "")
 _WRITE = threading.Lock()
@@ -76,11 +77,23 @@ def _patch(module):
 
         module.spawn_worker_process = spawn_worker_process
     if _WINDOW and module.__name__ == "supervisor.workers":
-        closed = module.repo_writer_admission_closed
-        module.repo_writer_admission_closed = lambda: _WINDOW_REASON if os.path.exists(_WINDOW) else closed()
+        fact = module.repo_writer_admission_fact
+
+        def admission_fact(*, quiz=False):
+            if os.path.exists(_WINDOW):
+                return _WINDOW_REASON, "valid" if quiz else "", {"phase": _WINDOW_PHASE}
+            return fact(quiz=quiz)
+
+        module.repo_writer_admission_fact = admission_fact  # repo_writer_admission_closed reads this too
     if _WINDOW and module.__name__ == "supervisor.worker_chat_lane":
         admitted = module.conversation_admitted_during_update
-        module.conversation_admitted_during_update = lambda reason: reason == _WINDOW_REASON or admitted(reason)
+
+        def conversation_admitted_during_update(gate_reason, marker=None):
+            if marker is None and gate_reason == _WINDOW_REASON and os.path.exists(_WINDOW):
+                marker = ("valid", {"phase": _WINDOW_PHASE})
+            return admitted(gate_reason, marker)
+
+        module.conversation_admitted_during_update = conversation_admitted_during_update
 
 
 class _Finder(importlib.abc.MetaPathFinder):

@@ -302,6 +302,7 @@ class LLMClient(
         *,
         tools_optional: bool = False,
         default_response_format: Optional[Dict[str, Any]] = None,
+        follow_settings_slot: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage).
 
@@ -369,8 +370,9 @@ class LLMClient(
                 # An original reaches the resolved address or none, never a redirect's.
                 messages, target = bind_for_target(messages, model, target, role=model_role,
                                                    account=model_account_override)
-                target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
-                          "chat_conversation_id": chat_conversation_id}
+                target = {**target, "chat_conversation_id": chat_conversation_id}
+                target["processing_preference"] = processing_on_target(
+                    target, processing_preference, processing_connection, host_target=target)
                 temperature = resolve_temperature_hint(target, temperature, default_temperature)
                 if response_format is None and default_response_format is not None and self.supports_response_format(model):
                     response_format = default_response_format
@@ -389,6 +391,7 @@ class LLMClient(
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
                     **({"stream": True} if stream else {}),
                     **({"tools_optional": tools_optional} if tools_optional else {}),  # a reader stays one
+                    **({"follow_settings_slot": False} if not follow_settings_slot else {}),
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
@@ -555,9 +558,11 @@ class LLMClient(
         model_operation_observer: Any = None,
         model_account_override: str | None = None,
         processing_preference: str | None = None,
+        processing_connection: tuple[str, str] | None = None,
         purpose: str = "vlm",
         caller_dispatch_deadline_ts: Optional[float] = None,
         media: Optional[List[Dict[str, Any]]] = None,
+        follow_settings_slot: bool = True,
     ) -> Tuple[str, Dict[str, Any]]:
         """Run a lightweight vision query; image dicts use url or base64+mime.
 
@@ -572,6 +577,7 @@ class LLMClient(
         from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
         from ouroboros.vision_image_limits import own_lane_without_media, query_image_messages
         from ouroboros.model_wait import current_model_wait
+        from ouroboros.model_slots import send_binding_options
         from contextlib import nullcontext
 
         canonical = query_image_messages(prompt, images, media)
@@ -621,10 +627,10 @@ class LLMClient(
             model_role=model_role,
             model_poll_control=model_poll_control,
             model_operation_observer=model_operation_observer,
-            model_account_override=model_account_override,
-            processing_preference=processing_preference,
+            **send_binding_options(model_account_override, processing_preference, processing_connection),
             **({"caller_dispatch_deadline_ts": caller_dispatch_deadline_ts}
                if caller_dispatch_deadline_ts is not None else {}),
+            **({"follow_settings_slot": False} if not follow_settings_slot else {}),
         ))
         with waiter.register_reprepare(model_role, prepare) if waiter else nullcontext():
             try:

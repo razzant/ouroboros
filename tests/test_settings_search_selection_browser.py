@@ -498,6 +498,8 @@ def test_a_source_chosen_while_a_landed_save_is_read_back_saves_its_model_too(sa
     source.select_option('deepseek')
     key.select_option(label='DeepSeek · Work')
     source_key, model_key = 'OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'
+    tier_key = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'
+    shown = page.evaluate("async () => (await (await fetch('/api/settings')).json())._meta.tokens")  # before any Save
     result = editor.locator('[data-editor-result]')
     held, posted = [], []
     allow_comparison = False
@@ -563,7 +565,11 @@ def test_a_source_chosen_while_a_landed_save_is_read_back_saves_its_model_too(sa
         expect(discard).to_be_hidden()
         assert [(body[source_key], body[model_key]) for body in posted] == [
             ('deepseek', 'deepseek@work::'), ('openai', next_model)]
-        assert posted[1]['if_unchanged'] == {key: receipt[key]['token'] for key in (source_key, model_key)}
+        # The first Save moved Source and Model, so its receipt binds them. It left the tier map alone: a new search
+        # route can turn off a saved Fast, so that map stays bound to the read the draft began on.
+        assert tier_key not in receipt
+        assert posted[1]['if_unchanged'] == {
+            **{key: receipt[key]['token'] for key in (source_key, model_key)}, tier_key: shown[tier_key]}
     finally:
         page.unroute(settings_url, hold_reads_after_the_post)
         for route in held:

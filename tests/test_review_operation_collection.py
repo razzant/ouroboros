@@ -415,7 +415,7 @@ def test_the_send_receipt_names_the_exact_sent_bytes_and_the_routed_room(tmp_pat
     owed = terminal_answer_receipts(tmp_path, TASK)
     assert owed["state"] == "owed" and owed["delivered"] == []
     # The task was bound to a project room after admission: the send goes there.
-    monkeypatch.setattr(chat, "_bound_project_chat_id", lambda *_args: 42)
+    monkeypatch.setattr(chat, "terminal_project_room", lambda *_args: (42, {}))
     sends = []
     chat._handle_send_message(dict(event), _send_ctx(tmp_path, sends))
     assert sends == [(42, sent)]
@@ -501,20 +501,27 @@ def test_cold_terminal_loss_keeps_its_type_without_blaming_restart_on_reviewer(
         assert actor["transport_status"] == "provider_transport_error"
 
 
-def test_cold_collection_reads_saved_question_and_never_current_contract(tmp_path, forbid_effects, monkeypatch):
+def _save_session_assignment(root, run):
     from ouroboros.observability import persist_call
-    from ouroboros import triad_review
     from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
 
-    run = _session_run()
     request = ReviewRequest(**run["request"])
-    request.policy = {"parts": ["result"], "output_shape": "array"}
     slot = ReviewSlot(**{**run["slot_roster"][0], "route": ReviewRouteKind.AGENT_SESSION})
     request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=TASK)
     binding = review_operation_binding(request, slot, "op-session")
-    persist_call(tmp_path, task_id=TASK, call_id="op-session_prompt", call_type="review_prompt",
-                 payload={"request": dataclasses.asdict(request), "slot": dataclasses.asdict(slot)},
+    run["request"] = dataclasses.asdict(request)
+    persist_call(root, task_id=TASK, call_id="op-session_prompt", call_type="review_prompt",
+                 payload={"request": run["request"], "slot": dataclasses.asdict(slot)},
                  manifest={"review_operation_binding": binding})
+    return request
+
+
+def test_cold_collection_reads_saved_question_and_never_current_contract(tmp_path, forbid_effects, monkeypatch):
+    from ouroboros import triad_review
+
+    run = _session_run()
+    run["request"]["policy"] = {"parts": ["result"], "output_shape": "array"}
+    request = _save_session_assignment(tmp_path, run)
     _started(tmp_path, run_id="run-result")
     _observe(monkeypatch, {"summary": {"state": "succeeded"}, "primaryOutput": {"text": "[]\nNO_FINDINGS"}})
     monkeypatch.setitem(triad_review.REVIEW_OUTPUT_SHAPES,
@@ -714,27 +721,43 @@ def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_
     before the seat settles, without inferring a verdict."""
     from ouroboros.observability import read_call_payload
     from tests._terminal_answer_pair import transient
+    from tests._usage_store_testing import ledger_rows
 
     early = "The latch is missing (critical)."
     detail, opted = _paired_terminal("Tests: 14 passed.", early)
+    detail["attemptExecution"][0]["usageCost"] = {"cashKnowledge": "exact", "cashUsd": .37}
     calls = []
     broken = _PairReadingGateway(detail, calls, opted, catalog=transient() if failure == "catalog" else None,
                                  read_error=transient() if failure == "read" else None)
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: broken)
-    _started(tmp_path, run_id="run-live")
+    _started(tmp_path, run_id="run-live", source=f"review_substrate:{SURFACE}")
     run = _session_run()
+    request = _save_session_assignment(tmp_path, run)
     if live_producer:
         monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")
         row = run["actors"][0]
         row.setdefault("usage", {}).update(earlier_answer_read_pending=True, review_controller={"pid": 1})
-    _actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
     assert fact == "deferred" and ("catalog", review_operation._OBSERVE_TIMEOUT_SEC) in calls
+    assert actor["usage"]["cost"] == .37 and actor["usage"]["pending_invocation_id"] == TOKEN
+    assert actor["usage"]["review_controller"] == run["actors"][0]["usage"]["review_controller"]
+    [booked] = ledger_rows(tmp_path)
+    assert booked["run_id"] == RUN and booked["cost_usd"] == .37
+    reader = _ctx(tmp_path)
+    pending = review_operation.collect_recorded_review_actor(
+        tmp_path, task_id=TASK, surface=SURFACE, row=run["actors"][0], retry_key=request.retry_key, usage_ctx=reader)
+    assert pending["operation_state"] == "in_flight" and pending["late_result_pending"]
+    assert not pending["quorum_contribution"] and not pending["raw_text"] and not pending["response_ref"]
+    receipt = reader._last_review_slot_executions["s"]
+    assert receipt["effective"]["physical_dispatch_observed"]
+    assert (receipt["cost_kind"], receipt["cost_usd"]) == ("measured", .37)
     healed = _PairReadingGateway(detail, [], opted)
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: healed)
     actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
     assert fact == "collected" and actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
     assert not actor["quorum_contribution"] and [call[0] for call in healed.calls] == [
         "get_run", "catalog", "get_earlier", "close"]
+    assert ledger_rows(tmp_path) == [booked]
     message = read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["message"]
     assert message["session_transcript"] == "Tests: 14 passed." and message["earlier_assistant_output"] == {"text": early}
 
@@ -846,7 +869,8 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
     early = "The latch is missing (critical)."
     final = "Tests: 14 passed. The fixture keeps auth_token = compute_digest(payload) for later.\n" + "No other notes.\n" * 20
     detail = {"summary": {"id": "run-live", "state": "succeeded", "outputConformance": ""}, "lastSeq": 17,
-              "attemptExecution": [{"attemptId": "a02"}], "primaryOutput": meta(B_PATH, final, preview=final[:40])}
+              "attemptExecution": [{"attemptId": "a02", "usageCost": {"cashKnowledge": "exact", "cashUsd": .19}}],
+              "primaryOutput": meta(B_PATH, final, preview=final[:40])}
     calls = []
     gateway = _FinalArtifactGateway(detail, calls, [transient("the final's artifact"), transient("the final's artifact"),
                                                     final.encode() if heal == "served" else permanent("the final's artifact")])
@@ -880,12 +904,14 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
                                                             _ctx(tmp_path), None, wait=wait)
         return dataclasses.asdict(actor), fact, opened.count(checkpoint), [call[0] for call in calls]
 
-    _actor, fact, opened_checkpoint, reads = collect()
+    pending, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 1, ["get_run", "artifact", "close"])
     [booked] = [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]
+    assert pending["usage"]["cost"] == booked["cost_usd"] == .19 and not pending["quorum_contribution"]
     assert wait["final_owed"] == [digest, "run-live", "inv-op-session"] and "earlier_owed" not in wait
-    _actor, fact, opened_checkpoint, reads = collect()
+    pending, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 0, ["get_run", "artifact", "close"])
+    assert pending["usage"]["cost"] == .19 and pending["late_result_pending"]
     actor, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("collected", 1, ["get_run", "artifact", "close"])
     assert actor["status"] == "empty" and not actor["raw_text"] and not actor["quorum_contribution"]

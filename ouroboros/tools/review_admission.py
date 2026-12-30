@@ -70,7 +70,7 @@ DENSITY_PROBE_EVENT = "review_density_probe"
 
 
 def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surface: str,
-                                       window_binding: Optional[dict] = None, window=None) -> str:
+                                       window_binding: Optional[dict] = None, window=None, seat=None) -> str:
     """The triad pack's cold-start density rung; returns the shared probe's
     typed outcome (``capability_evidence.cold_start_density_probe``) plus
     ``"budget_refused"`` and ``"unavailable"`` (no ctx/drive root to record a
@@ -102,13 +102,14 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
 
     try:
         tokenizer, use_local = reviewer_tokenizer(model, window, **(window_binding or {}))
+        send = seat.api_binding() if seat else {"model_account_override": (window_binding or {}).get("credential_profile_id")}
         outcome = cold_start_density_probe(
             review_drive_root(ctx), _rv.LLMClient(), _progress, str(model), sample,
             task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
             call_type=DENSITY_PROBE_CALL_TYPE, evidence_root=canonical_evidence_root(),
             tokenizer=tokenizer, use_local=use_local,
             model_role=(window_binding or {}).get("model_role", ""),
-            model_account_override=(window_binding or {}).get("credential_profile_id"),
+            **send,
         )
         reason = ""
     except BudgetExceeded as exc:
@@ -320,7 +321,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                 with seated_review(seat):
                     outcomes.append(density_probe_before_size_refusal(
                         ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review", window=windows[index],
-                        window_binding=bindings[index]))
+                        window_binding=bindings[index], seat=seat))
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
         waiter = current_model_wait()
@@ -550,7 +551,7 @@ def drop_api_rows(row_plan: dict) -> dict:
     # already carries them — by the SAME indices, so a critic the author added
     # beside the pool stays an added (uncounted) seat after the drop.
     vectors += [key for key in ("parts", "session_tasks", "session_policies", "brief_shas", "additional",
-                               "processing_preferences", "session_accesses", "engines")
+                               "processing_preferences", "held_processing", "session_accesses", "engines")
                 if key in row_plan]
     for key in vectors:
         rows = list(row_plan.get(key) or [])
@@ -588,8 +589,11 @@ def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
     from ouroboros.review_records import ReviewSlot
 
     extra, (retrieving, required) = list(row_plan.get("additional") or []), counted_retrieving_seats(row_plan, api_indices)
+    tiers, held = (row_plan.get(key) or [] for key in ("processing_preferences", "held_processing"))
     slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=row_plan["models"][i],
                         session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i],
+                        processing_preference=tiers[i] if i < len(tiers) else None,
+                        held_processing=held[i] if i < len(held) else None,
                         subagent_id=str((row_plan.get("subagent_ids") or [""] * len(row_plan["models"]))[i]))
              for i in api_indices]
     voters = [slot.slot_id for i, slot in zip(api_indices, slots) if not (i < len(extra) and extra[i])]
@@ -820,14 +824,18 @@ def source_root_for(ctx: Any, task_evidence: dict) -> str:
 
 
 def seat_vectors(row_plan: dict) -> dict:
-    """The plan with its ``parts`` vector complete: a row without one is asked by
+    """Complete tier and parts vectors for the fit probe. A row without parts is asked by
     ``review_ledger.seat_parts`` (retrieving → both parts, packet → ``change``)."""
     from ouroboros.review_ledger import seat_parts
     from ouroboros.reviewer_slot_config import row_plan_retrieves
 
     plan = dict(row_plan)
+    count = len(plan.get("models") or [])
+    for key in ("processing_preferences", "held_processing"):
+        rows = list(plan.get(key) or [])
+        plan[key] = rows + [None] * (count - len(rows))
     parts = list(plan.get("parts") or [])
-    for index in range(len(plan.get("models") or [])):
+    for index in range(count):
         if index >= len(parts) or not parts[index]:
             while len(parts) <= index:
                 parts.append(())

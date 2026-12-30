@@ -1013,6 +1013,7 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
         profile_id=str(body.get("credentialProfileId") or ""),
         effort=body.get("effort"),
         processing_preference=(record.get("processing") or {}).get("requested"),
+        processing_source=(record.get("processing") or {}).get("choice") or {},
         row_processing=record.get("row_processing"),
         project_id=record["project_id"], project_owned=bool(record["project_owned"]),
         project_persistent=_record_persistent(record),

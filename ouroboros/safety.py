@@ -229,8 +229,7 @@ CHECKED_ACTIONS = {"manage_schedules": ("create", "update", "restore"), "manage_
 # LLM check plumbing.
 
 def _get_safety_prompt() -> str:
-    """The Supervisor's prompt, ``prompts/SAFETY.md``; one that cannot be loaded is a missing reading, never a
-    stand-in."""
+    """An unreadable Supervisor prompt means a missing reading."""
     try:
         return (pathlib.Path(__file__).parent.parent / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
     except OSError as exc:
@@ -401,9 +400,7 @@ def _render_subject_json(arguments: Any, *, compact: bool = False, **mask) -> st
         rendered = json.dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
     except Exception:
         rendered = repr(safe_args)
-    # A lone surrogate (a validly PARSED \ud800 escape in tool args) survives
-    # json.dumps but is unencodable UTF-8 and would explode the provider send
-    # downstream; the prompt is a rendering, so substitute rather than crash.
+    # Render lone surrogates from parsed JSON escapes before the provider encodes UTF-8.
     return rendered.encode("utf-8", "replace").decode("utf-8")
 
 
@@ -427,8 +424,7 @@ class _Assessment(tuple):
 
 
 def _authoring_call(ctx):
-    """The step that authored this tool call: the model call (the loop's ``_current_llm_call_meta``), else a live
-    call's tool round (``_live_tool_step``); "" when unknown, which is never the same step."""
+    """Model call or live tool round. An unknown step ("") never matches."""
     meta = getattr(ctx, "_current_llm_call_meta", None)
     return str((meta.get("llm_call_id") if isinstance(meta, dict) else "") or getattr(ctx, "_live_tool_step", "") or "")
 
@@ -853,24 +849,23 @@ def _safety_model_call(
     *, client: Any, ctx: Optional[Any], tool_name: str, light_model: str,
     use_local: bool, call_type: str, user_prompt: str, on_usage: Any,
     model_role: str = "safety", effort: str = "low", account: Optional[str] = None,
-    processing: Optional[str] = None, attempts_limit: int = 2, system_prompt: Optional[str] = None,
+    processing: Optional[str] = None, processing_connection=None, attempts_limit: int = 2, system_prompt: Optional[str] = None,
     latch: bool = True, wait_for_resources: Optional[bool] = None, slot_watch: SafetySlotWatch | None = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    """ONE safety model call, with ONE bounded retry when the provider rate-limits it.
-
-    ``latch`` consults the storm latch (the Supervisor's own route only); ``wait_for_resources=False`` returns a
-    quota or sign-in refusal at once, so a configured route after this one can answer first."""
+    """One call with a bounded retry. Only the Supervisor's own route consults the storm latch."""
     from ouroboros import model_concurrency
     from ouroboros.llm_observability import chat_observed
     from ouroboros.tools.review_helpers import cached_prompt_blocks
-    if model_role == "safety":
-        from ouroboros.model_slots import resolve_processing_preference, route_binding
+    from ouroboros.model_slots import resolve_processing_preference, route_binding, send_processing_options
+    options = {"processing_connection": processing_connection} if processing_connection else {}
+    if model_role == "safety" and account is None:
         from ouroboros.model_wait import current_model_wait
-        if account is None:  # the account of the binding sent: none on a key or the local runtime
-            overrides = getattr(current_model_wait(), "overrides", None)
-            account = route_binding(light_model, use_local, "safety", overrides=overrides)[2]
-        if processing is None:
-            processing = resolve_processing_preference("safety")
+        account = route_binding(light_model, use_local, "safety", overrides=getattr(current_model_wait(), "overrides", None))[2]
+    if processing is None and model_role == "safety":  # after a Switch a portable tier still follows; Fast keeps its payer
+        options = send_processing_options({}, light_model, use_local, "safety", account=account)
+        processing = options.pop("processing_preference")
+    elif processing is None:
+        processing = resolve_processing_preference(model_role, model=light_model, use_local=use_local, options=options)
 
     from ouroboros.failure_classification import (
         extract_retry_after_sec, is_claudexor_auto_binding, safety_overload_fast_retry, safety_retry_backoff_step,
@@ -915,7 +910,7 @@ def _safety_model_call(
                         model=light_model, use_local=use_local,
                         max_tokens=get_safety_max_tokens(), reasoning_effort=effort,
                         timeout=get_safety_call_timeout_sec(),
-                        model_role=model_role, model_account_override=account, processing_preference=processing,
+                        model_role=model_role, model_account_override=account, processing_preference=processing, **options,
                         wait_for_resources=(not mode_has_unrestricted_agency(_runtime_mode(ctx))
                                             if wait_for_resources is None else wait_for_resources),
                         default_response_format={"type": "json_object"},
@@ -930,6 +925,8 @@ def _safety_model_call(
                 light_model, use_local, account = binding = actual
                 reason, attempts, last_retry_after, last_overload = "", 0, None, None
             processing = route.get("processing_preference", processing)
+            if "processing_preference" in route:
+                options = {"processing_connection": route.get("processing_connection")}
             safe_error = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}") if exc else ""
             rate_limited = _safety_rate_limit_reason(exc, usage, safe_error, is_auto=is_claudexor_auto_binding(binding))
             on_usage(usage)
@@ -1113,7 +1110,9 @@ def _run_llm_check(
         own = binding == routes[0][3]
         route = _safety_attempt_route(usage)
         resumed = _safety_attempt_binding(route, binding)
-        kwargs = {**pinned(resumed), **({"processing": route.get("processing_preference")} if resumed != binding else {})}
+        kwargs = pinned(resumed)
+        if "processing_preference" in route:
+            kwargs.update(processing=route["processing_preference"], processing_connection=route.get("processing_connection"))
         repair_prompt, repair = (None, "") if route_identity(resumed[0], resumed[1]) in declined_ids else (
             fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
                              start=prompt, around=(REPAIR_INSTRUCTION, "")))
@@ -1262,7 +1261,8 @@ def _run_llm_check(
         try:
             msg, sec_usage = call(light_model=sec["model"], use_local=sec["use_local"], call_type="safety_second_check",
                 user_prompt=prompt, model_role="safety_recheck",
-                effort=sec["effort"], account=sec["account"], processing=sec["processing"] or None,
+                effort=sec["effort"], account=sec["account"], processing=sec["processing"] or ("" if sec.get("processing_held") else None),
+                **({"processing_connection": sec["processing_connection"]} if sec.get("processing_connection") else {}),
                 attempts_limit=1, latch=False, wait_for_resources=False)
             second = _parse_safety_response(msg.get("content") or "")
             sec_model = _safety_attempt_binding(_safety_attempt_route(sec_usage), (sec["model"], sec["use_local"], sec["account"]))[0]

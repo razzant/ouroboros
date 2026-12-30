@@ -12,21 +12,22 @@ The queue and Stop are in §5.1, shutdown and Panic in §9. **Warm** means that 
 | a technical pause | a record the host cannot read or save | the host's check, or Resume | is given up | stops |
 | a Pause of the tree | my human, or I with `pause_task` | Resume | is given up, or kept if reviewers finish in it | stops |
 | the next attempt after a crash or a restart | the host | nothing: the work runs again, or Resume (§5.1) | is assigned again | goes on with saved work or a limit of its own |
-| Continue after an ending | my human, or I with `continue_task` | nothing: the successor runs | a new task with a new id | goes on only with a limit of its own |
+| Continue after an ending | my human, or I with `continue_task` | publication, then release of any hold | a new task id | goes on only with its own limit |
 
 ### Quota and auth waits
 
-When a model refuses because quota is spent, a sign-in is needed or a connection is missing, the work does not fail but waits where it stands. In my own rounds the same holds, as a rule, for an API key that was refused or has no money. The work keeps its worker and its turn to write in a Project's folder, and its card says what is missing. The wait ends when the host sees the cause repaired, when my human presses Retry or chooses another model or account on the card, when the role gets another model in Settings (a choice on the card and a reviewer's panel stay), or with a Stop, a Pause or a deadline.
+Quota, sign-in or connection refusals leave work waiting in place. My rounds usually wait on rejected or unfunded API keys too. The card names the cause. Work keeps its worker and Project folder write turn. The wait ends on a detected repair, Retry, a model or account switch on the card, Stop, Pause or a deadline. A new model in Settings also wakes a following role, leaving card choices and review panels intact.
 
-**Who waits.** My own rounds, unless I chose to stay with my primary, and the Safety check first try the fallbacks my human set and wait when those fail. Light, Vision, a reviewer and a helper bound to one model wait at once. A turn of an outside chat and a request that may leave only once never wait for access, and a skill's review does not wait for a sign-in or a connection. A task that acts for such a chat waits for a sign-in, a key or a connection, but not for quota or money alone.
+**Who waits.** My rounds (unless held to my primary) and Safety try configured fallbacks first. Light, Vision, reviewers and single-model helpers wait immediately. Outside chat turns and send-once calls never wait for access. Skill reviews skip sign-in and connection waits. Work acting for an outside chat waits for sign-in, a key or connection, never for quota or money alone.
 
 **What holds.**
 
-- A wait opens only on a confirmed refusal, so nothing is paid twice.
-- A choice on the card serves this work alone, also after a Pause or a restart, and reaches Settings only if my human ticks the box for it. If their organization sets the role, the card offers no such choice and an earlier one is dropped.
-- If a choice for this work alone would send the text to another recipient than the one my human confirmed, it is withdrawn (`model_wait_recipient_changed`) and they choose again. A connector cannot confirm a recipient for them.
-- If my human clears the box for automatic return on the card, restored quota does not wake the role. A spent window of Kimi Code cannot be watched, so my human presses Retry or switches.
-- The wait lives in the process that made the call. After a restart the work sends its request again, and a new refusal opens a new card.
+- Only confirmed refusals open waits, to avoid double payment.
+- Card choices last for this work through Pause and restart. My human can also save them in Settings by checking the box. When an organization sets the role, the card offers no switch and drops earlier choices.
+- A changed recipient voids a work-only choice (`model_wait_recipient_changed`). My human must choose again. Connectors cannot confirm for them.
+- `model_slots.WaitTier` keeps interrupted acceleration in the retry loop for return to its payer (§6.2). Any refused API revision must still match. Following a changed role refreshes its options.
+- Clearing automatic return prevents quota wake-up. Kimi Code's spent window cannot be watched. Use Retry or switch.
+- Waits live in the calling process. Restart resends the request. A new refusal opens a new card.
 
 **Task time.** Usually the tighter limit wins: `execution_timeout_sec` or `OUROBOROS_TASK_ABS_CEILING_SEC`. Only proved quota exhaustion, Pause, sleep and the queue before first start stop this clock. Reading it takes no model-control lock, so a caller waiting for that lock can report the wait and check Stop. A task's own limit carries spent time across retries, Restart and Continue; helpers get the remainder. Under the ceiling alone, Continue and a retry without saved work count from zero. No wait moves a calendar deadline. A positive `timeout_sec` without `deadline_at` sets one.
 
@@ -70,7 +71,7 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 **How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm for conversation turns, service waits or a pending child Resume. Otherwise the host tries cold and names any blocker. Only `in_slot` works on turns the host cannot restore, such as outside replies. It keeps the process and time counts.
 
-**What wakes me.** My human's words, answers and controls, a Reply, outside mail marked to wake me, a helper's escalation or a new question from my ordinary delegated run end any sleep. When `await_messages` names tasks, runs or services, other ordinary mail stays unread until I wake and senders hear why. A failed service check or lost task record wakes me as `unknown` (`await_messages` ignores missing records). If nothing is ready, a held task returns `dependency_held` until I read it whole. A later hold wakes nothing.
+**What wakes me.** My human's words, answers and controls (except tier and bulk changes, §5.1), a Reply, outside mail marked to wake me, a helper's escalation or a new question of my ordinary delegated run end sleep. When `await_messages` names tasks, runs or services, other ordinary mail waits unread and senders are told so. A lost task record (unseen by `await_messages`) or an unreadable service wakes me as `unknown`, never as success. If nothing is ready, a named task's hold answers `dependency_held` once, until I read it whole. A later hold does not wake me.
 
 **A configured API helper's lost reply** (§6.3) wakes its parent's `delegate_wait` and, for the parent or verified Continue successor, any other wait naming the helper, even beside its end. Once shown, it wakes no other wait of that reader, even after Resume.
 
@@ -110,28 +111,30 @@ Code: `supervisor/owner_pause_control.py` (setting the Pause), `owner_pause.py` 
 
 ### Continue after interruption or an unfinished author stop
 
-Continue turns a root that ended unfinished into exactly one new root. The same request with the same nonce leads to the same successor, another nonce gets `already_continued`. My human or I start it, the host never does. The successor starts from the old result, notes and folder and never from the old saved state, so nothing is replayed. It keeps the room, or the Project the work was moved into, and its tie to an outside chat. It may continue a stopped delegated run (§6.9), but cannot steer the old helpers.
+Only my human or I may Continue an unfinished root, once. My task retries its nonce. Other nonces get `already_continued`. Rollback keeps rows with cards for Pause. A lone stop card must prove the binding, stop and undispatched first attempt to restore that id for Resume.
 
-**Which endings qualify:** a recorded technical interruption (a Restart, a failed return after one, a shutdown or a code in `TECHNICAL_REASON_CODES`), my own `finish_task` with `action=stop`, and, for the work of an outside chat in a Project's worker, a temporary refusal for quota where the records prove that nothing was sent in that round, no answer is ready and no effect is unknown. Everything else is refused, among others:
+**Eligible endings** include recorded interruptions (Restart, failed return, shutdown or `TECHNICAL_REASON_CODES`) and my `finish_task` with `action=stop`. A temporary quota refusal qualifies only for outside chats in Project workers with proof of no send that round, no ready answer and no unknown effect.
 
 | Refusal | Why |
 |---|---|
 | `predecessor_live` | the work still lives |
 | `author_finished` | it ended in the ordinary way |
-| `not_a_root_task` | only a root can be continued; a parent starts a new helper |
-| `stopped_by_owner` | my human chose the end: Stop, Wrap up or Panic |
-| `hard_limit_reached` | a new id must not extend a deadline, a money limit or the task's own time limit |
+| `not_a_root_task` | the parent starts a new helper instead |
+| `stopped_by_owner` | my human chose Stop, Wrap up or Panic |
+| `hard_limit_reached` | a new id cannot extend a deadline, runtime or money limit |
 | `final_answer_delivered`, `finalization_delivery_unconfirmed` | a second run could answer twice |
 | `deep_review_restart_required`, `realtime_restart_required` | a deep self-review and a live call save no midpoint |
 | `interruption_cause_unrecorded` | no recorded cause qualifies |
 | `late_result_continue_unsupported` | the task only assesses a skill's late result |
 | `billing_lineage_refused` | the record of who pays was refused |
 
-**What travels.** My human's words, read or not, go along word for word with their files, but an answer to a question card only if the old work had read it. What a schedule, a program or another task wrote never counts as theirs. If a source of their words is missing, Continue is refused (`owner_source_missing`). The successor has the same deadline, money cap with the spend so far, depth, tools, rights and the old work's choice of model. It gets a brief of the old result and my notes, but no approved plan or verdict.
+**What travels.** My human's exact words and files, even unread, except unread card answers. Schedules, programs and tasks never speak for them. Missing sources refuse (`owner_source_missing`). The successor keeps folder, room (including Project moves), outside chat link, deadline, money cap and spend, depth, tools, rights, model and tier (Default if absent). It gets a result brief and my notes without replaying saved state or inheriting plan approval or verdicts. It can continue stopped delegated runs (§6.9), never steer old helpers.
 
-**Two writers never share a folder.** If anything of the old work could still write, the successor is held (`continuation_writer_unsettled`, with `blockers`) and starts by itself once that has settled, never by a time limit. A call counts as ended when its process has provably ended, never because of its age, and what it started outside holds the successor until that is confirmed. A Stop cancels a held Continue for good; after a Pause, a Restart or a Panic it waits for a Resume.
+**Tier binds and restores after work ends** change only inheritance under the claim lock. A prepared row can return, so both await release or withdrawal, then follow the successor or update a verified card with no tier choice.
 
-**Going past what nobody can confirm.** For a Continue that never started, a Resume of this one task may accept acts of unknown outcome, named in `accept_unknown` with a reason: tool calls, model calls with a local receiver, merge requests that have ended, and delegated starts proved read-only. None of them is run again. A start counts as read-only only if every run it continued was. A run whose stop is unconfirmed and anything a worker known to live holds cannot be passed.
+**One writer per folder.** Continue waits (`continuation_writer_unsettled`, `blockers`). Only proof that the predecessor's processes and outside work ended clears that wait automatically. Stop cancels it for good. Pause, Restart and Panic need Resume. Until publication, even after receipt, verified Panic on either copy wins for that attempt. Unresolved conflicts between stops of equal authority block Continue.
+
+**Unknown outcomes.** Resume of one unstarted Continue accepts `accept_unknown` with a reason for named tool calls, model calls to local receivers, ended merge requests and delegated starts proved read-only through their entire chain. None is repeated. Unconfirmed stops and what a live worker holds still block Resume.
 
 Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admission.py` (the one successor), `main_context_authority.py` (the brief), `supervisor/tree_census.py` (who may still write), `local_custody_repair.py`, `custody_owed.py` (ended calls), `delegate_resume.py` (accepted starts).
 
@@ -139,7 +142,7 @@ Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admi
 
 **One saved state for each attempt.** While a task runs, its loop saves the transcript and my context before the next request, around each batch of tools and before review or delivery. A crash leaves the old state or the new one whole; a power failure is not covered. If the save before a batch fails, none of its tools starts and the task is held (`working_checkpoint_unwritable`). Mail is confirmed only after the state that holds it is saved, so a crash loses none but may deliver one again.
 
-**Which state counts.** A returning task takes the state of its wait first, then of its exact pause, then its working state. If the one that counts cannot be verified, no older state takes its place, and the task is held. Two cases start again from the original request, and earlier effects may then exist: a crash left neither a usable state nor an earlier copy, or the worker cannot open the working state.
+**Which state counts.** Return uses the wait state first, then an exact pause, then working state. Failed verification holds the task without falling back. Two cases restart from the original request, possibly after earlier effects: a crash left neither usable state nor an earlier copy, or the worker cannot open the working state.
 
 **What a recovery can repeat.** A round saved before its answer arrived asks the model again, so it may be paid twice. The host runs no tool call again, even one without a result. A complete answer goes to review and delivery, as a rule without a new draft; if it was already owed or sent, the work is not continued. A task past its deadline or time limit gets no second attempt. What a Restart brings back, and how long copies stay, is in §5.1 "Saved states after a crash or a restart".
 

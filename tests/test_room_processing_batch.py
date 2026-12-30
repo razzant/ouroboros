@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from ouroboros import projects_registry as registry
 from ouroboros.gateway.router import collect_routes
 from tests._client_contract import assert_bound
-from tests._task_settings_helpers import isolated_runtime  # noqa: F401 -- sealed settings and network
+from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- sealed settings and network
 
 BATCH = "/api/owner/chat-processing/batch"
 SINGLE = "/api/owner/chat-processing"
@@ -26,6 +26,7 @@ SCOPE = "a" * 16
 
 @pytest.fixture
 def client(isolated_runtime):  # noqa: F811
+    save_owner({"OPENROUTER_API_KEY": "synthetic-room-key"})
     app = Starlette(routes=collect_routes(data_dir=isolated_runtime))
     app.state.drive_root = isolated_runtime
     app.state.served_ui = SimpleNamespace(serving_profile_scope=lambda: SCOPE)
@@ -64,6 +65,20 @@ def _state(tier="", copied=False, generation=0, **changes):
             "processing_choice_copied": copied, "choice_generation": generation, **changes}
 
 
+def _bound_fast():
+    from ouroboros.provider_connections import live_connection_account
+
+    model = MODEL["model"]
+    revision = live_connection_account(model)
+    assert revision.startswith("api:openrouter#")
+    return _state("fast", generation=1, processing_chosen_on=[model, False], processing_connection=revision)
+
+
+def _pick(client, project_id, tier="fast"):
+    [room] = client.get("/api/projects", params={"id": project_id}).json()["projects"]
+    return client.post(SINGLE, json={"project_id": project_id, "processing": tier, "if_target": room["processing_target"]})
+
+
 @pytest.mark.parametrize("action", ["set", "restore"])
 def test_another_profile_can_reuse_the_same_room_id_and_generation(client, monkeypatch, action):
     """Recreate the two admitted profiles on either side of Reset, without running Reset."""
@@ -92,7 +107,7 @@ def test_another_profile_can_reuse_the_same_room_id_and_generation(client, monke
     path, new = start("2" * 32)
     assert new != old
     if action == "restore":
-        assert client.post(SINGLE, json={"project_id": "garden", "processing": "fast"}).is_success
+        assert _pick(client, "garden").is_success
     assert stale["rooms"][0]["expected"] == _read(client)[0]["expected"]
     before = path.read_bytes()
     refusal = _post(client, stale, 409)
@@ -181,7 +196,8 @@ def test_old_writer_left_a_copy_marker_without_an_ordinary_tier(client):
     for pid, tier in (("cleared", ""), ("ultra", "ultrafast")):
         assert _read(client, [pid])[0]["expected"] == _state(tier, model_choice=other)
         [project] = client.get(f"/api/projects?id={pid}").json()["projects"]
-        assert project["processing_choice"] == tier and "processing_choice_copied" not in project
+        assert project["processing_choice"] == "" and "processing_choice_copied" not in project
+        assert project.get("processing_withheld", "") == tier
     assert before == path.read_bytes()
     changed = _set(client, _read(client, ["here", "cleared"]))
     assert changed["rooms"][1]["previous"] == {"processing_choice": "", "processing_choice_copied": False}
@@ -194,7 +210,7 @@ def test_old_writer_left_a_copy_marker_without_an_ordinary_tier(client):
     assert json.loads(path.read_bytes())["projects"][1:] == rows[1:]
     switched = update_projects_model_choice(client.app.state.drive_root, "*", MODEL, match_model="other/")
     assert switched["updated_count"] == 2
-    assert _read(client, ["ultra"])[0]["expected"] == _state("ultrafast", generation=1)
+    assert _read(client, ["ultra"])[0]["expected"] == _state("ultrafast", generation=1, processing_chosen_on=[])
 
 
 def test_a_delayed_legacy_migration_respects_both_kinds_of_batch_clear(client):
@@ -255,7 +271,8 @@ def test_batch_default_survives_a_failed_migration_before_any_pending_mark(clien
     migrated = ensure_project_processing_migrated(root)
     here, repaired = json.loads(path.read_bytes())["projects"]
     assert here.get("processing_choice", "") == ""
-    assert migrated == 1 and repaired["processing_choice"] == "fast"
+    assert migrated == 1 and repaired["processing_choice"] == ""
+    assert repaired["processing_accelerated"] == {"tier": "fast", "chosen_on": []}
     assert receipt["updated_count"] == 1 and here["processing_choice_cleared"]
     assert not _set(client, read, "")["ok"]
 
@@ -303,16 +320,20 @@ def test_real_route_publishes_exact_receipts_and_restores_previous_copies_withou
     read = {"action": "read", "project_ids": "*"}
     snapshot = _post(client, read)
     rooms = snapshot["rooms"]
-    assert rooms == [{"project_ids": ["alpha"], "profile_scope": SCOPE, "expected": _state("economy", True), "closed": False},
-                     {"project_ids": ["beta"], "profile_scope": SCOPE, "expected": _state(), "closed": False}]
+    target = rooms[0]["processing_target"]
+    assert target and rooms == [
+        {"project_ids": ["alpha"], "profile_scope": SCOPE, "expected": _state("economy", True),
+         "closed": False, "processing_target": target},
+        {"project_ids": ["beta"], "profile_scope": SCOPE, "expected": _state(), "closed": False,
+         "processing_target": target}]
     change = {"action": "set", "processing": "fast", "rooms": rooms}
     receipt = _post(client, change)
     assert receipt == {"ok": True, "updated_count": 2, "unchanged_count": 0, "conflicts": [], "rooms": [
-        {"project_ids": ["alpha"], "profile_scope": SCOPE, "expected": _state("fast", generation=1), "previous": SEED},
-        {"project_ids": ["beta"], "profile_scope": SCOPE, "expected": _state("fast", generation=1),
+        {"project_ids": ["alpha"], "profile_scope": SCOPE, "expected": _bound_fast(), "previous": SEED},
+        {"project_ids": ["beta"], "profile_scope": SCOPE, "expected": _bound_fast(),
          "previous": {"processing_choice": "", "processing_choice_copied": False}}]}
     assert _read(client) == [{"project_ids": ["alpha", "beta"], "profile_scope": SCOPE,
-                              "expected": _state("fast", generation=1), "closed": False}]
+                              "expected": _bound_fast(), "closed": False, "processing_target": target}]
     registry.update_project(client.app.state.drive_root, "alpha", closed=CLOSED)
     before = path.read_bytes()
     assert _read(client, ["alpha"])[0]["closed"] is True
@@ -351,9 +372,9 @@ def test_legacy_restore_requires_the_exact_after_state_and_survives_a_personal_r
     rows[-1]["lifecycle"] = registry.PROJECT_TOMBSTONED
     path = _seed(client, rows)
     original = [{"project_ids": ids, "profile_scope": SCOPE, "expected": _state("fast"), "previous": SEED}]
-    # The old page, including an explicit re-selection of the value that the batch set.
+    # Explicit re-selection of the value the batch set is a new decision.
     for pid in ("picked", "already"):
-        result = client.post(SINGLE, json={"project_id": pid, "processing": "fast"})
+        result = _pick(client, pid)
         assert result.status_code == 200 and result.json()["previous_processing_choice"] == "fast"
     for model in ("vendor/green", MODEL["model"]):
         assert client.post("/api/owner/chat-model", json={**MODEL, "model": model, "project_id": "moved"}).is_success
@@ -368,7 +389,7 @@ def test_legacy_restore_requires_the_exact_after_state_and_survives_a_personal_r
     assert current[0] == {**prior[0], **SEED, "choice_generation": 1}
     assert current[1:] == prior[1:]
     # Even if the old after-state returns, neither repeating the receipt nor a stale forward write may win.
-    assert client.post(SINGLE, json={"project_id": "closed", "processing": "fast"}).is_success
+    assert _pick(client, "closed").is_success
     before = path.read_bytes()
     assert not _restore(client, original)["updated_count"]
     assert before == path.read_bytes()
@@ -407,7 +428,7 @@ def test_lost_commit_reply_is_unconfirmed_and_a_repeat_stays_conditional(client,
     monkeypatch.setattr(registry, "_save", lost)
     result = _post(client, {"action": "set", "rooms": rooms, "processing": "fast"}, 503)
     assert result["saved"] is None
-    assert _read(client)[0]["expected"] == _state("fast", generation=1)
+    assert _read(client)[0]["expected"] == _bound_fast()
     assert _set(client, rooms)["updated_count"] == 0
 
 
@@ -535,3 +556,252 @@ def test_one_registry_commit_for_a_large_mixed_selection_and_none_for_noops(clie
     assert len(moved["before"]) == 2 and len(json.dumps(moved)) < 24000
     assert {pid for group in moved["before"] for pid in group["project_ids"]} == {r["id"] for r in rows[:1400]}
     assert json.loads(path.read_bytes())["projects"][1400:] == rows[1400:]
+
+
+SUBSCRIPTION = {"kind": "model", "model": "claudexor::codex=blue", "use_local": False}
+
+
+def _legacy_group(ids, **changes):
+    return {"project_ids": ids, "profile_scope": SCOPE, "expected": {
+        **_state("fast", model_choice=SUBSCRIPTION), **changes}}
+
+
+def test_bind_keeps_the_original_generation_and_recovers_a_lost_reply_without_opening(client, monkeypatch):
+    path = _seed(client, [{"id": pid, "model_choice": SUBSCRIPTION, "processing_choice": "fast",
+                           **({"closed": CLOSED} if pid == "closed" else {})} for pid in ("closed", "open")])
+    original = _legacy_group(["closed", "open"])
+    request = {"action": "bind", "rooms": [original]}
+    save = registry._save
+
+    def lost(*args):
+        save(*args)
+        raise OSError("lost response after registry replacement")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(registry, "_save", lost)
+        assert _post(client, request, 503)["saved"] is None
+    bound = _legacy_group(["closed", "open"], processing_chosen_on=[SUBSCRIPTION["model"], False])
+    after = path.read_bytes()
+    rows = json.loads(after)["projects"]
+    assert rows[0]["closed"] == CLOSED and "closed" not in rows[1]
+    for row in rows:
+        assert row["processing_choice"] == "" and "choice_generation" not in row
+        assert row["processing_accelerated"] == {"tier": "fast", "chosen_on": [SUBSCRIPTION["model"], False]}
+    assert _post(client, request) == {"ok": True, "updated_count": 0, "unchanged_count": 2,
+                                      "conflicts": [], "rooms": [bound]}
+    # An old condition cannot undo a newer binding. The original previous pair goes beside the new expected.
+    assert _restore(client, [{**original, "previous": SEED}])["updated_count"] == 0
+    assert path.read_bytes() == after
+    assert _pick(client, "open").is_success
+    assert _read(client, ["open"])[0]["expected"]["choice_generation"] == 1
+    retry = _post(client, request)
+    assert retry["unchanged_count"] == 1 and retry["rooms"] == [{**bound, "project_ids": ["closed"]}]
+    assert retry["conflicts"] == [{"project_id": "open", "reason": "changed"}]
+    restored = _restore(client, [{**bound, "previous": SEED}])
+    assert restored["updated_count"] == 1 and restored["conflicts"] == retry["conflicts"]
+    closed, current = json.loads(path.read_bytes())["projects"]
+    assert closed["closed"] == CLOSED and closed.items() >= SEED.items() and "processing_accelerated" not in closed
+    assert current["processing_accelerated"] == rows[1]["processing_accelerated"]
+
+
+def test_bind_checks_the_whole_original_receipt_even_for_a_matching_subscription(client):
+    ids = ["copy", "model", "tier", "claimed", "held", "another", "missing"]
+    other = {**SUBSCRIPTION, "model": "claudexor@elsewhere::codex=blue"}
+    rows = [{"id": pid, "model_choice": SUBSCRIPTION, "processing_choice": "fast", "choice_generation": 8,
+             "processing_choice_copied": True, "closed": CLOSED} for pid in ids[:-1]]
+    rows[1]["model_choice_copied"] = True
+    rows[2]["processing_choice"] = "economy"
+    rows[3]["processing_choice_copied"] = False
+    for row, place in ((rows[4], []), (rows[5], [other["model"], False])):
+        row.update(processing_choice="", processing_accelerated={"tier": "fast", "chosen_on": place, "generation": 8})
+    path = _seed(client, rows)
+    first = _legacy_group(ids, processing_choice_copied=True, choice_generation=8)
+    bound = _post(client, {"action": "bind", "rooms": [first]})
+    assert bound["updated_count"] == 1 and not bound["unchanged_count"] and not bound["ok"]
+    assert bound["conflicts"] == [{"project_id": pid, "reason": "unavailable" if pid == "missing" else "changed"}
+                                  for pid in ids[1:]]
+    [group] = bound["rooms"]
+    assert group == _legacy_group(["copy"], processing_choice_copied=True, choice_generation=8,
+                                   processing_chosen_on=[SUBSCRIPTION["model"], False])
+    saved = json.loads(path.read_bytes())["projects"]
+    assert saved[0]["closed"] == CLOSED and saved[0]["processing_accelerated"]["generation"] == 8
+    assert saved[1:] == rows[1:]
+
+
+def test_bind_never_guesses_a_payment_source_or_accepts_substitute_instructions(client):
+    path = _seed(client, [{"id": "one", "model_choice": SUBSCRIPTION, "processing_choice": "fast"}])
+    [good] = _read(client, ["one"])
+    assert good == {**_legacy_group(["one"]), "closed": False}
+    other = _legacy_group(["two"])
+    initial = path.read_bytes()
+    for changes in ({"model_choice": MODEL}, {"model_choice": {**MODEL, "use_local": True}},
+                    {"model_choice": {"kind": "main"}}, {"model_choice": {"kind": "rules", "fallback": SUBSCRIPTION}},
+                    {"model_choice": {**SUBSCRIPTION, "model": "claudexor@desk::codex=blue"}},
+                    {"processing_choice": "ultrafast"}, {"processing_choice": "economy"}, {"processing_chosen_on": []},
+                    {"processing_chosen_on": [SUBSCRIPTION["model"], False]}, {"processing_connection": "missing"}):
+        bad = {**other, "expected": {**other["expected"], **changes}}
+        assert _post(client, {"action": "bind", "rooms": [good, bad]}, 400)["saved"] is False
+    for malformed in ({"previous": SEED}, {"project_ids": ["*"]}, {"project_ids": ["one"]},
+                      {"chosen_on": [SUBSCRIPTION["model"], False]}, {"expected": {"processing_choice": "fast"}}):
+        assert _post(client, {"action": "bind", "rooms": [good, {**other, **malformed}]}, 400)["saved"] is False
+    for extra in ({"processing": "fast"}, {"project_ids": "*"}, {"scope": "main_chat"}, {"previous": SEED}):
+        assert _post(client, {"action": "bind", "rooms": [good], **extra}, 400)["saved"] is False
+    assert _post(client, {"action": "bind", "rooms": [{**good, "profile_scope": "other"}]}, 409)["saved"] is False
+    assert path.read_bytes() == initial
+
+
+def test_restore_of_an_unconfirmed_previous_fast_stays_unconfirmed(client):
+    path = _seed(client, [{"id": "here", "model_choice": SUBSCRIPTION, "processing_choice": "fast"}])
+    original = _legacy_group(["here"])
+    [receipt] = _set(client, _read(client))["rooms"]
+    assert receipt["previous"] == {"processing_choice": "fast", "processing_choice_copied": False}
+    assert receipt["expected"]["processing_chosen_on"] == [SUBSCRIPTION["model"], False]
+    [restored] = _restore(client, [receipt])["rooms"]
+    assert restored["expected"]["processing_chosen_on"] == [] and restored["expected"]["choice_generation"] == 2
+    [row] = json.loads(path.read_bytes())["projects"]
+    assert row["processing_choice"] == "" and row["processing_accelerated"] == {"tier": "fast", "chosen_on": []}
+    assert not _post(client, {"action": "bind", "rooms": [original]})["ok"]
+    assert _post(client, {"action": "bind", "rooms": [
+        _legacy_group(["here"], choice_generation=2)]})["conflicts"] == [{"project_id": "here", "reason": "changed"}]
+
+
+@pytest.mark.parametrize("choice", [{"kind": "main"}, {"kind": "rules", "fallback": {"kind": "main"}}, MODEL])
+def test_batch_set_checks_the_shown_main_and_api_revision(client, choice):
+    save_owner({"OUROBOROS_MODEL": "claudexor::codex=one", "OPENROUTER_API_KEY": "first"})
+    path = _seed(client, [{"id": "dynamic", "model_choice": choice}, {"id": "fixed", "model_choice": SUBSCRIPTION}])
+    groups = _read(client)
+    target = groups[0].pop("processing_target")
+    before = path.read_bytes()
+    for token in (None, "stale"):
+        attempted = [{**groups[0], **({"if_target": token} if token else {})}, groups[1]]
+        assert _set(client, attempted)["conflicts"] == [{"project_id": "dynamic", "reason": "changed"}]
+    save_owner({"OUROBOROS_MODEL": "claudexor::claude=two", "OPENROUTER_API_KEY": "second"})
+    groups[0]["processing_target"] = target
+    assert _set(client, groups)["updated_count"] == 0 and path.read_bytes() == before
+    [receipt] = _set(client, _read(client, ["dynamic"]))["rooms"]
+    [changed] = _set(client, _read(client, ["dynamic"]), "standard")["rooms"]
+    assert changed["previous"].items() <= receipt["expected"].items()
+    save_owner({"OUROBOROS_MODEL": "claudexor::codex=one", "OPENROUTER_API_KEY": "third"})
+    [restored] = _restore(client, [changed])["rooms"]
+    assert restored["expected"] == {**receipt["expected"], "choice_generation": 3}
+    [display] = client.get("/api/projects?id=dynamic").json()["projects"]
+    assert display["processing_withheld"] == "fast" and not display["processing_choice"]
+    assert not {"processing_accelerated", "processing_chosen_on", "processing_connection"} & display.keys()
+
+
+@pytest.mark.parametrize("old", ["", "economy", "fast", "ultrafast"])
+def test_old_writer_supersedes_the_new_record_even_if_it_keeps_the_object(client, old):
+    path = _seed(client, [{"id": "here", "model_choice": SUBSCRIPTION}])
+    assert _pick(client, "here").is_success
+    data = json.loads(path.read_bytes())
+    [row] = data["projects"]
+    # Before generations, an explicit tier overwrote the field, Default removed it. Neither knew the object.
+    if old:
+        row["processing_choice"] = old
+    else:
+        row.pop("processing_choice")
+    path.write_text(json.dumps(data))
+    assert "processing_accelerated" in row
+    before = path.read_bytes()
+    [group] = _read(client)
+    unknown = {"processing_chosen_on": []} if old in ("fast", "ultrafast") else {}
+    assert group["expected"] == _state(old, generation=1, model_choice=SUBSCRIPTION, **unknown)
+    [shown] = client.get("/api/projects?id=here").json()["projects"]
+    assert shown["processing_choice"] == (old if old == "economy" else "")
+    assert shown.get("processing_withheld") == (old if old in ("fast", "ultrafast") else None)
+    assert before == path.read_bytes()
+    if old != "ultrafast":
+        receipt = _set(client, [group], "standard")
+        assert receipt["updated_count"] == 1 and "processing_accelerated" not in json.loads(path.read_bytes())["projects"][0]
+
+
+@pytest.mark.parametrize("tier", ["fast", "ultrafast"])
+@pytest.mark.parametrize("old_generation", [False, True], ids=["7.14.8", "generation-aware"])
+def test_old_model_edits_cannot_revive_a_seed_or_ultrafast(client, tier, old_generation):
+    from ouroboros.composer_cognition import main_chat_choice, new_room_choice
+    from ouroboros.gateway.owner_effort import write_main_chat_processing
+
+    row = {"id": "one", "model_choice": SUBSCRIPTION}
+    if tier == "fast":
+        save_owner({"OUROBOROS_MODEL": SUBSCRIPTION["model"]})
+        write_main_chat_processing(None, tier, if_target=main_chat_choice(withheld=True)["processing_target"])
+        row.update(new_room_choice())
+    path = _seed(client, [row])
+    if tier == "ultrafast":
+        assert _pick(client, "one", tier).is_success
+    [group] = _read(client)
+    assert group["expected"]["processing_choice"] == tier
+    assert group["expected"]["processing_choice_copied"] is (tier == "fast")
+    data = json.loads(path.read_bytes())
+    [current] = data["projects"]
+    assert current["processing_choice"] == ""
+    if old_generation:
+        # A generation-aware downgrade cannot see the tier in the object when it chooses Rules, then exits.
+        current["choice_generation"] = current.get("choice_generation", 0) + 2
+        current.pop("processing_choice_copied", None)
+    elif current.pop("processing_choice_copied", None) is True:
+        current.pop("processing_choice", None)  # the 7.14.8 model writer on its first switch
+    path.write_text(json.dumps(data))
+    assert _read(client)[0]["expected"]["processing_choice"] == ""
+    assert client.post("/api/owner/chat-model", json={"project_id": "one", "kind": "main"}).is_success
+    [shown] = client.get("/api/projects?id=one").json()["projects"]
+    assert not shown["processing_choice"] and "processing_withheld" not in shown
+
+
+def test_batch_target_and_restored_fast_keep_the_original_server_identity(client):
+    from tests._remote_recipient_fixtures import STORE_AGAIN, THERE, _settings, _write
+
+    _write(_settings())
+    rows = [{"id": "here", "model_choice": {**MODEL, "model": THERE}}]
+    path = _seed(client, rows)
+    [first] = _read(client)
+    assert first["processing_target"]
+    [bound] = _set(client, [first])["rooms"]
+    assert bound["expected"]["processing_recipient"]
+    [restore] = _set(client, _read(client), "standard")["rooms"]
+    assert restore["previous"]["processing_recipient"] == bound["expected"]["processing_recipient"]
+    [before] = _read(client)
+    _write(_settings(trust=STORE_AGAIN))
+    original = path.read_bytes()
+    assert _set(client, [before])["conflicts"] == [{"project_id": "here", "reason": "changed"}]
+    assert path.read_bytes() == original
+    [restored] = _restore(client, [restore])["rooms"]
+    assert restored["expected"] == {**bound["expected"], "choice_generation": 3}
+    [row] = client.get("/api/projects?id=here").json()["projects"]
+    assert row["processing_withheld"] == "fast" and "processing_recipient" not in row
+    _write(_settings())
+    [row] = client.get("/api/projects?id=here").json()["projects"]
+    assert row["processing_choice"] == "fast"
+
+
+def test_a_downgrade_reselection_does_not_look_like_a_lost_bind_reply(client):
+    path = _seed(client, [{"id": "one", "model_choice": SUBSCRIPTION, "processing_choice": "fast"}])
+    command = {"action": "bind", "rooms": [_legacy_group(["one"])]}
+    assert _post(client, command)["updated_count"] == 1
+    raw = json.loads(path.read_bytes())
+    raw["projects"][0]["processing_choice"] = "fast"  # 7.14.8 overwrote the blank without advancing the generation
+    path.write_text(json.dumps(raw))
+    before = path.read_bytes()
+    assert _post(client, command)["conflicts"] == [{"project_id": "one", "reason": "changed"}]
+    assert _read(client)[0]["expected"]["processing_chosen_on"] == []
+    assert path.read_bytes() == before
+
+
+def test_a_main_change_during_the_registry_wait_rejects_the_whole_set(client, monkeypatch):
+    from ouroboros import config
+
+    save_owner({"OUROBOROS_MODEL": "claudexor::codex=blue"})
+    path = _seed(client, [{"id": "follow"}, {"id": "fixed", "model_choice": SUBSCRIPTION}])
+    groups, lock, before = _read(client), registry._file_write_lock, path.read_bytes()
+
+    @contextmanager
+    def moved(*args, **kwargs):
+        # Simulate a settings writer in a second process just before this request acquires its lock.
+        config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": "claudexor::claude=green"}))
+        with lock(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(registry, "_file_write_lock", moved)
+    receipt = _set(client, groups)
+    assert receipt["conflicts"] == [{"project_id": "follow", "reason": "changed"}]
+    assert not receipt["updated_count"] and path.read_bytes() == before

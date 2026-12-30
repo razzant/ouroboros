@@ -117,27 +117,29 @@ def test_a_recorded_admission_with_an_unconfirmed_final_publication_is_pending_u
 
 
 def _pending_during(queue, monkeypatch, when, clicks, seen):
-    """Wrap the publication barrier of ``when``: once the live row's marker has left memory, before the document
-    confirms it, each clicked episode is read and what it answers is appended to ``seen``."""
+    """Read each episode once the snapshot shows release but before publication confirms it."""
+    from supervisor import queue_publication
     from supervisor.continuation_admission import verified_work_episodes
 
-    real = queue.publish_queue_snapshot
+    real = queue_publication._publish
 
-    def publish(reason=""):
-        if reason == when:
-            assert queue.PENDING and not any(row.get("_continuation_prepared") for row in queue.PENDING)
+    def publish(capture, **kwargs):
+        if capture["reason"] == when:
+            [pending] = capture["pending"]
+            assert not pending["task"].get("_continuation_prepared")
+            assert queue.PENDING[0]["_continuation_prepared"]
             for clicked in clicks(queue):
                 try:
                     seen.append((clicked, verified_work_episodes(queue.DRIVE_ROOT, clicked)))
                 except ValueError as exc:
                     seen.append((clicked, getattr(exc, "reason", "")))
-        return real(reason=reason)
+        return real(capture, **kwargs)
 
-    monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
+    monkeypatch.setattr(queue_publication, "_publish", publish)
 
 
 def test_a_family_is_admitted_only_when_the_published_queue_confirms_it(tmp_path, monkeypatch):
-    """First admission: the marker leaves the live row before the last publication confirms, so memory is ahead."""
+    """Neither episode may move into a Project on the proposed release alone."""
     from supervisor.continuation_admission import admit_continuation, verified_work_episodes
     from tests._budget_pause_exact_helpers import _install_queue
     from tests._owner_continue_helpers import NONCE, _interrupted

@@ -96,7 +96,7 @@ test('a version change says what it does to connected computers before its press
     assert.equal(await remoteImpactText(api({ supported: false, lines: [] })), '', 'nothing to say adds nothing');
     assert.equal(await remoteImpactText(api(new Error('HTTP 500'))), '\n\nEffect on connected computers could not be read.');
     const source = (await import('node:fs')).readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
-    assert.equal(source.match(/remoteImpactText\(apiClient/g).length, 3, 'Restore, Update and Replace each ask before confirming');
+    assert.equal(source.match(/await remoteImpactText\(/g).length, 3, 'Restore, Update and Replace each ask before confirming');
 });
 
 test('Restore says the server engine sentence before its press, never Apply lines, and a failed read never blocks', async () => {
@@ -117,6 +117,13 @@ test('Restore says the server engine sentence before its press, never Apply line
     const unchecked = 'The engine effect of this change could not be checked: the selected version\'s Claudexor pin could not be read.';
     assert.equal(await engine({ supported: true, lines: [], engine: { error: 'runtime_pin_invalid', lines: [unchecked] } }),
         `\n\n${ENGINE_IMPACT_HEADING}\n${unchecked}`);
+    // What that version cannot read of the saved calls is a paragraph of its own, between the engine and the computers.
+    const records = 'That version cannot read the saved model and tool calls of 41 finished tasks until you update again: they are compressed. Nothing is lost.';
+    assert.equal(await engine({ supported: false, lines: ['build-box: stops'], engine: { lines: [unchecked] }, records: { lines: [records] } }),
+        `\n\n${ENGINE_IMPACT_HEADING}\n${unchecked}\n\n${records}\n\nConnected computers after this change\nbuild-box: stops`);
+    assert.equal(await remoteImpactText(api({ supported: true, lines: [], records: { lines: [records] } }), 'v1'), '');
+    assert.equal(await remoteImpactText(api({ supported: true, lines: [], records: { lines: [records] } }), 'v1', { records: true }),
+        `\n\n${records}`, 'Replace lands on that version exactly, as Restore does');
     // Silent for an unchanged or forward pin (no lines); Update and Replace never take this paragraph.
     assert.equal(await engine({ supported: true, lines: [], engine: { lines: [] } }), '');
     assert.equal(await remoteImpactText(api({ supported: true, lines: [], engine: { lines: said } }), 'v1'), '');

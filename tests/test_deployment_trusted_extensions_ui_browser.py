@@ -144,7 +144,7 @@ def test_delivered_and_untrusted_extensions_in_skills(direct_server_with_data, t
                 for action in ("review", "rereview", "attest_review", "grant", "repair", "update", "turn_on"):
                     assert other.locator(f'[data-skill-action="{action}"]').count() == 0, action
                 assert other.locator('.skills-card-menu-dialog [data-skill-action="delete"]').count() == 1
-                assert page.evaluate("document.querySelector('#page-skills').scrollWidth <= innerWidth + 1")
+                assert page.evaluate("document.querySelector('#page-settings').scrollWidth <= innerWidth + 1")
                 _shot(page, evidence, f"protected-skills-{theme}-{width}")
                 _shot(page, evidence, f"protected-delivered-{theme}-{width}", delivered)
                 _shot(page, evidence, f"protected-untrusted-{theme}-{width}", other)

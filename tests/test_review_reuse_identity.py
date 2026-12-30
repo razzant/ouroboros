@@ -201,8 +201,8 @@ def _revise_builder(monkeypatch, owner, name: str) -> str:
 def _restart(ctx) -> None:
     """A shipped instruction change reaches a worker that imports the new code: it holds none of the old
     process's settled-seat cache (``review_custody``); attempt rows and records stay on disk."""
-    for name in ("_review_settled_attempts", "_review_pending_invocations"):
-        vars(ctx).pop(name, None)
+    ctx._review_settled_attempts = {}
+    ctx._review_pending_invocations = {}
 
 
 def _rules_copy(root: Path, monkeypatch) -> Path:

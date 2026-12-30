@@ -387,8 +387,8 @@ ONBOARDING_COMPLETED_KEY = "OUROBOROS_ONBOARDING_COMPLETED_AT"
 # still ask about its own save when the answer is lost. The same write carries it.
 ONBOARDING_ATTEMPT_KEY = "OUROBOROS_ONBOARDING_ATTEMPT_ID"
 ATTEMPT_ID_FIELD = "attempt_id"
-# The token of the tier source and effective role map setup read; a draft that sends it posts that map only
-# as the owner's choice, and Start refuses it once the saved tiers moved (``gateway/onboarding._tiers_refusal``).
+# Start guards the tier read, including Fast confirmations. Posting a map can replace the legacy fill,
+# but only an explicit choice in Settings can confirm Fast on a connection.
 TIERS_READ_FIELD = "role_tiers_if_unchanged"
 CONNECTIONS_READ_FIELD = "connections_if_unchanged"
 # The setup's Consciousness switch (owner decision 2026-11-20): the optional completion field, and the completion fact
@@ -642,9 +642,16 @@ def completion_facts(data: dict, attempt_id: str, *, first_state_pending: bool) 
 
 
 def setup_tier_read_token(settings: Mapping[str, Any], document: Mapping[str, Any],
-                          *, retained: Optional[dict] = None) -> str:
-    """Bind setup's tier source and effective map from the same read, without binding unrelated settings."""
-    return sha256(json.dumps(tier_edit_facts(document, settings, retained=retained), sort_keys=True,
+                          *, retained: Optional[dict] = None, fast: Optional[dict] = None) -> str:
+    """A new Fast choice can leave the map identical. Keep the old token where there are no such choices."""
+    from ouroboros.provider_connections import recorded_role_fast, settings_snapshot
+
+    facts = tier_edit_facts(document, settings, retained=retained)
+    if fast is None:
+        fast = recorded_role_fast(settings_snapshot())
+    if choices := {k: v for k, v in fast.items() if k != "safety_recheck"}:
+        facts = [facts, choices]
+    return sha256(json.dumps(facts, sort_keys=True,
                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
@@ -701,17 +708,9 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
 
 
 def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[dict, str | None]:
-    """The fields the wizard authors (the flat provider fields it names, every role), apart from the read it builds on.
-    A field the draft leaves out is kept as saved: a role stays out of the answer, a limit keeps its saved sum, zero too.
-
-    Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
-    a selected Claudexor model); a local-only setup must route at least one active
-    lane locally. Main is required unless a subscription is pending; Light, Vision,
-    Consciousness and Fallback are not validated, so empty keeps its inheritance
-    semantics. Enforcement and runtime mode are closed enums, budgets finite and
-    positive, the MiniMax region is closed, and a Hugging Face local source needs a
-    filename. A key is taken as it is: whether it is right only its provider can say,
-    and the wizard asks before Continue (``web/modules/onboarding_key_check.js``)."""
+    """Validate the choices setup sends. An omitted role stays out of the answer and a limit keeps its saved sum,
+    including zero. Main is required unless a subscription is pending. A local-only install needs a local lane.
+    The provider checks a typed key before Continue (``web/modules/onboarding_key_check.js``)."""
     subscriptions_connected, skip_presets = parse_subscription_intent(data)
     pending_subscription = subscriptions_connected and not skip_presets
     if not isinstance(data.get(GENERATED_SUBAGENTS_FIELD, False), bool):
@@ -759,10 +758,7 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
         return {}, f"Choose a runtime mode from {sorted(VALID_RUNTIME_MODES)}."
 
     models = {slot["settingKey"]: _string(data[slot["settingKey"]]) for slot in _MODEL_SLOTS if slot["settingKey"] in data}
-    # Role-model (v6.39): only Main is required. Light/Consciousness fall back to
-    # Main when empty, and Fallbacks carries a resilience default (empty = no cross-model
-    # fallback) — so the owner is not forced to fill every slot. Mirrors the relaxed
-    # onboarding-wizard validateModelsStep.
+    # Blank Light and Consciousness follow Main. Blank Fallbacks means no cross-model fallback.
     if not models.get("OUROBOROS_MODEL", _string(current_settings.get("OUROBOROS_MODEL"))) and not pending_subscription:
         return {}, "Confirm the Main model before starting Ouroboros."
     from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings

@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 
 from supervisor.log_addressing import TASK_LINEAGE_FIELDS, address_ctx_event as _address_ctx
 from supervisor.log_addressing import address_task_event as _address_task_event
+from supervisor.program_turn import carry_note_binding
 
 
 def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
@@ -396,15 +397,15 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
             pause = {**pause, **root_row, "status": "paused_before_dispatch",
                      "replay_safe": True, "physical_calls": 0}
         pause = {"paused_at": evt.get("ts") or utc_now_iso(), **pause}  # when it was refused, not when the word came
-        ctx.RUNNING.pop(task_id, None)
         resumed_task = dict(task)
         if task.get("_presence_turn"):  # a Presence turn parks as its own built record, never the lane seed (#2566)
             from ouroboros.presence_carrier import park_record
             resumed_task = park_record(task, ctx.DRIVE_ROOT, evt.get("task"))
         resumed_task["_budget_pause"] = dict(pause)
         if prestart:
-            resumed_task["_attempt"] = attempt  # the fresh attempt this event was just checked against
-            resumed_task["_execution_handoff_sec"] = pause["execution_consumed_sec"]
+            carry_note_binding(meta, attempt, resumed_task, evt.get("task"))
+            resumed_task.update(_attempt=attempt, _execution_handoff_sec=pause["execution_consumed_sec"])
+        ctx.RUNNING.pop(task_id, None)
         if direct:
             resumed_task.setdefault("priority", 1)
             resumed_task.setdefault("queued_at", utc_now_iso())
@@ -515,15 +516,13 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                                source: str = "worker_event",
                                defer_unknown_owner_fence: bool = False) -> Dict[str, Any]:
     """Park the saved attempt under Q, including direct turns. Publish after releasing Q.
-    The live publisher confirms a worker's park only from a capture carrying this exact
-    transition. A failed publication leaves the exact work pausing for the writer to retry.
+    Only a published capture of this exact transition confirms the park; failures leave it pausing for retry.
     An unreadable owner fence defers reaping. A live park preserves the existing root latch."""
     from ouroboros.budget_pause import (
         BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker,
     )
     from ouroboros.model_detach import detached_fields, is_detach
     from supervisor import queue as queue_mod
-    from supervisor.queue import _queue_lock
 
     evt = evt or {}
     sort_pending = getattr(ctx, "sort_pending", None) or queue_mod.sort_pending
@@ -533,7 +532,7 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
     pause_id = str(checkpoint.get("pause_id") or "")
     if not task_id or not pause_id:
         raise ValueError("exact budget pause requires task_id and pause_id")
-    with _queue_lock:
+    with queue_mod._queue_lock:
         meta = ctx.RUNNING.get(task_id)
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else None
         direct_turn = False
@@ -581,7 +580,6 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                     raise BudgetPauseSuperseded(f"queued pause changed: {task_id}")
                 paused_task = pending
             fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
-            lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
             parked = acceptance_park_owner(fence, ctx.WORKERS.get(meta.get("worker_id")), task_id, attempt,
                                            direct_turn=direct_turn)
             bind_paused_continuation(fence, task_id, parked, row)
@@ -589,12 +587,13 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
             if not direct_turn and isinstance(meta, dict) and isinstance(meta.get("task"), dict):
                 from ouroboros.owner_model import preserve_carrier
                 paused_task.update(preserve_carrier(meta["task"], paused_task))
+                carry_note_binding(meta, attempt, paused_task, meta["task"], evt.get("task"))
             ctx.RUNNING.pop(task_id, None)
             paused_task["_budget_pause"] = marker
             paused_task["_park_confirmation"] = ticket
             # The worker recorded detachment on the durable pause, after it received its task.
             paused_task.update(detached_fields(paused_task, row))
-            if direct_turn or lane_turn:
+            if task.get("_is_direct_chat") or evt.get("_is_direct_chat"):
                 counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
                 if isinstance(counter, dict) and "_queue_seq" not in paused_task:
                     counter["value"] = int(counter.get("value") or 0) + 1
@@ -724,24 +723,12 @@ def _handle_budget_root_fence(evt: Dict[str, Any], ctx: Any) -> None:
         log.warning("Failed to forward root budget pause to Activity", exc_info=True)
 
 
-# --- budget admission HOLDS (#1196) --------------------------------------------
-#
-# The root fence above keeps a paused root's descendants out of the queue. When
-# that root is resumed the fence is LIFTED, which must not by itself make its
-# zero-dispatch siblings assignable: each one takes the durable hold below until
-# the model selects it through the same resume control (owner Q9). The same
-# marker carries a row whose exact continuation could not be restored and one
-# whose spent grant could not be revoked, so an un-dispatchable row is always a
-# typed, visible fact instead of a dropped or silently runnable task.
-
-# The typed hold reasons (one vocabulary for the queue row, the task result and
-# the events log). A hold beside a retained ``_budget_pause`` marker is released
-# by a successful exact grant (the grant re-validates the durable authority);
-# a hold on a marker-less row is released only by an explicit selection.
+# Holds (#1196) use the same reasons in queue, result and log. Lifting the root fence
+# still leaves each unstarted sibling held for selection (owner Q9). A failed restore
+# or revocation also stays visible. A retained _budget_pause needs a revalidated exact
+# grant. The writer wait below can clear itself.
 HOLD_ROOT_FENCE_LIFTED = "root_fence_lifted_pending_selection"
-# One MEMBER of a tree whose root latch is still up: the latch belongs to the
-# root, so releasing this row must not lift it for every sibling (owner Q9).
-# The selection recorded on the row names the fence it was granted against.
+# A selection names the fence it passes for this member, leaving the latch up for its siblings.
 HOLD_ROOT_FENCE_MEMBER_SELECTION = "root_fence_member_pending_selection"
 HOLD_RESTORE_REFUSED_PREFIX = "restore_refused:"
 HOLD_ROOT_ACCEPTANCE_FENCED = "root_acceptance_fenced_at_restore"
@@ -754,11 +741,8 @@ HOLD_RESTART_REVOCATION_UNWRITTEN = "restart_revocation_unwritten"
 # was CONSUMED: the task ran on. The row is stale, never re-armed as a pause
 # and never dispatched; a restart fences it as the running work it names.
 HOLD_GRANT_CONSUMED_STALE_ROW = "stale_queue_row_grant_consumed"
-# A never-started row the owner's manual Restart caught (owner Batch4 7A): the
-# same queued task keeps its id and waits for an explicit Resume instead of
-# being cancelled (``supervisor/restart_retention.py``). Released exactly like a
-# fence-lifted sibling: the owner's Resume, or a model selection under its
-# root's live Resume grant.
+# Manual Restart keeps unstarted work under its id (Batch4 7A, restart_retention).
+# As for a sibling above, release needs owner Resume or model selection under a live root grant.
 HOLD_OWNER_RESTART = "owner_restart_hold"
 # The owner's Continue admitted while the interrupted task's own writers were
 # not proven settled (``supervisor/continuation_admission.py``).
@@ -884,43 +868,64 @@ def budget_resume_dispatch_allowed(q: Any, task: Dict[str, Any], *, actor_id: Op
 def hold_budget_row(task: Dict[str, Any], *, reason: str, detail: str = "",
                     extra: Optional[Dict[str, Any]] = None,
                     result_root: Optional[pathlib.Path] = None, existing_result_only: bool = False) -> Dict[str, Any]:
-    """Hold one queued row: typed, visible, never dropped and never cancelled.
-
-    Keep the PENDING identity, remove stale resume grants and project the same
-    reason to the result. Restore can require valid existing result authority.
-    """
+    """Keep the same PENDING row under a typed hold, removing stale resume grants.
+    Project the reason to its result. Restore may require an existing card."""
     from ouroboros.control_actor import control_actor
 
     hold = stop_record(str(reason), held_at=utc_now_iso(), detail=detail, by=control_actor(), binding=extra)
+    # declare_stop removes a grant handoff. Its removal cannot prove a first attempt.
+    prepared = task if task.get("_continuation_prepared") and not task.get("_budget_pause_resume") else None
     declared = declare_stop(task, hold)
     if declared is not hold:
         return declared
     if result_root is not None:
-        project_hold_result(result_root, str(task.get("id") or ""), hold, existing_result_only=existing_result_only)
+        project_hold_result(result_root, str(task.get("id") or ""), hold, existing_result_only=existing_result_only,
+                            prepared=prepared)
     return hold
 
 
+def hold_result_fields(record: dict, code: str) -> dict:
+    """The card and a Continue receipt project the queue's decision. Only a writer wait can clear itself."""
+    limit = {"status": "budget_hold", "auto_resume": False, "exact_continuation": False}
+    if not writer_wait({BUDGET_HOLD_KEY: record}):
+        limit["resume_policy"] = "explicit_selection_same_seam"
+    return {"reason_code": code, "resource_limit": {**limit, **record}}
+
+
 def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], *, existing_result_only: bool = False,
+                        prepared: Optional[dict] = None,
                         still: Optional[Callable[[Dict[str, Any]], bool]] = None,
                         publication: Optional[Callable[..., Any]] = None) -> Optional[BaseException]:
-    """A held row's decision in its stored result, outside Q: ``scheduled`` under the record's own policy.
-
-    Restoring accepted work must not manufacture a scheduled receipt over missing/corrupt authority
-    (``existing_result_only``): the queue keeps its hold. ``still`` reads the current row inside the result's store
-    transaction and never takes Q: a decision that is no longer its row's own lands nothing, and a
-    terminal or Stop already stored outranks it (``write_task_result``'s reducer). Returns the write's
-    failure, ``None`` once it answered, for a caller that retries an unanswered write."""
+    """Project a hold and its proof in one scheduled write. Only new cards take queue fields.
+    existing_result_only keeps a missing card absent. Check still without taking Q.
+    Stop and terminal results win in the reducer. Return the failure for retry or None once answered."""
     def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        return incoming if (current or not existing_result_only) and (still is None or still(current)) else None
+        if (existing_result_only and not current) or (still is not None and not still(current)):
+            return None
+        # A saved wait can predate a Panic on the card, even after the receipt landed.
+        if prepared and policy["cause"] == "app_stop" and record_policy(current.get("resource_limit"))["cause"] == "panic":
+            return None
+        if prepared and policy["cause"] in {"app_stop", "panic"} and "continuation_admission" not in current:
+            from supervisor.continuation_admission import PREPARED_STOP_FIELDS, card_stop, stopped_seed
+
+            if not prepared.get("_continuation_prepared"):
+                return None
+            metadata = current.get("metadata") or {}
+            link = metadata.get("continuation") or {}
+            if not current:
+                incoming.update(stopped_seed(prepared, record))
+            elif "prepared_stop" in link or "resource_limit" in current:
+                card_stop(current, task_id, prepared=prepared)
+                if "prepared_stop" in link:
+                    proof = {**link["prepared_stop"], **{k: record[k] for k in PREPARED_STOP_FIELDS}}
+                    incoming["metadata"] = {**metadata, "continuation": {**link, "prepared_stop": proof}}
+        return incoming
 
     try:
-        write_task_result(
-            result_root, task_id, STATUS_SCHEDULED, reason_code=record_policy(record)["ui_code"],
-            resource_limit={"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
-                            "resume_policy": "explicit_selection_same_seam", **record},
-            _field_projector=project if existing_result_only or still is not None else None,
-            strict_existing_dict=existing_result_only, _publication=publication,
-        )
+        policy = record_policy(record)
+        projector = project if existing_result_only or still is not None or prepared else None
+        write_task_result(result_root, task_id, STATUS_SCHEDULED, **hold_result_fields(record, policy["ui_code"]),
+                          _field_projector=projector, strict_existing_dict=existing_result_only, _publication=publication)
     except Exception as exc:
         log.debug("Budget hold projection failed for %s", task_id, exc_info=True)
         return exc
@@ -929,9 +934,8 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
 
 def hold_continuation_writers(task: Dict[str, Any], predecessor: str, blockers: Any, *,
                               result_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
-    """A Continue's own writer hold over its predecessor's observed writers: its admission sets it, and an explicit
-    Resume returns it there while every one of them still runs (owner, 1 Nov). ``release_settled_continuations``
-    releases it once they settle; a newer Stop, Pause, Panic or app stop replaces it (``door_can_replace``)."""
+    """Admission and explicit Resume (owner, 1 Nov) wait for running writers until
+    release_settled_continuations sees them settle or a stop replaces the wait (door_can_replace)."""
     return hold_budget_row(task, reason=HOLD_CONTINUATION_WRITER,
                            detail="the interrupted task's own work is not proven settled; this Continue waits",
                            extra={"predecessor_task_id": predecessor, "blockers": list(blockers or ()),
@@ -939,22 +943,15 @@ def hold_continuation_writers(task: Dict[str, Any], predecessor: str, blockers: 
 
 
 def project_writer_wait(result_root: pathlib.Path, task_id: str, wait: Dict[str, Any]) -> None:
-    """The task's record says a Continue's writer wait as its admission says it: a reader's copy of the queue row."""
-    try:
-        write_task_result(result_root, task_id, STATUS_SCHEDULED, reason_code=HOLD_CONTINUATION_WRITER,
-                          resource_limit={"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
-                                          **wait})
-    except Exception:
-        log.debug("Failed to project the writer wait of %s", task_id, exc_info=True)
+    """Resume has already published the wait. A missed card write cannot withdraw it."""
+    project_hold_result(result_root, task_id, wait)
 
 
 def resume_into_writer_wait(q: Any, task: Dict[str, Any], writers: Any, *, predecessor: str,
                             result_root: pathlib.Path, root_task_id: str) -> Dict[str, Any]:
-    """The explicit Resume of a held Continue whose earlier attempt's writers all observably run: the stop it
-    selected gives way to the Continue's own writer hold, which releases it once they settle and every other check
-    passes again. Nothing dispatches now and no child is selected. Queue lock held. The owner's own Resume of a moved
-    Presence turn decides first (#2566), while only the stop is on disk, so a refusal has nothing to withdraw and no
-    crash can restore a wait it refused. The wait stands only once its row is on disk, or the row returns as it was."""
+    """Under Q, explicit Resume trades a stop for a wait on proven running writers. No child is selected.
+    A moved Presence turn decides first (#2566), so a crash cannot restore a refused wait. Restore the row
+    if publication fails. Once the writers settle, the ordinary checks still apply."""
     from ouroboros.presence_carrier import owner_resume_lift
     from supervisor.budget_resume import take_back_owner_resume_lift
 
@@ -1125,6 +1122,11 @@ def observe_held_budget_selection(q: Any, task_id: str, picked: Optional[tuple] 
                     return {"error": "task_not_pending"}
                 authority = _held_selection_authority(q, task)
         candidate, predecessor = authority["task"], authority["predecessor"]
+        # A saved row can lose its writer address even after Continue published the receipt.
+        link = (candidate.get("metadata") or {}).get("continuation") or {}
+        binding = (link.get("admission") or {}).get("binding") or {}
+        if "predecessor_task_id" in binding and binding["predecessor_task_id"] != link.get("predecessor_task_id"):
+            return {"error": "selection_authority_changed"}
         own_saved_pause = (authority["owner_fence"] and authority["root_actor"]
                            and queued_admitted_dispatch(candidate) and "_working_recovery" in candidate)
         # Only the earlier writer-held selection answers for the predecessor.
@@ -1209,11 +1211,8 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
                     else "selection_owner_held"}
     if current["cancel_pending"] or current["owner_fence"] and not completing or current["owner_restart"]:
         return {"ok": False, "error": "selection_owner_held"}
-    # A Continue never releases over its predecessor's unsettled writers, whichever hold (its own, or a later
-    # Restart's) is being released. An explicit Resume over writers that all observably run returns it to its own
-    # writer hold once every check below passed (owner, 1 Nov); its reconciliation, a wait it is already in and a fact
-    # no wait settles (an unknown outcome, unreadable custody) keep the refusal, except the unknown starts its own
-    # addressed Resume names (``predecessor_starts``) or, once it has worked, already chose (``chosen_starts``).
+    # Even after Restart, only explicit Resume can return to a wait for proven running writers (owner, 1 Nov).
+    # Unknown starts still need the work's named choice now or one already used.
     writers = list(observation["blockers"] or ()) if current["predecessor"] else []
     carried = writers and not selected_by and observation.get("predecessor_starts")
     chosen = writers and not selected_by and observation.get("chosen_starts")  # money is its grant's fresh check

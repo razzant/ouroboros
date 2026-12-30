@@ -469,7 +469,7 @@ def test_bounded_tool_view_discloses_omitted_calls_and_stays_independent_of_tran
 
 def test_review_scope_preserves_limit_provenance(tmp_path, monkeypatch):
     from ouroboros import usage_accounting as ua
-    from ouroboros.review_substrate import ReviewCoordinator
+    from ouroboros.review_substrate import ReviewCoordinator, ReviewRequest, ReviewSlot
     from ouroboros import review_custody
     monkeypatch.setenv('TOTAL_BUDGET', '999')
     class Captured(Exception):
@@ -486,11 +486,9 @@ def test_review_scope_preserves_limit_provenance(tmp_path, monkeypatch):
     monkeypatch.setattr(review_custody, 'run_custodied_review_slots', intercept)
     parent = ua.UsageScope(drive_root=tmp_path, task_id='task', root_task_id='task', global_limit_usd=80,
                           global_limit_source='task_start_budget_resolver', global_limit_revision='revision-42')
-    # Every field the coordinator reads before custody; no writable seat, so nothing is frozen.
-    request = SimpleNamespace(reconcile_only=False, surface='plan_review', reporting_surface='plan_review',
-                              task_id='task', usage_attribution={}, deadline_at='', task_attempt=None,
-                              checking_source={}, session_root='')
+    request = ReviewRequest(surface='plan_review', goal='Check budget provenance', task_id='task')
+    slot = ReviewSlot(slot_id='first', model='fixture')
     with ua.usage_scope(parent), pytest.raises(Captured):
-        ReviewCoordinator(llm=object(), drive_root=tmp_path).run(request, [object()])
+        ReviewCoordinator(llm=object(), drive_root=tmp_path).run(request, [slot])
     assert observed['global_limit_usd'] == 80
     assert (observed['global_limit_source'], observed['global_limit_revision']) == ('task_start_budget_resolver', 'revision-42')

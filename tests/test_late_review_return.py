@@ -1605,30 +1605,19 @@ author, fake_route, stopped_wave = _k8_author, _k8_route, _k8_stopped_wave
 def _k8_offline(monkeypatch):
     """No catalog and no real connection for the whole test. The event loop's own loopback self-pipe still pairs (on
     Windows ``socketpair`` connects); every other connect, connect_ex or HTTP(S) open is refused and recorded."""
-    import http.client
-
     import requests
 
     from ouroboros import claudexor_daemon
     from ouroboros.gateways import claudexor as gateway_module
-    from tests._socket_seal import block_network_except_socketpair
+    from tests._socket_seal import guard_review_network
 
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: gateway_module.ClaudexorGateway())
 
     def offline(*_args, **_kwargs):
         raise requests.ConnectionError("no catalog for simulated reviews")
 
-    attempts = []
-
-    def denied(*args, **_kwargs):
-        attempts.append(repr(args[1:]))
-        raise AssertionError("a simulated review attempted real HTTP/socket I/O")
-
     monkeypatch.setattr(requests, "get", offline)
-    for connection in (http.client.HTTPConnection, http.client.HTTPSConnection):
-        monkeypatch.setattr(connection, "connect", denied)
-    block_network_except_socketpair(monkeypatch, denied)
-    return attempts
+    return guard_review_network(monkeypatch)
 
 
 @pytest.mark.parametrize("stopped_wave,mode", [

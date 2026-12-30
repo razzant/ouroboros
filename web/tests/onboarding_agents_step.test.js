@@ -1645,18 +1645,18 @@ test('a held ask gives the roster; an answer or a refusal of a draft edited sinc
 test('a held ask follows the tier map Start sends on the proposed routes beside a kept old tier', () => {
     const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
     const TIERS = MODEL_PROCESSING_PREFERENCES_KEY;
-    const retained = { tier: 'fast', launch: { main: 'standard' } };
-    const picked = { main: 'standard', vision: 'economy' };  // the roles editor's map: a Vision tier picked, nothing filled
-    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: picked }, contract.modelSlots, null,
-        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['vision'] });
+    const retained = { tier: 'fast', launch: { main: 'ultrafast' } };
+    const reset = {};  // Review cleared Main's Ultrafast.
+    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: reset }, contract.modelSlots, null,
+        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['main'] });
     const send = sent(retained);
     const held = { OUROBOROS_MODEL: 'claudexor::codex=main', OUROBOROS_MODEL_LIGHT: '' };
     const mayPropose = new Set(['OUROBOROS_MODEL_LIGHT']);
     const request = send(held);
-    assert.deepEqual(request[TIERS], picked, 'Light blank in the scout follows Main: nothing filled there');
+    assert.deepEqual(request[TIERS], reset, 'Light blank in the scout follows Main: nothing filled there');
     const own = { model_settings: { OUROBOROS_MODEL_LIGHT: 'claudexor::codex=light' } };
     const again = heldModelPreview(request, own, held, mayPropose, [], send);
-    assert.deepEqual(again[TIERS], { ...picked, light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
+    assert.deepEqual(again[TIERS], { light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
     assert.deepEqual([again.OUROBOROS_MODEL_LIGHT, again.role_tiers_if_unchanged], ['claudexor::codex=light', 'tiers-read']);
     assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
         'a Light left following Main changes no tier: the answer stands');

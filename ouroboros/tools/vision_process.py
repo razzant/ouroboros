@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Optional
 
 from jsonschema import Draft202012Validator
@@ -29,9 +30,10 @@ from ouroboros.usage_accounting import (
     capture_attempt_ids, current_usage_scope, last_physical_attempt_capture, wait_cancellation_cause,
     wait_finalization_cause,
 )
-from ouroboros.utils import atomic_write_json, read_text_across_replace
+from ouroboros.utils import machine_json, read_text_across_replace, write_text_atomic
 
 log = logging.getLogger(__name__)
+_ADMIT_TIMEOUT_SEC = 15.0
 
 
 def _object(properties: dict) -> dict:
@@ -82,7 +84,7 @@ _CAPTURE = _object({
 _CAPTURE["properties"].update(  # Older receipts may omit these physical request facts.
     prompt_tokens_exact=_NULL_INT, context_window_tokens_exact=_NULL_INT, api_surface=_STRING,
     settled_price={"type": ["object", "null"]},
-    density_scope={"type": ["string", "null"]},
+    density_scope={"type": ["string", "null"]}, connection_revision=_STRING,
 )
 # The wire digest alone identifies the images of older self-describing candidates.
 _CAPTURE["properties"]["candidate_image_digests"] = {
@@ -160,16 +162,41 @@ def _capture_row(capture: Any) -> dict | None:
     if not isinstance(capture, PhysicalAttemptCapture):
         return None
     digests = candidate_images(capture)
-    return {**asdict(capture), "candidate_image_digests": None if digests is None else sorted(digests)}
+    # Only this private receipt carries the refused API connection back to the parent's wait.
+    return {**asdict(capture), "candidate_image_digests": None if digests is None else sorted(digests),
+            **({"connection_revision": capture.connection_revision} if capture.connection_revision else {})}
+
+
+_BEFORE_PRIVATE_REPLACE: contextvars.ContextVar = contextvars.ContextVar("_vision_before_private_replace", default=None)
+
+
+class _StaleAdmit(Exception):
+    pass
+
+
+def _atomic_write_private_json(path: Path, value: dict) -> None:
+    before = _BEFORE_PRIVATE_REPLACE.get()
+    chmod_done = False
+
+    def _publish(replace, staged: Path, dest: Path) -> None:
+        nonlocal chmod_done
+        if not chmod_done and os.name != "nt":
+            os.chmod(staged, 0o600)
+            chmod_done = True
+        if before is not None:
+            before()
+        replace(staged, dest)
+
+    write_text_atomic(path, machine_json(value), publication=_publish)
+
+
+atomic_write_json = _atomic_write_private_json
 
 
 def _private_json(path: Path, value: dict) -> None:
-    # The enclosing 0700 directory protects the first atomic publication too.
-    # Never publish an empty placeholder: the concurrent child would interpret
-    # it as unreadable control before the shared writer replaces it with JSON.
+    # Restrict permissions on the staged file before atomic publication so a chmod
+    # failure can never leave an unpublished-to-parent file visible to the child.
     atomic_write_json(path, value)
-    if os.name != "nt":
-        path.chmod(0o600)
 
 
 class _Finalization(str):
@@ -182,6 +209,7 @@ def child_main(payload_path: str) -> None:
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
+    from ouroboros.llm_claudexor_inputs import child_account_admit_scope
     from ouroboros.model_concurrency import owner_action_calls
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.physical_attempt_context import observe_dispatch
@@ -191,20 +219,26 @@ def child_main(payload_path: str) -> None:
 
     payload_file = Path(payload_path)
     kwargs = json.loads(payload_file.read_text(encoding="utf-8"))
+    if kwargs.get("processing_connection"):
+        kwargs["processing_connection"] = tuple(kwargs["processing_connection"])
     receipt_id = kwargs.pop("_receipt_id")
     raw_scope = kwargs.pop("_usage_scope", None)
     subscription = kwargs.pop("_subscription")
+    account_admit = kwargs.pop("_account_admit", False) is True
     awaited = kwargs.pop("_owner_awaits", False) is True  # the parent's rank; none written queues as background
     # Existing timeout regression fixture; never a provider/auth bypass.
     sleep_for = float(kwargs.pop("_test_sleep_sec", 0) or 0)
     if sleep_for > 0:
-        import time
         time.sleep(sleep_for)
     custody = receipted_custody = None
+    custody_by_attempt: dict[str, dict] = {}
+    admit_seq = [0]
 
     def checkpoint(capture):
+        cap_custody = (custody_by_attempt.get(capture.attempt_id)
+                       if isinstance(capture, PhysicalAttemptCapture) else custody)
         _private_json(payload_file.with_name("receipt.json"), {
-            "receipt_id": receipt_id, "custody": custody, "capture": _capture_row(capture),
+            "receipt_id": receipt_id, "custody": cap_custody, "capture": _capture_row(capture),
         })
 
     def observe(value):
@@ -212,6 +246,7 @@ def child_main(payload_path: str) -> None:
         # The transport also publishes activity. IPC keeps its custody-only ABI.
         projected = {key: value[key] for key in _CUSTODY["properties"] if key in value}
         Draft202012Validator(_CUSTODY).validate(projected)
+        custody_by_attempt[projected["invocation_id"]] = projected
         if projected == receipted_custody:
             return
         custody = projected
@@ -238,6 +273,44 @@ def child_main(payload_path: str) -> None:
         except (OSError, ValueError, TypeError):
             return "child_control_unreadable"
 
+    def admit_upload(target: dict, req_payload: dict, admit_role: str) -> None:
+        admit_seq[0] += 1
+        seq = admit_seq[0]
+        asked = req_payload.get("account") or {}
+        asked_pin = str(asked.get("profileId") or "") if asked.get("mode") == "pin" else ""
+        try:
+            _private_json(payload_file.with_name("admit_req.json"), {
+                "receipt_id": receipt_id, "seq": seq,
+                "model": str(target.get("usage_model") or ""), "account": asked_pin,
+            })
+        except OSError as exc:
+            raise ClaudexorModelNotDispatched(
+                {"code": "vision_admit_unavailable",
+                 "message": f"VLM child account admission request could not be written ({type(exc).__name__})."},
+                model_role=admit_role,
+            ) from None
+        deadline = time.monotonic() + float(_ADMIT_TIMEOUT_SEC)
+        resp_path = payload_file.with_name("admit_resp.json")
+        while time.monotonic() < deadline:
+            if ctrl := control():
+                raise ModelWaitInterrupted(str(ctrl), role=admit_role)
+            try:
+                resp = json.loads(read_text_across_replace(resp_path))
+            except FileNotFoundError:
+                resp = None
+            except (OSError, ValueError, TypeError):
+                resp = None
+            if isinstance(resp, dict) and resp.get("receipt_id") == receipt_id and resp.get("seq") == seq:
+                if resp.get("allow") is True:
+                    return
+                raise ModelWaitInterrupted(str(resp.get("reason") or "route_moved"), role=admit_role)
+            time.sleep(0.005)
+        raise ClaudexorModelNotDispatched(
+            {"code": "vision_admit_unavailable",
+             "message": "VLM parent account admission IPC timed out before upload."},
+            model_role=admit_role,
+        )
+
     if subscription:
         kwargs.update(model_poll_control=control, model_operation_observer=observe)
     envelope = {"receipt_id": receipt_id, "custody": None, "capture": None,
@@ -247,10 +320,11 @@ def child_main(payload_path: str) -> None:
     restored = UsageScope(**raw_scope) if raw_scope is not None else None
     scope = usage_scope(restored) if restored is not None else contextlib.nullcontext()
     rank = owner_action_calls() if awaited else contextlib.nullcontext()
+    admit_ctx = child_account_admit_scope(admit_upload) if (subscription and account_admit) else contextlib.nullcontext()
     # The API has no operation observer. Only a physical dispatch can identify what an interrupted child
     # was sending, including after a repair. No checkpoint is needed when the parent cannot interrupt it.
     observer = checkpoint if kwargs.pop("_watch_dispatch", False) else None
-    with scope, rank, capture_attempt_ids() as attempts, observe_dispatch(observer), vision_sender():
+    with scope, rank, admit_ctx, capture_attempt_ids() as attempts, observe_dispatch(observer), vision_sender():
         try:
             envelope["text"], envelope["usage"] = LLMClient().vision_query(**kwargs)
         except BaseException as exc:
@@ -283,7 +357,8 @@ def child_main(payload_path: str) -> None:
         else:
             envelope["capture"] = _capture_row(last_physical_attempt_capture())
         envelope["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *envelope["ledger_attempt_ids"]]))
-    envelope["custody"] = custody
+    term_cap = envelope["capture"]
+    envelope["custody"] = custody_by_attempt.get(term_cap["attempt_id"]) if isinstance(term_cap, dict) else custody
     # Stdout is the terminal channel of our own tracked child. A failed sidecar
     # write must not replace or discard an already paid model result.
     print(json.dumps(envelope), flush=True)
@@ -373,13 +448,50 @@ def _decode_terminal(value: dict, receipt_id: str) -> tuple[str, dict]:
     raise error
 
 
+def _parent_admit_account(role: str, model: str, orig_override: Any,
+                          asked_pin: str | None) -> tuple[bool, str, BaseException | None]:
+    """Revalidate a Settings-derived Vision child's account under parent authority."""
+    from ouroboros.compatible_profiles import _HELPER_CALL_KEYS, drain_owed_custody
+    from ouroboros.llm_route_options import send_account_pin
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
+
+    drain_owed_custody()
+    tok = _HELPER_CALL_KEYS.set(None)
+    try:
+        pin = send_account_pin(role, model, orig_override)
+    except ModelWaitInterrupted as err:
+        return False, str(err.control_reason or ROUTE_MOVED_WAKE), err
+    except Exception as err:
+        if getattr(err, "_following_moved", False):
+            return False, ROUTE_MOVED_WAKE, ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=err)
+        return False, "connection_unavailable", err
+    finally:
+        _HELPER_CALL_KEYS.reset(tok)
+    if asked_pin is not None and str(pin or "") != str(asked_pin or ""):
+        err = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        from ouroboros.compatible_profiles import same_route_binding
+        from ouroboros.llm_route_options import _helper_call_follows_settings
+        from ouroboros.model_wait import current_model_wait
+        from ouroboros.route_choice import _slot_role_binding
+
+        if getattr(orig_override, "follow_settings", True) and _helper_call_follows_settings(current_model_wait(), role):
+            cur = _slot_role_binding(role)
+            if cur and same_route_binding(cur, (model, False, str(pin or ""))):
+                err.helper_rebind = cur
+        return False, ROUTE_MOVED_WAKE, err
+    return True, "", None
+
+
 def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
                      child_end_ts: Optional[float] = None, **kwargs: Any) -> tuple[str, dict]:
     """One tracked child per attempt. With no task clock the wait can be open. Stop reaches a subscription
     through the operation watcher, an API call through the turn's tracked wait. Panic keeps the whole tree."""
+    from ouroboros.compatible_profiles import _SettingsBindingPin, _override_matches, reject_incompatible_pin
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.model_concurrency import owner_awaits
-    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.tools.shell import _tracked_subprocess_run
     from ouroboros.tools.shell_process import CommandStopped
 
@@ -388,35 +500,158 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
     # A callback is process-local; the child's own observer writes typed IPC.
     kwargs.pop("model_operation_observer", None)
     role = str(kwargs.get("model_role") or "vision")
+    orig_override = kwargs.get("model_account_override")
+    waiter = current_model_wait()
+    model_arg, local_arg = str(kwargs.get("model") or ""), bool(kwargs.get("use_local"))
+    reject_incompatible_pin(model_arg, orig_override)
+    check_implicit_api = (
+        not subscription
+        and isinstance(orig_override, _SettingsBindingPin)
+        and getattr(orig_override, "follow_settings", True)
+        and (waiter is None or not _override_matches(waiter, role, (model_arg, local_arg), orig_override))
+    )
+
+    def _check_implicit_api_slot() -> None:
+        if not check_implicit_api:
+            return
+        from ouroboros.compatible_profiles import (
+            _ignored_switch_stands, carried_ignored_slot, merge_exclusions, same_route_binding, slot_is_excluded,
+        )
+        from ouroboros.llm_route_options import _helper_call_follows_settings
+        from ouroboros.route_choice import ROUTE_MOVED_WAKE, _slot_role_binding, live_route_scope
+
+        with live_route_scope():
+            if waiter is not None and not _helper_call_follows_settings(waiter, role):
+                return
+            current = _slot_role_binding(role)
+            expected = orig_override.settings_binding or (model_arg, local_arg, str(orig_override))
+            if current and not same_route_binding(current, expected):
+                ctx_w = getattr(waiter, "tool_context", None) if waiter is not None else None
+                all_ig = merge_exclusions(
+                    getattr(orig_override, "ignored_slot", ()),
+                    carried_ignored_slot(ctx_w, role, acting=False, reconcile=False) if ctx_w is not None else (),
+                )
+                if not (_ignored_switch_stands(role, all_ig) or slot_is_excluded(role, current, all_ig)):
+                    err = ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                    err.helper_rebind = current
+                    raise err
+
+    admit_account = (
+        subscription
+        and waiter is not None
+        and not _override_matches(waiter, role, (model_arg, local_arg), orig_override)
+        and (orig_override is None or isinstance(orig_override, _SettingsBindingPin))
+    )
+    if admit_account:
+        expected_pin = str(orig_override) if orig_override is not None else None
+        ok, _why, pre_err = _parent_admit_account(role, model_arg, orig_override, expected_pin)
+        if not ok and pre_err is not None:
+            raise pre_err
+    else:
+        _check_implicit_api_slot()
     receipt_id = new_call_id("vision_child")
     # The child holds none of this context: its model call queues on a local engine with this call's rank.
-    payload = {**kwargs, "_receipt_id": receipt_id, "_subscription": subscription, "_owner_awaits": owner_awaits()}
+    child_kwargs = {**kwargs, "model_account_override": None} if (
+        not subscription and isinstance(orig_override, _SettingsBindingPin) and not str(orig_override)) else kwargs
+    payload = {**child_kwargs, "_receipt_id": receipt_id, "_subscription": subscription, "_owner_awaits": owner_awaits()}
+    if admit_account:
+        payload["_account_admit"] = True
     scope = current_usage_scope()
     if scope is not None:
         payload["_usage_scope"] = {**vars(scope), "drive_root": str(scope.drive_root) if scope.drive_root else None}
         if not subscription and (stop is not None or child_timeout is not None):
             payload["_watch_dispatch"] = True
     stopped = threading.Event()
+    admit_error: list[BaseException | None] = [None]
+    admit_reason: list[str] = [""]
     with tempfile.TemporaryDirectory(prefix="ouro-vlm-") as directory:
         payload_path = Path(directory) / "payload.json"
         receipt_path = Path(directory) / "receipt.json"
+        admit_req_path = Path(directory) / "admit_req.json"
+        admit_resp_path = Path(directory) / "admit_resp.json"
         _private_json(payload_path, payload)
 
         def transport_control():
+            last_admit_seq, next_poll_at, control_reason_sent = 0, 0.0, ""
             while not stopped.is_set():
-                try:
-                    reason = poll()
-                    if reason:
-                        if reason == "cancelled" and wait_cancellation_cause(scope) == "app_restart":
-                            reason = "owner_restart"
-                        control = {"receipt_id": receipt_id, "reason": str(reason)}
-                        if reason == "finalize_requested":
-                            control["control_cause"] = wait_finalization_cause(scope)
-                        _private_json(Path(directory) / "control.json", control)
-                        return
-                except Exception as exc:
-                    log.warning("VLM parent control unavailable: %s", type(exc).__name__)
-                stopped.wait(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                if admit_account:
+                    try:
+                        req = json.loads(read_text_across_replace(admit_req_path))
+                    except FileNotFoundError:
+                        req = None
+                    except Exception:
+                        req = None
+                    if (isinstance(req, dict) and req.get("receipt_id") == receipt_id
+                            and isinstance(req.get("seq"), int) and req["seq"] > last_admit_seq):
+                        req_seq = req["seq"]
+                        req_model = str(req.get("model") or model_arg)
+                        req_account = str(req.get("account") or "")
+                        ok, why, err = True, "", None
+                        written, os_errors = False, 0
+
+                        def _recheck_before_replace() -> None:
+                            nonlocal ok, why, err
+                            if control_reason_sent:
+                                ok, why, err = False, control_reason_sent, None
+                                raise _StaleAdmit()
+                            cur_ok, cur_why, cur_err = _parent_admit_account(role, req_model, orig_override, req_account)
+                            if not cur_ok:
+                                ok, why, err = False, cur_why, cur_err
+                                if cur_err is not None:
+                                    admit_error[0], admit_reason[0] = cur_err, cur_why
+                                raise _StaleAdmit()
+
+                        while True:
+                            if control_reason_sent:
+                                ok, why, err = False, control_reason_sent, None
+                            elif ok:
+                                ok, why, err = _parent_admit_account(role, req_model, orig_override, req_account)
+                                if not ok and err is not None:
+                                    admit_error[0], admit_reason[0] = err, why
+                            resp_body = {"receipt_id": receipt_id, "seq": req_seq, "allow": ok, "reason": why}
+                            tok = _BEFORE_PRIVATE_REPLACE.set(_recheck_before_replace if ok else None)
+                            try:
+                                _private_json(admit_resp_path, resp_body)
+                                written = True
+                                break
+                            except _StaleAdmit:
+                                continue
+                            except OSError as exc:
+                                os_errors += 1
+                                log.warning("VLM parent admit response write failed (attempt %d): %s", os_errors, type(exc).__name__)
+                                if os_errors >= 5:
+                                    break
+                                if not stopped.is_set():
+                                    stopped.wait(0.02)
+                            finally:
+                                _BEFORE_PRIVATE_REPLACE.reset(tok)
+                        last_admit_seq = req_seq
+                        if not written and admit_error[0] is None:
+                            from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+                            admit_error[0] = ClaudexorModelNotDispatched(
+                                {"code": "vision_admit_unavailable",
+                                 "message": "VLM parent account admission response could not be written."},
+                                model_role=role,
+                            )
+                            admit_reason[0] = "vision_admit_unavailable"
+                now = time.monotonic()
+                if poll is not None and not control_reason_sent and now >= next_poll_at:
+                    try:
+                        reason = poll()
+                        if reason:
+                            if reason == "cancelled" and wait_cancellation_cause(scope) == "app_restart":
+                                reason = "owner_restart"
+                            control = {"receipt_id": receipt_id, "reason": str(reason)}
+                            if reason == "finalize_requested":
+                                control["control_cause"] = wait_finalization_cause(scope)
+                            _private_json(Path(directory) / "control.json", control)
+                            control_reason_sent = str(reason)
+                            if not admit_account:
+                                return
+                    except Exception as exc:
+                        log.warning("VLM parent control unavailable: %s", type(exc).__name__)
+                    next_poll_at = now + float(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                stopped.wait(0.005 if admit_account else config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
 
         # The tracked runner's relative timeout may skip system sleep. Check the process wall end
         # (including settlement) in its existing wait slices, separately from a turn's actual Stop.
@@ -430,7 +665,7 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
             return expired
 
         watcher = None
-        if subscription and poll is not None:
+        if subscription and (poll is not None or admit_account):
             context = contextvars.copy_context()
             watcher = threading.Thread(target=context.run, args=(transport_control,), daemon=True)
             watcher.start()
@@ -438,11 +673,22 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
             if stop is not None and stop() is True:
                 raise ModelWaitInterrupted("cancelled", role=role)
             executable = sys.executable or os.environ.get("OUROBOROS_AGENT_PYTHON") or "python3"
-            script = "from ouroboros.tools.vision_process import child_main; import sys; child_main(sys.argv[1])"
-            result = _tracked_subprocess_run([executable, "-c", script, str(payload_path)],
+            # Check Fast against this boot. Only this launch gets the id, so Restart still starts a new generation.
+            script = ("import sys; from ouroboros.process_custody import adopt_session_id; "
+                      "adopt_session_id(sys.argv[1]); "
+                      "from ouroboros.tools.vision_process import child_main; child_main(sys.argv[2])")
+            command = [executable, "-c", script, current_custody_session_id(), str(payload_path)]
+            if check_implicit_api:
+                from ouroboros.route_choice import live_route_scope
+                with live_route_scope():
+                    _check_implicit_api_slot()
+                    child_env = config.runtime_environ()
+            else:
+                child_env = config.runtime_environ()
+            result = _tracked_subprocess_run(command,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              text=True, timeout=child_timeout, stop=stop if child_end_ts is None else stop_or_expire,
-                                             env=config.runtime_environ())
+                                             env=child_env)
             try:
                 lines = [line for line in str(result.stdout or "").splitlines() if line.strip()]
                 value = json.loads(lines[-1]) if lines else None
@@ -451,6 +697,26 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
                 if subscription:
                     raise _unknown(_checkpoint(receipt_id, receipt_path), role, "VLM child returned no valid terminal receipt") from None
                 raise RuntimeError("VLM child returned no valid terminal receipt") from exc
+            capture_pre = _restore_capture(value["capture"])
+            child_dispatched = (
+                value["kind"] == "success"
+                or bool(value.get("unknown"))
+                or bool(value.get("operation_id"))
+                or (capture_pre is not None and capture_pre.state != "released")
+            )
+            if (admit_error[0] is not None and not child_dispatched
+                    and value["kind"] in {"interrupted", "not_dispatched"}
+                    and not (value["kind"] == "interrupted" and value["control_reason"]
+                             and value["control_reason"] != admit_reason[0])):
+                err = admit_error[0]
+                if capture_pre is not None:
+                    err.physical_attempt_capture = capture_pre
+                    adopt_physical_attempt_capture(capture_pre)
+                err.ledger_attempt_ids = value["ledger_attempt_ids"]
+                err.usage = value["usage"]
+                err.vision_query_receipt = value.get("query") or {}
+                err.model_operation_custody = value["custody"]
+                raise err
             if subscription and value["kind"] == "error":
                 error = _unknown(_checkpoint(receipt_id, receipt_path), role, value["error"] or "VLM child failed")
                 capture = _restore_capture(value["capture"])

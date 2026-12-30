@@ -918,9 +918,8 @@ def review_query_error_payload(
         call_id = new_call_id(f"review_multi_model_review_{slot_id}_error")
         prompt_payload = {"messages": messages, "slot_id": slot_id, "model": model}
         if slot is not None:
-            # Match the normal substrate prompt receipt. The outer asyncio
-            # timeout happens after this ReviewSlot was constructed, so losing
-            # it made a present receipt look absent to provenance binders.
+            # Keep the same assignment as a normal prompt, including a captured blank tier.
+            # ReviewSlot's live return choice stays outside asdict even on this failure path.
             prompt_payload["slot"] = asdict(slot)
         payload["prompt_ref"] = persist_call(
             drive_root,

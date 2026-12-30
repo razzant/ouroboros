@@ -843,7 +843,6 @@ def main_loop_wire_options(
     one, so an option added here reaches both and one added elsewhere reaches one."""
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.provider_models import provider_for_model
-
     remote = provider_for_model(model, use_local=use_local) not in ("local", "claudexor")
     return {
         "stream": True,
@@ -888,15 +887,16 @@ def prospective_wrapup_attempt_request(
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
     from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
-
-    processing_preference = resolve_processing_preference(model_role, override=processing_preference)
+    binding = {}
+    processing_preference = resolve_processing_preference(
+        model_role, override=processing_preference, model=model, use_local=use_local, options=binding)
+    processing_connection = binding.get("processing_connection", processing_connection)
     if use_local:
         # The copy the send dispatches: an original bound to its destination, the marker off (``LLMClient.chat``).
         target, candidate = llm._prepared_local_candidate(
             bind_projected_originals(messages, model, {}, False), tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
             model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
-
     resolved = None
     if callable(getattr(llm, "_resolve_remote_target", None)):
         from ouroboros.llm_attempt import ConnectionUnavailable
@@ -910,7 +910,7 @@ def prospective_wrapup_attempt_request(
             model=model, provider=provider_for_model(model, use_local=False),
             prompt_tokens_estimate=prompt_tokens,
             max_completion_tokens=MAIN_LOOP_MAX_TOKENS,
-            processing_preference=processing_preference,
+            processing_preference=processing_on_target({}, processing_preference, processing_connection),
             force_unknown_reservation=True,
         ))[0]
 
@@ -979,7 +979,7 @@ def prospective_wrapup_attempt_request(
     return _merge_scope(_attempt_request(target, candidate))[0]
 
 
-def wrapup_model_options(ctx: Any, *, _bind: Any = None) -> Dict[str, Any]:
+def wrapup_model_options(ctx: Any, *, _bind: Any = None, _price_auto: bool = False) -> Dict[str, Any]:
     """The acting turn's model options shared by the budget probes and forced send."""
     from ouroboros.compatible_profiles import resolve_carried_wrapup_account, standing_carried_pin
     from ouroboros.loop_routes import catalogue_optional as leave
@@ -992,13 +992,14 @@ def wrapup_model_options(ctx: Any, *, _bind: Any = None) -> Dict[str, Any]:
     overrides = waiter.overrides if waiter else None
     with live_route_scope():
         role = task_model_role(task, context_fit_plan=plan)
-        if owner is not None and role not in (overrides or {}) and (carried := standing_carried_pin(owner, role, route)) is not None: account = carried
+        if _price_auto: account = ""
+        elif owner is not None and role not in (overrides or {}) and (carried := standing_carried_pin(owner, role, route)) is not None: account = carried
         else:
             role, account = (_bind or task_model_binding)(task, context_fit_plan=plan, overrides=overrides, send_route=route)
             account = resolve_carried_wrapup_account(owner, role, route, account, overrides)
+        processing = send_processing_options(task["task_metadata"], *route, role, overrides=overrides, account=account)
     return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
-            "model_turn_state": getattr(owner, "model_turn_state", None),
-            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides, account=account)}
+            "model_turn_state": getattr(owner, "model_turn_state", None), **processing}
 
 
 def forced_fit_binding(tools_ctx: Any, ctx: Any, plan: Any) -> Tuple[str, Optional[str]]:
@@ -1017,12 +1018,15 @@ def forced_fit_binding(tools_ctx: Any, ctx: Any, plan: Any) -> Tuple[str, Option
 
 def priced_wrapup_options(ctx: Any) -> Dict[str, Any]:
     """``wrapup_model_options`` for pricing and preparation: an unfit pin prices as Auto while the forced send refuses."""
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import kept_route_binding, prepared_model_binding
-    try:
-        options = wrapup_model_options(ctx)  # one arg: keeps test monkeypatches working
-    except ConnectionUnavailable:
-        return wrapup_model_options(ctx, _bind=prepared_model_binding)
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, prepared_model_binding
+    from ouroboros.model_wait import ModelWaitInterrupted; from ouroboros.route_choice import ROUTE_MOVED_WAKE
+    try: options = wrapup_model_options(ctx)  # one arg: keeps test monkeypatches working
+    except (ConnectionUnavailable, ModelWaitInterrupted) as err:
+        if isinstance(err, ModelWaitInterrupted) and err.control_reason != ROUTE_MOVED_WAKE: raise
+        try: return wrapup_model_options(ctx, _bind=prepared_model_binding) if isinstance(err, ConnectionUnavailable) else wrapup_model_options(ctx, _price_auto=True)
+        except ModelWaitInterrupted as inner:
+            if inner.control_reason != ROUTE_MOVED_WAKE: raise
+            return wrapup_model_options(ctx, _price_auto=True)
     if options.get("model_account_override") is None and (role := str(options.get("model_role") or "")):
         binding = kept_route_binding(str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)), role)
         return {**options, "model_account_override": binding[2] if binding else ""}

@@ -2136,7 +2136,7 @@ def test_a_hidden_folder_past_the_lists_cap_is_found_by_the_filter(files_ui):
     page.route("**/api/files/list*", listing)
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
-    page.click('[data-nav-page="files"]')
+    open_nav(page, "files")
     page.wait_for_selector("#page-files.active .files-entry")
     assert page.evaluate(LISTED) == ["Desktop", "Documents", "Projects"], "the cap cuts the hidden folder first"
     page.fill("#files-search", ".ass")
@@ -2203,7 +2203,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(page, {".": ["notes.txt", "plan.txt"]})
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
-    page.click('[data-nav-page="files"]')
+    open_nav(page, "files")
     answer()
     page.wait_for_selector("#page-files.active .files-entry")
     page.fill("#files-search", "notes")
@@ -2232,7 +2232,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(first, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
     first.goto(ui["url"] + "/")
     first.wait_for_selector("#page-chat")
-    first.click('[data-nav-page="files"]')
+    open_nav(first, "files")
     for _ in range(200):
         if held:
             break
@@ -2255,7 +2255,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
                                                   "Projects": ["app.py", "plan.txt", "readme.md", "zeta.md"]})
     opening.goto(ui["url"] + "/")
     opening.wait_for_selector("#page-chat")
-    opening.click('[data-nav-page="files"]')
+    open_nav(opening, "files")
     answer()
     opening.wait_for_selector("#page-files.active .files-entry")
     opening.fill("#files-search", "pro")
@@ -2276,7 +2276,7 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     asked, held, answer = _held_folders(superseded, {".": ["aa.txt", "bb.txt", "cc.txt", "zz.txt"]})
     superseded.goto(ui["url"] + "/")
     superseded.wait_for_selector("#page-chat")
-    superseded.click('[data-nav-page="files"]')
+    open_nav(superseded, "files")
     answer()
     superseded.wait_for_selector("#page-files.active .files-entry")
     superseded.click("#files-refresh")

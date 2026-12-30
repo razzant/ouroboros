@@ -721,6 +721,30 @@ def test_update_keep_then_uninstall(env):
     assert again.status_code == 404 and assert_bound("POST /api/skills/{skill}/uninstall", again)
 
 
+def test_an_uninstall_takes_only_the_copy_it_was_pressed_on_and_one_already_gone_is_no_failure(env):
+    client, drive, hub, _tmp = env
+    from ouroboros.skill_loader import find_skill
+    from ouroboros.skill_source_install import install_item
+
+    def uninstall(shown):
+        answer = client.post("/api/skills/notes/uninstall", json={"expected_content_hash": shown})
+        assert assert_bound("POST /api/skills/{skill}/uninstall", answer)
+        return answer.status_code, answer.json().get("code", "")
+
+    install_item(drive, "ouroboros-community/notes", rows=hub.rows())
+    listing = client.get("/api/extensions").json()["skills"]
+    shown = next(row for row in listing if row["name"] == "notes")["content_hash"]
+    manifest = Path(find_skill(drive, "notes").skill_dir) / "SKILL.md"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + "\nAnother release.\n", encoding="utf-8")
+    assert uninstall(shown) == (409, "local_changed")
+    assert manifest.is_file(), "the copy that took the name since is not the one the person removed"
+    current = find_skill(drive, "notes").content_hash
+    assert uninstall(current) == (200, "") and not manifest.exists()
+    assert uninstall(current) == (404, "not_installed"), "a second window learns that it is gone"
+    jobs = [job for job in client.get("/api/skills/lifecycle-queue").json()["events"] if job["target"] == "notes"]
+    assert [job["status"] for job in jobs[-3:]] == ["failed", "succeeded", "succeeded"], "gone is what was asked for"
+
+
 def test_listing_rows_carry_install_facts_without_network(env, monkeypatch):
     client, drive, hub, _tmp = env
     from ouroboros import skill_source_git

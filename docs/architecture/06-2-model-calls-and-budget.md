@@ -4,7 +4,7 @@ My calls go by API, local server or subscription. I choose my model with `switch
 
 Words: §10. A **route** is a provider with its address, key and model, for a subscription also the account. The **primary** is the route a work was given, a **fallback** a configured route to try when it fails. On **Auto** the engine (Claudexor) chooses the account. Waits: §6.8. My human's own servers and other providers: §6.16.
 
-**The path of one call.** The role of the work names the model, the account, the processing tier and the window. The host builds the request, measures it and reserves it in the ledger, where a spent limit refuses it. Just before the request leaves, the attempt is marked as sent, and the price of the reply settles it. As a rule a failure is answered by its cause:
+**The path of one call.** The role sets model, account, tier and window. Even on ordinary calls, the configured key overrides `Authorization` from `OPENAI_CUSTOM_HEADERS` in the OpenAI SDK. The host measures the request and reserves it within ledger limits. It marks the send just before dispatch and settles at the reply's price.
 
 | What went wrong | What the host does |
 |---|---|
@@ -64,19 +64,21 @@ Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attem
 
 ### Roles, accounts and context
 
-**Eight roles** each have an account, a processing tier and a context window: Main, Light, Safety, Vision, Consciousness, deep self-review (set by its reviewer, §6.5), Web search (only its tier counts) and the fallbacks (`OUROBOROS_MODEL_ACCOUNTS`, `OUROBOROS_MODEL_PROCESSING_PREFERENCES`, `OUROBOROS_MODEL_CONTEXT_WINDOWS`; §7). An empty account and a window of zero mean Auto, or what the role inherits.
+**Eight roles** use `OUROBOROS_MODEL_ACCOUNTS`, `OUROBOROS_MODEL_PROCESSING_PREFERENCES` and `OUROBOROS_MODEL_CONTEXT_WINDOWS` (§7). Besides Main and its followers below, they include deep self-review (set by its reviewer, §6.5), Web search (tier only) and fallbacks. Blank account and zero window mean Auto or inherited.
 
-**Who follows whom.** Light, Vision and Consciousness follow Main while they name no model and switch on no local lane of their own, but never take its account or Ultrafast. Safety, while it names no model, follows Light, then Main, and takes over the account and Ultrafast too.
+**Who follows whom.** Light, Vision and Consciousness follow Main unless they name a model or take their own local lane. They never inherit its account or Ultrafast. Blank Safety follows Light then Main, including account and Ultrafast.
 
-**An account fits one source on one engine.** A subscription call to another one is refused before it leaves (`connection_unavailable`), and the host never exchanges a pinned account or turns it into Auto.
+**Fast and Ultrafast** need the chosen payer (§7.1), even for work, agents and checks. Match the API revision, subscription harness and engine (including trusted recipient), or local inference. Main and Main chat Ultrafast also bind model, lane and profile or Auto. Standard and Economy travel.
 
-**The window** that my human saved for a role wins over the catalogue, even when it is larger than the account advertises. But if a request goes to another source or engine than the role's model, and either is a subscription, the window is as a rule Auto. A window decides how much of my context goes into a request.
+**A root fallback** takes the first applicable tier from the work, fallback row and primary role (Consciousness on a wake). Unproven acceleration stays saved but inactive.
 
-**Settings are read at each call,** those of models and routes, so a new Main reaches following work at its next call, and a key that my human cleared is gone at once.
+**A subscription pin** forbids substitution or Auto. A source or engine mismatch fails before dispatch (`connection_unavailable`). A saved window sets how much context fits, even above the catalogue or account limit. It usually becomes Auto across sources or engines if either route is a subscription.
 
-**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, as its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports that another model answered, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times (§6.12), then refuses as `model_substituted`.
+**Each call** rereads models and routes. Following work sees a new Main on its next call. Cleared keys disappear at once.
 
-**When the host asks the engine about access,** it names my installation as a payer of credits only for a call about to be sent. For a waiting call it asks about the included quota alone, or the wait would end with a call my human pays for.
+**On Auto** the engine picks an account. The host usually prefers the last to answer here for its warm prompt cache. After quota refusal it asks for another up to eight times or until all refuse. If another model answers, no tools run. After at most `OUROBOROS_SERVED_MODEL_REDOS` retries (§6.12) the host reports `model_substituted`.
+
+**Access checks** name my installation as a credit payer only at dispatch. Waits check included quota alone to avoid resuming at my human's expense.
 
 **Diagrams.** Before words of mine are shown, the host may make one call to the model that wrote them to repair broken `mermaid` diagrams. If that fails, the words go out as I wrote them.
 
@@ -84,13 +86,13 @@ Code: `model_slots.py` (who follows whom), `route_choice.py`, `credential_refusa
 
 ### Configured routes and primary return
 
-**When the acting route fails,** the host tries the configured fallbacks, unless the work is bound to one route or I wait on my primary. As a rule the first that answers takes the work over; if it fails later, the primary is asked first.
+**When the acting route fails,** configured fallbacks take turns unless the work is bound to one route or waiting on its primary. Usually the first to answer takes over. If it later fails, the host tries the primary first.
 
 **My choice.** `switch_model` moves my work between the models of Main and Light. Another model needs my human's cited words or, in Cyber Pro, `primary="set"`. `primary="return"` sends the next request to the primary. `primary="wait"` holds the work there: overloads are repeated, a refusal of access waits on a card, a refusal of content ends the work, and only another failure, such as a malformed request, goes to the fallbacks. The hold survives a restart. In Cyber Pro a primary of my own never replaces a model that my human chose for this very work, nor overrides rules that keep the work on this computer.
 
 **When a direct API refuses a key or a payment** and no fallback takes over, the work as a rule waits on a card with Retry, Switch and Stop, if the refusal proves that no work had begun and no earlier send of the call is unresolved.
 
-**What my human sees and can change.** Each root shows which model acts, who chose it and why it left its primary. My human can change the model or the tier of a queued or running root, but not of a live call or a helper.
+**Each root** shows its model, chooser and reason for leaving the primary. Only queued or running text roots offer model and tier controls. The card resolves the shown or pending route after releasing Q (§5).
 
 **A video order** names its own route and follows neither Main nor a fallback. One `generate_video` call sends at most one request to create, and a second call is a new paid order. After that the host only reads, and only with the payer, key and address of the order ([VIDEO_GENERATION](../VIDEO_GENERATION.md)).
 

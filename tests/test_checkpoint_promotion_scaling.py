@@ -98,7 +98,7 @@ def test_exact_checkpoint_keeps_old_manifest_identity_beside_derived_version(tmp
     assert artifacts.read_actor_source_bytes(parent, task, later) == exact
     from ouroboros.evidence_packs import blob_bytes
     from ouroboros.source_retention import manifest_version_ref
-    assert blob_bytes(parent, manifest_version_ref(parent, old["sha256"])) == old_bytes
+    assert blob_bytes(parent, manifest_version_ref(parent, old["sha256"]), task_id=task) == old_bytes
     for ref in (old, new):
         manifest = observability.read_call_manifest_ref(parent, ref, task_id=task)
         assert observability.read_blob_ref(parent, manifest["full_payload_ref"])["result"] == "original physical result"
@@ -458,6 +458,6 @@ def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_
     assert reads[member] == 1, reads
     assert release_pack_readers(child) == 1  # the child's own pack, held open by this read (WinError 32 below)
     remove_store_tree(child)
-    assert packs.blob_bytes(parent, source_retention.manifest_version_ref(parent, old["sha256"])) == raw
+    assert packs.blob_bytes(parent, source_retention.manifest_version_ref(parent, old["sha256"]), task_id=task) == raw
     manifest = observability.read_call_manifest_ref(parent, old, task_id=task)
     assert observability.read_blob_ref(parent, manifest["full_payload_ref"]) == {"result": "exact original"}

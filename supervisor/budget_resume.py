@@ -1194,6 +1194,12 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                 "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
                 **({"released_hold": str(released_hold.get("reason") or "")} if released_hold else {})}
 
+    if task.get("admission_author"):
+        # An aborted update can park the seed without a boot restore. A wake observes it off Q.
+        from supervisor.program_turn import recover_note_binding
+        with q._queue_lock:
+            if task.get("_budget_pause") is pause and not task.get("_budget_pause_resume"):
+                recover_note_binding(task, result_row, task.get("_attempt", 1))
     if sleep_wake:
         from supervisor.sleep_wake import publish_wake_grant
         return publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch, park_row=prior_record)

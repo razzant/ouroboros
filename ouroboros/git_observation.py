@@ -1,4 +1,4 @@
-"""Host Git observations: no index writes, content-confirmed changed paths, a private index that reads the disk."""
+"""Host Git observations of local commits and changed paths without writing the live index."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 from typing import Callable, Dict, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from ouroboros import argv_budget
-from ouroboros.git_selection import read_git_marker
+from ouroboros.git_selection import BootCheckoutUnverified, checkout_for_boot, read_git_marker, selected_git
+from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
 
 
@@ -227,6 +229,120 @@ def with_git_config(env: Dict[str, str], key: str, value: str) -> Dict[str, str]
     result[f"GIT_CONFIG_VALUE_{slot}"] = value
     return result
 
+
+class TargetReadError(OSError):
+    """Git could not establish the target's files. No absence can be inferred."""
+
+
+def _target_blobs(raw: bytes, oids: Iterable[bytes]) -> dict[bytes, bytes]:
+    """A batch can exit successfully with a 'missing' record. Require each complete, ordered blob."""
+    blobs, at = {}, 0
+    header = re.compile(rb"([0-9a-f]+) blob (0|[1-9][0-9]*)\n")
+    for oid in oids:
+        match = header.match(raw, at)
+        if not match or match[1] != oid:
+            raise TargetReadError(f"Missing or invalid Git batch entry for blob {oid.decode('ascii')}")
+        start = match.end()
+        end = start + int(match[2])
+        if raw[end:end + 1] != b"\n":
+            raise TargetReadError(f"Incomplete Git batch entry for blob {oid.decode('ascii')}")
+        blobs[oid], at = raw[start:end], end + 1
+    if at != len(raw):
+        raise TargetReadError("Unexpected trailing Git batch data")
+    return blobs
+
+
+@local_git_objects()
+def read_target_files(repo_dir: str | Path, target_sha: str, paths: Iterable[str]) -> Mapping[str, bytes | None]:
+    """Read regular files of a local body commit under one deadline and normal command admission.
+
+    Only omission from a complete literal tree listing means absence. The restart caller owns
+    finalization. Panic can refuse or end each Git process even there.
+    """
+    deadline = time.monotonic() + 30
+    if not isinstance(target_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", target_sha):
+        raise TargetReadError("Expected a full Git commit ID")
+    sha = target_sha.lower()
+    try:
+        if not repo_dir or packaged_body(repo_dir):
+            raise TargetReadError("No body checkout for reading target files")
+        if isinstance(paths, (str, bytes)):
+            raise TargetReadError("Expected a collection of target filenames")
+        wanted = dict.fromkeys(paths)
+        for path in wanted:
+            if (not isinstance(path, str) or "\0" in path or "\\" in path or re.match(r"^[a-zA-Z]:/", path)
+                    or any(part in ("", ".", "..") for part in path.split("/"))):
+                raise TargetReadError(f"Expected a repository-relative POSIX filename, got {path!r}")
+
+        from supervisor.git_ops import _run_git_process_bounded
+
+        repo = Path(repo_dir)
+        env = git_scan_env()
+        for key in ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_PREFIX"):
+            env.pop(key, None)
+        # Tracing writes to stderr even on success. Keep diagnostics meaningful and never
+        # observe replacement bytes if a replacement appears after the check below.
+        for key in tuple(env):
+            if key.startswith("GIT_TRACE"):
+                del env[key]
+        env.update(GIT_LITERAL_PATHSPECS="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+        executable = selected_git(env)
+        setup_warnings = b""
+
+        def git(*args: str, stdin: bytes = b"") -> bytes:
+            nonlocal setup_warnings
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TargetReadError("Git target read timed out")
+            code, out, err = _run_git_process_bounded(
+                [executable, "--git-dir=.git", "-c", "core.precomposeunicode=false", *args],
+                cwd=repo, env=env, text=False, input_data=stdin or subprocess.DEVNULL, timeout=remaining,
+                require_settled=True,  # A lost POSIX wait status can look like exit 0 with an empty listing.
+            )
+            if not isinstance(out, bytes) or not isinstance(err, bytes):
+                raise TargetReadError(f"Git {args[0]} did not return byte streams")
+            # The checkout probe loads Git's settings without listing refs or trees.
+            # Allow only its exact warnings again. Even one extra line can mean
+            # a partial listing at exit 0 (for-each-ref skips broken refs).
+            if args == ("rev-parse", "--show-toplevel") and all(
+                    line.startswith(b"warning: ") for line in err.splitlines()):
+                setup_warnings = err
+            if code != 0 or (err and err != setup_warnings):
+                detail = err.decode("utf-8", "backslashreplace").strip()
+                raise TargetReadError(f"Git {args[0]} failed (exit {code}): {detail}")
+            if time.monotonic() >= deadline:
+                raise TargetReadError("Git target read timed out")
+            return out
+
+        if not checkout_for_boot(repo, lambda args: (0, git(*args), b""), env=env):
+            raise TargetReadError("No local Git checkout for reading target files")
+        # Disabling replacements here alone could prove different bytes from those checkout would use.
+        if "GIT_REPLACE_REF_BASE" in env or git("for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"):
+            raise TargetReadError("Cannot verify the target with Git object replacements")
+        oid = sha.encode("ascii")
+        if git("cat-file", "--batch-check=%(objectname) %(objecttype)", stdin=oid + b"\n") != oid + b" commit\n":
+            raise TargetReadError(f"Git did not confirm exact local commit {sha}")
+        if not wanted:
+            return {}
+        entries = {}
+        for row in nul_git_rows(git("ls-tree", "-z", "--full-tree", sha, "--", *wanted)):
+            meta, _, name = row.partition(b"\t")
+            path = name.decode("utf-8", "surrogateescape")
+            match = re.fullmatch(rb"100(?:644|755) blob ([0-9a-f]+)", meta)
+            if path not in wanted or path in entries or not match or len(match[1]) != len(sha):
+                raise TargetReadError(f"Invalid or non-regular Git tree entry for {path!r}")
+            entries[path] = match[1]
+        ids = dict.fromkeys(entries.values())
+        request = b"".join(item + b"\n" for item in ids)
+        try:
+            blobs = _target_blobs(git("cat-file", "--batch", stdin=request), ids) if ids else {}
+        except TargetReadError as exc:
+            raise TargetReadError(f"Cannot read {', '.join(entries)} at {sha[:12]}: {exc}") from exc
+        return {path: blobs[entries[path]] if path in entries else None for path in wanted}
+    except (InterruptedError, TargetReadError):
+        raise
+    except (BootCheckoutUnverified, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        raise TargetReadError(f"Cannot read Git target {sha}: {exc}") from exc
 
 
 def merge_head_record(repo: Path, raw_path: bytes) -> str:

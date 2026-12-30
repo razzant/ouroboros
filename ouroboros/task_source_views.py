@@ -12,9 +12,10 @@ import re
 import sqlite3
 import time
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from ouroboros import task_source_store as tss
+from ouroboros import call_cards, task_source_store as tss
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
@@ -253,14 +254,16 @@ def store_checkpoint_if_absent(
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
-    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``.
+    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``; in a
+    finished task's call folder, the cards that moved into its call container (``call_cards``).
 
     A container that cannot be enumerated raises its typed ``EvidenceUnavailable``/``EvidenceCorrupt``: a listing
     never presents a partial union as complete.
     """
     parsed = _artifact_path_parts(directory)
     if not parsed:
-        return []
+        with call_cards.CallFolder(directory) as cards:
+            return sorted((name, False) for name in cards.moved_names())
     root, task_id, prefix = parsed
     entries: Dict[str, bool] = {}
 
@@ -340,12 +343,12 @@ def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest:
 
 
 def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
-    """Read raw virtual source bytes from ``sources.sqlite`` or ``.xz`` pack without loose extraction."""
+    """Read raw virtual source bytes from ``sources.sqlite`` or ``.xz`` pack, or a moved call card, without loose extraction."""
     from ouroboros import evidence_packs as packs
 
     parsed = _artifact_path_parts(target)
     if not parsed:
-        return None
+        return call_cards.moved(target, max_bytes=max_bytes)
     root, task_id, rest = parsed
     if not rest:
         return None
@@ -634,11 +637,11 @@ def search_container_sources(
 
 
 def _packed_under(search_root: pathlib.Path, unread: set, index_drives: Any = (), *,
-                  deadline: Optional[float] = None) -> Iterator[Tuple[pathlib.Path, pathlib.Path, Dict[str, Any]]]:
-    """``(address, pack, member)`` of each packed checkpoint at or under ``search_root``. ``unread`` gains what hides an
-    unknown number of them: a sidecar that does not read, or a folder, of archives or of child drives, that refuses the
-    look. The shared index is asked about such a sidecar only in ``index_drives`` (``archive_index_drives``); elsewhere
-    the walk only reads."""
+                  deadline: Optional[float] = None) -> Iterator[Tuple[pathlib.Path, Tuple[str, int], int, Callable[[], bytes]]]:
+    """``(address, (path, generation), size, reader)`` of each packed checkpoint and each moved call card at or under
+    ``search_root``. ``unread`` gains what hides an unknown number of them: a sidecar or a call container that does not
+    read, or a folder, of archives or of child drives, that refuses the look. The shared index is asked about such a
+    sidecar only in ``index_drives`` (``archive_index_drives``); elsewhere the walk only reads."""
     from ouroboros import evidence_packs as packs
 
     if (place := packs._checkpoint_path(search_root)) is not None:
@@ -657,13 +660,24 @@ def _packed_under(search_root: pathlib.Path, unread: set, index_drives: Any = ()
                     if member["path"] != exact:
                         continue
                     unread.clear()  # found: damage to another generation hides nothing from this search
-                yield drive / "task_results" / "artifacts" / owner / member["path"], pack, member
+                yield (drive / "task_results" / "artifacts" / owner / member["path"], (member["path"], member["generation"]),
+                       int(member["size"]), partial(packs.member_bytes, pack, member))
                 if exact:
                     return
         except NotADirectoryError:
             continue  # a file of that name: no archive folder here
         except OSError:
             unread.add(packs.packs_dir(drive))
+    for folder in call_cards.folders_under(search_root, unread):
+        if deadline is not None and time.monotonic() > deadline:
+            return
+        try:
+            with call_cards.CallFolder(folder) as cards:
+                for name, (_, size) in sorted(cards.moved_names().items()):
+                    if (folder / name).is_relative_to(search_root):
+                        yield folder / name, (name, 0), size, partial(cards.moved, name)
+        except (OSError, ValueError):
+            unread.add(folder)
 
 
 def _search_pack_archives(
@@ -671,7 +685,6 @@ def _search_pack_archives(
     deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set,
     unread: set, index_drives: Any,
 ) -> Tuple[bool, bool, bool, int]:
-    from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
     if str(search_root) in seen_handles or os.path.isfile(search_root):
@@ -679,8 +692,8 @@ def _search_pack_archives(
     found = _packed_under(search_root, unread, index_drives, deadline=deadline)
     if _artifact_path_parts(search_root) is not None:
         # One task: a limit cuts its names in their order, wherever each was found; the index's own are listed last.
-        found = sorted(found, key=lambda hit: (hit[2]["path"], hit[2]["generation"]))
-    for vpath, pack, member in found:
+        found = sorted(found, key=lambda hit: hit[1])
+    for vpath, _, size, read in found:
         if deadline is not None and time.monotonic() > deadline:
             break
         if files_searched >= MAX_SEARCH_FILES_SCANNED:
@@ -689,14 +702,13 @@ def _search_pack_archives(
             continue
         seen_handles.add(str(vpath))
         try:
-            size = int(member["size"])
             if not _call_path_allowed(path_allowed, vpath, size):
                 continue
             if size > MAX_FILE_SIZE_BYTES:
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
-            raw = packs.member_bytes(pack, member)
+            raw = read()
         except Exception:
             if dropped is not None:
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
@@ -746,18 +758,18 @@ def search_virtual_sources(
 
 
 def has_virtual_source(path: pathlib.Path, *, index_drives: Any = (), deadline: Optional[float] = None) -> bool:
-    """Whether ``path`` names a directory or file inside ``sources.sqlite`` or the packs, or may name one: what this look
+    """Whether ``path`` names a directory or file inside ``sources.sqlite`` or the packs, or a call card that moved, or may name one: what this look
     could not read, or had no time for, is for the search to tell, never an absence. ``index_drives``: as in ``_packed_under``."""
     from ouroboros.store_access import acquisition_until
 
     parsed = _artifact_path_parts(path)
-    if not parsed:
+    if not (parsed or ("observability", "calls") in (path.parts[-4:-2], path.parts[-3:-1])):
         return False
     unread: set = set()
     with acquisition_until(deadline) if deadline is not None else contextlib.nullcontext():
         try:
-            held = dict(virtual_entries_at(path.parent if parsed[2] else path, include_packs=False))
-            if (path.name in held if parsed[2] else held) or any(
+            held = dict(virtual_entries_at(path.parent if parsed[2] else path, include_packs=False)) if parsed else {}
+            if (path.name in held if parsed and parsed[2] else held) or any(
                     True for _ in _packed_under(path, unread, index_drives, deadline=deadline)):
                 return True
         except (OSError, ValueError):

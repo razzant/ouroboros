@@ -18,6 +18,7 @@ from tests._subscription_browser_shared import (
     capture_window_themes,
     subscription_ui as subscription_ui,
 )
+from tests._shell_navigation import close_place
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.settings_section_helpers import header_back, show_card, show_page
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -236,7 +237,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
 
     main = page.locator("#page-chat")
     begin = '[data-mcp-sign-in-action="begin"]'
-    page_title = "#page-skills.active [data-extensions-lead-name]"
+    page_title = "#page-settings.active [data-settings-lead-name]"
     editor = settings_page(page, "tools/notes")
     retry = editor.locator("[data-mcp-status-retry]")
     to_list = editor.locator("[data-mcp-to-list]")
@@ -257,11 +258,11 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         ):
             press(door(server_id))
 
-    def back():
-        control = header_back(page)
-        expect(control).to_have_attribute("aria-label", "Back to Main")
-        press(control)
-        expect(main).to_be_visible()
+    def back(service=None):
+        """To the message whose button led here, by the window's ×; ‹ leads one level up, to the server's service."""
+        expect(header_back(page)).to_have_attribute("aria-label", f"Back to {service or page.locator(page_title).inner_text()}")
+        close_place(page)
+        expect(main.locator(".chat-links-title").last).to_be_visible()
 
     expect(main.locator(".chat-links-title")).to_have_text([row["title"] for row in messages])
     capture(page, f"mcp-recovery-{engine}-main")
@@ -392,7 +393,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     expect(claimed.locator("[data-mcp-to-list]")).to_be_visible()
     expect(twins.locator(".settings-card-lead")).to_be_in_viewport(ratio=1)
     capture(page, f"mcp-recovery-{engine}-twins")
-    back()
+    back(TWINS[0]["name"])
 
     # Same old notice after a successful opening: cached sign-in is not the answer to a 503.
     snapshot["http"] = 503
@@ -407,7 +408,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     # Check the landing before any further press can scroll for us, even if we left midway through a previous visit.
     expect(issue).to_be_in_viewport(ratio=1)
     expect(retry).to_be_in_viewport(ratio=1)
-    expect(page.locator(f"#page-skills.active {begin}:visible")).to_have_count(0)
+    expect(page.locator(f"#page-settings.active {begin}:visible")).to_have_count(0)
     capture(page, f"mcp-recovery-{engine}-status-unavailable")
 
     # It was removed after the message and while status could not be read. The new list includes
@@ -468,7 +469,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         expect(page.locator('[data-return-status][data-tone="warn"]')).to_have_text("Signed in · tool list not confirmed")
         expect(page.locator('[data-return-detail]')).to_contain_text("Listing failed. The previous tool list was kept.")
         expect(page.locator('[data-return-next]')).to_have_text("Return to Ouroboros and press Refresh on this server’s page "
-                                                                "in Extensions › MCP servers to list its tools again.")
+                                                                "in Settings › Extensions to list its tools again.")
         expect(page.locator('[data-return-again]')).to_be_hidden()
         assert page.url == callback
         capture(page, f"mcp-recovery-{engine}-return")
@@ -519,7 +520,7 @@ def test_a_real_server_that_stopped_and_came_back_is_mended_from_the_card_and_it
             expect(note).to_have_text("1 tool")
             expect(button).to_have_count(0)
             capture(page, "mcp-real-server-again")
-            show_page(page, "skills")
+            show_page(page, "widgets")
             show_page(page, "settings")
             expect(row).to_have_count(0)
 

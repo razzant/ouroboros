@@ -83,6 +83,14 @@ function mainOption(settings, key) {
     return String(roles?.main || '');
 }
 
+/** Main's saved tier as `/api/state` says it: blank while the settings document says its Fast or Ultrafast is withheld. */
+function mainTier(settings) {
+    const tier = mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), meta = settings?._meta;
+    const withheld = tier === 'fast' ? Array.isArray(meta?.role_fast_withheld) && meta.role_fast_withheld.includes('main')
+        : tier === 'ultrafast' && meta?.main_ultrafast_withheld === true;
+    return withheld ? '' : tier;
+}
+
 const mainRoute = (settings) => normalizeRoute({ model: settings.OUROBOROS_MODEL,
     use_local: /^(true|1|yes|on)$/i.test(String(settings.USE_LOCAL_MAIN).trim()) });
 
@@ -395,7 +403,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             }
         }
         state.revisions = revisions;
-        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
+        adoptTiers({ main: mainTier(settings), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
         // The tier a call is sent with: another one than before makes the held catalog stale (the next opened capsule

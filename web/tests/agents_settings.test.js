@@ -17,7 +17,7 @@ import { claudexorStatus } from '../modules/claudexor_status_store.js';
 import { recheckDraft, recheckSaved } from '../modules/safety_recheck.js';
 import { SAFETY_MODEL_KEYS } from '../modules/consciousness_api.js';
 import '../modules/settings_ui.js';  // the shared ownerCap codec, registered before any page as settings.js does
-import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
 import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
@@ -69,7 +69,7 @@ function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, hold = nul
             return response({ saved: false, code: 'empty_review_pool', error: EMPTY_POOL }, 400);
         }
         // Its receipt names only what moved: a list it already held is taken as the owner's, and the receipt is empty.
-        const held = server.saved && JSON.stringify(roster) === JSON.stringify(server.roster);
+        const held = !body.agent_fast && !body.agent_processing && server.saved && JSON.stringify(roster) === JSON.stringify(server.roster);
         Object.assign(server, { roster: structuredClone(roster), saved: true, version: server.version + Number(!held) });
         return response({ ok: true, changes: held ? {} : { [KEY]: { withheld: 'structure', token: server.token() } } });
     };
@@ -400,6 +400,29 @@ test('a background rate arrival patches the mounted list in place: the price app
     assert.equal(page.container.querySelector('[data-review-pool-keep-one]'), keep, 'the control keeps its place');
     assert.equal(page.container.querySelector('[data-review-pool-history]'), origin, 'the disclosure is the same one');
     assert.equal(origin.open, true, 'and it stays open');
+});
+
+test('an open agent\'s page hears another reason of the engine in place: the field being typed in stays', async (t) => {
+    const next_up = { kind: 'none', reason: 'a reserve saved by the owner' };
+    const page = await open(t, 'agents/s', { items: [session('s', 'agy=gemini-x')], meta: { setup_contract: { scopedModelCatalogs: true }, connections: [] },
+        catalog: async () => response({ read_state: 'ok', items: [], errors: [], session_catalog: { models: [{ id: 'gemini-x' }] } }),
+        status: { daemon: { state: 'running' }, harnesses: [{ id: 'agy', display_name: 'Antigravity' }], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+            profiles: { accountPools: [{ harness_id: 'agy', next_up }], profiles: [
+                { profile: { harness_id: 'agy', profile_id: 'agy-1', enabled: true }, status: { verification: 'passed' } }] } } });
+    const [field, reason, said] = ['[data-subagent-field="recommended_use"]', '[data-subagent-engine-reason]', '[data-subagent-status]']
+        .map((selector) => page.container.querySelector(selector));
+    assert.deepEqual([reason.hidden, reason.querySelector('dd').textContent], [false, 'a reserve saved by the owner']);
+    assert.match(said.textContent, /accounts are signed in, but none is offered now/);
+    next_up.reason = 'every enabled account is over its quota window';
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(reason.querySelector('dd').textContent, 'every enabled account is over its quota window');
+    assert.equal(page.container.querySelector('[data-subagent-field="recommended_use"]'), field);
+    Object.assign(next_up, { kind: 'profile', profileId: 'agy-1' });
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(reason.hidden, true, 'an account is offered again: nothing to quote');
+    page.handle.unmount();
 });
 
 test('a late session verdict reaches the mounted list: the warning, the Unavailable count and the row itself', async (t) => {
@@ -1821,6 +1844,424 @@ for (const pasted of [false, true]) {
     });
 }
 
+// Use the actual Processing control on the mounted page. A held option must allow another
+// Fast click even when the logical roster will be byte-for-byte the one already shown.
+function processingForm(page) {
+    const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
+    const choose = async (value, name = 'processing_preference') => {
+        const input = field(name);
+        input.value = value;
+        await input.fire('change', { target: input });
+        await settle();
+    };
+    return {
+        choose, field,
+        model(value) {
+            const input = field('model');
+            input.value = value;
+            input.events.get('input')[0]({ target: input });
+        },
+        selected: () => field('processing_preference').querySelector('option[selected]')?.getAttribute('value'),
+        note: () => page.container.querySelector('[data-processing-details]').textContent,
+        async save() {
+            const button = page.container.querySelector('[data-editor-save]');
+            await button.fire('click', { target: button });
+            await settle();
+        },
+    };
+}
+
+test('a description draft follows another window’s tier until the owner chooses one, even back from Fast', async (t) => {
+    const items = ROSTER();
+    items[2].processing_preference = 'economy';
+    const fast = {}, page = await open(t, 'agents/scout', { items, meta: { available_subagents: { fast } } });
+    const form = processingForm(page), field = form.field('recommended_use');
+    field.value = 'Draft';
+    await field.fire('input', { target: field });
+    page.server.agent('scout').processing_preference = 'fast';
+    fast.scout = 'unbound';
+    page.server.version++;
+    await page.shown();
+    assert.equal(form.selected(), 'withheld');
+    assert.match(form.note(), /no confirmed connection/);
+    await form.choose('economy');
+    await form.choose('fast');
+    await form.choose('economy');
+    await page.shown();
+    assert.equal(form.selected(), 'economy');
+    await form.save();
+    const { agent_processing, agent_fast, settings } = page.server.posts[0].body;
+    assert.deepEqual([agent_processing, agent_fast], ['scout', undefined]);
+    assert.equal(settings[KEY].items[2].recommended_use, 'Draft');
+    assert.equal(settings[KEY].items[2].processing_preference, 'economy');
+});
+
+test('two windows returning to Default cannot overwrite the newer choice, but a sibling edit still merges', async (t) => {
+    const revisions = { scout: 'a'.repeat(32) };
+    const page = await open(t, 'agents/scout', { meta: { available_subagents: { processing_revisions: revisions } } });
+    const { env, server } = page, first = processingForm(page);
+    const second = processingForm(await open(t, 'agents/scout', { env, server }));
+    for (const form of [first, second]) {
+        await form.choose('economy');
+        await form.choose('');
+    }
+    server.answers.push((body) => { revisions.scout = 'b'.repeat(32); return server.accept(body); });
+    await second.save();
+    assert.equal(server.posts[0].body.agent_processing, 'scout');
+    await first.save();
+    assert.equal(page.result(), 'Not saved. Settings changed elsewhere. Your draft is still here.');
+    await first.save();
+    assert.equal(server.posts.length, 1, 'the conflict read cannot renew the pick');
+    await first.choose('standard');
+    server.agent('reviewer').recommended_use = 'New notes';
+    revisions.reviewer = 'c'.repeat(32);
+    server.version++;
+    await first.save();
+    const { settings, agent_processing, if_unchanged } = server.posts[1].body;
+    assert.deepEqual([agent_processing, if_unchanged], ['scout', { [KEY]: 'roster@2' }]);
+    assert.equal(settings[KEY].items[0].recommended_use, 'New notes');
+    assert.equal(settings[KEY].items[2].processing_preference, 'standard');
+});
+
+test('a late Save keeps a later Economy pick and its original revision when Fast leaves its source', async (t) => {
+    const revisions = {};
+    const page = await open(t, 'agents/scout', { meta: { available_subagents: { processing_revisions: revisions },
+        connections: [{ id: 'openai', revision: 'key', configured: true }, { id: 'openrouter', configured: true }] } });
+    const form = processingForm(page), { server } = page;
+    let release;
+    server.answers.push(async (body) => {
+        const reply = server.accept(body);
+        revisions.scout = 'a'.repeat(32);  // the previously untouched row now has a revision
+        await new Promise((resolve) => { release = resolve; });
+        return reply;
+    });
+    await form.choose('standard');
+    await form.save();
+    await form.choose('economy');
+    await form.choose('fast');
+    await form.choose('api:openrouter', 'route');
+    form.model('vendor/another');
+    release();
+    await settle();
+    assert.equal(form.selected(), 'economy');
+    await form.save();
+    assert.equal(server.posts.length, 1);
+    assert.equal(server.agent('scout').processing_preference, 'standard');
+    assert.match(page.result(), /Settings changed elsewhere/);
+});
+
+test('a lost Fast reselection needs this agent’s new revision, active Fast and retirement of the temporary binding', async (t) => {
+    const items = ROSTER(), revisions = { reviewer: 'a'.repeat(32) }, fast = { reviewer: 'active' };
+    items[0].processing_preference = 'fast';
+    const meta = { available_subagents: { fast, processing_revisions: revisions }, fast_bind_ids: { agents: { reviewer: 'b'.repeat(32) } } };
+    const page = await open(t, 'agents/reviewer', { items, meta });
+    const form = processingForm(page);
+    await form.choose('standard');
+    await form.choose('fast');
+    page.server.answers.push(() => { page.server.version++; throw new TypeError('reply lost'); });
+    await form.save();
+    assert.equal(page.server.posts[0].body.agent_fast, 'reviewer');
+    assert.equal(page.server.posts[0].body.agent_processing, undefined);
+    assert.match(form.note(), /not confirmed/);
+    for (const [version, bindings, status] of [
+        ['a', { agents: {} }, 'active'],  // a sibling alone moved the roster token
+        ['c', meta.fast_bind_ids, 'active'], ['c', undefined, 'active'], ['c', { agents: {} }, 'held'],
+    ]) {
+        revisions.reviewer = version.repeat(32);
+        meta.fast_bind_ids = bindings;
+        fast.reviewer = status;
+        await form.save();
+        assert.match(form.note(), /not confirmed/);
+        assert.equal(page.result(), 'Not confirmed yet');
+    }
+    const field = form.field('recommended_use');
+    field.value = 'A later edit';
+    await field.fire('input', { target: field });
+    fast.reviewer = 'active';
+    await page.shown();
+    assert.match(page.result(), /^Current choice confirmed.*Changes made since are not saved yet/);
+    assert.equal(words(form.field('recommended_use')), 'A later edit');
+    assert.doesNotMatch(form.note(), /not confirmed|on save/);
+    assert.equal(page.server.posts.length, 1);
+    await form.save();
+    assert.equal(page.server.posts[1].body.agent_fast, undefined);
+    assert.equal(page.server.posts[1].body.agent_processing, undefined);
+});
+
+test('a return to Economy is one pick, a description-only Save preserves the latest tier', async (t) => {
+    const items = ROSTER(), revisions = {};
+    items[2].processing_preference = 'economy';
+    const page = await open(t, 'agents/scout', { items, meta: { available_subagents: { processing_revisions: revisions } } });
+    const form = processingForm(page);
+    await form.choose('standard');
+    await form.choose('economy');
+    await form.save();
+    const first = page.server.posts[0].body;
+    assert.equal(first.agent_processing, 'scout');
+    assert.equal(first.agent_fast, undefined);
+    assert.equal(first.settings[KEY].items[2].processing_preference, 'economy');
+    assert.doesNotMatch(JSON.stringify(first), /_ui/);
+    const field = form.field('recommended_use');
+    field.value = 'New description';
+    await field.fire('input', { target: field });
+    page.server.agent('scout').processing_preference = 'standard';
+    revisions.scout = 'a'.repeat(32);
+    page.server.version++;
+    await form.save();
+    assert.equal(page.server.posts[1].body.agent_processing, undefined);
+    assert.equal(page.server.agent('scout').recommended_use, 'New description');
+    assert.equal(page.server.agent('scout').processing_preference, 'standard');
+    await form.choose('');
+    await form.save();
+    assert.equal(page.server.posts[2].body.agent_processing, 'scout');
+    assert.ok(!('processing_preference' in page.server.agent('scout')));
+});
+
+for (const status of ['unbound', 'held']) {
+    test(`a ${status} Fast survives Save, and choosing Fast again binds only this agent to the displayed key`, async (t) => {
+        const items = ROSTER();
+        items[2] = api('scout', 'openai@lab::gpt-test', { processing_preference: 'fast' });
+        items[0].processing_preference = 'fast';
+        const fast = { scout: status, reviewer: 'active' };
+        const meta = { available_subagents: { fast }, connections: [
+            { id: 'openai', revision: 'other' }, { id: 'openai@lab', name: 'lab', display: 'Lab account', configured: true, revision: 'key-1' },
+        ] };
+        const list = await open(t, 'agents', { items, meta });
+        assert.match(list.head('scout').textContent, /fast · inactive/);
+        assert.doesNotMatch(list.head('reviewer').textContent, /inactive/);
+        list.handle.unmount();
+        const page = await open(t, 'agents/scout', { env: list.env, server: list.server });
+        const form = processingForm(page);
+        assert.equal(form.selected(), 'withheld');
+        assert.ok(form.field('processing_preference').querySelector('option[selected]').hasAttribute('disabled'));
+        assert.ok(!form.field('processing_preference').querySelector('option[value="fast"]').hasAttribute('disabled'));
+        assert.match(form.note(), status === 'unbound' ? /no confirmed connection/ : /different connection/);
+        assert.match(form.note(), /Lab account/);
+        await form.save();
+        const plain = page.server.posts[0].body;
+        assert.equal(plain.agent_fast, undefined);
+        assert.equal(plain.settings[KEY].items[2].processing_preference, 'fast');
+        assert.equal(form.selected(), 'withheld');
+        await form.choose('fast');
+        assert.equal(form.selected(), 'fast');
+        assert.match(form.note(), /on save/);
+        page.server.answers.push((body) => { fast.scout = 'active'; return page.server.accept(body); });
+        await form.save();
+        assert.deepEqual(page.server.posts[1].body, { settings: plain.settings, agent_fast: 'scout',
+            if_unchanged: { [KEY]: plain.if_unchanged[KEY], connection: 'key-1' } });
+        assert.equal(form.selected(), 'fast');
+        assert.doesNotMatch(form.note(), /inactive|on save/);
+        await form.save();
+        assert.notEqual(page.server.posts[2].body.if_unchanged[KEY], plain.if_unchanged[KEY], 'the binding itself changed the token');
+        assert.equal(page.server.posts[2].body.agent_fast, undefined, 'a successful choice is consumed once');
+        assert.deepEqual(page.server.generic, []);
+    });
+}
+
+test('a replacement key invalidates the draft Fast across a settings read and a server conflict', async (t) => {
+    const connection = { id: 'openai', revision: 'before', configured: true };
+    const page = await open(t, 'agents/scout', { meta: { connections: [connection] } });
+    const form = processingForm(page), description = form.field('recommended_use');
+    description.value = 'Draft for this agent';
+    await description.fire('input', { target: description });
+    await form.choose('fast');
+    connection.revision = 'after';
+    await form.save();
+    assert.equal(page.server.posts.length, 0, 'the save read cannot authorize a replacement for the key in the form');
+    assert.match(page.result(), /choose Fast again/);
+    assert.equal(form.selected(), 'withheld');
+    assert.equal(words(form.field('recommended_use')), 'Draft for this agent');
+    await form.choose('fast');
+    page.server.version++;
+    await page.shown();
+    await form.save();
+    assert.equal(page.server.posts.length, 0, 'reopening the form cannot renew the displayed roster token either');
+    await form.choose('fast');
+    page.server.answers.push(() => {
+        connection.revision = 'latest';
+        return response({ saved: false, code: 'settings_changed_elsewhere' }, 409);
+    });
+    await form.save();
+    assert.equal(page.server.posts.length, 1, 'a conflict after the check has no automatic retry');
+    assert.deepEqual(page.server.posts[0].body.if_unchanged, { [KEY]: 'roster@1', connection: 'after' });
+    assert.equal(form.selected(), 'withheld');
+    await form.choose('fast');
+    await form.save();
+    assert.equal(page.server.posts[1].body.if_unchanged.connection, 'latest');
+    assert.equal(page.server.agent('scout').recommended_use, 'Draft for this agent');
+});
+
+test('a slow Save keeps the chosen key through the preflight read. A later draft cannot ride that request', async (t) => {
+    const page = await open(t, 'agents/scout', { meta: { connections: [
+        { id: 'openai', revision: 'first', configured: true },
+        { id: 'openai@lab', name: 'lab', revision: 'second', configured: true },
+    ] } });
+    const form = processingForm(page);
+    await form.choose('fast');
+    let release;
+    page.server.hold = new Promise((resolve) => { release = resolve; });
+    await form.save();
+    assert.equal(page.server.posts.length, 0);
+    await form.choose('api:openai@lab', 'route');
+    form.model('gpt-lab');
+    assert.equal(form.selected(), '');
+    await form.choose('fast');
+    release();
+    await settle();
+    assert.equal(page.server.posts.length, 1);
+    const first = page.server.posts[0].body;
+    assert.equal(first.settings[KEY].items[2].route.target_id, 'openai::gpt-6-luna');
+    assert.deepEqual(first.if_unchanged, { [KEY]: 'roster@0', connection: 'first' });
+    assert.equal(form.selected(), 'withheld', 'the first save moved the token underneath the second draft');
+    await form.choose('fast');
+    await form.save();
+    const second = page.server.posts[1].body;
+    assert.equal(second.settings[KEY].items[2].route.target_id, 'openai@lab::gpt-lab');
+    assert.deepEqual(second.if_unchanged, { [KEY]: 'roster@1', connection: 'second' });
+    assert.equal(second.agent_fast, 'scout');
+});
+
+test('missing API evidence blocks Fast only. A fresh choice of another tier cancels the intent', async (t) => {
+    const page = await open(t, 'agents/scout');
+    const form = processingForm(page);
+    await form.choose('fast');
+    await form.save();
+    assert.equal(page.server.posts.length, 0);
+    await form.choose('standard');
+    await form.save();
+    assert.equal(page.server.agent('scout').processing_preference, 'standard');
+    assert.deepEqual(page.server.posts[0].body.if_unchanged, { [KEY]: 'roster@0' });
+    assert.equal(page.server.posts[0].body.agent_processing, 'scout');
+    assert.equal(page.server.posts[0].body.agent_fast, undefined);
+});
+
+test('a duplicate gets its own Fast only by choice, with the same new id across a settings refresh', async (t) => {
+    const items = ROSTER();
+    items[2].processing_preference = 'fast';
+    const page = await open(t, 'agents/scout', { items, meta: {
+        connections: [{ id: 'openai', revision: 'key', configured: true }], available_subagents: { fast: { scout: 'active' } },
+    } });
+    const duplicate = page.container.querySelector('[data-subagent-duplicate]');
+    await duplicate.fire('click', { target: duplicate });
+    await settle();
+    const copy = await open(t, 'agents/new', { server: page.server, env: page.env });
+    const form = processingForm(copy), id = () => copy.container.querySelector('.agent-page').dataset.entryId;
+    const newId = id();
+    assert.ok(newId && newId !== 'scout');
+    assert.equal(form.selected(), '');
+    await form.choose('fast');
+    form.model('gpt-second');
+    await copy.shown();
+    assert.equal(id(), newId);
+    assert.equal(form.selected(), 'fast');
+    await form.save();
+    const { settings, agent_fast, if_unchanged } = page.server.posts[0].body;
+    assert.equal(agent_fast, newId);
+    assert.equal(if_unchanged.connection, 'key');
+    assert.equal(settings[KEY].items.at(-1).route.target_id, 'openai::gpt-second');
+    assert.equal(settings[KEY].items.at(-1).subagent_id, newId);
+    assert.deepEqual(settings[KEY].items[2], items[2]);
+    copy.handle.unmount();
+    page.handle.unmount();
+});
+
+const AGENT_MAP = 'OUROBOROS_SUBAGENT_COMPUTERS';
+function placedAgent(status) {
+    const items = ROSTER();
+    if (status) items[0].processing_preference = 'fast';
+    return { items, plain: { [AGENT_MAP]: '{"other":"local"}', OUROBOROS_NEW_SESSIONS_COMPUTER: 'desk',
+        OUROBOROS_ENGINE_CONNECTIONS: JSON.stringify([{ name: 'desk', label: 'Build box', trusted: true }]),
+        OUROBOROS_ENGINE_TRUST: JSON.stringify({ desk: { store: 'store-desk', principal: 'uid:1001' } }) },
+    meta: { available_subagents: { fast: status ? { reviewer: status } : {} },
+        tokens: { [KEY]: 'roster@0', [AGENT_MAP]: 'map@0' } } };
+}
+
+test('the agent’s own engine controls Fast. A move preserves the saved choice until it is explicitly replaced or cleared', async (t) => {
+    const list = await open(t, 'agents', placedAgent('active'));
+    assert.match(list.head('reviewer').textContent, /on:desk\/fast · inactive/, 'the default remote session cannot take the local Fast');
+    list.handle.unmount();
+    const page = await open(t, 'agents/reviewer', { server: list.server, env: list.env });
+    const form = processingForm(page);
+    assert.equal(form.selected(), 'fast');
+    assert.match(form.note(), /Codex on This computer/, 'the new-session default is not the agent’s own engine');
+    await form.choose('desk', 'computer');
+    assert.equal(form.selected(), 'withheld');
+    assert.match(form.note(), /Build box/);
+    await form.choose('local', 'computer');
+    assert.equal(form.selected(), 'fast');
+    await form.choose('desk', 'computer');
+    page.server.answers.push((body) => {
+        page.server.plain[AGENT_MAP] = JSON.stringify(body.settings[AGENT_MAP]);
+        page.server.meta.available_subagents.fast.reviewer = 'held';
+        return page.server.accept(body);
+    });
+    await form.save();
+    const move = page.server.posts[0].body;
+    assert.equal(move.agent_fast, undefined);
+    assert.equal(move.settings[KEY].items[0].processing_preference, 'fast');
+    assert.deepEqual(move.settings[AGENT_MAP], { other: 'local', reviewer: 'desk' });
+    assert.equal(form.selected(), 'withheld');
+    page.server.meta.tokens[KEY] = page.server.token();
+    await page.shown();
+    await form.choose('');
+    await form.save();
+    assert.equal(page.server.posts[1].body.agent_fast, undefined);
+    assert.ok(!('processing_preference' in page.server.agent('reviewer')));
+});
+
+test('a new Fast follows the same subscription only. A changed computer map needs a fresh choice', async (t) => {
+    orderedText(t);
+    const page = await open(t, 'agents/reviewer', { ...placedAgent(),
+        ctx: { ask: async (question) => { question.content.mount(new NodeStub()); return true; } } });
+    const form = processingForm(page);
+    await form.choose('fast');
+    await form.choose('desk', 'computer');
+    assert.equal(form.selected(), '');
+    assert.match(form.note(), /reset/);
+    await form.choose('local', 'computer');
+    assert.equal(form.selected(), 'fast');
+    await form.choose('desk', 'computer');
+    await form.choose('fast');
+    page.server.meta.tokens[AGENT_MAP] = 'map@1';
+    page.server.plain[AGENT_MAP] = '{"other":"lab"}';
+    await form.save();
+    assert.equal(page.server.posts.length, 0);
+    assert.equal(form.selected(), 'withheld');
+    await form.choose('fast');
+    page.server.answers.push(() => response({ code: 'remote_recipient_unconfirmed', saved: false,
+        recipients: { needed: true, fingerprint: 'desk-1', recipients: [{ engine: 'desk', label: 'Build box', source: 'claudexor',
+            sends: [{ scope: 'agent', role: 'Agent', model: 'codex=gpt-test', carries: 'The agent request.' }] }] } }, 409));
+    await form.save();
+    const body = page.server.posts[0].body;
+    assert.deepEqual(body.if_unchanged, { [KEY]: 'roster@0', [AGENT_MAP]: 'map@1' });
+    assert.equal(body.agent_fast, 'reviewer');
+    assert.deepEqual(body.settings[AGENT_MAP], { other: 'lab', reviewer: 'desk' });
+    assert.equal(body.settings[KEY].items[0].processing_preference, 'fast');
+    assert.deepEqual(Object.keys(body.settings).sort(), [KEY, AGENT_MAP]);
+    assert.deepEqual(page.server.posts[1].body, { ...body, recipient_confirmation: { fingerprint: 'desk-1' } });
+});
+
+test('switching to a key leaves the Engine edit behind and requires Fast on the displayed API connection', async (t) => {
+    const options = placedAgent();
+    options.meta.connections = [{ id: 'openai', revision: 'api-key', configured: true }];
+    const page = await open(t, 'agents/reviewer', options);
+    const form = processingForm(page);
+    await form.choose('desk', 'computer');
+    await form.choose('fast');
+    await form.choose('api:openai', 'route');
+    assert.equal(form.field('computer'), null);
+    assert.equal(form.selected(), '');
+    assert.match(form.note(), /reset/);
+    await form.choose('fast');
+    form.model('gpt-second');
+    await form.save();
+    const body = page.server.posts[0].body;
+    assert.deepEqual(body.if_unchanged, { [KEY]: 'roster@0', connection: 'api-key' });
+    assert.deepEqual(Object.keys(body.settings), [KEY]);
+    assert.equal(body.agent_fast, 'reviewer');
+    assert.equal(body.settings[KEY].items[0].route.target_id, 'openai::gpt-second');
+});
+
 test('Save guards the roster and Engine together, retains both drafts on a conflict and shows what it saved', async (t) => {
     const computers = 'OUROBOROS_SUBAGENT_COMPUTERS';
     const page = await open(t, 'agents/reviewer');
@@ -2047,6 +2488,120 @@ test('a new agent is an unsaved form whose on/off is a field of it; its Save add
     assert.deepEqual({ ...added, subagent_id: '' }, { subagent_id: '', recommended_use: '', route: { kind: 'api_model', target_id: 'qwen/qwen3.8-max' }, enabled: false });
     assert.equal(page.server.roster.items.length, 4);
     assert.deepEqual(page.opened, ['agents']);
+});
+
+// A new agent's form with its Save held at the server: `edit` types into it, `release` lets the server answer.
+// `tier` is chosen before Save; `landed` moves the rest of the settings document as the server takes the request.
+async function heldNewAgent(t, { copied = false, answer = null, tier = '', meta = {}, landed = null } = {}) {
+    const source = copied ? await open(t, 'agents/scout', { meta }) : null;
+    if (copied) {
+        const duplicate = source.container.querySelector('[data-subagent-duplicate]');
+        await duplicate.fire('click', { target: duplicate });
+        await settle();
+    }
+    const page = await open(t, 'agents/new', copied ? { env: source.env, server: source.server } : { meta });
+    const form = processingForm(page), { server } = page;
+    form.model(copied ? 'gpt-second' : 'qwen/qwen3.8-max');
+    if (tier) await form.choose(tier);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    server.answers.push(async (body) => { await held; landed?.(body); return answer || server.accept(body); });
+    const saving = form.save();
+    await settle();
+    assert.equal(server.posts.length, 1);
+    const sent = server.posts[0].body.settings[KEY].items.at(-1);
+    return { page, form, server, sent, id: sent.subagent_id,
+        async edit() {
+            const purpose = form.field('recommended_use');
+            purpose.value = 'Typed while saving';
+            await purpose.fire('input', { target: purpose });
+            await page.press(form.field('enabled'), false);
+        },
+        async release() { release(); await saving; await settle(); } };
+}
+
+for (const copied of [false, true]) {
+    test(`${copied ? 'Duplicate' : 'Add'}: what is typed while Save is out stays unsaved on the added agent's own page`, async (t) => {
+        const { page, server, sent, id, edit, release } = await heldNewAgent(t, { copied });
+        await edit();
+        await release();
+        assert.deepEqual(server.roster.items.map((item) => item.subagent_id), ['reviewer', 'recheck', 'scout', id]);
+        assert.deepEqual(server.agent(id), sent, 'the list holds what was sent');
+        assert.deepEqual(page.opened, [`agents/${id}`], 'the form goes on under the agent\'s address, not to the list');
+        assert.match(page.result(), /Changes made since are not saved yet/);
+        page.handle.unmount();
+        const own = await open(t, `agents/${id}`, { env: page.env, server });
+        const form = processingForm(own);
+        assert.equal(words(form.field('recommended_use')), 'Typed while saving');
+        assert.equal(isOn(form.field('enabled')), false);
+        await form.save();
+        assert.equal(server.posts.length, 2);
+        assert.equal(server.roster.items.length, 4, 'the second Save changes that agent and adds none');
+        assert.deepEqual([server.agent(id).recommended_use, server.agent(id).enabled], ['Typed while saving', false]);
+        own.handle.unmount();
+    });
+}
+
+for (const [copied, late] of [[false, 'standard'], [true, '']]) {
+    test(`${copied ? 'Duplicate' : 'Add'}: ${late || 'Route default'} chosen while a Save with Fast is out stays the draft's choice and is chosen again to be saved`, async (t) => {
+        const fast = {}, revisions = {};
+        const { page, form, server, sent, id, release } = await heldNewAgent(t, { copied, tier: 'fast', meta: {
+            connections: ['openai', 'openrouter'].map((name) => ({ id: name, revision: `made-up-${name}`, configured: true })),
+            available_subagents: { fast, processing_revisions: revisions },
+        }, landed: ({ agent_fast: added }) => { fast[added] = 'active'; revisions[added] = 'a'.repeat(32); } });
+        const first = server.posts[0].body;
+        assert.deepEqual([sent.processing_preference, first.agent_fast, first.agent_processing], ['fast', id, undefined]);
+        assert.deepEqual(first.if_unchanged, { [KEY]: 'roster@0', connection: `made-up-${copied ? 'openai' : 'openrouter'}` });
+        await form.choose(late);
+        await release();
+        assert.equal(server.posts.length, 1, 'the later choice sends nothing by itself');
+        assert.deepEqual(server.agent(id), sent, 'the first Save stored Fast as it was sent');
+        assert.deepEqual(page.opened, [`agents/${id}`]);
+        assert.match(page.result(), /Changes made since are not saved yet/);
+        page.handle.unmount();
+        const next = await open(t, `agents/${id}`, { env: page.env, server }), own = processingForm(next);
+        assert.equal(own.selected(), late, 'the saved Fast does not come back over the later choice');
+        // The later choice was made before this agent had a revision. Its own Save is no evidence for that choice.
+        await own.save();
+        assert.equal(next.result(), 'Not saved. Settings changed elsewhere. Your draft is still here.');
+        assert.equal(server.posts.length, 1);
+        assert.equal(own.selected(), late);
+        await own.choose(late ? '' : 'standard');
+        await own.choose(late);
+        await own.save();
+        assert.equal(server.posts.length, 2);
+        const second = server.posts[1].body;
+        assert.deepEqual([second.agent_processing, second.agent_fast, second.if_unchanged], [id, undefined, { [KEY]: 'roster@1' }]);
+        assert.equal(server.agent(id).processing_preference ?? '', late);
+        assert.equal(server.roster.items.length, 4, 'the same agent, not another one');
+        next.handle.unmount();
+    });
+}
+
+test('a new agent left while its Save is out keeps the later edits under the added agent, not under New agent', async (t) => {
+    const { page, server, id, edit, release } = await heldNewAgent(t);
+    await edit();
+    page.handle.unmount();
+    await release();
+    assert.deepEqual(page.opened, [], 'a page that was left opens nothing');
+    const own = await open(t, `agents/${id}`, { env: page.env, server });
+    assert.equal(words(processingForm(own).field('recommended_use')), 'Typed while saving');
+    const next = await open(t, 'agents/new', { env: page.env, server });  // left open: a draft it kept would seed the next new agent
+    assert.equal(words(processingForm(next).field('recommended_use')), '');
+    assert.notEqual(next.container.querySelector('.agent-page').dataset.entryId, id);
+});
+
+test('a refused Save of a new agent keeps its form, later edits included, for the same Save again', async (t) => {
+    const { page, form, server, id, edit, release } = await heldNewAgent(t, { answer: response({ saved: false, code: 'invalid', error: 'Not accepted.' }, 400) });
+    await edit();
+    await release();
+    assert.deepEqual([page.opened, server.roster.items.length], [[], 3]);
+    assert.match(page.result(), /Not accepted/);
+    assert.equal(words(form.field('recommended_use')), 'Typed while saving');
+    await form.save();
+    assert.deepEqual([server.agent(id).recommended_use, server.agent(id).enabled], ['Typed while saving', false]);
+    assert.deepEqual([page.opened, server.roster.items.length], [['agents'], 4]);
+    page.handle.unmount();
 });
 
 test('a list of 50, switched-off agents included, holds Add and Duplicate, and their one hint says why; at 49 both act', async (t) => {

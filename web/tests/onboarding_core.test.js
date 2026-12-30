@@ -253,6 +253,21 @@ test('a second run sends what it changed and what belongs to it, nothing else', 
     })), [], 'taken back is not changed');
 });
 
+test('a replacement key guards the tier read even with the same model, without choosing Fast', async (t) => {
+    const state = { ...USED, automaticModels: [], modelProcessingPreferences: { main: 'fast', light: 'fast' } };
+    const shown = await page(t, () => openSetup({ fresh: false, state }));
+    shown.env.state.openrouterKey = 'sk-or-v1-replacement';
+    await shown.env.think({ kind: 'key', source: 'openrouter' });
+    await shown.press('skip-btn');
+    await shown.press('next-btn');
+    assert.equal(shown.posted.length, 1);
+    for (const sent of [shown.agents.asked.at(-1), shown.posted[0]]) {
+        assert.equal(sent.OPENROUTER_API_KEY, 'sk-or-v1-replacement');
+        assert.equal(sent.role_tiers_if_unchanged, 't1');
+        assert.ok(!('OUROBOROS_MODEL' in sent || 'OUROBOROS_MODEL_PROCESSING_PREFERENCES' in sent || 'role_fast' in sent));
+    }
+});
+
 test('a changed way says what thought before', async (t) => {
     const shown = await page(t, () => openSetup({ fresh: false, state: USED, bootstrap: scoped, server: plans() }));
     shown.agents.connect(['codex']);
@@ -373,6 +388,10 @@ test('Review\'s ways out are sent with the next Start: no reviewers on purpose, 
     await shown.press('next-btn');
     const [body] = shown.posted;
     assert.deepEqual([body.allow_empty_review_pool, body.OUROBOROS_MODEL_PROCESSING_PREFERENCES], [true, { light: 'fast' }]);
+    assert.equal(body.role_tiers_if_unchanged, 't1');
+    for (const draft of [...shown.agents.asked, body]) {
+        for (const key of ['role_fast', 'agent_fast', 'agent_processing']) assert.ok(!(key in draft), key);
+    }
 });
 
 // ---- The one Start and its unknown outcome -------------------------------------------------------------------------

@@ -35,10 +35,10 @@ from ouroboros.review_session_preparation import (
 from ouroboros.model_wait import (
     calendar_scope, copy_wait_context, execution_deadline_scope, monotonic_now,
 )
-from ouroboros.review_dispatch import keep_append_facts, slot_id_for_row
+from ouroboros.review_dispatch import keep_append_facts, review_operation_binding, slot_id_for_row
 from ouroboros.review_operation import (
     current_review_operation, recover_review_producer, release_review_operation, review_operation_scope,
-    stamp_review_controller,
+    stamp_review_controller, unread_outcome_actor,
 )
 from ouroboros.usage_accounting import (
     PHYSICAL_ATTEMPT_STATES, POSITIVE_PHYSICAL_ATTEMPT_STATES,
@@ -1049,7 +1049,11 @@ def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts
         entry.actor, entry.save_requested = actor, None
         entry.event.set()
         entry.returned.set()
-        if _ACTIVE.get(entry.key) is entry and (custody_lost or getattr(actor, "failure_code", "") == REVIEW_START_LOOKUP_ONLY):
+        code = getattr(actor, "failure_code", "")
+        # A failed recheck blocks this sender. The next collector must prove the claim slot is still empty.
+        reserved = (pending_invocation and entry.retry_state.get("unposted_reservation") == pending_invocation
+                    and getattr(usage_ctx, "_review_continuation_first_send_only", False))
+        if _ACTIVE.get(entry.key) is entry and (custody_lost or (code == REVIEW_START_LOOKUP_ONLY and not reserved)):
             _NO_RESEND.setdefault(entry.key, entry.operation_id)
         # API transport errors may retry after settlement. A delegated session
         # has already spent its one run even when it settled as an error.
@@ -1062,12 +1066,7 @@ def _publish_settlement(entry: ActiveReviewAttempt, slot: Any, actor: Any, facts
                 "pending_invocation_id": pending_invocation,
                 "operation_id": entry.operation_id,
             }
-        if (
-            bool(getattr(request, "reconcile_only", False))
-            and str(getattr(actor, "failure_code", "") or "")
-            == "review_custody_lost"
-            and usage_ctx is not None
-        ):
+        if code == "review_custody_lost" and getattr(request, "reconcile_only", False) and usage_ctx is not None:
             setattr(usage_ctx, "_review_custody_lost", True)
         retry_key = str(getattr(request, "retry_key", "") or "")
         explicit_retry = bool(retry_key.strip())
@@ -1326,6 +1325,7 @@ def _run_custodied_review_slots(
 ) -> List[Any]:
     """Run slots with independent logical windows and late-result custody."""
     from ouroboros.review_price import note_left_workers
+    from ouroboros.review_records import review_lookup_only
     from ouroboros.review_wave import (ReviewThreadUnstarted, current_review_wave, relay_answer,
                                        retry_unsaved_answer, start_observed, worker_unstarted)
 
@@ -1351,19 +1351,25 @@ def _run_custodied_review_slots(
         slot_id = str(getattr(slot, "slot_id", "") or "")
         route = getattr(slot, "route", "")
         route_value = str(getattr(route, "value", route) or "")
-        from ouroboros.review_dispatch import review_operation_binding
         def binding_matches(binding, operation):
             return not binding or {k: v for k, v in binding.items() if k != "pending_invocation_id"} == review_operation_binding(request, slot, operation)
         reserved_operation_id = str(reserved_operations.get(slot_id) or "")
         closes_at = first_start_closes_at(calendar := review_calendar_bounds(request, usage_meta))
         window, opened_at = _logical_timeout(slot, calendar), monotonic_now(slot_id)
         set_slot_window(slot_id, window, opened_at)
-        custody_lost = False
         frozen_row = _slot_record(usage_ctx, "_review_frozen_rows", request, slot_id)
+        rejoining = getattr(request, "reconcile_only", False) and isinstance(frozen_row, dict)
+        receipt = getattr(usage_ctx, "_review_reserved_lookup", None)
         root = custody_root(usage_ctx) if getattr(usage_ctx, "drive_root", None) else None
-        recovered = None
-        if bool(getattr(request, "reconcile_only", False)) and isinstance(frozen_row, dict):
-            recovered = recover_review_producer(root, request, slot, frozen_row)
+        first_only = getattr(usage_ctx, "_review_continuation_first_send_only", False)
+        options = {"raise_unread": True} if receipt or first_only else {}
+        try:
+            recovered = recover_review_producer(root, request, slot, frozen_row, **options) if rejoining else None
+        except OSError as exc:
+            immediate_actors[slot_id] = unread_outcome_actor(slot, frozen_row["operation_id"], frozen_row, exc)
+            immediate_actors[slot_id].operation_state = "in_flight"  # A held start can have no lookup-only receipt.
+            return
+        custody_lost = receipt is not None and recovered is None
         with _ACTIVE_LOCK:
             pending_attempts = getattr(usage_ctx, "_review_pending_invocations", None)
             pending_attempts = pending_attempts if isinstance(pending_attempts, dict) else {}
@@ -1372,25 +1378,28 @@ def _run_custodied_review_slots(
             cached_actor = settled.get(key) if isinstance(settled, dict) else None
             if not retry_state and _another_purchase(request, usage_ctx, slot_id, cached_actor):
                 cached_actor = None  # another purchase's answer: this one sends its own reserved operation
-            if bool(getattr(request, "reconcile_only", False)) and isinstance(frozen_row, dict):
+            if rejoining:
                 if _row_is_pending(frozen_row):
-                    retry_state = retry_state or {
-                        "pending_invocation_id": str(frozen_row.get("pending_invocation_id") or ""),
-                        "operation_id": str(frozen_row.get("operation_id") or ""),
-                    }
+                    retry_state = retry_state or {name: str(frozen_row.get(name) or "")
+                                                  for name in ("pending_invocation_id", "operation_id")}
                 elif not frozen_row.get("recovery_binding"):
                     cached_actor = _frozen_actor(frozen_row, slot)
-                if recovered is not None:
-                    cached_actor = recovered
-                    if recovered.operation_state == "in_flight" and recovered.failure_code != REVIEW_START_LOOKUP_ONLY:
-                        cached_actor = None  # Existing exact invocation rejoin owns partial/error custody.
-
             retry_token = str(retry_state.get("pending_invocation_id") or "")
             retry_operation_id = str(retry_state.get("operation_id") or "")
             # Only a delegated invocation can rejoin live work after process loss.
             # API rows recover complete CAS outcomes; a token never authorizes a send.
             joined = getattr(usage_ctx, "_review_live_join_only", None)
             exact_recovery = bool(retry_token and retry_operation_id and route_value == "agent_session" and joined is None)
+            if recovered is not None:
+                # Only the pre-handoff receipt verified by this collector may yield to
+                # a first send. Never displace a live worker or a local no-resend fence.
+                reserved = (exact_recovery and key not in _ACTIVE and key not in _NO_RESEND
+                            and receipt == (retry_operation_id, retry_token, recovered.response_ref))
+                cached_actor = recovered
+                if recovered.operation_state == "in_flight" and (
+                        reserved or (joined is not None and joined is _ACTIVE.get(key))
+                        or (receipt is None and not review_lookup_only(recovered))):
+                    cached_actor = None  # Existing exact invocation rejoin owns partial/error custody.
             bound_run = retry_state.get("observe_bound_run_id") if exact_recovery else None
             if bound_run and (getattr(cached_actor, "usage", None) or {}).get("delegated_run_id") != bound_run:
                 cached_actor = None
@@ -1471,7 +1480,7 @@ def _run_custodied_review_slots(
             return
         if no_resend_operation_id or custody_lost:
             if (not custody_lost and cached_actor is not None and cached_actor.operation_state == "in_flight"
-                    and cached_actor.failure_code == REVIEW_START_LOOKUP_ONLY
+                    and review_lookup_only(cached_actor)
                     and cached_actor.operation_id == retry_operation_id == no_resend_operation_id
                     and retry_token and cached_actor.recovery_binding.get("pending_invocation_id") == retry_token):
                 immediate_actors[slot_id] = cached_actor  # no-resend fences the POST, not an exact receipt
@@ -1551,7 +1560,7 @@ def _run_custodied_review_slots(
 
             owned.append(entry)
             try:
-                start_observed(copy_wait_context().run, worker, name=f"ouroboros-review-{request.surface}-{slot_id}",
+                start_observed(worker, context=copy_wait_context(), name=f"ouroboros-review-{request.surface}-{slot_id}",
                                report_uncaught=True, unstarted=lambda: worker_unstarted(entry, slot, retry_state if exact_recovery else {},
                                                                  pending_attempts, usage_ctx, result_queue))
             except ReviewThreadUnstarted:

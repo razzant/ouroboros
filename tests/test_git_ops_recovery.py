@@ -19,10 +19,21 @@ def test_manual_rollback_pins_previous_head_before_reset(tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "_has_remote", lambda _name=None: False)
     monkeypatch.setattr(git_ops, "load_state", lambda: {})
     monkeypatch.setattr(git_ops, "save_state", lambda _state: None)
+    git_run, local = git_ops._run_git_process_bounded, []
+
+    def observe(cmd, **kwargs):
+        if cmd[1] in ("rev-parse", "reset"):
+            env = kwargs["env"]
+            assert env.get("GIT_ALLOW_PROTOCOL") == "" and env.get("GIT_NO_LAZY_FETCH") == "1"
+            local.append(cmd[1])
+        return git_run(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", observe)
 
     ok, message = git_ops.rollback_to_version(first, reason="test")
 
     assert ok, message
+    assert {"rev-parse", "reset"} <= set(local)
     assert _git(repo, "rev-parse", "HEAD") == first
     keep_branches = _git(repo, "branch", "--list", "rollback-keep-*").splitlines()
     assert len(keep_branches) == 1

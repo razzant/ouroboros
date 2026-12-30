@@ -883,7 +883,7 @@ def _authoring_handover_step(ctx: Any, llm_trace: Dict[str, Any], content: Optio
             handover["recovery_prompted"] = True
             from_model = str(handover.get("from_model") or "the previous model")
             to_model = str(handover.get("to_model") or "the current model")
-            return (f"A host-driven model handover occurred ({from_model} → {to_model}). The previous model's "
+            return (f"A model handover occurred ({from_model} → {to_model}). The previous model's "
                     "tool results remain in the transcript. Your response above is retained and interim prose "
                     "stays held. Continue the work, or select the answer to deliver using its complete text "
                     "or an answer_sha256 offered below.")

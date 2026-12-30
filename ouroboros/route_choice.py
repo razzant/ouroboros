@@ -1,57 +1,18 @@
-"""The route of running work: live route settings and the discriminated route choice.
+"""Live settings, route and processing choices for running work.
 
-Two facts the loop lacked (R1 §6.0): whether a task's route follows its role or is the task's own
-choice, and that a role's binding is a reference, not a value frozen when the turn opened. This
-leaf answers both; it holds no model call and no checkpoint store of its own.
+A role follows the latest ROUTE_SETTING_KEYS. The live read includes unshadowed launch inputs,
+never a worker's echo of a cleared key. An unreadable document withholds provider keys and keeps
+the entry GitHub token because gh could otherwise use another sign-in. Deployment policy applies
+last. Effort, context, review, catalog and access keep the task's entry snapshot.
 
-Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
-their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
-manual tariffs, every provider key and the GitHub token) are read from the settings document as it is NOW, never from the
-task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
-stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
-``skill_environ()``: an operator's own variable still stands in for a key the document leaves
-unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
-back from a reused worker's environment), memoised behind the document's stat and the operator
-variables. A document that exists but cannot be read makes provider keys unavailable, never read from stale env; the
-GitHub token stays as the task began: without one ``gh`` acts as its own sign-in, another person. A process with no
-saved document (an operator-run one) keeps reading its environment as every other key. An absent key is not an empty one:
-only a key the document holds answers for itself. A live owner choice for a role replaces its
-configured route (``model_slots.route_binding``), and a deployment policy's managed key is read last,
-as the policy lets it (``settings_integrity.runtime_setting``). Every other setting keeps the
-task's entry snapshot (context mode, effort, review settings, the subagent catalog, access).
+A following route moves with the role. A card can reprepare one call separately. An explicit
+route stays until return to primary. Both travel in the continuation's route block. Older
+checkpoints use classify_legacy. Admission records a room's model in metadata.lead, even a
+follow of Main. A carried model uses role lead (Auto, its own window and default processing)
+and the ordinary fallback walk. Place and circle models use this role too.
 
-Choice. ``following(role)``: the acting route is the role's current binding, re-read at every new
-logical call; a changed binding moves the route through the existing switch handover (an acting
-route that differs for another reason, a card's reprepare, is left alone); ``explicit(source)``: the task's own route
-(a configured row, a Presence turn, a task argument, ``switch_model``, a wait-card choice, an
-adopted fallback, the room's chat model) stays until the mind returns to its primary. The choice rides the continuation
-``route`` block; a checkpoint written without one is classified from what it did carry
-(``classify_legacy``: a disclosed migration policy, never reconstructed intent).
-
-Lead. Admission records a room's choice once in ``metadata.lead`` (``capture_lead``),
-including a recorded follow of Main. The owner's work in the Main chat takes that chat's own
-saved choice the same way; a schedule born there keeps following Main. Continue, Resume and
-placement keep it; a separately started root reads its own destination. A carried model uses
-role ``lead``: Auto account, the model's own window and default processing. Place and circle
-models use the same carrier and derived role for place turns; a place's work takes its Project's.
-Other Presence turns, delegated and autonomous work, role-named tasks and call turns keep their
-own routing. Failures use the ordinary chain walk.
-
-Processing. A room's own tier is stamped by the same admission into ``metadata.processing``
-(``{"source": "room", "tier": ...}``; a room without one records the decided Default,
-``{"source": "default"}``); an owner's card writes ``owner`` or Default. A model act never rewrites
-the tier, and a tier act never moves the route. Continue and Resume keep the admission choice.
-With no carrier (older work, or separate Place work outside its Project's ordinary route),
-``model_slots`` uses the acting role's default resolution and Continue records Default. A separate
-root reads its destination anew. The tier binds only its own calls; a helper captures its own.
-A tier its owner confirmed for one destination (the Main chat's Ultrafast) also carries that destination
-(``route``: ``[model, use_local, account]``) and answers only for a call bound to it (``task_processing``):
-on a fallback, another model or profile given to the work or a moved Main, and for every helper, the default
-resolution stands. A named profile is its name, never the account signed in to it: a call bound to it asks the
-tier from the work's first one and after a new sign-in there, and that carrier is the work's own, by value, so
-what the chat chooses later reaches only work admitted after it and a Continue keeps its copy. Auto carries the
-source's pool. API work additionally carries a random revision of the saved connection, compared with the send's
-own connection; a replacement or an unproven identity does not take the old tier.
+Room and card tiers survive model changes, Resume and Continue. Acceleration needs payer proof.
+Main chat Ultrafast also binds model, lane and pin or Auto. Helpers capture their own tier.
 """
 
 from __future__ import annotations
@@ -61,13 +22,14 @@ import contextlib
 import contextvars
 import json
 import os
+import re
 import threading
 from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ouroboros import provider_models
-from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
-                                   MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
-                                   model_role_local_key)
+from ouroboros.model_slots import (ACCELERATED_TIERS, MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
+                                   MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS, captured_tier,
+                                   launch_fast_roles, model_role_local_key, normalize_call_tier, valid_processing_revision)
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
 
@@ -79,7 +41,7 @@ ROUTE_SOURCES = ("task_argument", "configured_row", "switch_model", "wait_card",
 LEAD_KEY = "lead"  # host-minted primary, including a recorded follow
 LEAD_ROLE = "lead"  # no settings slot or role options
 PROCESSING_KEY = "processing"  # host-minted processing tier of a root: its room's at admission, or the owner's
-PROCESSING_SOURCES = ("room", "owner")
+PROCESSING_SOURCES = ("room", "owner", "default")
 DEFAULT_PROCESSING = {"source": "default"}  # a decided Default: no tier of its own, the default resolution
 ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision": "Vision",
                "consciousness": "Consciousness", "deep_review": "Deep self-review", "websearch": "Web search", LEAD_ROLE: "This work's model"}
@@ -96,10 +58,10 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
 })
 _EXPORTED_ROUTE_KEYS = frozenset(settings_env_keys()) & ROUTE_SETTING_KEYS
 # The operator variables a read lets stand in, and the projection records that tell them from our echo.
-_SIGNATURE_KEYS = (*sorted(ROUTE_SETTING_KEYS), PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV)
+_SIGNATURE_KEYS = (*sorted(ROUTE_SETTING_KEYS), "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING", PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV)
 
 _VIEW_LOCK = threading.Lock()
-_VIEW: Optional[tuple] = None  # (document stamp, operator-variable signature, effective document, env-shaped projection)
+_VIEW: Optional[tuple] = None  # stamp, operator signature, document, projection, launch Fast/Ultrafast roles, saved field names
 _UNPINNED = object()  # no scope held: distinct from a pinned unreadable view (None), which the scope must keep
 _PINNED_VIEW: contextvars.ContextVar = contextvars.ContextVar("route_choice_pinned_view", default=_UNPINNED)
 _PINNED_ENV: contextvars.ContextVar = contextvars.ContextVar("route_choice_pinned_env", default=None)
@@ -159,12 +121,10 @@ def route_view(read_settings) -> Tuple[dict, dict]:
 
 
 def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
-    """The live route view paired with the ``_document_stamp`` of the document its keys were read from, as one
-    reading: a caller witnesses that very document (``live_route_scope``) instead of re-statting it after the read.
-    The cold read re-stats after loading and retries while a save moves the document, so the stamp and projection it
-    memoises and returns are never a pair from two documents. No scope pin is consulted here; the caller holds one."""
+    """Read outside any scope pin. Retry a concurrent save so the view and stamp always travel together."""
     global _VIEW
     from ouroboros import config
+    from ouroboros.provider_connections import saved_credential_fields
     from ouroboros.settings_integrity import read_settings_json_verified
 
     stamp, signature = _document_stamp(), _route_input_signature()
@@ -179,27 +139,43 @@ def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
             if view is not None and view[0] == stamp and view[1] == signature:
                 return (view[2], view[3]), stamp
             try:
-                if not isinstance(read_settings_json_verified(config.SETTINGS_PATH), dict):
+                raw = read_settings_json_verified(config.SETTINGS_PATH)
+                if not isinstance(raw, dict):
                     return None, stamp
                 effective, projection = route_view(lambda: config.load_settings_lock_held(_settings_lock_held=False))
             except Exception:
                 return None, stamp
             if _document_stamp() == stamp and _route_input_signature() == signature:
-                _VIEW = (stamp, signature, effective, projection)
+                tiers = projection.get(MODEL_PROCESSING_PREFERENCES_KEY, "")
+                second = effective.get("OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING")
+                launch = (launch_fast_roles(raw) | ({"main:ultrafast"} if launch_fast_roles(raw, tier="ultrafast") else set())
+                          ) if "fast" in tiers or second == "fast" else set()
+                _VIEW = (stamp, signature, effective, projection, launch, saved_credential_fields(raw))
                 return (effective, projection), stamp
         stamp, signature = _document_stamp(), _route_input_signature()
     return None, stamp  # repeated churn: never memoise an unproven pair
 
 
+def witnessed_credential_fields(snapshot: tuple | None) -> frozenset[str] | None:
+    held = _VIEW
+    return held[5] if held and (held[0][0], *held[0][2:]) == snapshot else None
+
+
+def role_fast_from_launch(role: str, *, tier: str = "fast") -> bool:
+    """Only the operator inputs behind this reading, excluding a projection or a shadowed map entry."""
+    view = route_settings_view()
+    if view is _ABSENT:
+        return role in launch_fast_roles({}, tier=tier)
+    held = _VIEW
+    tag = f"{role}:{tier}" if tier != "fast" else role
+    return bool(view and held and view[0] is held[2] and tag in held[4])
+
+
 def route_settings_view() -> Optional[Tuple[dict, dict]]:
     """``(effective document, env-shaped projection)`` of the route keys as the document reads now.
 
-    ``_ABSENT`` (nothing served) while no document is saved: an operator-run process (a bench harness, an
-    env-configured container) has nothing to resurrect, and its environment stays the configuration the
-    ordinary readers serve. ``None`` when a document exists but could not be read (the verified reader
-    refused it, or it does not decode): the failure is never memoised, so the next read tries again. The
-    read takes no lock and persists no compatibility migration (writers rename atomically); integrity-pinned
-    isolated runs keep the verified reader the loader already uses."""
+    ``_ABSENT`` leaves an operator-run process on its environment. ``None`` means a verified read or
+    decode failed and the next read retries. The loader takes no lock and persists no migrations."""
     pinned = _PINNED_VIEW.get()
     if pinned is not _UNPINNED:
         return pinned
@@ -223,19 +199,20 @@ def live_setting(key: str, default: Any = None) -> Tuple[bool, Any]:
     return _served(route_settings_view(), key, default)
 
 
-def live_environ_overlay(env: dict) -> None:
-    """The exported route keys of a child environment (``runtime_environ``), live."""
+def live_environ_overlay(env: dict, *, project_tiers: bool = True) -> frozenset[str]:
+    """Apply one live view and return the credential fields whose mirror records must follow it."""
     view = route_settings_view()
     if view is _ABSENT:
-        return
+        return frozenset()
     for key in _EXPORTED_ROUTE_KEYS:
-        if view is None:
-            if key in ROUTE_CREDENTIAL_SETTING_KEYS:
-                env.pop(key, None)
-        elif key in view[1]:
-            env[key] = view[1][key]
-        else:
+        served, value = _served(view, key)
+        if not served or (key == MODEL_PROCESSING_PREFERENCES_KEY and not project_tiers):
+            continue
+        if value is None:
             env.pop(key, None)
+        else:
+            env[key] = value
+    return _EXPORTED_ROUTE_KEYS & ROUTE_CREDENTIAL_SETTING_KEYS
 
 
 def live_settings_overlay(settings: dict) -> None:
@@ -448,70 +425,100 @@ def lead_snapshot(value: Any) -> Optional[dict]:
     return carrier
 
 
-def processing_snapshot(value: Any) -> Optional[dict]:
-    """Validate the host's processing carrier: ``{"source", "tier"}`` with a real tier, or the decided Default
-    (``{"source": "default"}``); anything else is None, which reads as Default too. A tier confirmed for one
-    destination keeps it (``route``: ``[model, use_local, account]``); one naming a route it cannot state is None."""
-    from ouroboros.model_slots import normalize_call_tier
+def chosen_place(value: Any) -> list:
+    """Copy a recorded [model, use_local]. Never infer a missing lane from the label."""
+    return list(value) if (isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], str)
+                           and value[0].strip() and isinstance(value[1], bool)) else []
 
-    if not isinstance(value, Mapping):
-        return None
-    if value.get("source") == "default":
+
+def _processing_proof(place, tier, connection, recipient):
+    if place and connection and valid_processing_revision(connection, tier, place):
+        return {"connection": connection}
+    if place and isinstance(recipient, str) and re.fullmatch("[0-9a-f]{64}", recipient):
+        source = provider_models.payment_source(*place)
+        if source and source[0] == "claudexor" and source[1]:
+            return {"recipient": recipient}
+    return {}
+
+
+def processing_carrier(source: str, tier: str, chosen_on: Any = None, *, connection: str | None = None,
+                       recipient: str | None = None) -> dict:
+    """Keep new accelerations invisible to readers that would carry tier to every destination."""
+    tier = normalize_call_tier(tier)
+    if not tier:
         return dict(DEFAULT_PROCESSING)
-    if value.get("source") not in PROCESSING_SOURCES:
+    if tier not in ACCELERATED_TIERS or chosen_on is None:
+        return {"source": source, "tier": tier}
+    place = chosen_place(chosen_on)
+    return {"source": source, "bound_tier": tier, "chosen_on": place,
+            **_processing_proof(place, tier, connection, recipient)}
+
+
+def processing_snapshot(value: Any) -> Optional[dict]:
+    """Validate by value, including stale evidence, so a return never rebinds to today's key or lead."""
+    if not isinstance(value, Mapping) or (source := value.get("source")) not in PROCESSING_SOURCES:
         return None
+    if source == "default":
+        return dict(DEFAULT_PROCESSING)
     try:
-        tier = normalize_call_tier(value.get("tier"))
+        tier = normalize_call_tier(value.get("tier", value.get("bound_tier")))
     except ValueError:
         return None
-    if not tier:
+    if not tier or ("tier" not in value and tier not in ACCELERATED_TIERS):
         return None
-    carrier = {"source": value["source"], "tier": tier}
-    if "route" in value:
-        route = value["route"]
-        if not (isinstance(route, (list, tuple)) and len(route) == 3 and isinstance(route[0], str) and route[0]
-                and isinstance(route[1], bool) and isinstance(route[2], str)):
-            return None
-        carrier["route"] = list(route)
-        if "connection" in value:
-            from ouroboros.provider_connections import connection_account_matches
+    connection, recipient = value.get("connection"), value.get("recipient")
+    if "tier" not in value and "route" not in value:
+        return processing_carrier(source, tier, value.get("chosen_on") or [], connection=connection, recipient=recipient)
+    if "chosen_on" in value or ("tier" in value and "bound_tier" in value):
+        return processing_carrier(source, tier, [])  # A mixed record cannot reuse a prior choice's evidence.
+    if tier != "ultrafast" or "route" not in value:
+        return processing_carrier(source, tier, [] if "route" in value else None)
+    route = value["route"]
+    if not (isinstance(route, (list, tuple)) and len(route) == 3 and chosen_place(route[:2]) and isinstance(route[2], str)):
+        return None
+    proof = _processing_proof(route[:2], tier, connection, recipient)
+    if "connection" in value and "connection" not in proof:
+        return None
+    # Older readers keep tier and route but discard recipient. Even unproven server choices must hide tier.
+    if provider_models.claudexor_engine(route[0], use_local=route[1]):
+        return {"source": source, "bound_tier": tier, "route": list(route), **proof} if source == "room" else None
+    if "bound_tier" in value or "recipient" in value:
+        return None
+    return {"source": source, "tier": tier, "route": list(route), **proof}
 
-            if not connection_account_matches(value["connection"], *route[:2]):
-                return None
-            carrier["connection"] = value["connection"]
-    elif "connection" in value:
-        return None
+
+def logical_processing(value: Any) -> Optional[dict]:
+    """Read a stored choice for display or resolution. Persist only the physical snapshot."""
+    carrier = processing_snapshot(value)
+    if carrier:
+        carrier["tier"] = carrier.pop("bound_tier", carrier.get("tier", ""))
     return carrier
 
 
-def task_processing(metadata: Any, route: Any = None) -> str:
-    """A root's carried tier, or ``""`` (the default resolution); a delegated child never reads one.
+def task_processing(metadata: Any, route: Any = None, *, settings: Mapping | None = None) -> str | None:
+    """Read the choice, or apply it to a send. "" takes defaults, None requires a destination's own tier."""
+    return processing_for_send(metadata, route, settings=settings)[0]
 
-    A tier confirmed for one destination (the carrier's ``route``: the Main chat's Ultrafast) answers only for a
-    call bound to that destination. ``route`` is the call's own ``(model, use_local, account)`` as its send binds
-    it (``model_slots.route_binding``), or a callable giving it, read only for such a carrier. A call bound to any
-    other destination, and a reader that names none (a helper taking the work's tier), reads the default
-    resolution.
 
-    Work carries its answer from admission. Auto is a pool; a named profile is compared by name alone. API needs
-    the recorded connection's identity too (older carriers without a revision cannot prove it). The actual client
-    checks it on the exact resolved target before building the payload."""
+def processing_for_send(metadata: Any, route: Any, *, settings: Mapping | None = None) -> tuple[str | None, str]:
+    """Return the tier and its physical condition from one snapshot, including across a live rebind."""
     if not isinstance(metadata, Mapping) or str(metadata.get("delegation_role") or "").lower() == "subagent":
-        return ""
-    carrier = processing_snapshot(metadata.get(PROCESSING_KEY))
-    if not carrier:
-        return ""
-    if "route" in carrier:
-        acting = route() if callable(route) else route
-        if acting is None or list(acting) != carrier["route"]:
-            return ""
-        from ouroboros.provider_connections import api_connection_for_model, live_connection_account
-
-        model, local = carrier["route"][:2]
-        if api_connection_for_model(model, local):
-            if not carrier.get("connection") or carrier["connection"] != live_connection_account(model):
-                return ""
-    return carrier.get("tier", "")
+        return "", ""
+    carrier = logical_processing(metadata.get(PROCESSING_KEY))
+    if not carrier or not (tier := carrier.get("tier")):
+        return "", ""
+    connection, recipient = carrier.get("connection", ""), carrier.get("recipient")
+    place = carrier.get("chosen_on")
+    if exact := carrier.get("route"):
+        route = route() if callable(route) else route
+        if not isinstance(route, (list, tuple)) or list(route) != exact:
+            return "", ""
+        place = exact[:2]
+    elif tier in ACCELERATED_TIERS and not place:
+        return None, ""
+    if not captured_tier(tier, place, route, connection, recipient=recipient, settings=settings):
+        return ("" if exact else None), ""
+    return tier, "remote:" + recipient if recipient else connection
 
 
 def task_lead(metadata: Any) -> Optional[dict]:
@@ -542,28 +549,15 @@ def start_refusal(task: Mapping, room: Mapping | None) -> str:
 
 
 def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
-                 admitted: bool = False, settings: Mapping | None = None) -> None:
-    """Stamp new owner roots once, from the canonical room, never an execution copy.
-
-    Queue admission supplies its committed registry row under Q (``admitted=True``, None for Main)
-    and the settings it read before Q (``settings``: the Main chat's choice is read from them), so
-    this stamp performs no IO under Q. Conversation admission reads the canonical root and the
-    settings document before Q (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
-    step only where that stamped nothing). An existing carrier wins, including a recorded follow;
-    a room whose choice is the routing rules adds their intent (``route_rules.admission_carriers``).
-    Unreadable rooms leave no carrier and follow Main with a warning, so a later door can still
-    stamp the choice. A programming error never masquerades as an unreadable room.
-
-    Without a room, the owner's work takes the Main chat's own saved model and tier; a schedule
-    born there records its follow of Main as before, whatever the chat chose.
-
-    Other roots take the room's tier even with a named model. Separate Place work takes the
-    Project tier only with its ordinary choice. Continue and retry keep their original tier.
+                 admitted: bool = False, settings: Mapping | None = None, main_chat: Mapping | None = None) -> None:
+    """Stamp fresh roots once. Queue admission supplies the committed room (None for Main),
+    settings and resolved Main chat choice from before Q. Conversation admission can supply its strict room read off Q.
+    Existing choices win, including Follow, retries and Continue. Rules add intent. An unreadable room warns and leaves
+    Main until a later admission. Programming errors propagate. Outside Projects, owner roots take
+    Main chat's choices and schedules follow Main.
+    A named lead still takes the room tier except on separate Place work choosing another lead.
     """
-    from ouroboros.composer_cognition import (
-        MAIN_REFERENCE, main_chat_choice, ordinary_model_choice, project_model_choice, project_processing_choice,
-        read_room,
-    )
+    from ouroboros import composer_cognition as rooms
     from ouroboros.extension_late_result import restricted_return
     from ouroboros.route_rules import INTENT_KEY, admission_carriers
     from ouroboros.settings_integrity import _actor_scope, SettingsIntegrityError
@@ -600,18 +594,21 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     metadata = task.setdefault("metadata", {})
     if not isinstance(metadata, dict):
         return
-    copied, bound = False, {}
+    copied, saved = False, {}
     try:
-        room = project if admitted else read_room(canonical_root, project_id)
+        room = project if admitted or project is not None else rooms.read_room(canonical_root, project_id)
         if room is not None:
-            choice, own = project_model_choice(room), project_processing_choice(room)
+            choice = rooms.project_model_choice(room)
             copied = room.get("model_choice_copied") is True
+            if tier:
+                saved = rooms.project_processing(room, choice)
         elif actor.get("scheduled") or place_root:
-            choice, own = dict(MAIN_REFERENCE), ""
+            choice = dict(rooms.MAIN_REFERENCE)
         else:
-            saved = main_chat_choice(settings)
-            choice, own = saved["model_choice"], saved["processing_choice"]
-            bound = _processing_destination(saved)  # what Ultrafast was confirmed for
+            saved = rooms.main_chat_choice(settings) if main_chat is None else main_chat
+            if not saved:
+                return  # preparation could not prove a choice; do not retry inside admission
+            choice = saved["model_choice"]
     except (OSError, ValueError, SettingsIntegrityError):
         import logging
 
@@ -622,11 +619,10 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         carriers = admission_carriers(choice, copied, project_id, settings, live=not admitted)
         # Routing rules for owner work do not pass to a place's: its consent is judged on the ordinary model.
         metadata.update({key: value for key, value in carriers.items() if not (place_root and key == INTENT_KEY)})
-    ordinary = ordinary_model_choice(choice)
+    ordinary = rooms.ordinary_model_choice(choice)
     if tier and (named is None or (named["model"], named["use_local"]) == (ordinary.get("model"), ordinary.get("use_local"))):
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
-        metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
-                                    if own else dict(DEFAULT_PROCESSING))
+        metadata[PROCESSING_KEY] = room_processing(saved)
     if stamp:
         _stamp_started_recipient(task, room, project_id, actor, ordinary, settings)
 
@@ -677,25 +673,33 @@ def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, 
         logging.getLogger(__name__).warning("Remote start stamp unreadable for %s", project_id or "Main", exc_info=True)
 
 
-def _processing_destination(saved: Mapping) -> dict:
-    return {key: saved[f"processing_{key}"] for key in ("route", "connection")
-            if saved.get(f"processing_{key}") is not None}
+def room_processing(saved: Mapping) -> dict:
+    """Admit the room's logical choice once, including explicit absence of a payment source."""
+    tier = saved.get("processing_choice")
+    if "processing_route" in saved:
+        fields = {key: saved[f"processing_{key}"] for key in ("route", "connection", "recipient", "chosen_on")
+                  if f"processing_{key}" in saved}
+        return processing_snapshot({"source": "room", "tier": tier, **fields}) or dict(DEFAULT_PROCESSING)
+    place = saved.get("processing_chosen_on") or []
+    try:
+        return processing_carrier("room", tier, place, connection=saved.get("processing_connection"),
+                                  recipient=saved.get("processing_recipient"))
+    except ValueError:
+        return dict(DEFAULT_PROCESSING)
 
 
 def new_work_carriers(assigned: Any) -> dict:
-    """The lead and tier a message accepted as new work starts on, as its turn's carriers: what its acceptance
-    assigned from the room's saved choice (``message_ingress.new_work_choice``), so ``capture_lead`` adds nothing
-    and a later change of the room reaches only work admitted after it. ``{}`` for anything else."""
-    choice = assigned.get("model_choice") if isinstance(assigned, Mapping) else None
-    if not isinstance(choice, Mapping):
+    """Replay the accepted room choice, including older rows with a flat tier and destination."""
+    if not isinstance(assigned, Mapping) or not isinstance(choice := assigned.get("model_choice"), Mapping):
         return {}
     from ouroboros.route_rules import admission_carriers  # the rules add their intent, its acceptance's revision
     carriers = admission_carriers(choice, assigned.get("model_choice_copied") is True, assigned.get("routing_room"),
                                   None, assigned.get("routing_revision"), local_only=assigned.get("routing_local_only"),
                                   policy_absent=assigned.get("routing_policy_absent"))
-    return carriers and {**carriers, PROCESSING_KEY: processing_snapshot({
-        "source": "room", "tier": assigned.get("processing_choice"), **_processing_destination(assigned),
-    }) or dict(DEFAULT_PROCESSING)}
+    snapshot = processing_snapshot(assigned.get(PROCESSING_KEY)) if assigned.get("processing_choice") == "" else None
+    if not (snapshot and snapshot["source"] == "room" and ("bound_tier" in snapshot or "route" in snapshot)):
+        snapshot = room_processing(assigned)
+    return carriers and {**carriers, PROCESSING_KEY: snapshot}
 
 
 def _metadata(ctx: Any) -> dict:
@@ -792,28 +796,30 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
             ctx.task_use_local_override = bool(task_metadata.get("use_local_model"))
 
 
-def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[str, bool]]:
-    """At a new logical call: the binding a following route moves to, or ``None``.
-
-    A move is a changed binding (a Settings save), never an acting route that differs for another
-    reason (a card's reprepare, the task's own locality); the first round after a restore compares to
-    the acting route, which a following route ran on. A following primary is re-read too, so the primary
-    stays a reference to its role (``switch_model(primary="return")`` returns to the current one) and the
-    configured-route walk tries the current Main. A turn without a recorded choice keeps its route."""
+def refresh_primary(ctx: Any, primary: dict, role: str, llm: Any = None, *, reconcile: bool = True) -> None:
+    """Refresh a followed primary under the caller's settings view, on the work or its preview."""
+    from ouroboros.compatible_profiles import route_choice_excluded
+    if role and not route_choice_excluded(ctx, role, reconcile=reconcile):
+        primary["model"], primary["use_local"] = following_route(role, llm)
+def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool], *, reconcile: bool = True) -> Optional[Tuple[str, bool]]:
+    """Only a Settings move changes a following binding. A pending return can still point to an older save."""
     choice = getattr(ctx, "route_choice", None)
-    if not isinstance(choice, dict):
-        return None
-    from ouroboros.compatible_profiles import carry_followed_move_exclusion, route_choice_excluded
-    opening, primary = opening_choice(ctx), getattr(ctx, "primary_route", None)
-    with live_route_scope():
-        if (open_role := follows(opening)) and isinstance(primary, dict) and primary.get("model") and not route_choice_excluded(ctx, open_role):
-            primary["model"], primary["use_local"] = following_route(open_role, llm)
-        if not (role := follows(choice)) or route_choice_excluded(ctx, role): return None
+    if not isinstance(choice, dict): return None
+    from ouroboros.compatible_profiles import _reconcile_lock, carry_followed_move_exclusion, route_choice_excluded
+    opening, primary, rec = opening_choice(ctx), getattr(ctx, "primary_route", None), reconcile
+    with _reconcile_lock(ctx), live_route_scope():
+        if (open_role := follows(opening)) and isinstance(primary, dict) and primary.get("model"):
+            refresh_primary(ctx, primary, open_role, llm, reconcile=rec); rec = False
+        if not (role := follows(choice)) or route_choice_excluded(ctx, role, reconcile=rec): return None
         acting = (str(acting[0] or ""), bool(acting[1]))
         bound = tuple(getattr(ctx, "_route_binding", None) or acting)
         current = following_route(role, llm)
-        if current in (acting, bound) or not carry_followed_move_exclusion(ctx, role, current): return None
+        if current in (acting, bound):
+            pending = (getattr(ctx, "active_model_override", None), bool(getattr(ctx, "active_use_local_override", False)))
+            if not pending[0] or not getattr(ctx, "active_role_override", None) or current == pending: return None
+        if not carry_followed_move_exclusion(ctx, role, current, reconcile=False): return None
         ctx._route_binding = current
+        if "attempt_source" in choice: ctx.route_choice = following(role)  # the old send's chooser does not sign a Settings move
     return current
 
 
@@ -854,11 +860,12 @@ def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
 
 
 def _fallback_watch_state() -> tuple:
-    from ouroboros.model_slots import kept_route_binding, parse_fallback_chain
+    from ouroboros import config
+    from ouroboros.model_slots import kept_route_binding
 
     local = _local_flag("USE_LOCAL_FALLBACK")
-    return tuple((kept_route_binding(model, local, f"fallback:{i}"), api_connection_watch_state(model, local))
-                 for i, model in enumerate(parse_fallback_chain()))
+    return tuple((kept_route_binding(t.model_id, local, f"fallback:{i}"), api_connection_watch_state(t.model_id, local))
+                 for i, t in enumerate(config.fallback_candidate_targets(preserve_slots=True)))
 
 
 local_flag = _local_flag
@@ -870,18 +877,19 @@ def primary_wait_holds(ctx: Any, role: str) -> bool:
                 and role == (getattr(ctx, "primary_route", None) or {}).get("role"))
 
 
+def _followed_round_role(ctx: Any) -> str:
+    if followed := follows(getattr(ctx, "route_choice", None)): return followed
+    ptf = getattr(ctx, "_primary_trial_follows", None)
+    return str(ptf[0]) if isinstance(ptf, tuple) and len(ptf) == 2 and ptf[0] else ""
 def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
-                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None) -> dict[str, Any]:
+                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None, follow_settings: bool = True) -> dict[str, Any]:
     """Watch from entry, the pre-dispatch Safety slot or the saved connection the refused send used."""
-    from ouroboros.compatible_profiles import is_acting_forced_call
-    from ouroboros.model_slots import SAFETY_SLOT_WATCH
-    from ouroboros.provider_connections import refused_dispatch_account
-    ctx = getattr(waiter, "tool_context", None)
-    slot_entry = None
+    from ouroboros.compatible_profiles import is_acting_forced_call; from ouroboros.model_slots import SAFETY_SLOT_WATCH; from ouroboros.provider_connections import refused_dispatch_account
+    ctx, slot_entry = getattr(waiter, "tool_context", None), None
     if round_wake:
-        if followed := follows(getattr(ctx, "route_choice", None)):
+        if followed := _followed_round_role(ctx):
             slot_entry = (followed, _slot_role_binding(followed))
-    elif _helper_role_follows_settings(waiter, role):
+    elif follow_settings and _helper_role_follows_settings(waiter, role):
         watch = SAFETY_SLOT_WATCH.get() if role == "safety" else None
         slot_entry = (role, watch.binding if watch else _slot_role_binding(role))
     watch_fb = round_wake and not is_acting_forced_call() and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or primary_wait_holds(ctx, role)))
@@ -890,18 +898,16 @@ def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
         connection = (account, connection[1])
     elif connection is not None and getattr(getattr(refused, "physical_attempt_capture", None), "refused_key", ""):
         connection = ("", False)  # Recheck the payer even if this alias was repaired before wait entry.
-    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
+    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake), "follow_settings": bool(follow_settings),
             "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
             "connection_entry": connection}
-
-
 def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tuple = ()) -> Tuple[str, Any]:
     """Observe a moved slot or key; ignore only the binding and fallback connection observed by its own save."""
     from ouroboros.llm_route_options import _fallback_entry_changed, same_route_binding, slot_is_excluded
     if (slot_entry := state.get("slot_entry")) is not None:
         watched_role, entry_binding = slot_entry
         round_wake, ctx = state.get("round_wake"), getattr(waiter, "tool_context", None)
-        eligible = (follows(getattr(ctx, "route_choice", None)) == watched_role if round_wake
+        eligible = (_followed_round_role(ctx) == watched_role if round_wake
                     else _helper_role_follows_settings(waiter, watched_role))
         current = _slot_role_binding(watched_role) if eligible else ()
         if eligible and not slot_is_excluded(watched_role, current, ignored_slot):
@@ -914,14 +920,13 @@ def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tu
         if conn_now is not None and ((conn_now[0] and conn_now[0] != conn_entry[0]) or (not conn_entry[1] and conn_now[1])):
             return CONNECTION_UPDATED_WAKE, None
     return "", None
-
-
-def following_moved(ctx: Any, current: Tuple[str, bool] | None = None) -> bool:
+def following_moved(ctx: Any, current: Tuple[str, bool] | None = None, *, reconcile: bool = True) -> bool:
     """Read-only ``round_route`` test, including a Settings move made before the wait took its baseline."""
     from ouroboros.compatible_profiles import _same_route_dest, route_choice_excluded
-
+    if isinstance(ptf := getattr(ctx, "_primary_trial_follows", None), tuple) and len(ptf) == 2 and ptf[0]:
+        return (not route_choice_excluded(ctx, str(ptf[0]), reconcile=reconcile)) and not _same_route_dest(current or following_route(str(ptf[0])), ptf[1])
     role = follows(getattr(ctx, "route_choice", None))
-    if not role or route_choice_excluded(ctx, role):
+    if not role or route_choice_excluded(ctx, role, reconcile=reconcile):
         return False
     acting = (str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)))
     bound = tuple(getattr(ctx, "_route_binding", None) or acting)
@@ -975,15 +980,8 @@ def classify_legacy(ctx: Any, state: Mapping) -> dict:
 
 
 def initial_round_route(ctx: Any, llm: Any, initial_effort: str) -> tuple:
-    """The route this turn opens on: model, effort, local flag and context modes.
-
-    Unknown routes get one honest call; no synthetic short-window capacity, so a
-    fit plan is adopted only while it still answers the preferred mode. The same
-    binding is recorded as the turn's primary (task override or role slot, role,
-    locality) for configured-route recovery and ``switch_model(primary=...)``, and
-    the turn's route choice says whether that binding follows its role live or is
-    the task's own (``route_choice``).
-    """
+    """Keep the opening model, role and locality for recovery and Return, and whether they follow Settings.
+    Adopt a fit only for the preferred mode. Unknown routes get one call with no invented window."""
     from ouroboros.model_slots import task_model_role
     from ouroboros.config import get_context_mode
 

@@ -13,6 +13,7 @@ import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
 import { noticesBelow } from './toast.js';
 import { clearMediaSharingNotice } from './room_notice.js';
+import { rowsStand } from './motion.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
 import { escapeHtmlAttr, escapeHtmlText, isoMicros } from './utils.js';
@@ -734,6 +735,7 @@ const TRANSIENT_NOTE = '.msg-routing-annotation, .msg-routing-actions, .msg-pend
 
 /** An explicit exact-line landing scrolls every clipping owner before the feed. */
 export function revealTimelineNode(node, feed, clearance) {
+    rowsStand(feed);
     for (let box = node.parentElement; box && box !== feed; box = box.parentElement) {
         if (box.matches?.(BOUNDED_BOX)) {
             box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top;

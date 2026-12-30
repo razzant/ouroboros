@@ -95,6 +95,29 @@ def test_triad_cold_store_probes_the_overflowed_slot_once_and_fits(tmp_path, dri
     assert len(events) == 1 and events[0]["surface"] == "triad_review"
 
 
+@pytest.mark.parametrize("tier", ["standard", "fast"])
+def test_cold_packet_probe_sends_the_frozen_seats_tier_and_payer(tmp_path, drive, monkeypatch, tier):
+    from ouroboros.review_records import ReviewSlot, ReviewTier
+
+    assemble = _triad_env(monkeypatch, 600_000)
+    model = "openai/gpt-5.6-terra"
+    witness = "api:openrouter@research#" + "a" * 32 if tier == "fast" else ""
+    slot = ReviewSlot("test-seat", model, session_profile="", processing_preference=tier,
+                      held_processing=ReviewTier(tier, (model, False), witness) if witness else None)
+    ctx = SimpleNamespace(drive_root=drive, task_id="tier-probe", emit_progress_fn=lambda _: None, pending_events=[])
+    calls: list = []
+    with mock.patch("ouroboros.llm_observability.chat_observed", side_effect=_probe_chat(calls)):
+        _, _, overflow = admission.fit_triad_prompt(
+            [model], assemble, "full snapshot of a.py", "+x", "a.py", tmp_path, ctx=ctx, slots=[slot])
+
+    assert overflow == ""
+    [probe] = calls
+    assert probe["call_type"] == admission.DENSITY_PROBE_CALL_TYPE
+    assert probe["processing_preference"] == tier
+    assert probe["processing_connection"] == ((witness, "") if witness else None)
+    assert probe["model_account_override"] == ""
+
+
 def test_oversized_local_packet_probes_locally_beside_a_cloud_native_seat(tmp_path, drive, monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_routing import resolve_target

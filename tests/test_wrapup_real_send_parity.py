@@ -382,17 +382,24 @@ def test_the_budget_rail_delivers_the_models_wrapup_as_a_best_effort_answer(monk
     assert OUTCOME_PHASE_HEADLINE[phase] == "Done with warnings"   # not "Failed": the answer was delivered
 
 
-@pytest.mark.parametrize("carrier,tier", [
-    ({"source": "owner", "tier": "fast"}, "fast"),
-    ({"source": "room", "tier": "economy"}, "economy"),
-    ({"source": "owner", "tier": "standard"}, "standard"),
+@pytest.mark.parametrize("source,choice,place,override,tier", [
+    ("owner", "fast", "openai/gpt-test", None, "fast"),
+    ("owner", "fast", "openai/gpt-test", "another-key", ""),
+    ("owner", "fast", None, None, ""),
+    ("owner", "fast", "claudexor::codex=other", None, ""),
+    ("room", "economy", None, "unused", "economy"),
+    ("owner", "standard", None, "unused", "standard"),
 ])
-def test_a_tiered_works_admitted_forced_send_is_the_priced_candidate(monkeypatch, tmp_path, carrier, tier):
+def test_a_tiered_works_admitted_forced_send_is_the_priced_candidate(monkeypatch, tmp_path, source, choice, place, override, tier):
     """The forced final asks the tier the work's rounds and its priced copy ask (task_pacing): its identity predicate
     admits it on the first attempt, never refusing it as drift to resend it without the tier."""
     from ouroboros import loop_forced_finalization as forced
+    from ouroboros.route_choice import processing_carrier
+    from ouroboros.route_health import live_connection_revision_key
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "unused")
+    revision = live_connection_revision_key(place) if place == "openai/gpt-test" else None
+    carrier = processing_carrier(source, choice, [place, False] if place else None, connection=revision)
     owner_ctx = SimpleNamespace(task_metadata={"processing": carrier}, model_turn_state=None)
     sent = []
 
@@ -404,7 +411,7 @@ def test_a_tiered_works_admitted_forced_send_is_the_priced_candidate(monkeypatch
     _patch_execute_candidate(monkeypatch, llm_module, execute)
     logs = tmp_path / "logs"
     logs.mkdir()
-    ctx = _ctx(drive_logs=logs, llm=LLMClient(api_key="unused"), active_model="openai/gpt-test",
+    ctx = _ctx(drive_logs=logs, llm=LLMClient(api_key=override), active_model="openai/gpt-test",
                tools=SimpleNamespace(_ctx=owner_ctx), messages=[dict(message) for message in _MESSAGES])
     with usage_accounting.usage_scope(usage_accounting.UsageScope(
         drive_root=tmp_path, task_id="task1", root_task_id="task1",

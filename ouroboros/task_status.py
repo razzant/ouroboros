@@ -35,6 +35,7 @@ from ouroboros.outcomes import (
 from ouroboros.budget_pause import LIVE_PAUSE_STATES
 from ouroboros.post_task_checkpoint import (
     _TERMINAL_ACCOUNTING_SCRUB_FIELDS,
+    is_root_post_task,
     project_replica_task_result_fields,
 )
 from ouroboros.task_reads import TaskReads
@@ -777,14 +778,10 @@ def reconcile_orphaned_running_tasks(
     expired_quizzes: Optional[List[Any]] = None,
     write_guard: Optional[Callable[[str], Any]] = None, boot: bool = True,
 ) -> int:
-    """Durably finalize stored RUNNING task results the effective-status
-    projection already considers terminal.
+    """Persist terminal observations of abandoned running and interrupted tasks.
 
-    A task whose worker crashed / was SIGKILLed / manually stopped can leave
-    a task-store record at ``running`` forever (a misleading zombie). The
-    read-time ``effective_task_result`` already projects such an orphan to a
-    terminal status, but never persists it, so a headless/no-UI run that never
-    re-reads the result keeps the stale ``running`` on disk.
+    A crash can leave a stored running row after effective_task_result has a terminal
+    answer. Headless work must settle even when no UI reads that answer again.
 
     Boot accepts legacy snapshot timestamps; periodic callers pass ``boot=False``.
     Grace, worker-boot-after-task and readable/fresh snapshot gates still apply.
@@ -805,7 +802,7 @@ def reconcile_orphaned_running_tasks(
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.task_custody import attempt_basis
     from ouroboros.task_results import write_task_result
-    from ouroboros.obligations import result_rows
+    from ouroboros.obligations import owe_project_letters, result_rows
 
     root = pathlib.Path(drive_root)
     healed = 0
@@ -839,18 +836,20 @@ def reconcile_orphaned_running_tasks(
         except Exception:
             log.debug("Orphan reconcile skipped %s: cancel authority unreadable", task_id, exc_info=True)
             continue
-        persist_fields = {
-            key: effective[key]
-            for key in (
-                "result",
-                "reason_code",
-                "outcome_axes",
-                "status_reconciled_from",
-                "artifact_status",
-                "artifact_bundle",
-            )
-            if effective.get(key) is not None
-        }
+        persist_fields = {key: effective[key] for key in (
+            "result", "reason_code", "outcome_axes", "status_reconciled_from", "artifact_status", "artifact_bundle",
+        ) if effective.get(key) is not None}
+        phase = effective.get("root_phase_checkpoint")
+        if (isinstance(phase, dict) and phase.get("project_result", False) is None
+                and effective.get("task_id") == task_id and is_root_post_task(row)):
+            # A retry's logical answer and a failure inferred while files are pending
+            # cannot stand for this attempt's own recorded ending.
+            if (effective.get("execution_observation") or {}).get("reason") != "recorded_terminal":
+                continue
+            # Use the same date as later copy-back. Only the installation's own
+            # synthesis can already be running or paid. Copy-back still owns files.
+            persist_fields.update(ts=effective["ts"], _last_word=owe_project_letters,
+                                  root_phase_checkpoint={**(row.get("root_phase_checkpoint") or {}), "project_result": None})
         try:
             applied: List[bool] = []
             observed = (attempt_basis(row), row.get("updated_at"))

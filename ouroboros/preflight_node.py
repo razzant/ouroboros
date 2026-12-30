@@ -22,7 +22,6 @@ from __future__ import annotations
 import pathlib
 import os
 import shutil
-import subprocess
 import time
 from typing import Optional
 
@@ -148,14 +147,14 @@ def run_node_tests(
     in ``ran`` the files it ran, for the caller to match to its workload, and in ``journal`` the record of each test
     (``preflight_whose.NODE_REPORTER``). The caller runs this as
     the FIRST consumer of the shared preflight budget, before any pytest pass.
-    ``reap_error`` is the container's reason when a process the lane spawned
-    was not proven gone (empty otherwise): the caller then keeps the tree.
+    ``reap_error`` is the container's whole reason why the exit answers nothing (empty otherwise), and its two facts
+    stand beside it: ``unproven``, a process the lane spawned was not proven gone and the caller keeps the tree, and
+    ``overload_stop``, the memory watch ended the lane.
     """
     # Lazy sibling import: preflight_runner imports this module at its top, so
     # the shared helpers must be reached at call time, not import time.
     from ouroboros import preflight_runner as pr
-    from ouroboros.preflight_inventory import note_lane_process
-    from ouroboros.process_containment import ProcessContainer
+    from ouroboros.preflight_diagnosis import lane_block
 
     files = candidate_node_tests(worktree) if files is None else list(files)
     if not files:
@@ -194,76 +193,41 @@ def run_node_tests(
         )
         return result
 
-    # Same containment pattern as the pytest passes (`_execute_pytest_pass`):
-    # spawned INSIDE the container — `node --test` forks one worker per file —
-    # reaped unconditionally, and a live-or-undeterminable leftover is a hard
-    # block whatever the exit code said. Run from the candidate's web/ with
-    # web-relative paths so imports resolve exactly as under `npm test`.
-    container = ProcessContainer(lifeline=True, overload=True)
-    started = time.monotonic()
+    # Run from the candidate's web/ with web-relative paths so imports resolve
+    # exactly as under `npm test`.
+    web = pathlib.Path(worktree) / WEB_DIR
     # NODE_OPTIONS admits --test-only/--test-*-pattern/--require: an inherited
     # operator value can silently green a red suite — same class the pytest
     # lane closes by scrubbing PYTEST_* (see _preflight_env).
-    env = pr._preflight_env(temp_root, worktree, cwd=pathlib.Path(worktree) / WEB_DIR, node=node)  # its children too
+    env = pr._preflight_env(temp_root, worktree, cwd=web, node=node)  # its children too
     env.pop("NODE_OPTIONS", None)
     from ouroboros.preflight_whose import NODE_REPORTER
-    from ouroboros.test_evidence import EVIDENCE_ENV, FileOutput
+    from ouroboros.test_evidence import EVIDENCE_ENV
 
-    capture = FileOutput(temp_root, "node")
     reporter = pr.probe_dir(temp_root) / "ouroboros_node_reporter.mjs"
     reporter.parent.mkdir(parents=True, exist_ok=True)
     reporter.write_text(NODE_REPORTER, encoding="utf-8")
     evidence = pathlib.Path(env[EVIDENCE_ENV])
     evidence.mkdir(parents=True, exist_ok=True)
     journal = evidence / f"inventory-node-{len(list(evidence.glob('inventory-node-*.jsonl'))) + 1}.jsonl"
-    proc = None
     # `--test-timeout` (Node >= 20.11): the per-test bound the pytest passes have (`--timeout=300`), so a hung
     # web test ends that test, not a full run that has no total deadline (owner 5A).
     argv = [node, "--test", NODE_TEST_TIMEOUT_FLAG,
             f"--test-concurrency={1 if alone else env['PYTEST_XDIST_AUTO_NUM_WORKERS']}",
             "--test-reporter=spec", "--test-reporter-destination=stdout",
             f"--test-reporter={reporter.resolve().as_uri()}", f"--test-reporter-destination={journal}", *files]
-    try:
-        proc = container.spawn(argv, background=True, cwd=str(pathlib.Path(worktree) / WEB_DIR),
-                               env=env, stdout=capture.stdout, stderr=capture.stderr)
-        result["execution"] = "executed"
-        try:
-            returncode: Optional[int] = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            pr._terminate_preflight_tree(proc, temp_root)
-            returncode = None
-        reap_error = container.reap()
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                reap_error = reap_error or "direct node process did not exit after reap"
-        output = capture.finish(returncode=returncode, containment_error=reap_error, argv=argv)
-        result["evidence_errors"] = list(capture.errors)
-    except BaseException as exc:
-        if proc is not None and proc.poll() is None:
-            pr._terminate_preflight_tree(proc, temp_root)
-        note_lane_process(exc, container, proc)
-        raise
-    finally:
-        if proc is not None and proc.poll() is None:
-            pr._terminate_preflight_tree(proc, temp_root)
-        container.reap()
-        container.close()
-        capture.close()
-    elapsed = time.monotonic() - started
-    result["returncode"] = returncode
-    result["reap_error"], result["containment_token"] = reap_error, container.token
+    started = time.monotonic()
+    returncode, output, unproven = lane = pr._execute_lane(argv, worktree, temp_root, timeout, "node", env=env, cwd=web)
+    elapsed, stop = time.monotonic() - started, lane.overload_stop
+    reap_error = "; ".join(filter(None, (str(stop or ""), unproven)))
+    result.update(execution="executed", returncode=returncode, reap_error=reap_error, unproven=unproven, overload_stop=stop,
+                  peak_rss_bytes=lane.peak_rss_bytes, evidence_errors=lane.evidence_errors,
+                  containment_token=lane.containment_token)
     if reap_error:
-        result["error"] = pr._diagnosis(
-            "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_CONTAINMENT_FAILED (hard block): "
-            "the node pass ran, but processes it spawned were still alive "
-            "afterwards (or could not be determined to be gone)",
-            "The container DETECTS leaked processes; the pass verdict is not "
-            "accepted, whatever it was. Find the web test that spawns or leaks "
-            "a real process and make it clean up.",
-            reap_error, max_output,
-        )
+        _cause, result["error"] = lane_block(
+            "the node pass", unproven, stop, max_output,
+            leak="The container DETECTS leaked processes; the pass verdict is not accepted, whatever it was. Find the web "
+                 "test that spawns or leaks a real process and make it clean up.")
     elif returncode is None:
         result["error"] = pr._with_timeout_excerpt(
             f"⚠️ PRE_PUSH_TEST_ERROR: node --test timed out after {timeout:.0f} "

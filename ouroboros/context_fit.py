@@ -136,6 +136,9 @@ class ContextFitPlan:
     route_base_url: str = ""
     density_scope: str = ""
     account_pin: str = ""  # the profile the role pins ("": Auto, where an answer naming no route names no account)
+    account_pin_bound: bool = True  # False only when a route mapping explicitly omitted account_pin
+    account_pin_unverified: bool = False  # True when previewed under unreadable StoreBusy (never authorized Auto)
+    account_pin_provisional: bool = False  # True when sized from an unsettled StoreBusy provisional pin
     window_evidence: Tuple[str, str] = ("", "")  # the start's ``capability_evidence.window_evidence``, for its receipt
     start_tool_schemas_json: Optional[str] = None  # the captured catalog before selecting a mode; None: not captured
     start_tool_price: Optional[StartToolPrice] = None
@@ -529,7 +532,8 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     try:
         return _bound_context_route(task)
     except ConnectionUnavailable:
-        return _bound_context_route({**task, "credential_profile_id": ""})
+        from ouroboros.compatible_profiles import settings_pin
+        return _bound_context_route({**task, "credential_profile_id": settings_pin("", None, unresolved_hold=True)})
 
 
 def _bound_context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -552,7 +556,9 @@ def _bound_context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str
     route.update(model_role=role, options={})
     if route["provider"] == "claudexor":
         named = partial(model_account_options, route["model"], role=role, settings=settings, credential_profile_id=account)
-        route.update(options=named(model_route=task.get("model_route")), account_pin=str(named()["credential_profile_id"]))
+        route.update(options=named(model_route=task.get("model_route")), account_pin=str(named()["credential_profile_id"]),
+                     account_pin_unverified=bool(getattr(account, "unresolved_hold", False)),
+                     account_pin_provisional=bool(getattr(account, "unsettled_provisional", False)))
     from ouroboros.response_limits import bind_context_route
     bind_context_route(route, settings)
     from ouroboros.server_window import bind_native_load
@@ -1539,7 +1545,7 @@ def _fitted_start(
         model_role=str(route.get("model_role") or "main"),
         model_route=evidence_model_route(evidence, route["model"]) if route["provider"] == "claudexor" else {},
         evidence_source=window_record.source, window_record=window_record, window_witness_bound=bound,
-        route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
+        route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""), account_pin_bound=("account_pin" in route), account_pin_unverified=bool(route.get("account_pin_unverified", False)), account_pin_provisional=bool(route.get("account_pin_provisional", False)),
         route_api_surface=state.api_surface,
         window_evidence=window_evidence(evidence, window_record),
         requested_load_window=window_record.load,  # the load its record was resolved for, never another scope's

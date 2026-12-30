@@ -381,8 +381,10 @@ def queued_admitted_dispatch(task: Any) -> bool:
 
 def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, str, str]:
     """Replay decision, existing refusal code, and the specific evidence behind a shared code."""
-    from supervisor.restart_retention import never_started, returned_before_body
     from ouroboros.owner_wait import governing_continuation
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import unissued_hint
+    from supervisor.restart_retention import never_started, returned_before_body
     from supervisor.schedule_occurrence import restore_verdict, schedule_refusal_basis
 
     if member.get("_owner_hold"):
@@ -414,8 +416,19 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("task_attempt") == 1
                      and int(member.get("_attempt") or 1) == 1 and pause.get("replay_safe") is True
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
-    if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
+    unstarted = never_started(member)
+    if not (unstarted or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
+    if unstarted and "admission" in ((member.get("metadata") or {}).get("continuation") or {}):
+        # A saved wait can predate the dispatch mark on the card, even if Pause has since replaced that wait.
+        card = load_task_result(q.DRIVE_ROOT, member["id"], strict=True, body_only=True)
+        if not card:
+            return False, "dispatch_outcome_unknown", "resume_evidence_unavailable"
+        try:
+            hint = unissued_hint(member)
+            unissued_hint(card, hint["binding"], seed=True, receipted=True)
+        except (KeyError, TypeError, ValueError):
+            return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
     cost_fields = q.reconstruct_task_cost(
         str(member.get("id") or ""), fields=True,
         drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))

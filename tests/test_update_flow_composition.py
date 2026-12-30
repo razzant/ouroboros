@@ -310,7 +310,11 @@ def test_replace_reports_file_preservation_refusal_before_tree_changes(tmp_path,
     plan = {"kind": "clean", "available": True, "base_sha": base, "target_sha": target}
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kwargs: plan)
     ignored = iter(("", detail if failure == "late_ignored" else ""))
-    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_args: next(ignored))
+    def ignored_refusal(sha, *, via_head=True):
+        assert sha == target and via_head
+        return next(ignored)
+
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", ignored_refusal)
     archive = tmp_path / "partial-rescue"
 
     def capture(*_args, **_kwargs):

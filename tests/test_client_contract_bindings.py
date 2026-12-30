@@ -106,6 +106,7 @@ def test_the_project_journey_answers_its_published_shapes(client):
     assert assert_bound("POST /api/projects", repeat) == "ProjectCreateResponse" and repeat.json()["project"]["created"] is False
     listed = client.get("/api/projects")
     assert assert_bound("GET /api/projects", listed) == "ProjectListResponse"
+    assert "processing_main_route" not in listed.json()["projects"][0]
     assert [row["id"] for row in listed.json()["projects"]] == [project["id"]]
     # The complete list and the exact id answer the same published rows.
     complete = client.get("/api/projects?all=1")
@@ -126,6 +127,285 @@ def test_the_project_journey_answers_its_published_shapes(client):
     for worker in [thread for thread in threading.enumerate() if thread.name == f"project-delete-{project['id']}"]:
         worker.join(timeout=60)
         assert not worker.is_alive(), "the Project deletion worker never finished"
+
+
+_RESOLVE = "/api/projects/resolve-folder"
+
+
+def _folder_reply(client, status=200, **kwargs):
+    response = client.post(_RESOLVE, **kwargs)
+    assert response.status_code == status, response.text
+    assert response.headers["cache-control"] == "no-store"
+    shape = "ProjectFolderResolveResponse" if status == 200 else "ErrorResponse"
+    assert assert_bound("POST " + _RESOLVE, response) == shape
+    return response.json()
+
+
+@pytest.fixture
+def folder_app(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.server_auth import NetworkAuthGate, recall_serving_app
+
+    root = tmp_path / "data"
+    root.mkdir()
+    app = Starlette(routes=collect_routes(data_dir=root))
+    app.state.drive_root = root
+    app.state.served_ui = SimpleNamespace(serving_profile_scope=lambda: "b" * 16)
+    monkeypatch.setenv("OUROBOROS_NETWORK_PASSWORD", "test-only")
+    return recall_serving_app(NetworkAuthGate(app))["app"]
+
+
+def test_folder_lookup_publishes_open_status_and_a_required_nullable_closed_match(client):
+    doc = client.get("/api/contract").json()
+    [route] = [entry for entry in doc["http"] if entry["path"] == _RESOLVE]
+    assert route["method"] == "POST" and route["auth"] == "gate" and "query" not in route
+    assert route["headers"] == ["Content-Type!"]
+    assert route["request"] == {"content_type": "application/json", "schemas": ["ProjectFolderResolveRequest"]}
+    request = doc["schemas"]["ProjectFolderResolveRequest"]
+    assert request["required"] == ["path"] and request["properties"] == {"path": {"type": "string"}}
+    assert set(route["responses"]) == {"200", "400", "403", "503"}
+    [name] = route["responses"]["200"]["schemas"]
+    reply = doc["schemas"][name]
+    assert reply["required"] == ["closed_match", "complete", "found"]
+    fields = reply["properties"]
+    assert fields["complete"] == {"enum": [True]} and fields["profile_scope"] == {"type": "string"}
+    match = fields["found"]
+    assert fields["closed_match"]["anyOf"] == [match, {"type": "null"}]
+    assert match["required"] == ["candidates", "status"] and match["properties"]["status"] == {"type": "string"}
+    candidate = match["properties"]["candidates"]["items"]
+    assert candidate["required"] == ["chat_id", "id", "name", "routing_generation", "working_dir"]
+    assert candidate["properties"] == {
+        key: {"type": "integer" if key in {"chat_id", "routing_generation"} else "string"}
+        for key in candidate["required"]
+    }
+
+
+def test_first_folder_lookup_can_prove_absence_without_creating_a_registry(client, tmp_path):
+    from ouroboros.server_auth import recall_serving_app
+
+    local = TestClient(recall_serving_app(client.app)["app"], client=("127.0.0.1", 50000))
+    miss = {"status": "no_match", "candidates": []}
+    assert _folder_reply(local, json={"path": str(tmp_path)}) == {"complete": True, "found": miss, "closed_match": miss}
+    assert not (tmp_path / "state/projects.json").exists()
+
+
+def test_local_folder_lookup_returns_only_the_matching_rooms_and_never_reopens_one(folder_app, tmp_path, monkeypatch):
+    import asyncio
+
+    from ouroboros import project_folders
+    from ouroboros import projects_registry as registry
+
+    root, work = tmp_path / "data", tmp_path / "work"
+    (work / "sub").mkdir(parents=True)
+    registry.create_project(root, "garden", name="Garden")
+    row = registry.update_project(root, "garden", working_dir=str(work))
+    target = {key: row[key] for key in ("chat_id", "id", "name", "routing_generation", "working_dir")}
+    lookup = project_folders.resolve_folder
+
+    def observed(data, path):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return lookup(data, path)
+
+    monkeypatch.setattr(project_folders, "resolve_folder", observed)
+    with TestClient(folder_app, client=("127.0.0.1", 50000)) as local:
+        profile = local.get("/api/projects?id=garden").json()["profile_scope"]
+        assert profile == "b" * 16
+        miss = {"status": "no_match", "candidates": []}
+
+        def resolve(path):
+            return _folder_reply(local, json={"path": str(path)})
+
+        def expected(found, closed=None):
+            return {"found": found, "closed_match": closed, "complete": True, "profile_scope": profile}
+
+        exact = {"status": "exact", "candidates": [target]}
+        assert resolve(work) == expected(exact)
+        assert resolve(work / "sub") == expected({"status": "ancestor", "candidates": [target]})
+        assert resolve(tmp_path) == expected(miss, miss)
+        closure = {"at": "earlier", "by": "owner", "note": "private note"}
+        registry.update_project(root, "garden", closed=closure)
+        before = (root / "state/projects.json").read_bytes()
+        assert resolve(work) == expected(miss, exact)
+        assert (root / "state/projects.json").read_bytes() == before
+        other = registry.create_project(root, "apple", name="Apple", working_dir=str(work))
+        second = {key: other[key] for key in target}
+        assert resolve(work) == expected({"status": "exact", "candidates": [second]})
+        registry.update_project(root, "garden", closed=None)
+        ambiguous = {"status": "ambiguous", "candidates": [target, second]}
+        assert resolve(work) == expected(ambiguous)
+        for project in (target, second):
+            registry.update_project(root, project["id"], closed=closure)
+        assert resolve(work) == expected(miss, ambiguous)
+        (work / "sub").rmdir()
+        work.rmdir()
+        missing = resolve(work / "sub")
+        assert missing["closed_match"]["status"] == "ambiguous"
+        assert missing == expected(miss, ambiguous)
+
+
+def test_folder_lookup_refuses_unproved_or_relayed_connections_before_the_body(client, folder_app):
+    from ouroboros.server_auth import RECALL_PEER
+
+    async def unread():
+        pytest.fail("a refused connection reached the path")
+
+    for changed in ({}, {RECALL_PEER: True, "client": ("192.0.2.1", 1)}, {RECALL_PEER: True, "ouroboros_caller": {}}):
+        async def restamped(scope, receive, send, changed=changed):
+            await client.app({**scope, **changed}, unread, send)
+
+        local = TestClient(restamped, client=("127.0.0.1", 50000))
+        _folder_reply(local, 403, json={"path": "invalid"})
+    for peer, headers in (("192.0.2.1", {"X-Ouroboros-Password": "test-only"}),
+                          ("127.0.0.1", {"Forwarded": "for=192.0.2.1"}), ("127.0.0.1", {"X-Real-IP": "127.0.0.1"}),
+                          ("127.0.0.1", {"X-Forwarded-Proto": "https"}), ("127.0.0.1", {"Via": "test"}),
+                          ("127.0.0.1", {"X-Ouroboros-Telegram-MiniApp": "1"})):
+        _folder_reply(TestClient(folder_app, client=(peer, 50000)), 403, headers=headers, content=b"{")
+
+
+def test_folder_lookup_requires_a_directory(folder_app, tmp_path):
+    file = tmp_path / "plain-file"
+    file.touch()
+    with TestClient(folder_app, client=("127.0.0.1", 50000)) as local:
+        _folder_reply(local, 400, json={"path": str(file)})
+
+
+def test_local_folder_lookup_rejects_invalid_input(folder_app, tmp_path, monkeypatch):
+    from ouroboros import project_folders
+
+    monkeypatch.setattr(project_folders, "resolve_folder", lambda *_: pytest.fail("unexpected lookup"))
+    with TestClient(folder_app, client=("127.0.0.1", 50000)) as local:
+        valid = {"path": str(tmp_path)}
+        for body in ({}, [], {"path": None}, {"path": 1}, {"path": ""}, {"path": "relative"},
+                     {"path": str(tmp_path) + "\0"}):
+            _folder_reply(local, 400, json=body)
+        path = json.dumps(str(tmp_path)).encode()
+        for content in (b"", b"{", b'{"path":"\xff"}', b"[" * 2000, b'{"path":0,"path":' + path + b"}",
+                        b'{"other":NaN,"path":' + path + b"}", b'{"path":' + path[:-1] + b'\\ud800"}'):
+            _folder_reply(local, 400, content=content, headers={"Content-Type": "application/json"})
+        _folder_reply(local, 400, json=valid, params={"path": "other"})
+        _folder_reply(local, 400, json=valid, headers={"Content-Type": "text/plain"})
+
+
+def test_terminal_cannot_choose_or_create_when_the_server_cannot_see_a_tie(folder_app, tmp_path, monkeypatch):
+    """The terminal sees Work. Only the serving process is denied the two spellings of that directory."""
+    import os
+    from types import SimpleNamespace
+
+    from ouroboros import cli, cli_rooms
+    from ouroboros.projects_registry import create_project
+
+    work = tmp_path.resolve() / "Work"
+    work.mkdir()
+    other = work.with_name("work")
+    for name, path in (("one", work), ("two", other)):
+        create_project(tmp_path / "data", name, working_dir=str(path))
+    stat = os.stat
+    visible = stat(work)
+    denied = False
+
+    def server_stat(path, *args, **kwargs):
+        if str(path) in (str(work), str(other)):
+            if denied:
+                raise PermissionError("the application cannot see this folder")
+            return visible  # emulate a case-insensitive volume on Linux too
+        return stat(path, *args, **kwargs)
+
+    replies = []
+    with TestClient(folder_app, client=("127.0.0.1", 50000)) as local:
+        def request(method, url, body):
+            assert (method, url) == ("POST", _RESOLVE)
+            with monkeypatch.context() as server:
+                server.setattr(os, "stat", server_stat)
+                response = local.post(url, json=body)
+            replies.append(response)
+            if response.status_code != 200:
+                error = cli.CLIError(response.text)
+                error.status_code = response.status_code
+                raise error
+            return response.json()
+
+        terminal = SimpleNamespace(base_url="http://127.0.0.1:8765", request=request, binding={"port": 8765})
+        monkeypatch.setattr(cli_rooms, "local_owner_client", lambda _: terminal)
+        request("POST", _RESOLVE, {"path": str(work)})
+        assert replies.pop().json()["found"]["status"] == "ambiguous"
+        denied = True
+        placement = cli_rooms.place(terminal, str(work))
+    [failure] = replies
+    assert failure.status_code == 503 and failure.headers["cache-control"] == "no-store"
+    assert failure.json()["reason_code"] == "projects_unreadable"
+    assert not {"found", "closed_match", "complete"} & failure.json().keys()
+    assert placement.room is None and placement.options == (cli_rooms.MAIN_OPTION, cli_rooms.PICK_OPTION)
+
+
+def test_folder_lookup_cannot_prove_absence_from_a_partial_or_lost_registry(folder_app, tmp_path):
+    from ouroboros.projects_registry import create_project
+
+    root = tmp_path / "data"
+    create_project(root, "garden", name="Garden")
+    registry = root / "state/projects.json"
+    document = json.loads(registry.read_text(encoding="utf-8"))
+    document["projects"].append({"id": "broken", "working_dir": 3})
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    with TestClient(folder_app, client=("127.0.0.1", 50000)) as local:
+        for damage in ("partial", "lost"):
+            if damage == "lost":
+                registry.unlink()  # the committed witness still proves past use
+            body = _folder_reply(local, 503, json={"path": str(tmp_path)})
+            assert body["reason_code"] == "projects_unreadable"
+            assert not {"found", "closed_match", "complete"} & body.keys()
+
+
+@pytest.mark.parametrize("address, main", [
+    ("id", ("claudexor::codex=blue", False)),
+    ("chat_id", ("local-model", True)),
+])
+def test_addressed_project_pairs_its_processing_target_with_one_main_read(client, monkeypatch, address, main):
+    from unittest.mock import Mock
+
+    from ouroboros import projects_registry, room_choices, room_messages, route_choice
+    from ouroboros.composer_cognition import update_project_model_choice
+
+    root = client.app.state.drive_root
+    projects_registry.create_project(root, "neighbor", origin="owner_ui")
+    project = projects_registry.create_project(root, "garden", origin="owner_ui")
+    choice = {"kind": "main"}
+    update_project_model_choice(root, project["id"], choice)
+    if address == "chat_id":
+        update_project_model_choice(root, project["id"], {"kind": "rules"})
+        choice = {"kind": "rules", "fallback": choice}
+    expected = room_choices.processing_target(choice, main)
+    follow = route_choice.following_route
+    live_main = Mock(side_effect=[main, ("claudexor::claude=other", False)])
+
+    def following_route(role, *args, **kwargs):
+        # The factory resolves roles against its own document (read=settings.get).
+        if role == "main" and not args and not kwargs:
+            return live_main()
+        return follow(role, *args, **kwargs)
+
+    dates = Mock(wraps=room_messages.read)
+    fields = Mock(wraps=projects_registry.project_processing_fields)
+    with monkeypatch.context() as patch:
+        patch.setattr(route_choice, "following_route", following_route)
+        patch.setattr(room_messages, "read", dates)
+        patch.setattr(projects_registry, "project_processing_fields", fields)
+        response = client.get("/api/projects", params={address: project[address]})
+    assert assert_bound("GET /api/projects", response) == "ProjectListResponse"
+    live_main.assert_called_once_with()
+    dates.assert_called_once_with(root, chat_id=project["chat_id"])
+    fields.assert_called_once()
+    assert fields.call_args.args[0]["id"] == project["id"]
+    assert fields.call_args.kwargs["main"] == main
+    body = response.json()
+    assert "main_route" not in body and "processing_main_route" not in body
+    [row] = body["projects"]
+    assert set(row) <= _declared("ProjectEntry")
+    assert (row["id"], row["chat_id"], row["model_choice"]) == (project["id"], project["chat_id"], choice)
+    assert row["processing_main_route"] == {"model": main[0], "use_local": main[1]}
+    assert expected.route == list(main) and expected.token
+    assert row["processing_target"] == expected.token
 
 
 def test_settings_language_and_desktop_routes_answer_their_published_shapes(client, monkeypatch):

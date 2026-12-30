@@ -145,7 +145,8 @@ colab_bootstrap.py — starts me from source in a Google Colab notebook (§8)
 
 ```
 config.py, settings_defaults.py, settings_scales.py, runtime_limits.py, launch_roots.py — settings, defaults, limits, folders (§7, §7.1)
-settings_integrity.py, settings_launch_inputs.py, deployment_policy.py — fixed task view, launch and administrator values (§7.1)
+settings_integrity.py, settings_launch_inputs.py, deployment_policy.py — task snapshot, launch and managed values (§7.1)
+settings_tier_boot.py — compatible tier writes until this Update boot is confirmed (§7.1)
 gateway/settings.py, owner_settings.py, owner_authorship.py — `/api/settings` and the one write of `settings.json` (§7.1)
 secret_masking.py, ouroboros/gateway/secret_rows.py, settings_secrets.py — secrets stay masked, shown only on request (§4, §7.1)
 model_slots.py, review_model_routes.py, server_runtime.py — models of roles and reviewers, ready providers (§2, §6.2, §7)

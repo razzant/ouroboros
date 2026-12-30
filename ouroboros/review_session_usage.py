@@ -35,7 +35,9 @@ def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: 
     amount = provider_cost_value(cost) if not (incomplete or recorded_kind == "unknown") and type(cost) in (int, float) else None
     observed_charge = credit_selected or bool(amount and (harness or seen.get("model") or seen.get("provider")
                                                          or seen.get("physical_dispatch_observed") is True))
-    if incomplete or recorded_kind == "unknown":
+    if not recorded_kind and amount == 0 and isinstance(observed, dict) and observed.get("source") == "not_dispatched":
+        kind = "measured"  # Only a confirmed non-send prices the refusal independently of the requested route.
+    elif incomplete or recorded_kind == "unknown":
         kind = "unknown"
     elif recorded_kind == "subscription" or (not recorded_kind and subscription and not observed_charge):
         kind = "subscription"
@@ -46,16 +48,21 @@ def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: 
 
 def plan_seat_cash(facts: Mapping[str, Any], *, route: str, model: str,
                    prior: Mapping[str, Any] | None = None) -> dict:
-    """A measured Plan cost can refine the display, including to zero. A weaker observation cannot erase it."""
-    cash = review_cost_facts(facts.get("cost"), route=route, model=model,
-                             observed={"route": route, "physical_dispatch_observed": True} if (
-                                 route == "agent_session" and facts.get("delegated_run_id")) else None,
+    """Keep a measured price across weaker observations of the same run. An unread bill
+    leaves a gap. A refused ledger write replays Plan's settled price, including that gap."""
+    observed = {"source": facts.get("operation_state")}
+    if route == "agent_session" and facts.get("delegated_run_id"):
+        observed = {"route": route, "physical_dispatch_observed": True}
+    cash = review_cost_facts(facts.get("cost"), route=route, model=model, observed=observed,
                              incomplete=facts.get("cost_incomplete") is True,
                              recorded_kind=str(facts.get("cost_kind") or ""))
-    if (cash["cost_kind"] != "measured" and prior and facts.get("operation_id")
-            and facts["operation_id"] == prior.get("operation_id")
-            and prior.get("cost_kind") == "measured" and prior.get("cost_usd") is not None):
-        return review_cost_facts(prior["cost_usd"], recorded_kind="measured")
+    if not prior or cash["cost_kind"] == "measured" or facts.get("cost_unread") or facts.get("ledger_owed"):
+        return cash
+    prior_run = prior.get("delegated_run_id") or (prior.get("usage_ref") or {}).get("delegated_run_id")
+    if (facts.get("operation_id") and facts["operation_id"] == prior.get("operation_id")
+            and (facts.get("delegated_run_id") or "") == (prior_run or "")
+            and prior.get("cost_kind") == "measured" and (amount := prior.get("cost_usd", prior.get("cost"))) is not None):
+        return review_cost_facts(amount, recorded_kind="measured")
     return cash
 
 
@@ -84,8 +91,8 @@ def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> di
     priced, counts, partial = [], dict.fromkeys(("usd", "subscription", "unknown"), 0), False
     for seat, current in zip(seats, current_costs):
         prior = seat.get("prior_operations")
-        amounts = [current["usd"]] if current["kind"] == "usd" else []
-        unknown = current["kind"] == "unknown" or (bool(prior) and seat_open(seat) and not amounts)
+        operations = [(seat, current)]
+        unknown = bool(prior) and seat_open(seat) and current["kind"] != "usd"
         seen = {str(seat.get("operation_id") or "")}
         for operation in reversed(prior) if isinstance(prior, list) else (() if prior is None else (None,)):
             key = operation.get("operation_id") if isinstance(operation, dict) else None
@@ -93,10 +100,14 @@ def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> di
                 unknown = True  # no identity: cannot count this row as a different operation
             elif key not in seen:
                 seen.add(key)
-                cost = seat_operation_cost(operation)
-                unknown |= cost["kind"] == "unknown"
-                if cost["kind"] == "usd":
-                    amounts.append(cost["usd"])
+                operations.append((operation, seat_operation_cost(operation)))
+        # A local refusal costs $0 on its own. Beside a run it adds no cash receipt,
+        # unlike a measured zero on a request that did leave.
+        billed = [cost for op, cost in operations if op.get("operation_state") != "not_dispatched" or cost["usd"] != 0]
+        if not billed and not unknown:
+            billed = [current]  # every operation was unsent
+        unknown |= any(cost["kind"] == "unknown" for cost in billed)
+        amounts = [cost["usd"] for cost in billed if cost["kind"] == "usd"]
         counts["unknown" if unknown else "usd" if amounts else "subscription"] += 1
         partial |= bool(amounts) and unknown
         priced.extend(amounts)
@@ -121,6 +132,7 @@ def incomplete_review_cash(usage: dict) -> bool:
     from ouroboros.review_records import reported_review_cost
 
     if (any(usage.get(key) is True for key in ("cost_estimated", "cost_invalid", "cost_partial"))
+            or (usage.get("start_sent") is True and usage.get("cost_final") is False)
             or (usage.get("claim_resolution") or {}).get("cost_kind") == "unknown"):
         return True
     if reported_review_cost(usage) is not None:
@@ -211,9 +223,10 @@ def _session_cost_facts(summary: dict, attempt_execution: Any, budget: Any, book
 
     cash = booked or disclosed_cost(summary, attempt_execution=attempt_execution, budget=budget)
     spend, final = cash["cost_usd"], cash["cost_final"]
+    partial = not cash.get("cost_included") if booked and spend is None else cash["cost_partial"]
     return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
-            "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"],
-            **{key: True for key in ("cost_unsettled", "cost_included", "cost_unread") if key in cash}}
+            "cost_estimated": cash["cost_estimated"], "cost_partial": partial,
+            **{key: True for key in ("cost_unsettled", "cost_included", "cost_unread", "credit_selection_observed") if key in cash}}
 
 
 def _without_cash(usage: dict) -> dict:
@@ -290,10 +303,8 @@ def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: 
         part["review_source_delivery"] = copy.deepcopy(source_delivery)
     if not ledger_recorded:  # keep the disclosure, but do not present unbooked money or included usage
         part.update(cost=None, cost_final=False, cost_partial=True)
-    elif part["cost_disclosed_usd"] is None:
-        # The booked row answers for its own missing amount; a later reading's attempts stay beside it as evidence.
-        part["cost_partial"] = not (booked.get("cost_included") if booked else
-                                    _settled_included_session(part, summary, attempt_execution))
+    elif not booked and part["cost_disclosed_usd"] is None:
+        part["cost_partial"] = not _settled_included_session(part, summary, attempt_execution)
     if not previous:
         return part
     runs = [*previous, part]
@@ -354,18 +365,70 @@ def session_custody_attribution(scope: Any) -> Tuple[str, str, Dict[str, str]]:
 
 def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
     """Keep the stopped run's observed identity and bill, independently of its answer."""
-    return {key: usage[key] for key in ("provider", "requested_route", "delegated_route", "resolved_model",
-                                        "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution",
-                                        "cost", "cost_disclosed_usd", "cost_estimated", "cost_final", "cost_partial",
-                                        "cost_included", "credit_selection_observed") if key in usage}
+    fields = ("provider", "requested_route", "delegated_route", "resolved_model", "observed_attempt", "claudexor",
+              "review_source_delivery", "attempt_execution", "credit_selection_observed", "applied_profile", *_SESSION_CASH)
+    return _with_observed_profile({key: usage[key] for key in fields if key in usage})
+
+
+def _with_observed_profile(usage: dict) -> dict:
+    observed = usage.get("observed_attempt")
+    profile = observed.get("profile_id") if isinstance(observed, dict) else None
+    if not usage.get("applied_profile") and isinstance(profile, str) and profile:
+        usage["applied_profile"] = profile
+    return usage
+
+
+def plain_start_refusal(txn, token, task, record):
+    """For an already verified failed_definite start without a claim, only its own refusal can price the send."""
+    from ouroboros.delegate_custody import START_UNSENT
+    from ouroboros.delegate_invocation import never_entered
+
+    failure = (txn.get_row("custody_refused", token) or {}).get("failure") or {}
+    if (failure.get("invocation_id"), failure.get("task_id")) != (token, task) or failure.get("definite") is not True:
+        failure = {}
+    if failure.get("start_sent") is True:
+        return "sent_refusal", failure.get("reason") or ""
+    if never_entered(record) or failure.get("type") == START_UNSENT or failure.get("unsent_proof"):
+        return "legacy_unsent", ""
+    return "legacy_refusal", ""  # The terminal state alone gives no price.
+
+
+def _plain_refusal_usage(kind):
+    if kind == "sent_refusal":
+        return {"start_sent": True, "cost": None, "cost_final": False}
+    return {"cost": 0.0, "cost_final": True} if kind == "legacy_unsent" else {}
+
+
+def plain_start_closure_actor(root, slot, row, token, record):
+    """Close a verified plain start from its own refusal, without inventing an engine claim."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import NOTHING_RAN
+    from ouroboros.review_seat_outcome import row_gap_actor
+
+    with store.open_store(root, write=False) as txn:
+        kind, code = plain_start_refusal(txn, token, record["task_id"], record)
+    state = "settled" if kind == "sent_refusal" else "not_dispatched"
+    actor = row_gap_actor(slot, record["operation_id"], row, state=state, reason=NOTHING_RAN)
+    actor.failure_code = code
+    actor.usage.pop("pending_invocation_id", None)
+    actor.usage.pop("custody_state", None)
+    actor.usage.update(_plain_refusal_usage(kind))
+    return actor
+
+
+def claim_usage(fate: str, resolution: dict | None) -> dict:
+    """Only a proven non-send costs zero. An engine refusal has its own diagnostic bill, still unknown."""
+    from ouroboros.delegate_engine_claims import review_cost_gap
+
+    if fate == "unsent" and not resolution:
+        return {"engine_claim": fate, "cost": 0.0, "cost_final": True}
+    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(resolution)}
 
 
 def claim_exception_usage(exc: BaseException) -> dict:
-    """Project the engine's start fate separately from the original failure and from metered calls."""
-    from ouroboros.delegate_engine_claims import review_cost_gap
-
-    fate = getattr(exc, "engine_claim", "")
-    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(getattr(exc, "claim_resolution", None))}
+    if plain := getattr(exc, "plain_refusal", None):
+        return _plain_refusal_usage(plain)
+    return claim_usage(getattr(exc, "engine_claim", ""), getattr(exc, "claim_resolution", None))
 
 
 def claim_failure_details(usage: dict) -> dict:
@@ -396,16 +459,43 @@ def prompt_page_delivery(recorded: Any) -> Dict[str, Any]:
     return {"turn_sources": {"prompt": dict(prompt)}} if isinstance(prompt, dict) and prompt else {}
 
 
-def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
-    """An old attach-only producer may lack paging evidence. Its own already-verified run can supply it."""
+def recovered_producer_usage(root: Any, payload: dict, invocation: dict | None, token: str) -> dict:
+    """Restore identity and paging evidence. A producer-only read also takes its current bill."""
     usage = dict(payload.get("usage") or {})
-    if (invocation is not None and invocation.get("surface") == "plan_review"
-            and usage.get("delegated_run_id") and usage["delegated_run_id"] == invocation.get("run_id")):
+    run_id = usage.get("delegated_run_id")
+    if not invocation or not run_id or run_id != invocation.get("run_id"):
+        return usage
+    if token and usage.get("pending_invocation_id") == token:
+        usage = recover_pending_money(root, usage, invocation, token)
+    if invocation.get("surface") == "plan_review":
         delivery = usage.get("review_source_delivery") or {}
         if (isinstance(delivery, dict) and "turn_sources" not in delivery
                 and (page := prompt_page_delivery(invocation.get("work_order_source_request")))):
             usage["review_source_delivery"] = {**delivery, **page}
-    return usage
+    return _with_observed_profile(usage)
+
+
+def recover_pending_money(root: Any, usage: dict, invocation: dict, token: str) -> dict:
+    """The worker or the orphan collector can book a run before any producer saves its answer.
+    A missed terminal read still has the verified STARTED binding. Read only its own bill."""
+    from ouroboros.delegate_accepted import bound_custody
+    from ouroboros.delegate_custody_usage import stated_session_costs
+
+    run = invocation.get("run_id")
+    if (not token or usage.get("pending_invocation_id") not in (None, "", token)
+            or usage.get("delegated_run_id") not in (None, "", run)):
+        return usage
+    entry = bound_custody(root, token, invocation)
+    # The money transaction can precede custody's ledger_recorded flag.
+    if not entry or not entry.review_owned or entry.run_id != run:
+        return usage
+    bill = stated_session_costs(root, [entry]).get(run)
+    if not bill and not entry.ledger_recorded:
+        return usage
+    cash = _session_cost_facts({}, None, None, bill)
+    if not bill:
+        cash["cost_partial"] = True
+    return {**_with_booked_cash(usage, cash), "physical_dispatch_observed": True}
 
 
 def replayed_producer_usage(payload: dict, reading: dict, booked: Any) -> dict:
@@ -416,12 +506,48 @@ def replayed_producer_usage(payload: dict, reading: dict, booked: Any) -> dict:
     the last part alone: its cash is replaced there, and the subtotal is counted again beside the runs before it."""
     kept = {key: value for key, value in payload["usage"].items()
             if key not in ("earlier_answer_read_pending", "pending_invocation_id")}
-    if booked is None:
-        return kept
-    cash = {key: reading[key] for key in _SESSION_CASH if key in reading}
+    return kept if booked is None else _with_booked_cash(kept, reading)
+
+
+def _with_booked_cash(kept: dict, reading: dict) -> dict:
+    """Replace only the run's cash, leaving answer and retry state to the caller."""
+    # The row's credit selection distinguishes a measured zero from ordinary subscription coverage.
+    cash = {key: reading[key] for key in (*_SESSION_CASH, "credit_selection_observed") if key in reading}
     if runs := kept.get("session_usage_events"):
         return {**kept, **_chain_cash([*runs[:-1], {**_without_cash(runs[-1]), **cash}])}
     return {**_without_cash(kept), **cash}
+
+
+def observed_run_delivery(invocation: dict, observed: dict, summary: dict) -> dict:
+    """Requested identity comes only from this paid invocation, never live settings
+    or the summary's request echoes. Absent final-attempt facts stay unknown."""
+    facts = {"applied_profile": observed.get("profile_id", ""),
+             "applied_access": str(summary.get("effectiveAccess") or "")}
+    if isinstance(observed.get("effort_resolution"), dict):
+        facts["effort_resolution"] = observed["effort_resolution"]
+    if delivery := recorded_source_delivery(invocation):
+        facts["review_source_delivery"] = delivery
+    return facts
+
+
+def pending_run_usage(actor: Any, reading: dict, booked: Any, invocation: dict, delivery: dict) -> dict | None:
+    """Keep the terminal run's receipt on its pending actor before either answer read can defer.
+
+    Only a producer missing the earlier answer can supply a final for replay. Its full receipt keeps
+    its own bill until the run has a booked row. A wait's bodyless projection has no such bill.
+    """
+    if actor is None:
+        return None
+    earlier = actor.usage.get("earlier_answer_read_pending")
+    controller = actor.usage.get("review_controller")
+    payload = getattr(actor, "_producer_payload", None) if earlier else None
+    current = replayed_producer_usage(payload, reading, booked) if payload and "message" in payload else reading
+    actor.usage = {**delivery, **current, "pending_invocation_id": invocation["invocation_id"]}
+    if controller:
+        actor.usage["review_controller"] = controller
+    if earlier:
+        actor.usage["earlier_answer_read_pending"] = True
+    return payload
 
 
 def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, invocation: dict, detail: dict,
@@ -525,10 +651,81 @@ def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bo
     return join_pending_source_delivery(actor, recorded)
 
 
+def _run_reference(row: dict, run: str | None) -> dict | None:
+    """A late observation may supply a missing binding, never replace the run already recorded."""
+    ref = row.get("usage_ref") or {}
+    outcome_ref = (row.get("outcome") or {}).get("usage_ref") or {}
+    if not run or any(r.get("delegated_run_id") not in (None, "", run) for r in (row, ref, outcome_ref)):
+        return None
+    return {**ref, "delegated_run_id": run}
+
+
+def _same_operation(seat: dict, actor: dict, wave: str) -> bool:
+    operation = seat.get("operation_id")
+    if (not operation or actor.get("operation_id") != operation or actor.get("slot_id", seat["seat_id"]) != seat["seat_id"]
+            or (wave and actor.get("review_wave_id") and actor["review_wave_id"] != wave)):
+        return False
+    for binding in (actor.get("outcome"), actor.get("recovery_binding")):
+        if binding and (not isinstance(binding, dict) or binding.get("operation_id", operation) != operation
+                        or binding.get("slot_id", seat["seat_id"]) != seat["seat_id"]):
+            return False
+    return True
+
+
+def pending_run_reference(seat: dict, actor: dict, wave: str) -> dict | None:
+    """Join a terminal usage receipt to the locked, still-open operation. A run id alone is no bill."""
+    from ouroboros.review_dispatch import recorded_invocation_tokens
+
+    usage = actor.get("usage") or {}
+    if (actor.get("operation_state") != "in_flight" or not _same_operation(seat, actor, wave)
+            or not isinstance(usage, dict) or not isinstance(usage.get("cost_final"), bool)
+            or len(recorded_invocation_tokens(seat) | recorded_invocation_tokens(actor)) > 1
+            or not _run_reference(actor, usage.get("delegated_run_id"))):
+        return None
+    return _run_reference(seat, usage.get("delegated_run_id"))
+
+
+def retained_run_fields(seat: dict, fresh: dict, *, actor: dict | None = None, wave: str = "") -> dict:
+    """A final answer or a fresh bill can arrive without another look at the run's telemetry.
+    A collector edits a copy of the old seat, so its actor must supply the matching run id.
+    Only a still-open rejoin with nothing but the request can keep the previous price.
+    """
+    from ouroboros.review_ledger import ANSWERED_STATUSES, seat_open
+
+    prior, current = seat.get("effective") or {}, fresh.get("effective") or {}
+    source = fresh if actor is None else actor
+    if not _same_operation(seat, source, wave) or prior.get("source") != "reviewer_slot_last_execution":
+        return {}
+    ref = seat.get("usage_ref") or (seat.get("outcome") or {}).get("usage_ref") or {}
+    run = ref.get("delegated_run_id")
+    bound = _run_reference(source, run)
+    if run and (not bound or not _run_reference(seat, run)):
+        return {}
+    if current.get("source") == "reviewer_slot_last_execution":
+        observed = source.get("usage") or source.get("usage_ref") or (source.get("outcome") or {}).get("usage_ref") or {}
+        if (not run or observed.get("delegated_run_id") != run
+                or current.get("route") not in ("agent_session", prior.get("route"))):
+            return {}
+        effective = {**current, **{k: prior[k] for k in ("model", "profile") if prior.get(k) and not current.get(k)}}
+        if current.get("route") == "agent_session" and str(prior.get("route")).startswith("agent_session:"):
+            effective["route"] = prior["route"]
+        if fresh.get("status") in ANSWERED_STATUSES and not current.get("model") and effective.get("model"):
+            return {"effective": effective, "observed_model": effective["model"]}
+        return {"effective": effective}
+    if (not seat_open(fresh) or current.get("source") != "requested" or fresh.get("usd") is not None
+            or fresh.get("cost_usd") is not None or fresh.get("cost_kind") != "subscription"):
+        return {}
+    fields = {key: seat[key] for key in ("effective", "capability_delta", "usd", "cost_usd", "cost_kind") if key in seat}
+    if bound:
+        fields["usage_ref"] = {**ref, **bound}
+    return fields
+
+
 def with_open_gaps(rows: Any, sources: Any) -> list:
     """Project only this read's known run binding and preparation gap onto the same open seat/operation.
 
-    A later or superseded row and every verdict stay as recorded; this is never a settlement or watch input."""
+    Execution and price come from the locked ledger update. A later or superseded row and every verdict stay
+    as recorded; this is never a settlement or watch input."""
     from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.review_ledger import seat_open
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
@@ -550,9 +747,7 @@ def with_open_gaps(rows: Any, sources: Any) -> list:
         if not isinstance(row, dict) or not seat_open(row) or seat_key(row) not in observed:
             return row
         gap, run = observed[seat_key(row)]
-        if run:
-            usage_ref = dict(row.get("usage_ref") or {})
-            usage_ref["delegated_run_id"] = usage_ref.get("delegated_run_id") or run
+        if usage_ref := _run_reference(row, run):
             row = {**row, "usage_ref": usage_ref}
             if row.get("failure_code") == REVIEW_START_LOOKUP_ONLY:
                 for key in ("failure_code", "reported_cause", "raw_text"):

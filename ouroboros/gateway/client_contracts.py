@@ -73,7 +73,7 @@ class OnboardingSubagentsPreviewResponse(TypedDict):
     model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
     available_subagents: Dict[str, Any]
     computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
-    processing_preference: NotRequired[str]  # the roster's inherited preference
+    processing_preference: NotRequired[str]  # always empty since the global tier retired
     assignments_if_unchanged: NotRequired[Dict[str, str]]  # only where this preview read the saved roster itself
     known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
     partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
@@ -294,15 +294,28 @@ class OnboardingBootstrapResponse(TypedDict):
     bootstrap: SetupBootstrap
 
 
+class FastBindIds(TypedDict):
+    agents: Dict[str, str]  # current confirmations by subagent_id
+    roles: Dict[str, str]  # current confirmations by role or zero-based fallback:N
+
+
 class SettingsSaveRequest(TypedDict, total=False):
     """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored.
+    The fallback chain token binds the API connections already in the list. Send the displayed revision of
+    a new Fast destination in ``if_unchanged.connection``.
     ``undo`` presents a change receipt's proof when Undo restores a stored value no new save may write."""
     if_unchanged: Dict[str, str]
     unset: List[str]
     recipient_confirmation: RecipientConfirmation
     undo: Dict[str, str]
-    role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
+    role_options: Literal["fallback", "websearch"]
+    role_fast: str  # explicit Fast choice, e.g. fallback:1
+    fast_bind_id: str  # 32 random lowercase hex digits to confirm an unchanged, saved Fast position
+    fallback_from: List[int]  # old positions in the resulting order, -1 for additions
+    agent_fast: str  # agent id on an explicit Fast choice, with roster and (for an API) connection read tokens
+    agent_processing: str  # one explicit Standard, Economy or reset selection on the guarded roster
     websearch_confirmation_token: str  # the preview's token: the owner confirms who a skill's web search sends to
+    processing_recovery_token: str  # a 409 offer's one-shot token, beside the same body: the owner confirms its message
 
 
 class SettingsChange(TypedDict, total=False):
@@ -321,6 +334,7 @@ class SettingsReceipt(TypedDict, total=False):
     changes: Dict[str, SettingsChange]
     receipt: Literal["unavailable"]
     connection_edit: str  # the installed revision, only for a write conditioned on that connection's edit revision
+    connection_revisions: Dict[str, Dict[Literal["old", "new"], str]]  # installed transitions from a confirmed Fast save
 
 
 class SettingsTiming(TypedDict):
@@ -469,6 +483,8 @@ class SettingsWriteRefusal(TypedDict):
     reason_code: NotRequired[str]
     post_commit_failed: NotRequired[str]
     recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
+    message: NotRequired[str]  # 409 processing_recovery_confirmation_required: what to ask before repeating the save
+    processing_recovery_token: NotRequired[str]  # beside that question, for this exact body once
 
 
 class AuthLoginRequest(TypedDict):
@@ -565,6 +581,9 @@ class RoomChoiceSnapshot(TypedDict):
     model_choice_copied: bool
     processing_choice: ProcessingTier
     processing_choice_copied: bool
+    processing_chosen_on: NotRequired[List[Union[str, bool]]]  # [model, use_local], [] unplaced, absent on legacy
+    processing_connection: NotRequired[str]  # saved API revision
+    processing_recipient: NotRequired[str]  # identity of the chosen server engine
     choice_generation: int
 
 
@@ -574,6 +593,9 @@ OrdinaryProcessingTier = Literal["", "standard", "fast", "economy"]
 class PreviousRoomTier(TypedDict):
     processing_choice: OrdinaryProcessingTier
     processing_choice_copied: bool
+    processing_chosen_on: NotRequired[List[Union[str, bool]]]  # [model, use_local], [] unplaced, absent on legacy
+    processing_connection: NotRequired[str]  # saved API revision
+    processing_recipient: NotRequired[str]  # identity of the chosen server engine
 
 
 class RoomProcessingGroup(TypedDict):
@@ -581,14 +603,17 @@ class RoomProcessingGroup(TypedDict):
     project_ids: List[str]
     expected: RoomChoiceSnapshot
     closed: NotRequired[bool]  # read
+    processing_target: NotRequired[str]  # echo for set Fast on an API or server route, Follow Main or Rules
+    if_target: NotRequired[str]  # the same target if explicitly returned
     previous: NotRequired[PreviousRoomTier]  # write receipt and restore input
 
 
 class OwnerChatProcessingBatchRequest(TypedDict):
     """Read project_ids, optionally filtering by match_model. Set processing on those exact rooms
-    under their read conditions. Restore the previous tiers of the rooms in a write receipt."""
+    under their read conditions. Restore earlier choices from a receipt. Bind only an unplaced legacy Fast
+    from the original read on an identified subscription, without advancing the generation."""
 
-    action: Literal["read", "set", "restore"]
+    action: Literal["read", "set", "restore", "bind"]
     project_ids: NotRequired[Union[Literal["*"], List[str]]]
     match_model: NotRequired[str]
     rooms: NotRequired[List[RoomProcessingGroup]]
@@ -602,7 +627,8 @@ class RoomProcessingConflict(TypedDict):
 
 class OwnerChatProcessingBatchResponse(TypedDict):
     """Rooms read, or those actually changed, grouped by equal facts. Any conflict prevents a set.
-    Restore can succeed for some rooms with ok false. Never repeat with a newer generation."""
+    Restore and bind can succeed for some rooms with ok false. Bind also returns the matching after-states
+    on exact repeats. Never repeat with a newer generation."""
 
     ok: bool
     rooms: List[RoomProcessingGroup]
@@ -636,6 +662,8 @@ class OwnerSafetyModelRequest(TypedDict):
     An independent route without maps uses the generic Settings writer.
 
     ``role_options`` scopes posted maps to one role. Each map must contain just its entry, with matching read tokens.
+    For ``safety_recheck``, send only the second checker's model, account and explicitly chosen ``fast`` tier,
+    with all three read tokens. An unmarked echo of Fast cannot carry it to a new payment source.
 
     ``project_retained_main_tier: true`` requires a Main model/local edit, the Main binding's read tokens,
     and only ``main`` (empty means Default) in the tier map. Under the write lock, the loader fills the
@@ -647,7 +675,11 @@ class OwnerSafetyModelRequest(TypedDict):
     if_unchanged: NotRequired[Dict[str, str]]
     recipient_confirmation: NotRequired[RecipientConfirmation]
     project_retained_main_tier: NotRequired[bool]
-    role_options: NotRequired[str]
+    role_options: NotRequired[Literal["main", "light", "safety", "vision", "consciousness", "deep_review", "safety_recheck"]]
+    role_fast: NotRequired[str]
+    fast_bind_id: NotRequired[str]  # as in SettingsSaveRequest, with only the saved tier or roster in settings
+    agent_fast: NotRequired[str]  # as for SettingsSaveRequest, including reselecting the same Fast
+    agent_processing: NotRequired[str]  # as for SettingsSaveRequest, including reselecting the same tier
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -959,14 +991,71 @@ class ChatUploadDeleteResponse(TypedDict):
 class ProjectListResponse(TypedDict):
     """``GET /api/projects``: up to 200 active/deleting projects by newest message (``?all=1``: all).
     ``?id=`` selects an active/deleting project, ``?chat_id=`` the room's active project; no match returns none.
-    Same compact rows as ``GET /api/state``: id, name, pinned, chat_id, working_dir, provenance, last_active_at,
-    last_message_at with last_message_source, lifecycle, optional closed, routing_generation, visible_revision,
-    delete_error, has_thread_activity."""
+    Compact ProjectEntry rows as in ``GET /api/state``, including the effective tier and its target.
+    Missing ``has_thread_activity`` means that activity is unknown."""
 
     projects: List[ProjectEntry]
     media_recipients: NotRequired[Dict[str, str]]  # one room's read: its own model's word, as ``GET /api/state`` spells it
     complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence
     profile_scope: NotRequired[str]  # the serving generation's frozen data-profile scope, as history's; absent: none
+
+
+class ProjectPageRequest(TypedDict):
+    """``POST /api/projects/page``: send ``next_key`` as ``after`` with unchanged ``mode`` and ``query``.
+    ``limit`` is 1..200 ordinary rooms (default 50; ``cli`` default 30). ``keep`` lists chat ids to
+    refresh even outside the search."""
+
+    mode: Literal["browse", "find", "cli"]
+    query: NotRequired[str]
+    after: NotRequired[Optional[str]]
+    limit: NotRequired[int]
+    keep: NotRequired[List[int]]
+
+
+class ProjectSummary(TypedDict):
+    """One compact Project row returned by ``POST /api/projects/page``.
+    Only a complete history can establish ``has_thread_activity=false``; absent means unknown."""
+
+    id: str
+    name: str
+    name_is_fallback: bool
+    pinned: bool
+    chat_id: int
+    working_dir: str
+    cognition: _contracts.ProjectCognition
+    model_choice: ChatModelChoice
+    processing_choice: ProcessingTier
+    processing_target: NotRequired[str]
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_choice_copied: NotRequired[Literal[True]]
+    provenance: str
+    last_active_at: str
+    last_message_at: NotRequired[str]
+    last_message_source: NotRequired[Literal["message", "created"]]
+    closed: NotRequired[_contracts.ProjectClosure]
+    lifecycle: Literal["active", "deleting"]
+    routing_generation: int
+    visible_revision: int
+    delete_error: str
+    has_thread_activity: NotRequired[bool]
+
+
+class ProjectPageResponse(TypedDict):
+    """``complete`` describes registry coverage only: whether the registry read covered every row
+    (only ``true`` proves registry absence). History gaps do not affect ``complete``, ``total`` or
+    ``remaining``; missing ``has_thread_activity`` remains unknown while ``catalog_revision`` still
+    tracks registry, order and history coverage. Only ``null`` ``next_key`` ends the readable slice.
+    ``total`` counts all matches and ``remaining`` counts ordinary matches past this page even if
+    present in ``keep`` (both ``null`` when ``complete`` is ``false``)."""
+
+    projects: List[ProjectSummary]
+    basis: Literal["message", "activity"]
+    next_key: Optional[str]
+    complete: bool
+    remaining: Optional[int]
+    total: Optional[int]
+    catalog_revision: Optional[str]
+    profile_scope: NotRequired[str]
 
 
 class ProjectCreateResponse(TypedDict):
@@ -1279,7 +1368,7 @@ __all__ = [
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupSpendingLimit", "SetupBootstrap", "OnboardingBootstrapResponse",
     "OnboardingProgramFailure",
-    "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
+    "FastBindIds", "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
@@ -1294,6 +1383,7 @@ __all__ = [
     "CircleSummary", "CircleCreateRequest", "CircleUpdateRequest", "CircleDeleteRequest",
     "SettingsSecretRequest", "SettingsSecretResponse", "ChatUploadDeleteRequest", "ChatUploadDeleteResponse",
     "ProjectListResponse", "ProjectCreateResponse", "ProjectUpdateRequest", "ProjectUpdateResponse",
+    "ProjectPageRequest", "ProjectSummary", "ProjectPageResponse",
     "ProjectFromTaskRequest", "ProjectTaskBinding", "ProjectFromTaskResponse",
     "FileBrowserEntry", "FileBrowserListResponse", "FileBrowserReadResponse", "FileMkdirRequest", "FileWriteRequest", "FilePathRequest",
     "FileTransferRequest", "FileChangeResponse", "FilePathExistsResponse",

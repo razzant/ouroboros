@@ -386,6 +386,18 @@ BROKEN_READ = "<script>document.elementsFromPoint = () => { throw new Error('inj
 
 
 @pytest.mark.parametrize("engine", ENGINES)
+def test_a_place_no_sidebar_row_opens_is_said_to_be_not_walked(engine):
+    """Places stand in the window over the rooms (web/modules/place_window.js); one behind another's door has no row."""
+    place = '<section id="place-window"><section class="page" id="page-skills"></section></section>'
+    with browser(engine) as instance:
+        page = instance.new_page(viewport={"width": 800, "height": 600})
+        page.set_content(WALK.replace("%s", place))
+        views = checks.measure_pages(page, "fixture")
+    assert [(view["page"], view.get("not_walked")) for view in views] == [
+        ("files", None), ("skills", "no sidebar row opens it")], (engine, views)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 def test_a_cover_read_that_fails_leaves_the_line_measured_and_names_the_error(engine):
     with browser(engine) as instance:
         readings = []

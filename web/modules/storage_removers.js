@@ -17,6 +17,7 @@ const JOB_WORDS = {
     session_scratch_release: 'Scratch release',
     engine_runtime_prune: 'Engine program copies',
     body_git: 'Git upkeep',
+    call_records: 'Compression',
 };
 const JOB_STATES = {
     done: '{job}: done',
@@ -47,10 +48,14 @@ function engineLine(fact, now) {
     return parts.join(' · ');
 }
 
-/** This place's own compression plane (task evidence, reviewer seat homes, closed log segments), never one total
- *  under two places: what it compressed, what that saved where reported, and an unfinished pass said as such. */
+const COMPRESSIONS = new Set(['record_compression', 'call_records']);
+
+/** This place's own compression plane (task evidence, reviewer seat homes, closed log segments, the calls of finished
+ *  tasks), never one total under two places: what it compressed, what that saved where reported, and an unfinished
+ *  pass said as such. */
 function compressionLine(fact, job) {
-    const files = plural(fact.compressed, '{n} file compressed', '{count} files compressed');
+    const files = fact.id === 'call_records' ? plural(fact.compressed, '{n} finished task compressed', '{count} finished tasks compressed')
+        : plural(fact.compressed, '{n} file compressed', '{count} files compressed');
     const line = isSize(fact.saved_bytes) ? fmt('{job}: {files}, {size} saved', { job, files, size: formatBytes(fact.saved_bytes) })
         : fmt('{job}: {files}', { job, files });
     return fact.state === 'pending' ? fmt('{line}, in progress', { line }) : line;
@@ -83,12 +88,12 @@ function jobPhrase(fact, now) {
         return fmt('{job}: stopped by an error ({error}, {when})', { job, error: fact.last_error.class, when: whenLabel(fact.last_error.at, now) });
     }
     const errors = fact.errors > 0 ? plural(fact.errors, '{n} error', '{count} errors') : '';
-    const compressing = fact.id === 'record_compression' && fact.state !== 'unsupported' && fact.compressed > 0;
+    const compressing = COMPRESSIONS.has(fact.id) && fact.state !== 'unsupported' && fact.compressed > 0;
     if (Array.isArray(fact.holds) || isSize(fact.released)) {  // a pass's report: what it released, what it holds and why
         // A count only from a pass that keeps one: a job that holds without counting what it released says none, never 0.
         // An unfinished compression pass that has compressed nothing in this place yet is still said as in progress.
         const head = compressing ? compressionLine(fact, job)
-            : fact.id === 'record_compression' && fact.state === 'pending' ? fmt(JOB_STATES.pending, { job })
+            : COMPRESSIONS.has(fact.id) && fact.state === 'pending' ? fmt(JOB_STATES.pending, { job })
                 : fact.at ? fmt('{job}: last change {when}', { job, when: whenLabel(fact.at, now) }) : job;
         const parts = [head,
             isSize(fact.released) ? plural(fact.released, '{n} released', '{count} released') : '',

@@ -61,26 +61,6 @@ LET_CLOSE = "() => window.__heldClosing.forEach((track) => track.play())"
 
 
 def open_nav(page, name):
-    door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
-    if door:
-        # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
-        # place that holds the door, its list back in view where one column shows a page, then the door's row.
-        open_nav(page, door)
-        opener = page.locator(f'#page-{door} [data-settings-open="page:{name}"]').first
-        while not opener.is_visible():
-            if page.locator('html').get_attribute('data-telegram-back') == 'back':
-                page.evaluate('Telegram.WebApp.BackButton.callback()')
-                rest(page)
-                continue
-            back = page.locator(f'#page-{door} .app-page-header .shell-back:visible').first
-            if not back.count():
-                break
-            back.click()
-            rest(page)
-        opener.click()
-        page.locator(f'#page-{name}').wait_for(state='visible')
-        rest(page)
-        return
     close_place(page)
     row = page.locator(f'[data-nav-page="{name}"]')
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first

@@ -1,4 +1,4 @@
-"""A direct provider's factory review seats run their ROLE's whole binding, at the consumers.
+"""A direct provider's factory review seats carry their role's route and portable tier.
 
 The provider panel is declared as roles (``provider_models.DIRECT_PROVIDER_REVIEW_ROLES``;
 MiniMax: Main, Light, Light; the others: Main once). A Light seat runs Light's binding — its ``(local)`` label and
@@ -29,7 +29,7 @@ LOCAL_SOURCE = {"LOCAL_MODEL_SOURCE": "/models/m.gguf"}
 def _seats_and_delegate(snapshot, subagent_id):
     from ouroboros.reviewer_slot_config import review_pool_rows, review_pool_slots
     from ouroboros.settings_integrity import task_settings_scope
-    from ouroboros.subagent_runtime import resolve_configured_actor_dispatch, select_subagent_snapshot
+    from ouroboros.subagent_runtime import resolve_configured_actor_dispatch, run_processing, select_subagent_snapshot
 
     with task_settings_scope(snapshot):
         settings = dict(snapshot.settings)
@@ -39,7 +39,7 @@ def _seats_and_delegate(snapshot, subagent_id):
         dispatch = resolve_configured_actor_dispatch(
             {"id": "child", "configured_subagent": row, "task_constraint": {}}, task_type="task")
     assert not dispatch.blocked
-    return seats, (dispatch.lane.model, dispatch.lane.use_local_model, row["processing_preference"])
+    return seats, (dispatch.lane.model, dispatch.lane.use_local_model, run_processing(row))
 
 
 @pytest.mark.parametrize("light, seat", [
@@ -65,15 +65,34 @@ def test_light_seats_without_a_light_binding_keep_the_panels_plain_seat(install,
     assert delegate == (model, False, "")
 
 
-@pytest.mark.parametrize("main_tier,row_tier", [("fast", "fast"), ("ultrafast", "")])
-def test_a_panel_without_light_seats_copies_only_a_tier_its_rows_can_store(install, main_tier, row_tier):
+@pytest.mark.parametrize("main_tier,row_tier", [("standard", "standard"), ("fast", ""), ("ultrafast", "")])
+def test_a_panel_without_light_seats_copies_only_portable_tiers(install, main_tier, row_tier):
     main = ANTHROPIC_DIRECT_DEFAULTS["main"]
     _write(install, {"OPENROUTER_API_KEY": "sk-or-present-key", "ANTHROPIC_API_KEY": "sk-ant-present-key",
                      "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": main, "USE_LOCAL_LIGHT": True,
                      **LOCAL_SOURCE, "OUROBOROS_PROCESSING_PREFERENCE": "economy",
                      "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": main_tier, "light": "economy"}})
-    # Global OUROBOROS_PROCESSING_PREFERENCE is retired (1A): when Main has its Main-only Ultrafast tier,
-    # the generated row stays blank (route default / work's tier) rather than borrowing a retired global.
+    # With acceleration on Main the generated row stays blank, even beside a retired global tier.
     seats, delegate = _seats_and_delegate(_task_start(), "review-1")
     assert seats == [(main, row_tier, False, "high")]
     assert delegate == (main, False, row_tier)
+
+
+def test_confirmed_main_fast_stays_bound_without_becoming_a_factory_override(install):
+    import json
+
+    from ouroboros.reviewer_slot_config import main_review_row
+    from tests._task_settings_helpers import save_role_choices
+
+    main = ANTHROPIC_DIRECT_DEFAULTS["main"]
+    _write(install, {"ANTHROPIC_API_KEY": "fixture-original", "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "",
+                     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
+                     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
+    assert main_review_row().processing_preference == ""
+    payer = save_role_choices({"main": (main, False)})["main"]
+    settings = _task_start().settings
+    seat = main_review_row()
+    assert seat.processing_preference == "fast" and seat.held_processing.revision == payer[-1]
+    rows = json.loads(settings["OUROBOROS_SUBAGENTS"])["items"]
+    assert [(row["subagent_id"], row.get("processing_preference")) for row in rows] == [
+        ("primary-builder", None), ("review-1", None)]

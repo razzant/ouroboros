@@ -103,7 +103,7 @@ def test_cli_reads_current_task_facts_and_parent_lineage_even_with_warm_caches(t
     key = (str(root), 'fit-child')
     monkeypatch.setitem(lineage, key, {**lineage[key], 'parent_task_id': ''})
     stale_bindings = {}
-    monkeypatch.setitem(bindings, str(root), (*bindings[str(root)][:3], stale_bindings))
+    monkeypatch.setitem(bindings, str(root), bindings[str(root)]._replace(rows=stale_bindings, recent={}))
     monkeypatch.setitem(rooms, str(root), (stale_bindings, {'fit-child': 0}))
     before, states = fingerprint(root), deepcopy(caches)
     consumers = store, task_store, projects_registry, message_origin

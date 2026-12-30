@@ -208,6 +208,49 @@ def test_lifecycle_job_blocking_wrapper_records_event():
     assert event["status"] == "succeeded"
 
 
+def test_install_review_delivery_releases_the_turn_and_cannot_reopen_a_returned_tool(tmp_path):
+    import gc
+    import weakref
+    from ouroboros import owner_pause, tool_custody
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.tool_context import ToolContext
+
+    class Transcript(list):
+        pass
+
+    class Agent:
+        end_reason = None
+
+    resume, observed = threading.Event(), []
+
+    def deliver():
+        if resume.wait(15):
+            observed.append(tool_custody.invocation_binding())
+            try:
+                tool_custody.external_handoff("extension_process")()
+            except owner_pause.OwnerPauseRefused as exc:
+                observed.append(str(exc))
+
+    def start():
+        agent, messages = Agent(), Transcript([{"role": "user", "content": "install"}])
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="task", messages=messages,
+                          emit_progress_fn=lambda text: setattr(agent, "progress", text))
+        with invocation_scope({"_worker_future": agent}), owner_pause.call_end_reader(ctx, lambda: agent.end_reason):
+            with owner_pause.tool_handoff(ctx, "skill_install"):
+                thread = q.start_review_delivery("install-review", deliver, task_id=ctx.task_id)
+                return thread, tool_custody.invocation_binding(), [weakref.ref(x) for x in (ctx, messages, agent)]
+
+    thread, binding, refs = start()
+    try:
+        gc.collect()
+        assert thread.is_alive() and all(ref() is None for ref in refs)
+    finally:
+        resume.set()
+        thread.join(15)
+    assert not thread.is_alive() and not q.task_review_deliveries("task")
+    assert observed == [binding, "operation_already_returned"]
+
+
 def test_lifecycle_on_finished_exception_releases_lane_and_dedupe(monkeypatch):
     _reset_queue()
     monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda *a, **k: None)

@@ -2,13 +2,13 @@
 
 import { createWS } from './modules/ws.js';
 import { apiClient, fetchJson } from './modules/api_client.js';
-import { documentScope, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused, provenScope } from './modules/chat_preview.js';
+import { documentScope, forgetProjectPreviews, previewsRefused, provenScope } from './modules/chat_preview.js';
 import { loadVersion } from './modules/utils.js';
 import { bindScrollFade, replaceScrollFade } from './modules/scroll_fade.js';
 import { initChat, createChatInstance } from './modules/chat.js';
 import { bindChatSearchKeys } from './modules/chat_search.js';
 import { createStateSnapshotSequencer, heldProjectChatIds, readStateSnapshot } from './modules/state_snapshots.js';
-import { IDLE_SUMMARY, buildProjectActivityIndex, markWords, pictureOwner, reconcileProjectRooms } from './modules/project_activity.js';
+import { IDLE_SUMMARY, buildProjectActivityIndex as indexRooms, markWords, pictureOwner, reconcileProjectRooms } from './modules/project_activity.js';
 import { markView, paintStatusMark, syncMarkPhases } from './modules/status_mark.js';
 import { createProjectsNav, whenWords } from './modules/projects_nav.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
@@ -31,6 +31,7 @@ import { createProjectPin } from './modules/project_pin.js';
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
 import { initSettings } from './modules/settings.js';
+import { isDoorId, settingsAddress } from './modules/settings_pages.js';
 import { initCostsPage } from './modules/cost_levels.js';
 import { initSkills } from './modules/skills.js';
 import { initWidgets } from './modules/widgets.js';
@@ -99,7 +100,6 @@ const beforePageLeaveHandlers = [];
 let settingsControls = null;
 let dashboardControls = null;
 let logsControls = null;
-let skillsControls = null;
 const navState = {
     activeProjectId: null,
     mobileDrawerOpen: false,
@@ -114,11 +114,11 @@ window.__ouroLayers = layers;
 syncMarkPhases(document);
 // What the owner scrolled keeps its place while hidden (page_places.js), registered before any page's own show handler.
 const restorePlaces = initPagePlaces();
-// The one window the six places open in, over everything: made before any of them mounts (place_window.js).
+// The one window the five places open in, over everything: made before any of them mounts (place_window.js).
 const placeWindow = createPlaceWindow({ app: document.getElementById('app'), layers, room: () => shownRoom(), leave: leavePlace,
     clearReturns: () => pageNavigation.clear() });
 const pageNavigation = createPageNavigation({ layers, page: () => state.activePage, capture: opener => capturePagePlace({
-    state, navState, settingsControls, dashboardControls, skillsControls, projectInstances, projectPanelTitle,
+    state, navState, settingsControls, dashboardControls, projectInstances, projectPanelTitle,
     rooms, mainChat, logsControls, restorePlaces, commitPage,
 }, opener), canLeave: key => canLeavePage(key, state, beforePageLeaveHandlers), land: () => restorePlaces.land(document.querySelector('.page.active')),
 leave: () => rooms.rememberSelection(shownRoom()), uncovered: () => placeWindow.uncovered() });
@@ -175,18 +175,15 @@ const projectUnread = (row) => unreadCount(row.visible_revision, state.projectSe
 const projectPin = createProjectPin({ sidebar: primarySidebar, nav: () => projectsNav, rows: () => lastProjectRows,
     snapshots: () => stateSnapshots, paint: paintProjectsNav, refresh: refreshProjectsNav,
     repaint: () => { knownProjectsJson = ''; renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds)); } });
-// The Projects list (projects_nav.js): the feed's rows as renderProjectsNav decides them (with their state read's
-// generation and the state's complete set of Project rooms), and, when the owner asks, every older Project by its
-// name or by Show more; a row opens through openProjectPanel. Its own list reads and confirmed changes take their
-// order from the same sequencer (`begin()` only numbers; it starts no read). An older room a find or browse shows is
-// counted while shown (its row's mark and the ☰'s; `onShown` reads nothing) and another client's read of it is asked
-// after.
+// The Projects list and the feed share a request order (`begin()` only numbers). Older rooms count toward
+// unread while shown. Only opening a room through openProjectPanel can offer a read of its messages.
 const projectsNav = createProjectsNav({ header: navProjectsHeader, list: navProjectsList,
     feed: () => lastProjectRows, feedOrder: () => projectsFeedOrder,
     nextOrder: () => stateSnapshots.begin().generation,
     reserved: () => state.projectChatIds, listableCount: () => state.projectListableCount,
     activeId: () => navState.activeProjectId, messagesRevision: () => state.projectMessagesRevision,
-    readList: readProjectList,
+    readList: options => apiClient.projectList(options), readPage: (body, options) => apiClient.projectPage(body, options),
+    profileScope: () => registryProfile(), foreignProfile: () => ws.foreignProfile?.(),
     isUnread: projectUnread,
     onListRead: () => { mergeProjectSeenRevisions(); if (projectsNav.unreadRows().length) refreshSharedProjectSeen(); },
     onShown: () => { patchProjectActivityMarkers(); },
@@ -233,7 +230,8 @@ function setMobileDrawerOpen(open, { sync = true } = {}) {
 }
 
 async function showPage(name, options = {}) {
-    const pageName = String(name || '').trim();
+    const pageName = String(name || '').trim(), moved = settingsAddress(`page:${pageName}`);
+    if (!isDoorId(moved)) return openSettings(moved, options);  // a place that is a page of Settings now (`#skills`)
     if (!document.getElementById(`page-${pageName}`)) return false;
     return pageNavigation.go(options.key || pageName, turn => commitPage(pageName, options, turn), options);
 }
@@ -280,7 +278,6 @@ async function leavePlace() {
 async function openSettings(path = '', options = {}) {
     return settingsControls ? settingsControls.open(path, options) : showPage('settings');
 }
-const openExtensions = (path = '', options = {}) => (skillsControls ? skillsControls.open(path, options) : showPage('skills'));
 
 async function openDashboardTab(tabName, options = {}) {
     return showPage('dashboard', { ...options, key: `dashboard:${tabName}`,
@@ -653,7 +650,7 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     // earlier body), and takes saved text under the profile proven as it is admitted; no repaint hears it again.
     forgetProjectPreviews(carried.filter(p => p?.lifecycle === 'deleting').map(p => p.id), registryScope());
     renderProjectsNav(data.projects || lastProjectRows, chatIds, projectActivityIndex,
-        Array.isArray(data.projects) ? generation : 0);
+        Array.isArray(data.projects) && (carried.length || projectListableCount !== null) ? generation : 0);
     if (data.task_bindings) applyTaskBindings(data.task_bindings);  // null: unchanged, never filled here
     hydrateOpenChatsFromState(data, requestedAt, dispatchOrder);
     evolution?.hydrateStateSnapshot(data);
@@ -673,7 +670,7 @@ const ctx = {
     showPage,
     isReadExposed,
     onReadingLatest: () => void acknowledgeMainAfterPaint(),
-    openSettings, openExtensions,
+    openSettings,
     openDashboardTab,
     uncovered: () => placeWindow.uncovered(),  // settles once a room a closing window still covers can take the focus
     isProjectOpening: () => projectPanelOpeningSince > 0,
@@ -876,8 +873,9 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
     }
     const from = left();
     // A registry row opens directly; resolve a reference by id before changing rooms. Only jumps need a return.
-    if (!(Number.isSafeInteger(project.chat_id) && project.chat_id > 1)) project = await resolveProjectRoom(project, navigation);
-    if (!project) return;
+    const lookup = Number.isSafeInteger(project.chat_id) && project.chat_id > 1 ? null : projectsNav.watchLookup(project);
+    if (lookup) project = await resolveProjectRoom(project, navigation, lookup);
+    if (!project || !current()) return lookup?.release();
     state.projectChatIds.add(project.chat_id);  // known from here: a refused send's notice carries no stamp (gateway/ws.py)
     projectReveals.clear();
     // perf2 P4.2: signal chat.js that a panel open is in flight so Main's
@@ -887,7 +885,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
         // One paint for the whole step (the sync below): a handover leaves the room that was on screen.
         let inst, built = false;
         const movedToChat = await showPage('chat', { map, origin: from, key: `project:${project.id}`, closeProject: false, closeDrawer: false, sync: false,
-            continues: claim, current,
+            continues: claim, current: () => current() && (!lookup || lookup.current(project)),
             enter: () => {
         // A document Main had open (a modal over the whole app) closes rather than sit over the room. Covered (a phone,
         // a finger's docked column), Main leaves with it; docked beside the room it stays on screen and live.
@@ -931,6 +929,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
         return await landInProject(project, inst, { taskId, quizId, latest, sourceReveal, answer, navigation, claim,
             forcePaint: !inst.hasPaintedHistory?.(), why: built ? { reason: 'open' } : null });
     } finally {
+        lookup?.release();
         projectPanelOpeningSince = 0;
     }
 }
@@ -1007,24 +1006,31 @@ function registryScope(answer) {
     return scope && ws.isConnected?.() !== false && ws.servingProfileScope?.() === scope ? scope : '';
 }
 
-// The registry's row for `id` in its exact answer (`?id=`), else null. No row, or one `deleting`, is its word that the
-// Project is gone or going, which takes its rooms' saved text (registryScope); an answer it cannot read says nothing.
+// Guard a read across a profile change, including an unscoped document whose socket names the serving profile.
+function registryProfile() {
+    return documentScope(document) || ws.servingProfileScope?.() || '';
+}
+
+// Only an exact, readable absence or deletion releases saved text for the profile the registry speaks for.
 function projectAnswer(id, answer) {
     const rows = answer?.projects, row = Array.isArray(rows) && rows.length === 1 && rows[0]?.id === id ? rows[0] : null;
-    if (Array.isArray(rows) && (!rows.length || row?.lifecycle === 'deleting')) forgetProjectPreviews([id], registryScope(answer));
+    if (answer?.complete !== false && Array.isArray(rows) && (!rows.length || row?.lifecycle === 'deleting')) {
+        forgetProjectPreviews([id], registryScope(answer));
+    }
     return row;
 }
 
-// A Project named by its id alone (a reference, a portal, a completion row, a row older than the feed) opens its own
-// room or none: the registry's row for that id (CLIENT_CONTRACT §6). A later navigation, a close or another page
-// supersedes the read; a missing, deleting or unreadable answer keeps the room on screen and says so. Never Main.
-async function resolveProjectRoom(project, navigation) {
-    const name = project.name || project.id;
+// Resolve every reference by id before leaving this room. An older sidebar row must still name the same address.
+async function resolveProjectRoom(project, navigation, lookup) {
+    const name = project.name || project.id, scope = registryProfile(), socket = ws.ws;
     let answer = null, error = '';
     try { answer = await apiClient.projectById(project.id); } catch (err) { error = err?.message || 'unknown error'; }
-    const rows = answer?.projects, room = projectAnswer(project.id, answer);
     if (navigation !== projectNavigationGeneration) return null;
-    const valid = room && Number.isSafeInteger(room.chat_id) && room.chat_id > 1;
+    if (answer && !lookup.current(answer.projects?.[0])) error = fmt('the project could not be confirmed. Try again.');
+    if (error || scope !== registryProfile() || socket !== ws.ws || ws.foreignProfile?.() || !lookup.agrees(answer)) answer = null;
+    const rows = answer?.projects, room = projectAnswer(project.id, answer);
+    const valid = room && Number.isSafeInteger(room.chat_id) && room.chat_id > 1
+        && (!scope || !answer.profile_scope || answer.profile_scope === scope);
     if (valid && room.lifecycle === 'active') return room;
     if (!error && !(Array.isArray(rows) && (rows.length === 0 || (valid && room.lifecycle === 'deleting')))) {
         error = fmt('the answer could not be read');
@@ -1177,34 +1183,29 @@ document.addEventListener('mousedown', (event) => {
     if (!navState.activeProjectId && projectPanel && !projectPanel.hidden) event.preventDefault();
 });
 
-// The registry's list of every Project (Find a project, Show more: projects_nav.js): one that says it is complete
-// under the profile it names takes that profile's saved text of the Projects it omits (chat_preview.js).
-async function readProjectList(options) {
-    const asked = Date.now(), data = await apiClient.projectList(options);
-    forgetUnlistedProjectPreviews(data, asked);
-    return data;
+// Legacy registries may list a Project numbered 1. Main's work can never describe it.
+function buildProjectActivityIndex(rooms, chats, rows) {
+    if (!rooms?.has('1')) return indexRooms(rooms, chats, rows);
+    const projects = new Map(rooms);
+    projects.delete('1');
+    return indexRooms(projects, chats, rows);
 }
 
 function renderProjectsNav(projects, projectChatIds, activityIndex = projectActivityIndex, readOrder = 0) {
     const all = projects || [];
-    // Isolation fan-out SSOT: recognize EVERY registered project chat_id (incl.
-    // file-less / no-activity / beyond the sidebar summary cap), matching the
-    // backend reserved_project_chat_ids, so chat.js::isMyThread never treats a
-    // project frame as a main-thread frame on the live WS path. Prefer the
-    // COMPLETE /api/state `project_chat_ids` (uncapped); fall back to the (capped)
-    // projects array only before one was held (heldProjectChatIds). Sidebar visibility is a
-    // SEPARATE concern (the filtered `rows` below).
+    // Fan-out isolates every reserved Project, even outside the feed. Fall back to feed addresses only until
+    // the first complete set (heldProjectChatIds). A legacy Project numbered 1 cannot reserve Main.
     const completeChatIds = Array.isArray(projectChatIds)
         ? projectChatIds
         : all.map(p => Number(p && p.chat_id) || 0);
-    state.projectChatIds = new Set(completeChatIds.map(Number).filter(Boolean));
+    state.projectChatIds = new Set(completeChatIds.map(Number).filter(chat => chat > 1));
     // Every active Project is visible, including a newly-created empty room. Unread is a monotonic revision
     // comparison, never a timestamp race. The list's order is projects_nav.js's (pins, then the newest message).
     const rows = all
         .filter(p => p && p.id && ['active', 'deleting'].includes(String(p.lifecycle || 'active')))
         .map(p => ({
             ...p,
-            _unread: String(p.lifecycle || 'active') === 'active' && projectUnread(p),
+            _unread: p.chat_id !== 1 && String(p.lifecycle || 'active') === 'active' && projectUnread(p),
         }));
     if (rows.some(p => p.id === navState.activeProjectId && p.lifecycle === 'deleting')) {
         closeProjectPanel();
@@ -1213,8 +1214,9 @@ function renderProjectsNav(projects, projectChatIds, activityIndex = projectActi
     // again); absence from this bounded list never does. Its saved text leaves only as a state read admits the word.
     const going = rows.filter(p => p.lifecycle === 'deleting').map(p => p.id);
     rooms.forget(...going);
-    const json = JSON.stringify([state.projectMessagesRevision, ...rows.map(p => [p.id, p.name, p.chat_id, p.lifecycle,
-        p.visible_revision, p._unread, p.delete_error, p.pinned === true, p.last_message_at, p.last_message_source])]);  // a moved time repaints
+    const json = JSON.stringify([state.projectMessagesRevision, state.projectListableCount, ...rows.map(p => [p.id, p.name, p.chat_id, p.lifecycle,
+        p.visible_revision, p._unread, p.delete_error, p.pinned === true, p.last_message_at, p.last_message_source,
+        p.last_active_at || p.updated_at || p.created_at])]);  // a moved time repaints
     if (readOrder) projectsFeedOrder = readOrder;  // with its rows: nothing reads the one under the other's order
     // Activity is a projection over the existing census and must not rebuild
     // the keyed menu: replacing rows here would steal focus from an open menu,
@@ -1406,7 +1408,7 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
             } else refreshProjectsNav();
             // A delete the core answered is going away even if it is gone before a read shows it `deleting`.
             if (change.authoritative && change.lifecycle === 'deleting') forgetProjectPreviews([change.projectId], registryScope());
-            projectsNav.refresh();  // a row beyond the feed takes its new name or lifecycle from the registry's list
+            projectsNav.refresh(change.projectId);  // a row beyond the feed takes its new name or lifecycle from the registry's list
             knownProjectsJson = '';
         },
     });
@@ -1428,7 +1430,7 @@ document.getElementById('nav-projects-add')?.addEventListener('click', async (ev
     });
     if (project?.id) {
         // Fan-out learns the new thread immediately; then open its room.
-        if (Number(project.chat_id)) state.projectChatIds.add(Number(project.chat_id));
+        if (Number(project.chat_id) > 1) state.projectChatIds.add(Number(project.chat_id));
         await refreshProjectsNav();
         openProjectPanel(project);
     }
@@ -1505,31 +1507,29 @@ ws.on('open', ({ offerStateRead } = {}) => {
 ws.on('close', () => {
     activitySocketDisconnected = true;
     // A first connection that fails ended nothing: over HTTP the page still learns its Projects and budget.
-    if (ws.previouslyConnected()) stateSnapshots.retire();
+    if (ws.previouslyConnected()) { stateSnapshots.retire(); projectsNav.disconnected?.(); }
     markProjectActivityUnknown();
 });
-// A backend-created project (e.g. the agent's promote_chat_to_task tool) pushes
-// this so the live WS fan-out learns the new project chat_id immediately, instead
-// of waiting for the periodic poll and misrouting early frames into the main chat.
-// Add the chat_id SYNCHRONOUSLY from the payload so fan-out is correct before the
-// async /api/state refresh returns; then refresh the full nav/list.
+// Teach fan-out a newly created Project's chat_id synchronously: a frame can arrive before the next state read.
 ws.on('projects_changed', (msg) => {
     const cid = Number(msg && msg.chat_id) || 0;
-    if (cid) state.projectChatIds.add(cid);
+    if (cid > 1) state.projectChatIds.add(cid);
     const openId = navState.activeProjectId, room = projectInstances.get(openId);
-    if (openId) {
-        // A complete-list refresh may not include the open room. Re-read its exact registry row so a deletion started
-        // elsewhere cannot leave a panel with a title for a room that no longer exists. Read failures keep the panel, an
-        // answer without its list too: neither proves a deletion. The answer is about this room, so it holds while the
-        // very same room is the open one, whatever else was navigated meanwhile.
+    if (openId && room) {
+        // A page may omit the open room. Only its exact registry answer can close this same instance.
+        const lookup = { socket: ws.ws, scope: registryProfile() };
+        room.registryRead = lookup;
         void apiClient.projectById(openId).then((data) => {
+            if (room.registryRead !== lookup || lookup.socket !== ws.ws || lookup.scope !== registryProfile()
+                || data?.complete === false || ws.foreignProfile?.()
+                || (data?.profile_scope && lookup.scope && data.profile_scope !== lookup.scope)) return;
             const row = projectAnswer(openId, data);
             if (navState.activeProjectId !== openId || projectInstances.get(openId) !== room) return;
             if (row?.lifecycle === 'deleting' || (Array.isArray(data?.projects) && !data.projects.length)) closeProjectPanel();
         }).catch(() => {});
     }
     refreshProjectsNav();
-    projectsNav.refresh();
+    projectsNav.refresh(msg?.project_id, cid);
 });
 // The page's state read, only while the page is shown: every 3 s while a room is on screen (Main or a Project), every
 // 20 s on any other page; none while hidden, and once when shown again (the visibilitychange listener above).
@@ -1545,7 +1545,7 @@ initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity'
 initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness'), onTabAnswer: tabAnswer('consciousness') });
 const costs = initCostsPage({ ...ctx, layers, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
 const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage'), onTabAnswer: tabAnswer('storage') });
-skillsControls = initSkills({ ...ctx, layers });
+initSkills({ ...ctx, hold: settingsControls.hold });
 initWidgets(ctx);
 initCircles(ctx);
 const updateStatus = initUpdateStatus({ ...ctx, onStatus: dashboardControls.noteUpdateStatus });

@@ -506,6 +506,17 @@ def _phase_owner(root, task_id, wait_id, operation_wait):
     return post_task_model_wait(root, task_id)
 
 
+def _persisted_switch(settings, role, action, fallback_from):
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, _parse_model_list, apply_model_role_override
+
+    updated = apply_model_role_override(settings, role=role, model=action["model"],
+                                        credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
+    if fallback_from is not None:
+        # The writer owns one indexed replacement, not a reorder, even if two models become equal.
+        fallback_from[:] = range(len(_parse_model_list(updated[MODEL_ROLE_SETTINGS["fallback"]])))
+    return updated
+
+
 def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
     from ouroboros.gateway.owner_settings import (
         BindingRefused, CommitBoundary, SettingsDocumentBusy, SettingsDocumentUnreadable,
@@ -513,6 +524,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
     )
     from ouroboros.owner_mailbox import KIND_MODEL_WAIT, write_owner_message
     from ouroboros.remote_recipients import CONFIRMATION_FIELD, RecipientPreview, RecipientsUnconfirmed, current_answer, owner_answer
+    from ouroboros.settings_tier_boot import ProcessingUpdatePending
 
     # The owner's answer about a server engine rides beside the decision (answer_model_wait_decision), never in it.
     body = {key: value for key, value in body.items() if key != CONFIRMATION_FIELD} if isinstance(body, dict) else body
@@ -674,7 +686,7 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
         if not applied:
             if action.get("persist_role"):
                 from ouroboros.gateway.owner_settings import _owner_update_settings
-                from ouroboros.model_slots import MODEL_ROLE_SETTINGS, apply_model_role_override, model_role_setting_keys
+                from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_setting_keys
 
                 if row.get("saved_request_id") != action["request_id"]:
                     role = row["role"]
@@ -709,6 +721,8 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                                                 can_commit=can_commit)
                         return boundary.committed
 
+                    fallback_from = [] if role.startswith("fallback:") else None
+
                     def transform(settings):
                         nonlocal row
                         row = mutate(wait_id, lambda previous: None)
@@ -720,15 +734,13 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                             return None
                         if row.get(_UNWRITTEN_SETTINGS) != action["request_id"]:
                             raise _unconfirmed_settings_save(row)
-                        return apply_model_role_override(
-                            settings, role=role, model=action["model"],
-                            credential_profile_id=action["credential_profile_id"], use_local=action["use_local"])
+                        return _persisted_switch(settings, role, action, fallback_from)
 
                     with settings_document_mutation():  # a chosen model and locality are authored, the shown default included
                         try:
                             record_settings_change(request, _owner_update_settings(  # the writer's receipt, as Settings
                                 transform, boundary=boundary, commit_if_current=save_role, allow_safety_lowering=True,
-                                authored_keys=model_role_setting_keys(role),
+                                authored_keys=model_role_setting_keys(role), fallback_from=fallback_from,
                                 role_options=role.partition(":")[0] if role.partition(":")[0] in MODEL_ROLE_SETTINGS else ""))
                         except Exception:
                             if not direct_delivery:
@@ -775,11 +787,9 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                              "state": row["state"], "wait": served_wait(row), "duplicate": duplicate, "applied": applied,
                              "saved": saved()},
                             status_code=200 if duplicate else 202)
-    except BindingRefused as error:
-        applied = claim_as_it_is()
-        return json_error(f"{error} To switch only this task, uncheck ‘Also save this role in Settings’.",
-                          400, ok=False, reason_code="main_binding_invalid", wait=served_wait(row),
-                          applied=applied, saved=saved())
+    except (BindingRefused, ProcessingUpdatePending) as error:
+        applied, persisted = claim_as_it_is(), saved()
+        return _binding_write_refusal(error, row, served_wait(row), applied, persisted)
     except (RecipientsUnconfirmed, RecipientPreview) as error:  # nothing saved or claimed: the card shows what goes there
         applied = claim_as_it_is()
         return json_error(str(error), 409, ok=False, reason_code=error.code, recipients=error.view,
@@ -804,6 +814,18 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
                 message = "Settings could not be read. This attempt did not save your choice. Repair the file before retrying."
         return json_error(message, 503, ok=False, reason_code="model_wait_decision_failed", wait=served_wait(row),
                           applied=applied, saved=saved(lock_refused=isinstance(error, SettingsDocumentBusy)))
+
+
+def _binding_write_refusal(error, row, wait, applied, persisted):
+    from ouroboros.settings_tier_boot import CODE as PROCESSING_PENDING, ProcessingUpdatePending
+
+    updating = isinstance(error, ProcessingUpdatePending)
+    message = str(error)
+    if not applied and persisted is False and row.get("state") == "waiting" and not row.get("pending_action"):
+        message += " To switch only this task, uncheck ‘Also save this role in Settings’."
+    return json_error(message, 409 if updating else 400, ok=False,
+                      reason_code=PROCESSING_PENDING if updating else "main_binding_invalid",
+                      wait=wait, applied=applied, saved=persisted)
 
 
 def _with_recipient(action: dict, task: dict, current: dict, root: Any, task_id: str) -> dict:
