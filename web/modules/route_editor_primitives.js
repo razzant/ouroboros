@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
-import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
+import { gatewayPreset } from './gateway_presets.js';
 import { KIMI, isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
@@ -239,8 +239,8 @@ export function apiBareLabel(id, providerProfiles = {}, connections = []) {
     return bare ? String(bare) : apiProviderLabel(id, providerProfiles, connections);
 }
 
-/** The preset of a key with one fixed address (a Kimi plan or Hopscotch), by its profile; null for any other key. */
-export const fixedKeyPreset = (row) => kimiRowPlan(row) || (isHopscotchRow(row) ? HOPSCOTCH : null);
+/** The preset of a key with one fixed address (a Kimi plan or gateway), by its profile; null for any other key. */
+export const fixedKeyPreset = (row) => kimiRowPlan(row) || gatewayPreset(row);
 
 /** Whether a saved row can serve, as provider_connections.py judges it: a profile this build does not know never does. */
 export function namedConnectionConfigured(row) {
@@ -293,14 +293,15 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
 
 // A Kimi key carries its plan and the setup contract's effort rules. `label` ends with what pays; `bareLabel` leaves
 // that fact to the model list. `choiceLabel` leads with the plan so the compact Source control can clip the name last.
-// Lead with Hopscotch in that control too, eliding the lead only for the exact default label.
+// Lead with the gateway in that control too, eliding the lead only for the exact default label.
 function profiledKey(row, providerProfiles, label) {
     const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
     if (plan) return { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
         choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` };
-    if (!isHopscotchRow(row)) return { label };
+    const gateway = gatewayPreset(row);
+    if (!gateway) return { label };
     const own = String(row.label ?? '').trim() || row.name;
-    return { profile: HOPSCOTCH.profile, label, choiceLabel: own === HOPSCOTCH.title ? own : `${HOPSCOTCH.title} · ${own}` };
+    return { profile: gateway.profile, label, choiceLabel: own === gateway.title ? own : `${gateway.title} · ${own}` };
 }
 
 /** The rows of `OUROBOROS_CONNECTIONS`: its list, or that list's JSON text; [] for anything else. A profiled

@@ -1,4 +1,4 @@
-"""Hopscotch (#5878): an OpenAI Compatible key of this profile, at its one address, with GLM's own request dialect.
+"""Fixed-address gateway connections: shared key binding, discovery and Test, plus Hopscotch's GLM dialect.
 
 Catalog facts reported in #5878 (GET https://api.hopscotchlabs.ai/v1/models, 2026-12-21): ids are pinned
 ``vendor/model`` (Hopscotch's API refuses a bare id); one list carries every surface and each row's
@@ -53,6 +53,47 @@ def sent(wire, model, row=ROW, **kwargs):
     chat(route(model, row), [text("system", "rules"), text("user", "read it")], tools=TOOLS, **kwargs)
     request, body = wire.requests[-1]
     return request, body, json.dumps(body)
+
+
+XINDU = {"kind": "openai-compatible", "name": "desk", "profile": "xindu",
+         "base_url": "https://xindu.xyz/v1", "api_key": "synthetic-xindu-key"}
+
+
+def test_xindu_uses_only_the_selected_key_for_discovery_and_chat(stub, monkeypatch):
+    server, async_client = stub
+    model = "gpt-6.3-astra"
+    server.catalog = {"id": model}
+    monkeypatch.setattr(provider_api, "env_proxies_configured", lambda: False)
+    selection = route(model, XINDU)
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([XINDU]))
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
+
+    async def read():
+        [(source, load)] = provider_api._provider_specs(settings(rows=[XINDU]))
+        assert source["id"] == "openai-compatible@desk"
+        async with async_client(transport=httpx.MockTransport(server)) as client:
+            return await load(client)
+
+    [item] = asyncio.run(read())
+    assert item["value"] == selection
+    chat(selection)
+    assert [(request.method, str(request.url)) for request, _ in server.requests] == [
+        ("GET", "https://xindu.xyz/v1/models"), ("POST", "https://xindu.xyz/v1/chat/completions"),
+    ]
+    for request, _ in server.requests:
+        assert request.headers.get_list("authorization") == ["Bearer synthetic-xindu-key"]
+        assert not {"openai-organization", "x-ambient"} & set(request.headers)
+    assert server.requests[-1][1]["model"] == model
+
+
+def test_xindu_refuses_a_missing_key_or_a_changed_endpoint_before_dispatch(stub, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
+    for row in [{**XINDU, "api_key": "  "}, {**XINDU, "base_url": "https://other.invalid/v1"}]:
+        doc = settings(rows=[row])
+        assert not provider_api._provider_specs(doc)
+        with pytest.raises(ConnectionUnavailable):
+            resolve_target(route("claude-opus-5-6", row), doc)
+    assert not stub[0].requests
 
 
 def test_the_exact_glm_ids_are_the_measured_ones():
@@ -188,7 +229,7 @@ def test_the_key_stays_at_its_own_address(wire):
     assert {request.url.host for request, _body in wire.requests} == {"api.hopscotchlabs.ai"}
 
 
-@pytest.mark.parametrize("before,after", [(ROW, KIMI), (KIMI, ROW)])
+@pytest.mark.parametrize("before,after", [(ROW, KIMI), (KIMI, ROW), (XINDU, ROW), (ROW, XINDU)])
 def test_a_kept_key_never_moves_to_another_service(before, after):
     from ouroboros.gateway.secret_rows import ProfileKeyMoved, mask_connections, rehydrate_connections
 
@@ -212,6 +253,16 @@ def _test_connection(stub, monkeypatch, model, row=ROW, *, overrides=None):
     reply = asyncio.run(press())
     assert reply.status_code == 200
     return reply.json()
+
+
+def test_xindu_test_waits_for_a_chosen_model_and_reports_the_one_sent(stub, monkeypatch):
+    refused = _test_connection(stub, monkeypatch, "", XINDU)
+    assert not refused["ok"] and "Xindu" in refused["error"] and not stub[0].requests
+    model = "gemini-4-argon"
+    result = _test_connection(stub, monkeypatch, model, XINDU)
+    assert result["ok"] and result["model"] == model
+    [(request, body)] = stub[0].requests
+    assert str(request.url) == "https://xindu.xyz/v1/chat/completions" and body["model"] == model
 
 
 def test_hopscotch_test_names_the_key_and_where_to_choose_its_model(stub, monkeypatch):

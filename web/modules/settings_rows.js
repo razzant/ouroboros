@@ -629,6 +629,8 @@ export const SEARCH_DOORS = [
         aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },
     { id: 'door:hopscotch', name: 'Hopscotch', where: 'Accounts and keys › More providers', to: 'accounts/key/new/hopscotch', glyph: 'key',
         aliases: ['Hopscotch key', 'Hopscotch Labs', 'More providers'] },
+    { id: 'door:xindu', name: 'Xindu', where: 'Accounts and keys › More providers', to: 'accounts/key/new/xindu', glyph: 'key',
+        aliases: ['Xindu key', 'More providers'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

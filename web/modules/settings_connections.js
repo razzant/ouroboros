@@ -12,7 +12,7 @@ import { fmt, tx } from './i18n.js';
 import { apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText, connectionRows, fixedKeyPreset } from './route_editor_primitives.js';
 import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { KIMI, KIMI_PLANS, kimiDraftProblem, kimiFormCard, kimiPlan, kimiRowPlan } from './kimi_code_preset.js';
-import { HOPSCOTCH, hopscotchDraftProblem, hopscotchFormCard, isHopscotchRow } from './hopscotch_preset.js';
+import { GATEWAYS, gatewayDraftProblem, gatewayFormCard, gatewayPreset } from './gateway_presets.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { CONFIRMS, MASKED, STALE_DISCARD, bindSettingRows, commitSetting, isKeyMask, onSettingsRead, outcomeLine, readSettings, setButtonBusy,
     settingsReadSnapshot, settingsRow, sinceWords } from './settings_controls.js';
@@ -26,8 +26,8 @@ import { PROVIDER_CARDS, choiceWords, connectionConsentHtml, connectionFieldsHtm
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-const presetForm = (card, preset) => (preset === HOPSCOTCH ? hopscotchFormCard(card) : preset ? kimiFormCard(card, preset) : card);
-const presetLacks = (preset, ...typed) => (preset === HOPSCOTCH ? hopscotchDraftProblem(...typed) : kimiDraftProblem(preset, ...typed));
+const presetForm = (card, preset) => (GATEWAYS.includes(preset) ? gatewayFormCard(card, preset) : preset ? kimiFormCard(card, preset) : card);
+const presetLacks = (preset, ...typed) => (GATEWAYS.includes(preset) ? gatewayDraftProblem(preset, ...typed) : kimiDraftProblem(preset, ...typed));
 // Its new key's name ends in six random characters its draft keeps until saved (`connectionNameFor`): a route left on a
 // removed key of the same label, by a role, an agent, a Project or Safety's check, never reaches the new key.
 const freshSuffix = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => (byte % 36).toString(36)).join('');
@@ -113,7 +113,7 @@ const keyFacts = (doc, id) => doc?._meta?.connections?.find?.((row) => row.id ==
 
 /** `accounts/key/<kind>[/<name>]` as `{ kind, name }`, `accounts/key/new` as `{ fresh: true }`; null for neither. */
 export function parseKeyPath(path) {
-    const preset = [...KIMI_PLANS, HOPSCOTCH].find((each) => path === each.path);  // its own link starts a new key of it
+    const preset = [...KIMI_PLANS, ...GATEWAYS].find((each) => path === each.path);  // its own link starts a new key of it
     if (preset) return { kind: preset.kind, name: '', fresh: true, preset };
     const [family, word, kind = '', ...rest] = String(path || '').split('/');
     if (family !== 'accounts' || word !== 'key') return null;
@@ -127,7 +127,7 @@ export function parseKeyPath(path) {
 const keyName = (kind, name = '') => `${apiProviderLabel(kind)} · ${name ? connectionLabel(keyId(kind, name)) : 'Default'}`;
 export function keyTitle(path) {
     const key = parseKeyPath(path);
-    return !key ? 'API key' : key.fresh ? (key.preset === HOPSCOTCH ? HOPSCOTCH.title : key.preset ? KIMI.title : 'New key') : keyName(key.kind, key.name);
+    return !key ? 'API key' : key.fresh ? (GATEWAYS.includes(key.preset) ? key.preset.title : key.preset ? KIMI.title : 'New key') : keyName(key.kind, key.name);
 }
 
 /** Who names a key, as one line: its roles and agents, or that none does. */
@@ -146,7 +146,7 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
     adoptConnectionLabels(settings?._meta?.connections);
     const rows = connectionRows(settings?.[CONNECTIONS_KEY]);
     const keys = [];
-    const more = [KIMI, HOPSCOTCH];
+    const more = [KIMI, ...GATEWAYS];
     for (const entry of apiConnections(settings)) {
         const card = cardOf(entry.kind);
         if (!card) continue;
@@ -154,7 +154,7 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
         const fixed = checkerUses(deployment, entry.id);
         const revision = keyFacts(settings, entry.id)?.edit_revision;
         const address = entry.source !== 'environment' && entry.builtin && entry.kind === 'openai-compatible' ? legacy : '';
-        const lastTest = tests.get(entry.id);
+        const lastTest = tests.get(entry.id), gateway = gatewayPreset(entry);
         const test = lastTest?.revision === revision ? lastTest : null;
         const chip = keyHeadChip({ fixed, test, configured: entry.configured, refused: entry.refusal_episode || null });
         // Put the exact dispatched model first in the head's meta text so it travels with the verdict without widening its chip.
@@ -166,7 +166,7 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
             id: entry.id, kind: entry.kind, name: entry.builtin ? '' : entry.name, card, enabled: entry.enabled, fixed, revision,
             path: keyPath(entry.kind, entry.builtin ? '' : entry.name),
             title: keyName(entry.kind, entry.builtin ? '' : entry.name),
-            meta: [tested, from, kimiRowPlan(entry) && `${KIMI.title} ${kimiRowPlan(entry).pay}`, isHopscotchRow(entry) && `${HOPSCOTCH.title} key`, ...chosen, usedWords(usage.get(entry.id))].filter(Boolean).join(' · '),
+            meta: [tested, from, kimiRowPlan(entry) && `${KIMI.title} ${kimiRowPlan(entry).pay}`, gateway && `${gateway.title} key`, ...chosen, usedWords(usage.get(entry.id))].filter(Boolean).join(' · '),
             chip,
         });
     }
@@ -242,8 +242,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     let latestRead = null, paintedRead = null;
     let asRead = '';        // the stored row this form was drawn from: a save over a newer one is refused
     let kind = key.kind || PROVIDER_CARDS[0].kind;
-    let preset = key.preset || null;  // QwenCloud's choice or Kimi Code's page: an OpenAI Compatible draft it fills, checks and saves with its profile
-    let rows = null, suffix = freshSuffix();  // a new Kimi key's name ends in `suffix`, drawn again for the next key once one is added
+    let preset = key.preset || null;  // A named preset starts an OpenAI Compatible draft with its own profile
+    let rows = null, suffix = freshSuffix();  // a new fixed-address key's name ends in `suffix`, drawn again for the next key once one is added
     let generation = 0;     // an edit ends the Test in flight
     let dirty = false, conflicted = false, pending = '';
     let switchOn = true, switchRevision = '', fieldFacts = '', refusalBanner = '';
@@ -415,13 +415,13 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const form = connectionFieldsHtml(formCard, builtin ? {} : { uid, name: key.name, label: stored?.label, values: stored || {}, draft: key.fresh }, { choices: true });
         withheld = '';
         const provider = key.fresh && !key.preset ? `<div class="form-field ui-field"><label for="${uid}-kind">Provider</label><select id="${uid}-kind" class="ui-control" data-key-kind>${
-            withQwenCloudChoice(PROVIDER_CARDS).flatMap((pair) => (pair[0] === QWENCLOUD.choice ? [pair, [KIMI.choice, KIMI.title], [HOPSCOTCH.choice, HOPSCOTCH.title]] : [pair]))
+            withQwenCloudChoice(PROVIDER_CARDS).flatMap((pair) => (pair[0] === QWENCLOUD.choice ? [pair, [KIMI.choice, KIMI.title], ...GATEWAYS.map(({ choice, title }) => [choice, title])] : [pair]))
                 .map(([value, title]) => `<option value="${value}"${value === (KIMI_PLANS.includes(preset) ? KIMI.choice : preset?.choice || kind) ? ' selected' : ''}>${escapeHtml(title)}</option>`).join('')}</select></div>` : '';
         editor.innerHTML = `<p class="settings-page-lead" data-key-lead></p>
             <section class="ui-card settings-card accounts-key" data-connection-row data-kind="${kind}"${builtin ? ` data-builtin="1" data-setting-row="accounts:key:${kind}"` : ` data-uid="${uid}" data-name="${escapeHtml(key.name)}"${key.fresh ? ' data-draft="1"' : ''}`}>
                 <div class="accounts-key-form">${provider}${form}${connectionConsentHtml(card())}</div>
                 <p class="settings-card-note" data-connection-unidentified hidden></p>
-                ${!key.fresh && formCard.profile === HOPSCOTCH.profile ? '<p class="settings-card-note" data-connection-cache hidden></p>' : ''}
+                ${!key.fresh && GATEWAYS.includes(fixedKey()) ? '<p class="settings-card-note" data-connection-cache hidden></p>' : ''}
                 <p class="settings-card-note" data-key-fixed${fixed ? '' : ' hidden'}>Set by your organization: its Safety Supervisor sends through this key.</p>
                 <p class="settings-card-note" data-connection-fixed-fields hidden></p>
                 <div data-key-refusal-host></div>
@@ -474,7 +474,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     // The box, the note and the Test's word, painted from what is known now; a moved draft offers the box only for what a Test of it found.
     const paintServer = () => {
         paintServerCheck(container, { entry: key.fresh ? null : listed(), outcome: withheld, moved: moved() });
-        if (key.fresh || fixedKey() !== HOPSCOTCH) return;
+        if (key.fresh || !GATEWAYS.includes(fixedKey())) return;
         const latest = factsIn(latestRead || settings), revision = binding();
         paintCacheHints(container, revision && latest?.edit_revision === revision && !card().fields.some(changed) ? latest : null);
     };
@@ -530,7 +530,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const lacking = presetProblem();  // nothing is sent while the draft has no key or no QwenCloud region's address
         if (lacking) { lacking.input?.setAttribute('aria-invalid', 'true'); say({ text: `Not tested. ${lacking.message}`, tone: 'danger' }); return; }
         const sent = generation, request = testRequest();
-        const choices = fixedKey() === HOPSCOTCH ? connectionTestChoices(latestRead || settings, id()) : '';
+        const choices = GATEWAYS.includes(fixedKey()) ? connectionTestChoices(latestRead || settings, id()) : '';
         const asSaved = !key.fresh && !card().fields.some(changed) && consentValue() === null;  // no typed key, address or consent
         testing = request;
         setButtonBusy(button, true);
@@ -555,9 +555,9 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (!current) return;
         if (conflicted) { say(verdict); return; }
         // The list's head says it short, of the key as saved alone (a draft's verdict stays here); the key's own line carries the server's words.
-        // For Hopscotch only a verdict with a model belongs to the key. The other outcomes are advice for this editor.
-        const model = fixedKey() === HOPSCOTCH && typeof answered?.model === 'string' ? answered.model.trim() : '';
-        const editorOnly = fixedKey() === HOPSCOTCH && !model;
+        // For a gateway only a verdict with a model belongs to the key. The other outcomes are advice for this editor.
+        const model = GATEWAYS.includes(fixedKey()) && typeof answered?.model === 'string' ? answered.model.trim() : '';
+        const editorOnly = GATEWAYS.includes(fixedKey()) && !model;
         if (editorOnly && choices !== connectionTestChoices(latestRead || settings, id())) { say(null); return; }
         if (asSaved && !moved()) {
             if (editorOnly) TESTS.delete(id());
@@ -573,7 +573,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         paintServer();
     }
 
-    /** What a QwenCloud or Kimi draft lacks before a Save or Test sends anything (its preset's `…DraftProblem`), as `{ input, message }`; null. */
+    /** What a profiled draft lacks before a Save or Test sends anything (its preset's `…DraftProblem`), as `{ input, message }`; null. */
     function presetProblem() {
         if (!fixedKey() && !qwen()) return null;
         const [address, secret] = [fieldOf('base_url'), fieldOf('api_key')];
@@ -963,7 +963,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     };
     const onChange = (event) => {
         if (pending || !event.target?.matches?.('[data-key-kind]')) return;
-        preset = event.target.value === QWENCLOUD.choice ? QWENCLOUD : event.target.value === KIMI.choice ? kimiPlan(KIMI.profile) : event.target.value === HOPSCOTCH.choice ? HOPSCOTCH : null;
+        preset = event.target.value === QWENCLOUD.choice ? QWENCLOUD : event.target.value === KIMI.choice ? kimiPlan(KIMI.profile) : GATEWAYS.find((gateway) => gateway.choice === event.target.value) || null;
         kind = preset?.kind || event.target.value;
         draw();
         edited();

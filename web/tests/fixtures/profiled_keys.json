@@ -1,4 +1,7 @@
 [
+  {"case": "a Xindu key at its own endpoint", "rows": [{"kind": "openai-compatible", "name": "team", "profile": "xindu", "base_url": "https://xindu.xyz/v1", "api_key": "k"}], "configured": ["team"], "profile": "openai-compatible"},
+  {"case": "Xindu does not use a key at another gateway", "rows": [{"kind": "openai-compatible", "name": "team", "profile": "xindu", "base_url": "https://other.invalid/v1", "api_key": "k"}], "configured": [], "profile": "openrouter"},
+  {"case": "a blank Xindu key cannot serve", "rows": [{"kind": "openai-compatible", "name": "team", "profile": "xindu", "base_url": "https://xindu.xyz/v1", "api_key": "  "}], "configured": [], "profile": "openrouter"},
   {"case": "a Hopscotch key at its address", "rows": [{"kind": "openai-compatible", "name": "own", "profile": "hopscotch", "base_url": "https://api.hopscotchlabs.ai/v1", "api_key": "k"}], "configured": ["own"], "profile": "openai-compatible"},
   {"case": "without its key", "rows": [{"kind": "openai-compatible", "name": "own", "profile": "hopscotch", "base_url": "https://api.hopscotchlabs.ai/v1", "api_key": ""}], "configured": [], "profile": "openrouter"},
   {"case": "blanks around its kind and name", "rows": [{"kind": " openai-compatible ", "name": " own ", "profile": "hopscotch", "base_url": "https://api.hopscotchlabs.ai/v1", "api_key": "k"}], "configured": ["own"], "profile": "openai-compatible"},

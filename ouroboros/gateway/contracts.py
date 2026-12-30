@@ -1068,7 +1068,7 @@ class ProviderTestResponse(TypedDict):
     error: NotRequired[str]
     caution: NotRequired[str]  # the request went to a server that named no program, whatever the outcome
     code: NotRequired[Literal["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]]  # a failed Test's withheld send: consent needed, an address hold, an Ollama to upgrade
-    model: NotRequired[str]  # Kimi and Hopscotch: the ID the Test request named, pass or fail; absent before dispatch or if unsafe to show (llm_probe._model_label)
+    model: NotRequired[str]  # Profiled keys: the ID the Test request named, pass or fail; absent before dispatch or if unsafe to show (llm_probe._model_label)
 
 
 class ExecutorRef(TypedDict, total=False):

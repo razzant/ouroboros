@@ -132,7 +132,7 @@ function testOutcomeText(result = {}) {
     return quoted ? fmt(said, { reason }) : said;
 }
 
-/** A test's line: its outcome, then the model named by the server for a dispatched Kimi or Hopscotch Test (`ProviderTestResponse.model`). */
+/** A test's line: its outcome, then the model named by the server for a dispatched profiled Test (`ProviderTestResponse.model`). */
 export function providerTestStatusText(result = {}) {
     const model = typeof result?.model === 'string' ? result.model.trim() : '';
     return model ? `${testOutcomeText(result)} · ${fmt('model tested: {model}', { model })}` : testOutcomeText(result);

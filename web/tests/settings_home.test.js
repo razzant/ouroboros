@@ -258,6 +258,11 @@ test('the Accounts summary counts membership keys separately', () => {
     assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
 });
 
+test('search opens the Xindu key editor from More providers', () => {
+    const hit = searchSettings('Xindu', searchEntries({ forms: [] })).find((entry) => entry.id === 'door:xindu');
+    assert.equal(hit?.to, 'accounts/key/new/xindu');
+});
+
 test('search finds the Hopscotch entry behind More providers and opens its page', () => {
     for (const words of ['Hopscotch', 'Hopscotch key', 'More providers']) {
         assert.deepEqual(searchSettings(words, searchEntries({ forms: [] })).filter((entry) => entry.id === 'door:hopscotch')

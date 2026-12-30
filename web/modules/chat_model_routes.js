@@ -11,7 +11,7 @@ import { fmt, tx } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
 import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
-import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
+import { gatewayPreset } from './gateway_presets.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 /** The owner's model rules as a chat's choice (model_routing.js): no model of its own until a task starts. Saved, it
@@ -279,7 +279,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const problems = [];
     const current = 'current' in catalog ? catalog.current : catalog;
     const evidence = tierEvidence(current);
-    const hopscotchLabels = new Map((connections || []).filter(isHopscotchRow).map(({ id, choiceLabel }) => [id, choiceLabel]));
+    const gateways = new Map((connections || []).filter(gatewayPreset).map((entry) => [entry.id, entry]));
 
     // A connected computer's own sources, by their ids there (`remote:<engine>:<id>`): its descriptor names and brands
     // one; a source this computer happens to hold under the same id says nothing of it.
@@ -314,8 +314,8 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
                 computerLabel: lane === 'remote' ? String(remote.get(id)?.engine?.label || remoteParts(id).engine) : '',
             });
         }
-        const choiceLabel = hopscotchLabels.get(id);
-        return Object.assign(sources.get(id), extra, choiceLabel ? { label: choiceLabel, profile: HOPSCOTCH.profile } : {});
+        const gateway = gateways.get(id);
+        return Object.assign(sources.get(id), extra, gateway?.choiceLabel ? { label: gateway.choiceLabel, profile: gateway.profile } : {});
     }
     for (const entry of descriptors) if (entry?.id) source(`${SUBSCRIPTION}${entry.id}`, { leads: true });
     for (const id of remote.keys()) source(id, { leads: true });
@@ -552,9 +552,9 @@ export function describeRoute(index, raw, { tier } = {}) {
     // document tells nothing; the warning describes the last observation, without deciding current availability.
     const lastOff = !keysKnown && namedCompatible
         && index?.connections?.some((entry) => entry.id === id && entry.enabled === false);
-    const hopscotch = !own && index?.connections?.find((entry) => entry.id === id && isHopscotchRow(entry));
+    const gateway = !own && index?.connections?.find((entry) => entry.id === id && gatewayPreset(entry));
     const base = lane === 'local' ? 'Local' : presented ? presented.label
-        : own?.label || hopscotch?.choiceLabel || apiBareLabel(id, {}, index?.connections || []);
+        : own?.label || gateway?.choiceLabel || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
     const leftOut = Boolean(index?.omits?.(id));
@@ -603,7 +603,7 @@ export function shortSourceLabel(said, index = null) {
         const parts = connectionParts(said.source);
         if (parts.name) {
             const conn = Array.isArray(index?.connections) ? index.connections.find((entry) => entry?.id === said.source) : null;
-            return (isHopscotchRow(conn) && conn.choiceLabel) || String(conn?.label || parts.name).trim() || said.sourceLabel;
+            return (gatewayPreset(conn) && conn.choiceLabel) || String(conn?.label || parts.name).trim() || said.sourceLabel;
         }
     }
     return said.sourceLabel || '';

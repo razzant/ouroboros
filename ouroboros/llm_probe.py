@@ -24,7 +24,8 @@ from ouroboros._usage_response import (
     _response_failed,
     failed_chat_completion,
 )
-from ouroboros.hopscotch import is_hopscotch_target, zai_dialect
+from ouroboros.compatible_profiles import GATEWAYS
+from ouroboros.hopscotch import zai_dialect
 from ouroboros.llm_ollama import limit_compatible_send
 
 from ouroboros.usage_accounting import (
@@ -91,12 +92,15 @@ def profile_test_model(settings: Mapping[str, Any], connection: str) -> str:
 
 def profile_test_no_model(profile: str) -> str:
     """The place to give a profiled key a model while keeping its own profile."""
-    from ouroboros import hopscotch, kimi_code, kimi_payg
+    from ouroboros import kimi_code, kimi_payg
 
-    key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
-                  kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro"),
-                  hopscotch.PROFILE: ("Hopscotch key", hopscotch.ZAI_MODELS[0])}[profile]
-    hint = "" if profile == hopscotch.PROFILE else " (in setup: after Start Ouroboros)"
+    if profile in GATEWAYS:
+        label, _, model = GATEWAYS[profile]
+        key, hint = f"{label} key", ""
+    else:
+        key, model = {kimi_code.PROFILE: ("Kimi Code membership key", "k3.1-pro"),
+                      kimi_payg.PROFILE: ("Kimi Open Platform key", "kimi-k3.1-pro")}[profile]
+        hint = " (in setup: after Start Ouroboros)"
     return (f"No model chosen: in Models or Agents, choose this {key} with a model ID such as {model}, then Test "
             f"again once that is saved{hint}")
 
@@ -232,7 +236,7 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     return ""
 
 
-def _hopscotch_completion_failed(payload: Any) -> bool:
+def _gateway_completion_failed(payload: Any) -> bool:
     """An explicit failure takes precedence even if the gateway also returned text."""
     if not isinstance(payload, dict):
         return False
@@ -650,7 +654,8 @@ def probe_provider_readiness(
 
         from ouroboros.kimi_code import is_kimi_code, is_kimi_profile
 
-        if is_kimi_profile(target) or is_hopscotch_target(target):
+        gateway = GATEWAYS.get(target.get("profile")) if provider == "openai-compatible" else None
+        if is_kimi_profile(target) or gateway:
             physical = dispatch
 
             def dispatch(payload):
@@ -663,8 +668,8 @@ def probe_provider_readiness(
         expected = target["resolved_model"] if is_kimi_profile(target) else ""
         hopscotch_glm = zai_dialect(target)
         # The ordinary envelope check accepts a message object even at the short probe's token cutoff.
-        if is_hopscotch_target(target) and _hopscotch_completion_failed(_plain(response)):
-            raise ProbeToolTestFailed("Hopscotch reported a failed completion")
+        if gateway and _gateway_completion_failed(_plain(response)):
+            raise ProbeToolTestFailed(f"{gateway[0]} reported a failed completion")
         if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected,
                                           require_generated_text=hopscotch_glm):
             if expected:

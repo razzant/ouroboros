@@ -1198,7 +1198,8 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.match(heads()[0].textContent, /OpenRouter · Default\s*Main/);
     assert.match(heads()[1].textContent, /OpenRouter · Research credits\s*No role uses it/);
     const more = world.find('[data-more-rows]');
-    assert.equal(more.children.length, 10, 'More providers holds the eight unconfigured kinds, one Kimi door and one Hopscotch door');
+    assert.equal(more.children.length, 11, 'More providers holds eight unconfigured kinds, Kimi and two gateways');
+    assert.match(more.querySelector('[data-open-path="accounts/key/new/xindu"]').textContent, /Xindu/);
     assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /^\s*Kimi\s*Membership or pay as you go\s*$/,
         'its words name both plans; its page asks which');
     assert.equal(more.querySelector('[data-open-path="accounts/key/new/kimi-payg"]'), null);
@@ -4178,9 +4179,9 @@ test('a key\'s switch whose outcome is unknown is not called saved until a read 
 test('a new key needs its name; saved, it takes a stored name from it and the list says so', async (t) => {
     const world = server(t);
     const page = await world.mount('accounts/key/new');
-    // Every provider kind, and QwenCloud, Kimi and Hopscotch right after OpenAI Compatible, the kind their keys are saved as.
+    // Every provider kind, QwenCloud, Kimi and the gateways right after OpenAI Compatible, the kind their keys are saved as.
     assert.deepEqual(world.find('[data-key-kind]').children.map((option) => option.attrs.value),
-        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud', 'kimi', 'hopscotch'] : [])]), 'the provider is chosen first');
+        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud', 'kimi', 'hopscotch', 'xindu'] : [])]), 'the provider is chosen first');
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, 0);
@@ -5425,6 +5426,28 @@ test('one Kimi page: each link preselects its plan, a new key switches plan in p
     assert.deepEqual(world.state.askedTests.at(-1).overrides, { profile: 'kimi-payg' });
     assert.match(world.find('[data-editor-result]').textContent, /^Works.*· model tested: kimi-k3$/);
     saved.unmount();
+});
+
+test('the Xindu key page keeps its address fixed and saves only a key entered for this connection', async (t) => {
+    const world = server(t);
+    const draft = await world.mount('accounts/key/new/xindu');
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const save = async () => { await world.container.fire('click', { target: world.find('[data-editor-save]') }); await settle(); };
+    assert.equal(field('base_url').value, 'https://xindu.xyz/v1');
+    assert.equal(field('base_url').readOnly, true);
+    assert.ok(world.container.querySelectorAll('a').some((node) => node.getAttribute('href') === 'https://xindu.xyz'));
+    assert.equal(world.find('[data-connection-test]'), null);
+    await save();
+    assert.equal(world.posts().length, 0);
+    field('api_key').value = 'synthetic-xindu-key';
+    await world.container.fire('input', { target: field('api_key') });
+    await save();
+    const { name, ...row } = world.state.values.OUROBOROS_CONNECTIONS.at(-1);
+    assert.match(name, /^xindu-[a-z0-9]{6}$/);
+    assert.deepEqual(row, { kind: 'openai-compatible', profile: 'xindu', label: 'Xindu',
+        base_url: 'https://xindu.xyz/v1', api_key: 'synthetic-xindu-key' });
+    assert.equal(world.state.askedTests.length, 0);
+    draft.unmount();
 });
 
 test('a Hopscotch key: its page holds the fixed address and no plan, an empty key stops Save, the saved row names its profile and so does its Test', async (t) => {

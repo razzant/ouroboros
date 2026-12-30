@@ -74,6 +74,16 @@ test('a Kimi Code membership key is named by the connection, not by the typed mo
     }
 });
 
+test('the chat chooser keeps the Xindu source name when other keys list the same model', () => {
+    const row = { kind: 'openai-compatible', profile: 'xindu', name: 'desk', label: 'Desk', base_url: 'https://xindu.xyz/v1', api_key: 'fixture' };
+    const connections = apiConnections({ OUROBOROS_CONNECTIONS: [row] });
+    const source = 'openai-compatible@desk';
+    const model = 'gpt-6.3-astra';
+    const index = buildModelIndex({ connections, catalog: { items: [api(source, model), api('openai', model)] } });
+    assert.equal(describeRoute(index, { model: `${source}::${model}` }).bareLabel, 'Xindu · Desk');
+    assert.deepEqual(searchModels(index, 'Xindu').map((entry) => entry.source), [source]);
+});
+
 test('the chat chooser names and finds the exact Hopscotch key even when another key lists the same model', () => {
     const base = { kind: 'openai-compatible', base_url: 'https://api.hopscotchlabs.ai/v1', api_key: 'fixture' };
     const rows = [{ ...base, name: 'project-api', label: 'Team', profile: 'hopscotch' },

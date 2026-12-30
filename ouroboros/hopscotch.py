@@ -18,10 +18,6 @@ ZAI_TEXT_MODEL = "z-ai/glm-5.3"
 ZAI_MODELS = (ZAI_TEXT_MODEL, "z-ai/glm-5.3-flash")  # these exact ids; another vendor's or version's row is ordinary
 
 
-def hopscotch_address(value: object) -> str:
-    return BASE_URL if isinstance(value, str) and value.strip() == BASE_URL else ""
-
-
 def is_hopscotch_target(target: dict | None) -> bool:
     return bool(target and target.get("provider") == "openai-compatible" and target.get("profile") == PROFILE)
 

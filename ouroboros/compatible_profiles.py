@@ -6,8 +6,23 @@ from typing import Any, Optional
 from ouroboros import hopscotch, kimi_code, kimi_payg, qwencloud
 
 KIND = "openai-compatible"
-_ADDRESSES = {qwencloud.PROFILE: qwencloud.qwencloud_address, kimi_code.PROFILE: kimi_code.kimi_code_address, kimi_payg.PROFILE: kimi_payg.kimi_payg_address, hopscotch.PROFILE: hopscotch.hopscotch_address}
-_ADDRESS_ERRORS = {qwencloud.PROFILE: qwencloud.invalid_address_message(), kimi_code.PROFILE: f"Kimi Code needs its membership Base URL, {kimi_code.BASE_URL}", kimi_payg.PROFILE: f"Kimi Open Platform needs its pay-as-you-go Base URL, {kimi_payg.BASE_URL}", hopscotch.PROFILE: f"Hopscotch needs its own Base URL, {hopscotch.BASE_URL}"}
+# Fixed gateway profiles share the same key binding and use a model the owner selects for Test.
+# Xindu's supplied configuration (2026-12-30, not live-probed): confirm the example against the key's
+# authenticated /models catalog if it changes. An unlisted example is never selected automatically.
+GATEWAYS = {
+    hopscotch.PROFILE: ("Hopscotch", hopscotch.BASE_URL, hopscotch.ZAI_MODELS[0]),
+    "xindu": ("Xindu", "https://xindu.xyz/v1", "gpt-6.3-astra"),
+}
+_ADDRESSES = {qwencloud.PROFILE: qwencloud.qwencloud_address, kimi_code.PROFILE: kimi_code.kimi_code_address,
+              kimi_payg.PROFILE: kimi_payg.kimi_payg_address}
+_ADDRESS_ERRORS = {qwencloud.PROFILE: qwencloud.invalid_address_message(),
+                   kimi_code.PROFILE: f"Kimi Code needs its membership Base URL, {kimi_code.BASE_URL}",
+                   kimi_payg.PROFILE: f"Kimi Open Platform needs its pay-as-you-go Base URL, {kimi_payg.BASE_URL}"}
+for _profile, (_label, _url, _) in GATEWAYS.items():
+    _ADDRESSES[_profile] = lambda value, url=_url: url if isinstance(value, str) and value.strip() == url else ""
+    _ADDRESS_ERRORS[_profile] = f"{_label} needs its own Base URL, {_url}"
+
+
 def profile_error(word: object) -> str: return "" if isinstance(word, str) and (not word.strip() or word.strip().lower() in _ADDRESSES) else f"profile must be {', '.join(_ADDRESSES)}"
 def profile_of(row: Mapping | None) -> str: return (name if (name := str(row.get("profile") or "").strip().lower()) in _ADDRESSES else "") if row and str(row.get("kind") or row.get("provider") or "").strip() == KIND else ""
 def profile_address(profile: str, base_url: object) -> str: return _ADDRESSES[profile](base_url)

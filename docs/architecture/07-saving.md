@@ -139,7 +139,7 @@ An id such as `deepseek/…` belongs to OpenRouter. The host reads it as the dir
 
 **OpenRouter.** The headers with my app's name go only to `https://openrouter.ai`; OpenCode Go and the Kimi membership get the name as `User-Agent`. A fork sets its own name and gateway in `openrouter_attribution.py`, but not `PUBLIC_OPENROUTER_BASE_URL`, which named keys use.
 
-**Compatible keys with a profile** are tied to one plan's address: `qwencloud` (one region), `kimi-code` (the membership), `kimi-payg` (paid by use) and `hopscotch`. A call to another address, without a key or with an unknown profile is refused before it is sent. No call with such a key follows a redirect. A changed address or profile needs the key typed again; a masked one gives 409. A version that does not know the profile cannot save a list with such a row, so my human removes such a key before returning to it. Without a manual tariff the price of QwenCloud, `kimi-payg` and Hopscotch is unknown when the reply names none.
+**Compatible keys with a profile** are tied to one plan's address: `qwencloud` (one region), `kimi-code` (the membership), `kimi-payg` (paid by use), `hopscotch` and `xindu`. A call to another address, without a key or with an unknown profile is refused before it is sent. No call with such a key follows a redirect. A changed address or profile needs the key typed again; a masked one gives 409. A version that does not know the profile cannot save a list with such a row, so my human removes such a key before returning to it. Without a manual tariff the price of QwenCloud, `kimi-payg`, Hopscotch and Xindu is unknown when the reply names none.
 
 Code: `provider_models.py` (`parse_model_route`), `llm_routing.py`, `openrouter_attribution.py`, `compatible_profiles.py`, `qwencloud.py`, `net_transport.py`.
 
@@ -154,6 +154,7 @@ Where a provider has fewer levels of effort, mine is translated and the usage ro
 - **GigaChat** goes through its vendor's library and makes at most one tool call per reply. `GIGACHAT_ACCESS_TOKEN` comes only from the environment and is never saved.
 - **OpenCode Go** is recognised by its exact address. Only `usage.cost` is money; without it the price is unknown, and a manual tariff has no effect.
 - **QwenCloud:** `insufficient_quota` means requests come too fast; `Arrearage` and `PostpaidBillOverdue` mean missing money.
+- **Xindu** uses Chat Completions at `https://xindu.xyz/v1`. In Settings › Accounts and keys › More providers, [get an API key](https://xindu.xyz) and save it as a named connection. Choose a model from its authenticated catalog in Models or Agents.
 - **Hopscotch** refuses its own keys a cache mark of one hour, so my marks last at most five minutes there.
 - **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key by itself. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only; my human decides.
 

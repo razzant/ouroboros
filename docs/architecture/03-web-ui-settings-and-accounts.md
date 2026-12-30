@@ -14,11 +14,11 @@ First start is in §2. Choices usually save on press and text on blur. Forms suc
 
 **Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. Setup sends the same request by itself for a key typed there (§2). With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
 
-**Forms for providers** fill in what is known of QwenCloud, Kimi and Hopscotch (§7.1). The two plans of Kimi, Membership and Pay as you go, are separate keys, and the label says which plan pays.
+**Forms for providers** fill in what is known of QwenCloud, Kimi, Hopscotch and Xindu (§7.1). The two plans of Kimi, Membership and Pay as you go, are separate keys, and the label says which plan pays.
 
 **When setup is broken,** `/onboarding?builtin=1` opens the built-in setup page and `/auth/login?builtin=1` the built-in sign-in page, also when my human uses another interface.
 
-Code: `web/modules/settings.js`, `settings_pages.js`, `settings_home.js`, `section_levels.js`; `settings_rows.js`, `settings_controls.js`, `settings_ui.js`, `settings_policy.js`; `settings_safety.js`, `settings_models.js`, `model_roles.js`, `model_role_values.js`, `settings_catalog.js`, `settings_model_rules.js`, `model_chooser.js`; `llm_probe.py`; `qwencloud_preset.js`, `kimi_code_preset.js`, `hopscotch_preset.js`; `web/modules/provider_return.js`.
+Code: `web/modules/settings.js`, `settings_pages.js`, `settings_home.js`, `section_levels.js`; `settings_rows.js`, `settings_controls.js`, `settings_ui.js`, `settings_policy.js`; `settings_safety.js`, `settings_models.js`, `model_roles.js`, `model_role_values.js`, `settings_catalog.js`, `settings_model_rules.js`, `model_chooser.js`; `llm_probe.py`; `qwencloud_preset.js`, `kimi_code_preset.js`, `gateway_presets.js`, `hopscotch_preset.js`; `web/modules/provider_return.js`.
 
 ### Agent accounts
 

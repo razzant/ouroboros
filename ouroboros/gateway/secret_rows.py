@@ -14,8 +14,8 @@ from collections import Counter
 from typing import Any, Callable, Dict
 
 from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS, clean_key, ollama_keep_alive
-from ouroboros import hopscotch, qwencloud
-from ouroboros.compatible_profiles import key_move_profile, profile_of
+from ouroboros import qwencloud
+from ouroboros.compatible_profiles import GATEWAYS, key_move_profile, profile_of
 from ouroboros.secret_masking import (
     MCP_RESPONSE_ONLY_FIELDS, PASSWORD_SECRET_SETTING_KEYS, legacy_prefix_echo,
     looks_masked_mcp_secret, looks_masked_settings_secret,
@@ -179,7 +179,7 @@ def mask_connections(rows: Any) -> list:
             clone = dict(row)
             for field, flat in _secret_fields(row):
                 if value := str(row.get(field) or ""):
-                    unset = profile_of(row) == hopscotch.PROFILE and not value.strip()  # its form's reading of blanks
+                    unset = profile_of(row) in GATEWAYS and not value.strip()  # its form's reading of blanks
                     clone[field] = "" if unset else mask_settings_secret(flat, value)
             out.append(clone)
     return out
