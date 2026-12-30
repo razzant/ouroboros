@@ -19,22 +19,47 @@ from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as GLOBAL
 from ouroboros.model_slots import task_processing_preference
 from ouroboros.task_results import load_task_result, write_task_result
 from tests import test_owner_model_custody as _custody
-from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
+from tests._task_settings_helpers import isolated_runtime, save_owner, save_role_choices  # noqa: F401 -- the shared isolated root
 from tests.test_owner_model_custody import A, B, C, act, drain_and_apply, queued, running, turn
 
-host = _custody.host  # the live queue, its worker maps and the model-act endpoint
+_model_host = _custody.host  # the live queue, its worker maps and the model-act endpoint
+API_SETTINGS = {"OUROBOROS_MODEL": A, "OPENAI_API_KEY": "fixture-openai-only"}
+CODEX = "claudexor::codex=gpt-6.3-astra"
 FAST = {"source": "owner", "tier": "fast"}
 DEFAULT = {"source": "default"}
 ROOM_ECONOMY = {"source": "room", "tier": "economy"}
 UNCHANGED = " from its next call; the route and model are unchanged."
-FAST_WORDS = "[ROUTE FACTS] My human set this work's processing tier to Fast" + UNCHANGED
+FAST_WORDS = "[ROUTE FACTS] This work keeps Fast for "
 FLEX_WORDS = "[ROUTE FACTS] My human set this work's processing tier to Flex (economy)" + UNCHANGED
 STANDARD_WORDS = "[ROUTE FACTS] My human set this work's processing tier to Standard" + UNCHANGED
 DEFAULT_WORDS = "[ROUTE FACTS] My human returned this work's processing tier to the default" + UNCHANGED
 
 
-def tier(host, processing, request_id="tier", task_id="work"):
-    return act(host, "processing", request_id=request_id, task_id=task_id, processing=processing)
+@pytest.fixture
+def host(_model_host):
+    save_owner(API_SETTINGS.copy())
+    return _model_host
+
+
+def _api_fast(model=A, *, tier="fast", source="owner"):
+    from ouroboros.provider_connections import live_processing_revision
+
+    revision = live_processing_revision(model)
+    assert revision.startswith("api:")
+    return {"source": source, "bound_tier": tier, "chosen_on": [model, False], "connection": revision}
+
+
+def _token(model):
+    from ouroboros.room_choices import processing_target
+
+    token = processing_target({"kind": "model", "model": model, "use_local": False}).token
+    assert token
+    return token
+
+
+def tier(host, processing, request_id="tier", task_id="work", *, shown=None):
+    return act(host, "processing", request_id=request_id, task_id=task_id, processing=processing,
+               **({"if_target": _token(shown)} if shown else {}))
 
 
 def live(host, metadata):
@@ -68,25 +93,28 @@ def test_a_queued_tier_act_is_durable_at_start_with_an_exact_retry_and_no_wake(h
     reasons, persist = [], q.persist_queue_snapshot
     monkeypatch.setattr(q, "persist_queue_snapshot", lambda **kw: reasons.append(kw.get("reason")) or persist(**kw))
     task = queued(host, metadata={"lead": {"source": "main"}, "processing": ROOM_ECONOMY})
-    response = tier(host, "fast", request_id="first")
+    response = tier(host, "fast", request_id="first", shown=A)
     assert response.status_code == 200, response.text
     receipt = {"ok": True, "task_id": "work", "applied": "at_start", "processing": {"choice": "fast", "resolved": "fast", "source": "owner"}}
     assert response.json() == receipt
     stored = load_task_result(host[0], "work")
-    assert stored["metadata"]["processing"] == FAST == task["metadata"]["processing"]
+    assert stored["metadata"]["processing"] == _api_fast() == task["metadata"]["processing"]
     assert stored["metadata"]["lead"] == {"source": "main"} == task["metadata"]["lead"]
-    assert stored["owner_processing"] == {"request_id": "first", "receipts": {"first": receipt}} == task["owner_processing"]
+    decision = {"action": "processing", "processing": "fast", "if_target": _token(A)}
+    assert stored["owner_processing"] == task["owner_processing"] == {
+        "request_id": "first", "receipts": {"first": {**receipt, "_conditional": decision}}}
     assert "owner_model" not in stored and "owner_model" not in task
     assert reasons == ["owner_processing"], "the queue snapshot mirrors the act"
     assert not mail, "a queued work reads its tier when it starts"
     saved = copy.deepcopy(task)
-    assert tier(host, "economy", request_id="first").json() == receipt  # the same press answers its own receipt
-    assert task == saved and load_task_result(host[0], "work")["metadata"]["processing"] == FAST
+    assert tier(host, "economy", request_id="first").json()["reason_code"] == "model_request_conflict"
+    assert tier(host, "fast", request_id="first", shown=A).json() == receipt
+    assert task == saved and load_task_result(host[0], "work")["metadata"]["processing"] == _api_fast()
     # Default is a decision of its own: recorded, so nothing later re-reads the room's tier for this work.
     reset = tier(host, "", request_id="reset")
     assert reset.json() == {**receipt, "processing": {"choice": "", "resolved": ""}}
     assert load_task_result(host[0], "work")["metadata"]["processing"] == DEFAULT == task["metadata"]["processing"]
-    assert tier(host, "fast", request_id="first").json() == receipt, "an older press never undoes a later one"
+    assert tier(host, "fast", request_id="first", shown=A).json() == receipt, "an older press never undoes a later one"
     assert load_task_result(host[0], "work")["metadata"]["processing"] == DEFAULT
     assert not (host[0] / "state/ui_preferences.json").exists(), "a tier act records no model recent"
     assert not mail
@@ -112,14 +140,14 @@ def test_a_running_tier_act_wakes_the_work_by_its_own_id(host, mail):
 def test_a_work_takes_ultrafast_and_its_mind_hears_it(host, monkeypatch):
     running(host)
     _tools, ctx = turn(host, monkeypatch)
-    response = tier(host, "ultrafast", request_id="uf")
+    response = tier(host, "ultrafast", request_id="uf", shown=A)
     assert response.status_code == 200, response.text
     assert response.json()["processing"] == {"choice": "ultrafast", "resolved": "ultrafast", "source": "owner"}
-    assert load_task_result(host[0], "work")["metadata"]["processing"] == {"source": "owner", "tier": "ultrafast"}
+    assert load_task_result(host[0], "work")["metadata"]["processing"] == _api_fast(tier="ultrafast")
     assert owner_model.apply_current(ctx) is False
-    assert ctx.task_metadata["processing"] == {"source": "owner", "tier": "ultrafast"}
-    assert ctx._route_facts_pending == "[ROUTE FACTS] My human set this work's processing tier to Ultrafast" + UNCHANGED
-    assert task_processing_preference({"task_metadata": ctx.task_metadata}) == "ultrafast"
+    assert ctx.task_metadata["processing"] == _api_fast(tier="ultrafast")
+    assert "Ultrafast" in ctx._route_facts_pending and A in ctx._route_facts_pending
+    assert task_processing_preference({"task_metadata": ctx.task_metadata}, route=(A, False, "")) == "ultrafast"
 
 
 def test_a_lost_tier_wake_reports_its_failure_after_the_decision_was_saved(host, monkeypatch):
@@ -127,9 +155,9 @@ def test_a_lost_tier_wake_reports_its_failure_after_the_decision_was_saved(host,
 
     running(host)
     monkeypatch.setattr(owner_mailbox, "write_owner_message", lambda *a, **k: False)
-    response = tier(host, "fast", request_id="lost")
+    response = tier(host, "fast", request_id="lost", shown=A)
     assert response.status_code == 503 and response.json()["reason_code"] == "model_wake_failed"
-    assert load_task_result(host[0], "work")["metadata"]["processing"] == FAST
+    assert load_task_result(host[0], "work")["metadata"]["processing"] == _api_fast()
 
 
 @pytest.mark.parametrize("body", [
@@ -141,6 +169,9 @@ def test_a_lost_tier_wake_reports_its_failure_after_the_decision_was_saved(host,
     {"action": "processing", "processing": 1},
     {"action": "processing", "processing": None},
     {"action": "processing", "processing": ["fast"]},
+    {"action": "processing", "processing": "fast", "if_target": "   "},
+    {"action": "processing", "processing": "fast", "if_target": None},
+    {"action": "set", "model": B, "if_target": "token"},
     {"action": "set", "model": B, "processing": "fast"},  # only a tier act names a tier
     {"action": "follow", "processing": ""},
     {"action": "return", "processing": "fast"},
@@ -181,10 +212,10 @@ def test_presence_text_turn_accepts_processing_tier_without_bloat(host):
                                 "lead": {"source": "place", "model": A, "use_local": False},
                                 "focus_work_here": "DO_NOT_MIRROR"})
     resp = host[3].post("/api/tasks/place-tier/model",
-                        json={"request_id": "pt-1", "action": "processing", "processing": "fast"})
+                        json={"request_id": "pt-1", "action": "processing", "processing": "fast", "if_target": _token(A)})
     assert resp.status_code == 200 and resp.json()["processing"]["resolved"] == "fast"
     assert "focus_work_here" not in seed["metadata"]
-    assert seed["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
+    assert seed["metadata"]["processing"] == _api_fast()
 
 
 def test_unknown_and_finished_work_take_no_tier(host):
@@ -202,7 +233,7 @@ def test_a_tier_act_and_a_model_act_never_touch_each_others_decision(host):
     stored = load_task_result(host[0], "work")
     control = copy.deepcopy(stored["owner_model"])
     recents = (host[0] / "state/ui_preferences.json").read_bytes()
-    assert tier(host, "fast", request_id="tier").status_code == 200
+    assert tier(host, "fast", request_id="tier", shown=B).status_code == 200
     stored = load_task_result(host[0], "work")
     assert stored["owner_model"] == control and task["owner_model"] == control
     assert stored["metadata"]["lead"] == {"source": "owner", "model": B, "use_local": False}
@@ -211,7 +242,7 @@ def test_a_tier_act_and_a_model_act_never_touch_each_others_decision(host):
     assert act(host, model=C, request_id="model-2").status_code == 200
     assert act(host, "follow", request_id="follow").status_code == 200
     stored = load_task_result(host[0], "work")
-    assert stored["metadata"]["processing"] == FAST == task["metadata"]["processing"]
+    assert stored["metadata"]["processing"] == _api_fast(B) == task["metadata"]["processing"]
     assert stored["owner_processing"]["request_id"] == "tier" == task["owner_processing"]["request_id"]
 
 
@@ -222,16 +253,16 @@ def test_a_model_act_then_a_tier_act_before_the_next_round_apply_both_axes(host,
     running(host)
     _tools, ctx = turn(host, monkeypatch)
     assert act(host, model=B, request_id="r1").status_code == 200
-    assert tier(host, "fast", request_id="r2").status_code == 200
+    assert tier(host, "fast", request_id="r2", shown=B).status_code == 200
     assert load_task_result(host[0], "work")["owner_model"]["request_id"] == "r1"
     assert owner_model.apply_current(ctx) is True
     assert ctx.task_model_override == B and ctx.active_model_override == B
     assert ctx._owner_model_request_id == "r1", "the model handover waits for the round boundary"
-    assert ctx.task_metadata["processing"] == FAST
+    assert ctx.task_metadata["processing"] == _api_fast(B)
     assert ctx.task_metadata["lead"] == {"source": "owner", "model": B, "use_local": False}
     assert load_task_result(host[0], "work")["owner_model"]["request_id"] == "r1"
-    assert task_processing_preference({"task_metadata": ctx.task_metadata}) == "fast"
-    assert task_processing_preference({"task_metadata": ctx.task_metadata}, model_role="lead") == "fast"
+    assert task_processing_preference({"task_metadata": ctx.task_metadata}, route=(A, False, "")) == "fast"
+    assert task_processing_preference({"task_metadata": ctx.task_metadata}, model_role="lead", route=(B, False, "")) == "fast"
     assert f"[ROUTE FACTS] My human set this work's primary: {B}." in ctx._route_facts_pending
     assert FAST_WORDS in ctx._route_facts_pending
 
@@ -240,13 +271,13 @@ def test_a_model_act_then_a_tier_act_before_the_next_round_apply_both_axes(host,
 def test_both_wakes_drained_in_one_round_tell_the_mind_of_both_acts(host, monkeypatch, tier_first):
     running(host)
     tools, ctx = turn(host, monkeypatch)
-    acts = [lambda: act(host, model=B, request_id="r-model"), lambda: tier(host, "fast", request_id="r-tier")]
+    acts = [lambda: act(host, model=B, request_id="r-model"), lambda: tier(host, "fast", request_id="r-tier", shown=A if tier_first else B)]
     for press in (reversed(acts) if tier_first else acts):
         assert press().status_code == 200
     controls = drain_and_apply(host, tools, ctx)
     assert controls.get("owner_model")
     assert ctx.active_model == B and ctx._owner_model_applied_id == "r-model" and ctx._owner_model_request_id is None
-    assert ctx.task_metadata["processing"] == FAST and ctx._owner_processing_applied_id == "r-tier"
+    assert ctx.task_metadata["processing"] == _api_fast(A if tier_first else B) and ctx._owner_processing_applied_id == "r-tier"
     assert f"[ROUTE FACTS] My human set this work's primary: {B}." in ctx._route_facts_pending
     assert FAST_WORDS in ctx._route_facts_pending, ctx._route_facts_pending
 
@@ -331,7 +362,7 @@ def test_a_tier_act_ends_no_owner_wait_or_sleep_and_reaches_the_next_call_at_the
     assert task_processing_preference({"task_metadata": ctx.task_metadata}) == "economy"
     assert FLEX_WORDS in ctx._route_facts_pending
     assert woken() == (False, False, "unknown", "")
-    assert tier(host, "fast", request_id="tier-2").status_code == 200
+    assert tier(host, "fast", request_id="tier-2", shown=B).status_code == 200
     assert write_owner_message(root, "my answer", "work", msg_id="quiz_answer:t:q-1", kind="quiz_answer")
     assert woken() == (True, True, "answer", "owner_text"), "the answer wakes even beside a newer tier act"
 
@@ -351,18 +382,34 @@ def test_a_running_loop_reads_a_tier_act_only_through_its_mail(host, monkeypatch
     assert task_processing_preference({"task_metadata": ctx.task_metadata}) != "economy"
 
 
-@pytest.mark.parametrize("row_tier", ["fast", "standard"])
-def test_a_card_tier_on_a_fallback_row_is_what_its_next_call_and_its_new_helpers_ask(host, monkeypatch, row_tier):
-    """The card says Flex from the next call: on a fallback row whose authored tier is another, that call asks Flex
-    (the row's tier is a Settings default), and so does a new helper; Default gives the row its own tier back."""
+@pytest.mark.parametrize("row_tier,confirmed,expected", [
+    ("fast", True, "fast"),
+    ("standard", False, "standard"),
+    pytest.param("fast", False, "", id="unconfirmed-fast"),
+])
+def test_a_card_tier_on_a_fallback_row_is_what_its_next_call_and_its_new_helpers_ask(
+        host, monkeypatch, row_tier, confirmed, expected):
+    """Default restores the fallback's applicable tier. A saved Fast needs proof of its payer."""
+    from ouroboros.model_slots import model_role_option
     from ouroboros.supervisor_route import work_tier
 
-    running(host)
+    save_owner({**API_SETTINGS, "OUROBOROS_MODEL_FALLBACKS": B, ROLES: json.dumps({"fallback": [row_tier]})})
+    if confirmed:
+        save_role_choices({"fallback:0": (B, False)})
+    _, shown = _custody._fallback_card(host)
+    assert model_role_option(ROLES, shown["role"]) == row_tier
     _tools, ctx = turn(host, monkeypatch)
-    save_owner({"OUROBOROS_MODEL": A, ROLES: json.dumps({"fallback": [row_tier]})})
-    ctx.route_choice, ctx.active_model, ctx.active_model_role = route_choice.explicit("fallback"), B, "fallback:0"
-    next_call = lambda: task_processing_preference({"task_metadata": ctx.task_metadata}, model_role="fallback:0")  # noqa: E731
-    assert next_call() == row_tier, "no tier of its own: the row's"
+    ctx.route_choice = route_choice.explicit("fallback")
+    ctx.active_model, ctx.active_model_role = shown["model"], shown["role"]
+    ctx.context_fit_plan = SimpleNamespace(model_role=ctx.active_model_role)
+
+    def assert_tier(wanted):
+        route = (ctx.active_model, ctx.active_use_local, "")
+        assert task_processing_preference({"task_metadata": ctx.task_metadata}, model_role=ctx.active_model_role,
+                                          route=route) == wanted
+        assert work_tier(ctx, {}, route) == wanted
+
+    assert_tier(expected)
     response = tier(host, "economy", request_id="flex")
     assert response.status_code == 200, response.text
     assert response.json()["applied"] == "next_step"
@@ -370,10 +417,13 @@ def test_a_card_tier_on_a_fallback_row_is_what_its_next_call_and_its_new_helpers
     assert owner_model.apply_current(ctx) is False
     assert ctx.route_choice == route_choice.explicit("fallback"), "a tier act moves nothing of the route"
     assert ctx._route_facts_pending == FLEX_WORDS
-    assert next_call() == "economy" == work_tier(ctx, {})
-    assert tier(host, "", request_id="reset").status_code == 200
+    assert_tier("economy")
+    reset = tier(host, "", request_id="reset")
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["processing"] == {"choice": "", "resolved": expected}
     assert owner_model.apply_current(ctx) is False
-    assert ctx.task_metadata["processing"] == DEFAULT and next_call() == row_tier
+    assert ctx.task_metadata["processing"] == DEFAULT
+    assert_tier(expected)
 
 
 def test_a_tier_act_after_an_applied_model_act_moves_nothing_of_the_route(host, monkeypatch):
@@ -426,14 +476,14 @@ def test_a_row_without_a_tier_clears_a_stale_one_from_the_work(host, monkeypatch
 def test_a_checkpoint_keeps_what_the_mind_was_told_and_a_newer_act_is_told_once(host, monkeypatch):
     running(host)
     _tools, ctx = turn(host, monkeypatch)
-    assert tier(host, "fast", request_id="t1").status_code == 200
+    assert tier(host, "fast", request_id="t1", shown=A).status_code == 200
     owner_model.apply_current(ctx)
     ctx._route_facts_pending = ""  # the next round told the mind
     saved = json.loads(json.dumps(owner_wait.continuation_state(ctx, [], {}, {}, 3, [], set())))
     assert saved["route"]["_owner_processing_applied_id"] == "t1"
     fresh_tools, fresh = turn(host, monkeypatch)
     owner_wait.restore_continuation_state(fresh_tools, saved, [], {}, {}, set())
-    assert fresh.task_metadata["processing"] == FAST and fresh._route_facts_pending == ""
+    assert fresh.task_metadata["processing"] == _api_fast() and fresh._route_facts_pending == ""
     assert tier(host, "standard", request_id="t2").status_code == 200
     second_tools, second = turn(host, monkeypatch)
     owner_wait.restore_continuation_state(second_tools, saved, [], {}, {}, set())
@@ -451,21 +501,21 @@ def test_a_default_reset_survives_stale_copies_checkpoints_and_a_continue(host, 
     from tests.test_continue_work_identity import SOURCES
 
     root = host[0]
-    save_owner({"OUROBOROS_MODEL": A, ROLES: json.dumps({"main": "standard"}), GLOBAL: "economy"})
+    save_owner({**API_SETTINGS, ROLES: json.dumps({"main": "standard"}), GLOBAL: "economy"})
     projects.create_project(root, "alpha", origin="owner_ui")
     update_project_processing_choice(root, "alpha", "economy")
     # The owner's work as admission stamps it (``work_kind``): a Continue of it is the owner's work again.
     task = live(host, {"lead": {"source": "main"}, "processing": ROOM_ECONOMY, "work_kind": "owner"})
     _tools, ctx = turn(host, monkeypatch, task["metadata"])
     assert task_processing_preference({"task_metadata": ctx.task_metadata}) == "economy"
-    assert tier(host, "fast", request_id="fast").status_code == 200
+    assert tier(host, "fast", request_id="fast", shown=A).status_code == 200
     owner_model.apply_current(ctx)
-    assert ctx.task_metadata["processing"] == FAST
-    assert task_processing_preference({"task_metadata": ctx.task_metadata}) == "fast"
+    assert ctx.task_metadata["processing"] == _api_fast()
+    assert task_processing_preference({"task_metadata": ctx.task_metadata}, route=(A, False, "")) == "fast"
     ctx._route_facts_pending = ""
     checkpoint = json.loads(json.dumps(owner_wait.continuation_state(ctx, [], {}, {}, 3, [], set())))
     stale = copy.deepcopy(task)  # the worker's copy: the explicit tier
-    assert stale["metadata"]["processing"] == FAST
+    assert stale["metadata"]["processing"] == _api_fast()
     assert tier(host, "", request_id="reset").status_code == 200
     assert load_task_result(root, "work")["metadata"]["processing"] == DEFAULT
     # (i) A stale worker copy cannot bring the explicit tier back.
@@ -474,7 +524,7 @@ def test_a_default_reset_survives_stale_copies_checkpoints_and_a_continue(host, 
     assert stored["metadata"]["processing"] == DEFAULT and stored["owner_processing"]["request_id"] == "reset"
     # (ii) A checkpoint taken before the reset, restored over the stale copy, reads the stored Default and says so once.
     fresh_tools, fresh = turn(host, monkeypatch, stale["metadata"])
-    assert fresh.task_metadata["processing"] == FAST
+    assert fresh.task_metadata["processing"] == _api_fast()
     owner_wait.restore_continuation_state(fresh_tools, checkpoint, [], {}, {}, set())
     assert fresh.task_metadata["processing"] == DEFAULT
     assert fresh._route_facts_pending == DEFAULT_WORDS
@@ -490,7 +540,7 @@ def test_a_default_reset_survives_stale_copies_checkpoints_and_a_continue(host, 
     stored = load_task_result(root, "work")
     assert stored["status"] == "completed" and stored["metadata"]["processing"] == DEFAULT
     # (iii) A Continue keeps the stored Default; the room's newer tier reaches only new work.
-    update_project_processing_choice(root, "alpha", "fast")
+    update_project_processing_choice(root, "alpha", "fast", if_target=_token(A))
     successor = _successor_task(SimpleNamespace(DRIVE_ROOT=root), "work", stored,
                                 {"successor_task_id": "next", "chat_id": 7, "project_id": "alpha"},
                                 {"cause": "context_overflow"}, SOURCES, {})
@@ -500,7 +550,7 @@ def test_a_default_reset_survives_stale_copies_checkpoints_and_a_continue(host, 
     bare = copy.deepcopy(successor)
     bare["metadata"].pop("processing")
     route_choice.capture_lead(bare, root)
-    assert bare["metadata"]["processing"] == {"source": "room", "tier": "fast"}, "the control: the room would stamp it"
+    assert bare["metadata"]["processing"] == _api_fast(source="room"), "the control: the room would stamp it"
 
 
 @pytest.mark.parametrize("carried", [FAST, DEFAULT, ROOM_ECONOMY])
@@ -518,10 +568,10 @@ def test_a_continue_of_work_admitted_before_tiers_keeps_the_default_and_never_th
     from tests.test_continue_work_identity import SOURCES
 
     root = host[0]
-    save_owner({"OUROBOROS_MODEL": A, GLOBAL: "economy"})
+    save_owner({**API_SETTINGS, GLOBAL: "economy"})
     projects.create_project(root, "alpha", origin="owner_ui")
     write_task_result(root, "legacy", "failed", metadata={"lead": {"source": "main"}, "work_kind": "owner"})
-    update_project_processing_choice(root, "alpha", "fast")  # the room chose Fast after that work was admitted
+    update_project_processing_choice(root, "alpha", "fast", if_target=_token(A))  # the room chose Fast after that work was admitted
     successor = _successor_task(SimpleNamespace(DRIVE_ROOT=root), "legacy", load_task_result(root, "legacy"),
                                 {"successor_task_id": "next", "chat_id": 7, "project_id": "alpha"},
                                 {"cause": "context_overflow"}, SOURCES, {})
@@ -531,7 +581,7 @@ def test_a_continue_of_work_admitted_before_tiers_keeps_the_default_and_never_th
     assert task_processing_preference({"task_metadata": successor["metadata"]}) == "economy"
     fresh = {"id": "new", "type": "task", "chat_id": 7, "project_id": "alpha", "metadata": {"work_kind": "owner"}}
     route_choice.capture_lead(fresh, root)
-    assert fresh["metadata"]["processing"] == {"source": "room", "tier": "fast"}, "new work takes the room's tier"
+    assert fresh["metadata"]["processing"] == _api_fast(source="room"), "new work takes the room's tier"
 
 
 # --- Conditional changes, passive restoration and the first Continue receipt --------------------------------------
@@ -544,6 +594,421 @@ def _if_current(*, attempt=1, source="room", tier="fast", model_request=None, pr
 def _restore(host, task="work", *, expected=None, source="default", processing="", request_id="restore"):
     return act(host, "processing", task_id=task, request_id=request_id, processing=processing,
                restore_source=source, if_current=expected or _if_current())
+
+
+def _legacy_work(model=CODEX, **extra):
+    return {"lead": {"source": "room", "model": model, "use_local": False},
+            "processing": {"source": "room", "tier": "fast", **extra}}
+
+
+def _codex_condition(**extra):
+    return {**_if_current(), "model": CODEX, "chosen_on": None, **extra}
+
+
+def _bind(host, task="work", *, expected=None, request_id="bind"):
+    return act(host, "processing", task_id=task, request_id=request_id, processing="fast",
+               bind_existing=True, if_current=expected or _codex_condition())
+
+
+def _card(host):
+    from ouroboros.lead_fact import lead_processing_fields
+
+    meta = host[2].RUNNING["work"]
+    return lead_processing_fields(meta["lead"], meta["task"])["processing"]
+
+
+@pytest.mark.parametrize("speed", ["fast", "ultrafast"])
+def test_old_window_without_target_cannot_pay_on_the_new_route(host, speed):
+    task = running(host)
+    old = _card(host)["processing_target"]
+    save_owner({**API_SETTINGS, "OPENAI_API_KEY": "synthetic-replacement"})
+    target = _card(host)["processing_target"]
+    assert target != old
+    first = tier(host, speed, request_id="old-window")
+    assert first.status_code == 200 and first.json()["processing"] == {
+        "choice": "", "withheld": speed, "resolved": ""}
+    assert task["metadata"]["processing"] == {"source": "owner", "bound_tier": speed, "chosen_on": []}
+    assert _card(host)["withheld"] == speed
+    assert act(host, "processing", request_id="new", processing=speed, if_target=target).status_code == 200
+    assert tier(host, speed, request_id="old-window").json() == first.json()
+    assert task["metadata"]["processing"] == _api_fast(tier=speed)
+    assert _card(host)["choice"] == speed
+    assert tier(host, "", request_id="clear").status_code == 200
+    assert task["metadata"]["processing"] == DEFAULT
+
+
+@pytest.mark.parametrize("speed", ["fast", "ultrafast"])
+def test_card_target_and_receipt_name_the_connection_seen_at_the_press(host, mail, speed):
+    task = running(host)
+    target = _card(host)["processing_target"]
+    assert target and A not in target and _api_fast()["connection"] not in target
+    body = {"processing": speed, "if_target": target, "request_id": "shown"}
+    first = act(host, "processing", **body)
+    assert first.json() == {"ok": True, "task_id": "work", "applied": "next_step",
+                            "processing": {"choice": speed, "source": "owner", "resolved": speed}}
+    assert len(mail) == 1 and mail[0][1]["msg_id"] == "owner_processing:shown" and "admit" not in mail[0][1]
+    original = _api_fast(tier=speed)
+    assert task["metadata"]["processing"] == original
+    save_owner({**API_SETTINGS, "OPENAI_API_KEY": "synthetic-replacement"})
+    changed = _card(host)
+    assert changed["choice"] == "" and changed["withheld"] == speed
+    assert changed["processing_target"] != target
+    saved = load_task_result(host[0], "work")
+    assert act(host, "processing", **body).json() == first.json()
+    assert act(host, "processing", **{**body, "if_target": changed["processing_target"]}).json()[
+        "reason_code"] == "model_request_conflict"
+    assert act(host, "processing", **{**body, "request_id": "stale"}).json()["reason_code"] == "model_choice_changed"
+    assert load_task_result(host[0], "work") == saved and task["metadata"]["processing"] == original
+    save_owner({"OUROBOROS_MODEL": A, "OPENAI_API_KEY": ""})
+    assert _card(host)["withheld"] == speed
+    assert act(host, "processing", **{**body, "request_id": "removed"}).status_code == 409
+    assert tier(host, "", request_id="off").status_code == 200 and task["metadata"]["processing"] == DEFAULT
+
+
+@pytest.mark.parametrize("speed", ["fast", "ultrafast"])
+def test_a_bulk_acceleration_needs_the_api_revision_seen_before_the_edit(host, mail, speed):
+    task = running(host, _attempt=1, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": DEFAULT})
+    seen = _card(host)["processing_target"]
+    expected = _if_current(source="default", tier="")
+    for key in ("synthetic-replacement", ""):
+        save_owner({"OUROBOROS_MODEL": A, "OPENAI_API_KEY": key})
+        for proof in ({}, {"if_target": seen}):
+            refused = act(host, "processing", processing=speed, if_current=expected, **proof)
+            assert refused.status_code == 409 and refused.json()["reason_code"] == "model_choice_changed"
+        assert not mail and "owner_processing" not in load_task_result(host[0], "work")
+    assert _card(host)["processing_target"] == ""
+    assert tier(host, speed).json()["processing"]["withheld"] == speed
+    assert task["metadata"]["processing"] == {"source": "owner", "bound_tier": speed, "chosen_on": []}
+
+
+def test_launch_only_work_fast_expires_without_rebinding_retry_or_continue(host, monkeypatch):
+    from ouroboros import config
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.model_slots import processing_on_target, send_processing_options
+    from tests.test_continue_work_identity import _successor
+
+    config.SETTINGS_PATH.unlink()
+    monkeypatch.setenv("OUROBOROS_MODEL", A)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-launch")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "synthetic-project")
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setattr("ouroboros.route_health._session_boot_id", lambda: "a" * 12)
+    task = queued(host)
+    shown = _token(A)
+    request = dict(request_id="pick", processing="fast", if_target=shown)
+    reply = act(host, "processing", **request)
+    assert reply.is_success and reply.json()["processing"]["choice"] == "fast"
+    carried = copy.deepcopy(task["metadata"]["processing"])
+    assert carried["connection"].startswith("proc:") and carried["connection"].endswith(":env")
+    assert "synthetic-" not in json.dumps(carried)
+    options = send_processing_options(task["metadata"], B, False, "lead")
+    guard = options["processing_connection"]
+    assert processing_on_target(resolve_target(B), "fast", guard) == "fast"
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "synthetic-other")
+    assert not processing_on_target(resolve_target(B), "fast", guard)
+    assert _token(A) != shown
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "synthetic-project")
+    monkeypatch.setattr("ouroboros.route_health._session_boot_id", lambda: "b" * 12)
+    assert act(host, "processing", **request).json() == reply.json()
+    assert task["metadata"]["processing"] == carried
+    assert act(host, "processing", **{**request, "request_id": "stale"}).status_code == 409
+    write_task_result(host[0], "pred", "failed", metadata={"lead": {"source": "main"}, "processing": carried})
+    successor = _successor(host[0], "pred")["metadata"]
+    assert successor["processing"] == carried and route_choice.task_processing(successor, (B, False)) is None
+    assert tier(host, "fast", request_id="fresh", shown=A).is_success
+    assert task["metadata"]["processing"]["connection"] != carried["connection"]
+    assert route_choice.task_processing(successor, (A, False)) is None
+
+
+def test_a_session_revision_only_supports_fast(host, monkeypatch):
+    from ouroboros import route_health
+    from ouroboros.lead_fact import processing_fact
+    from ouroboros.provider_connections import live_processing_revision
+
+    save_owner({"OUROBOROS_MODEL": A, "OPENAI_API_KEY": ""})
+    revision = live_processing_revision(A)
+    assert revision.startswith("proc:")
+    route = (A, False, "")
+    fast = {"processing": route_choice.processing_carrier("owner", "fast", [A, False], connection=revision)}
+    ultra = {"processing": route_choice.processing_carrier("owner", "ultrafast", [A, False], connection=revision)}
+    assert processing_fact(fast, route=route)["choice"] == "fast"
+    assert processing_fact(ultra, route=route)["withheld"] == "ultrafast"
+    monkeypatch.setattr(route_health, "live_connection_revision_key", lambda *_a, **_kw: "")
+    assert processing_fact(fast, route=route)["withheld"] == "fast"
+
+
+def test_acting_fallback_and_batch_primary_address_different_payers(host):
+    task = running(host, _attempt=1, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": DEFAULT})
+    meta = host[2].RUNNING["work"]
+    main = meta["lead"]
+    primary = _card(host)["processing_target"]
+    meta["lead"] = {"model": CODEX, "use_local": False, "basis": "fallback", "role": "fallback:0", "primary": main}
+    target = _card(host)["processing_target"]
+    conditional = _if_current(source="default", tier="")
+    result = act(host, "processing", processing="fast", request_id="batch", if_current=conditional, if_target=primary)
+    assert result.json()["processing"]["withheld"] == "fast" and task["metadata"]["processing"] == _api_fast()
+    assert _card(host)["choice"] == ""
+    assert act(host, "processing", processing="fast", if_target=target).json()["processing"]["choice"] == "fast"
+    assert task["metadata"]["processing"] == {"source": "owner", "bound_tier": "fast", "chosen_on": [CODEX, False]}
+    meta["lead"]["model"] = "claudexor::codex=another"
+    assert _card(host)["choice"] == "fast"
+    meta["lead"] = main
+    assert _card(host)["withheld"] == "fast" and _card(host)["choice"] == ""
+    save_owner({**API_SETTINGS, "OUROBOROS_MODEL": CODEX})
+    assert _card(host)["processing_target"] == target and _card(host)["choice"] == "fast"
+    assert act(host, "processing", processing="fast", if_target=target, request_id="pending").status_code == 200
+    assert task["metadata"]["processing"]["chosen_on"] == [CODEX, False]
+
+
+@pytest.mark.parametrize("move", ["worker", "main"])
+def test_changed_lead_at_commit_refuses_the_card_act(host, mail, monkeypatch, move):
+    from ouroboros import task_store
+
+    task = running(host)
+    target = _card(host)["processing_target"]
+    patch = task_store.patch_document
+
+    def race(root, task_id, mutate, *, last_word):
+        def moved(txn, row, updated):
+            if move == "worker":
+                with host[1]._queue_lock:
+                    host[2].RUNNING["work"]["lead"].update(model=CODEX, basis="fallback")
+            else:
+                monkeypatch.setattr(route_choice, "following_route", lambda *_a, **_kw: (CODEX, False))
+            return last_word(txn, row, updated)
+        return patch(root, task_id, mutate, last_word=moved)
+
+    monkeypatch.setattr(task_store, "patch_document", race)
+    result = act(host, "processing", processing="fast", if_target=target)
+    assert result.json()["reason_code"] == "model_choice_changed" and not mail
+    assert "owner_processing" not in task and "owner_processing" not in load_task_result(host[0], "work")
+
+
+def test_a_card_target_cannot_grant_a_different_remote_recipient(host, monkeypatch):
+    from ouroboros import remote_placement
+
+    remote = "claudexor@lab::codex=native"
+    task = running(host, metadata=_legacy_work(remote))
+    host[2].RUNNING["work"]["lead"] = {"model": remote, "use_local": False, "basis": "room"}
+    identity = {"lab": "a" * 64}
+    monkeypatch.setattr(remote_placement, "processing_recipient", lambda name, settings=None: identity[name])
+    target = _card(host)["processing_target"]
+    assert target != identity["lab"]
+    first = act(host, "processing", processing="fast", if_target=target)
+    assert first.status_code == 200, first.text
+    saved = copy.deepcopy(task["metadata"])
+    assert saved["processing"] == {"source": "owner", "bound_tier": "fast", "chosen_on": [remote, False],
+                                   "recipient": identity["lab"]}
+    assert "started_recipient" not in saved
+    identity["lab"] = "b" * 64
+    changed = _card(host)
+    assert changed["processing_target"] != target and changed["withheld"] == "fast"
+    assert act(host, "processing", processing="fast", if_target=target, request_id="other").status_code == 409
+    identity["lab"] = ""
+    assert _card(host)["processing_target"] == ""
+    assert act(host, "processing", processing="fast", if_target=target, request_id="stale").status_code == 409
+    assert task["metadata"] == saved
+    receipt = tier(host, "fast", request_id="missing").json()["processing"]
+    assert receipt["withheld"] == "fast" and "processing_target" not in receipt
+    assert task["metadata"]["processing"] == {"source": "owner", "bound_tier": "fast", "chosen_on": []}
+    assert "started_recipient" not in task["metadata"]
+
+
+@pytest.mark.parametrize("source,completed", [("room", False), ("owner", False), ("owner", True)])
+def test_bind_then_restore_replays_both_acts_and_only_the_final_choice_reaches_continue(host, mail, source, completed):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted, _running_predecessor
+
+    root, q, _, _ = host
+    original = {"source": source, "tier": "fast"}
+    prior = {"request_id": "old", "receipts": {"old": {"ok": True, "task_id": "pred-1",
+             "applied": "next_step", "processing": {"choice": "fast", "source": "owner"}}}}
+    facts = dict(task_attempt=1, metadata=_legacy_work(source=source), model_execution={"processing": RECEIPT})
+    if source == "owner":
+        facts["owner_processing"] = prior
+    if completed:
+        _running_predecessor(root, "pred-1")
+        write_task_result(root, "pred-1", "completed", result="draft", reason_code="final_message",
+                          task_completion={"action": "stop", "rationale": "More time needed"}, **facts)
+    else:
+        _interrupted(root, **facts)
+    before = load_task_result(root, "pred-1")
+    old_id = "old" if source == "owner" else None
+    expected = _codex_condition(source=source, processing_request_id=old_id)
+    first = _bind(host, "pred-1", expected=expected)
+    assert first.json() == {"ok": True, "task_id": "pred-1", "applied": "on_continue",
+                            "processing": {"choice": "fast", "source": source}}
+    bound = load_task_result(root, "pred-1")
+    assert bound["metadata"]["processing"] == {"source": source, "bound_tier": "fast", "chosen_on": [CODEX, False]}
+    assert _bind(host, "pred-1", expected=expected).json() == first.json()
+    assert _restore(host, "pred-1", expected=expected).json()["reason_code"] == "model_choice_changed"
+    after = {**expected, "processing_request_id": "bind", "chosen_on": [CODEX, False]}
+    incomplete = {k: v for k, v in after.items() if k != "chosen_on"}
+    assert _restore(host, "pred-1", expected=incomplete).json()["reason_code"] == "model_choice_changed"
+    for wrong in (None, [], [A, False], [CODEX, True]):
+        assert _restore(host, "pred-1", expected={**after, "chosen_on": wrong}).status_code == 409
+    second = _restore(host, "pred-1", expected=after)
+    assert second.json() == {"ok": True, "task_id": "pred-1", "applied": "on_continue", "processing": {"choice": ""}}
+    saved = load_task_result(root, "pred-1")
+    control = saved["owner_processing"]
+    assert saved["metadata"]["processing"] == DEFAULT and not q.PENDING and not mail
+    assert control["request_id"] == "restore" and control["ending"] == {"processing": original, "request_id": old_id}
+    assert control["receipts"]["bind"] == bound["owner_processing"]["receipts"]["bind"]
+    if old_id:
+        assert control["receipts"][old_id] == prior["receipts"][old_id]
+    for field in ("status", "task_attempt", "result", "model_execution"):
+        assert saved[field] == before[field]
+    if completed:
+        assert saved["task_completion"] == before["task_completion"]
+    assert _bind(host, "pred-1", expected=expected).json() == first.json()
+    assert _restore(host, "pred-1", expected=after).json() == second.json()
+    assert load_task_result(root, "pred-1") == saved
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    [child] = q.PENDING
+    assert "owner_processing" not in child and child["metadata"]["processing"] == DEFAULT
+    assert _bind(host, "pred-1", expected=expected).json() == first.json()
+    assert _restore(host, "pred-1", expected=after).json() == second.json()
+    assert admit_continuation("pred-1", action_nonce=NONCE)["replay"]
+    assert load_task_result(root, "pred-1")["owner_processing"] == control
+    assert q.PENDING == [child] and child["metadata"]["processing"] == DEFAULT and not mail
+
+
+def test_binding_cannot_reopen_or_rewrite_a_finished_work(host, mail):
+    from tests._owner_continue_helpers import _running_predecessor
+
+    root, q, _, _ = host
+    _running_predecessor(root, "work")
+    write_task_result(root, "work", "completed", result="done", reason_code="final_message",
+                      task_attempt=1, metadata=_legacy_work())
+    before = load_task_result(root, "work")
+    rejected = _bind(host)
+    assert rejected.status_code == 409 and rejected.json()["reason_code"] == "author_finished"
+    assert load_task_result(root, "work") == before and not mail and not q.PENDING
+
+
+def test_live_bind_and_undo_replay_after_settlement_without_mailing_or_rebinding(host, mail):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _running_predecessor
+
+    root, q, workers, _ = host
+    _running_predecessor(root, "work")
+    task = running(host, _attempt=1, task_attempt=1, metadata=_legacy_work())
+    workers.RUNNING["work"]["lead"] = {"model": CODEX, "use_local": False, "basis": "room"}
+    bound = _bind(host).json()
+    after = _codex_condition(processing_request_id="bind", chosen_on=[CODEX, False])
+    undo = dict(expected=after, source="room", processing="economy")
+    restored = _restore(host, **undo).json()
+    assert bound["applied"] == restored["applied"] == "next_step"
+    assert task["metadata"]["processing"] == ROOM_ECONOMY
+    workers.RUNNING.clear()
+    write_task_result(root, "work", "failed", reason_code="provider_failure")
+    before, sent = load_task_result(root, "work"), list(mail)
+    assert _bind(host).json() == bound
+    assert _restore(host, **undo).json() == restored
+    assert load_task_result(root, "work") == before and mail == sent
+    assert admit_continuation("work", action_nonce=NONCE)["ok"]
+    [child] = q.PENDING
+    assert child["metadata"]["processing"] == ROOM_ECONOMY and "owner_processing" not in child
+
+
+def test_only_the_physical_choice_reaches_continue_and_a_later_card_wins(host, mail):
+    from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    root, q, _, _ = host
+    _interrupted(root, task_attempt=1, metadata=_legacy_work())
+    first = _bind(host, "pred-1")
+    assert first.status_code == 200
+    successor = admit_continuation("pred-1", action_nonce=NONCE)["task_id"]
+    [child] = q.PENDING
+    bound = {"source": "room", "bound_tier": "fast", "chosen_on": [CODEX, False]}
+    assert child["metadata"]["processing"] == load_task_result(root, successor)["metadata"]["processing"] == bound
+    current = _codex_condition(processing_request_id="bind", chosen_on=[CODEX, False])
+    refused = _restore(host, "pred-1", expected=current)
+    assert refused.json()["reason_code"] == "already_continued" and refused.json()["successor_task_id"] == successor
+    assert tier(host, "", task_id=successor, request_id="turn-off").status_code == 200
+    stale = {**current, "task_attempt": None, "processing_request_id": None}
+    assert _restore(host, successor, expected=stale).json()["reason_code"] == "model_choice_changed"
+    assert _bind(host, "pred-1").json() == first.json()
+    assert admit_continuation("pred-1", action_nonce=NONCE)["replay"]
+    assert q.PENDING[0]["metadata"]["processing"] == DEFAULT and not mail
+
+
+@pytest.mark.parametrize("chosen", ["fast", ""])
+def test_passive_binding_does_not_wake_sleep_and_cannot_replace_a_new_press(host, monkeypatch, chosen):
+    from ouroboros import model_sleep, owner_mailbox
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    task = running(host, _attempt=1, task_attempt=1, metadata=_legacy_work())
+    host[2].RUNNING["work"]["lead"] = {"model": CODEX, "use_local": False, "basis": "room"}
+    tools, ctx = turn(host, monkeypatch, task["metadata"])
+    ctx.drive_root, ctx._loop_mailbox_seen_ids = host[0], set()
+    wait = _save_warm_sleep(host[0], "work")
+    with monkeypatch.context() as lost:
+        lost.setattr(owner_mailbox, "write_owner_message", lambda *_a, **_kw: False)
+        assert _bind(host).json()["reason_code"] == "model_wake_failed"
+    first = _bind(host)
+    assert first.json()["applied"] == "next_step" and first.json()["processing"]["source"] == "room"
+    assert _bind(host).json() == first.json()
+    assert load_task_result(host[0], "work")["owner_wait"] == wait
+    assert model_sleep.wake_reason(ctx, {"any_mail": True}) == ""
+    drain_and_apply(host, tools, ctx, seen=ctx._loop_mailbox_seen_ids)
+    assert ctx.task_metadata["processing"] == {"source": "room", "bound_tier": "fast", "chosen_on": [CODEX, False]}
+    assert tier(host, chosen, request_id="personal", shown=CODEX).status_code == 200
+    assert _bind(host).json() == first.json()
+    assert _bind(host, request_id="later").json()["reason_code"] == "model_choice_changed"
+    after = _codex_condition(processing_request_id="bind", chosen_on=[CODEX, False])
+    assert _restore(host, expected=after).json()["reason_code"] == "model_choice_changed"
+    assert task["owner_processing"]["request_id"] == "personal"
+    assert task["metadata"]["processing"] == ({"source": "owner", "bound_tier": "fast",
+                                               "chosen_on": [CODEX, False]} if chosen else DEFAULT)
+
+
+def test_binding_requires_bare_fast_and_exact_local_subscription_evidence(host, mail):
+    pause = {"reason": "sleep", "sleep": {"mode": "cold", "sleep_id": "nap"}, "exact_continuation": True}
+    task = queued(host, _attempt=1, task_attempt=1, metadata=_legacy_work(), _budget_pause=copy.deepcopy(pause))
+    host[1].BUDGET_ROOT_FENCES["work"] = {"status": "paused", "cause": "owner_pause"}
+    original = load_task_result(host[0], "work")
+    expected = _codex_condition()
+    body = {"bind_existing": True, "processing": "fast", "if_current": expected}
+    for change in ({"bind_existing": 1}, {"bind_existing": False}, {"processing": "ultrafast"},
+                   {"restore_source": "room"}, {"if_target": "other"}, {"if_current": _if_current()},
+                   *({"if_current": {k: v for k, v in expected.items() if k != key}} for key in expected),
+                   *({"if_current": {**expected, "chosen_on": bad}} for bad in ([A], [A, 0], [False, False], ["", True]))):
+        assert act(host, "processing", **{**body, **change}).status_code == 400
+    for change in ({"model": A}, {"model": "claudexor@other::codex=native"}, {"model": "claudexor::codex="},
+                   {"use_local": True}):
+        assert _bind(host, expected={**expected, **change}).status_code == 400
+    for change in ({"model": "claudexor::claude=opus"}, {"model_request_id": "other"}, {"task_attempt": 2},
+                   {"processing_request_id": "other"}, {"source": "owner"}, {"chosen_on": []}):
+        assert _bind(host, expected={**expected, **change}).json()["reason_code"] == "model_choice_changed"
+    assert not mail and original == load_task_result(host[0], "work")
+    assert _bind(host).json()["applied"] == "at_start"
+    assert _bind(host).json()["applied"] == "at_start"
+    assert task["_budget_pause"] == pause and host[1].BUDGET_ROOT_FENCES["work"]["status"] == "paused"
+    assert host[1].PENDING == [task] and not host[1].RUNNING
+    after = _codex_condition(processing_request_id="bind", chosen_on=[CODEX, False])
+    assert _bind(host, expected=after, request_id="again").status_code == 409
+    conflict = act(host, "processing", request_id="bind", processing="fast", if_current=expected)
+    assert conflict.json()["reason_code"] == "model_request_conflict"
+    assert task["owner_processing"]["request_id"] == "bind" and not mail
+
+
+@pytest.mark.parametrize("place", [None, []])
+def test_a_bare_or_unknown_fast_stays_withheld_until_a_proven_act(host, place):
+    from ouroboros.lead_fact import lead_processing_fields
+
+    legacy = _legacy_work(**({"chosen_on": place} if place is not None else {}))
+    task = queued(host, _attempt=1, task_attempt=1, metadata=legacy)
+    before = copy.deepcopy(task["metadata"])
+    fact = lead_processing_fields(task=task, queued=True)["processing"]
+    assert fact["choice"] == "" and fact["withheld"] == "fast" and fact["resolved"] != "fast"
+    assert task["metadata"] == before
+    if place == []:
+        assert _bind(host).status_code == 409
+    wrong = _codex_condition(chosen_on=None if place == [] else [])
+    assert _restore(host, expected=wrong).json()["reason_code"] == "model_choice_changed"
+    assert _restore(host, expected=_codex_condition(chosen_on=place)).status_code == 200
 
 
 def _start_fast(host):
@@ -1002,7 +1467,8 @@ def test_saved_work_restore_rejects_stale_holds_even_with_a_matching_attempt(hos
 
 
 @pytest.mark.parametrize("fault", ["", "in_custody", "launched", "source", "no_checkpoint"])
-def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host, mail, monkeypatch, fault):
+@pytest.mark.parametrize("bind", [False, True])
+def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host, mail, monkeypatch, fault, bind):
     """A dead worker's row stays ``interrupted`` while its retry waits in the queue."""
     from ouroboros import working_checkpoint as wc
     from ouroboros.task_store import patch_document
@@ -1010,7 +1476,11 @@ def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host,
     from tests._worker_recovery_helpers import _crash
 
     root, q, workers, _ = host
-    _start_fast(host)
+    if bind:
+        running(host, _attempt=1, task_attempt=1, metadata=_legacy_work())
+        workers.RUNNING["work"]["lead"] = {"model": CODEX, "use_local": False, "basis": "room"}
+    else:
+        _start_fast(host)
     workers.RUNNING["work"]["worker_id"] = 0
     if fault != "no_checkpoint":
         wc.save_round(_loop_ctx(root, "work")[1], "ready")
@@ -1027,7 +1497,7 @@ def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host,
     assert load_task_result(root, "work")["status"] == "interrupted"
     before = copy.deepcopy(workers.PENDING)
     assert act(host, model=B, if_current=_if_current()).status_code == 409  # never an ordinary bulk change
-    response = _restore(host)
+    response = _bind(host) if bind else _restore(host)
     row = load_task_result(root, "work")
     assert row["status"] == "interrupted" and not mail
     if fault:
@@ -1035,6 +1505,14 @@ def test_a_crash_retry_takes_a_restore_only_from_its_saved_unlaunched_work(host,
         assert "owner_processing" not in row and workers.PENDING == before
         return
     assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
+    if bind:
+        bound = {"source": "room", "bound_tier": "fast", "chosen_on": [CODEX, False]}
+        assert row["metadata"]["processing"] == retry["metadata"]["processing"] == bound
+        assert _bind(host).json() == response.json()
+        after = _codex_condition(processing_request_id="bind", chosen_on=[CODEX, False])
+        assert _restore(host, expected=after).status_code == 200
+        row = load_task_result(root, "work")
+        assert not mail and row["status"] == "interrupted"
     assert row["metadata"]["processing"] == retry["metadata"]["processing"] == DEFAULT
     assert (retry["_attempt"], retry["_working_recovery"]) == (2, before[0]["_working_recovery"])
 
@@ -1053,8 +1531,9 @@ def test_timeout_retry_with_a_new_id_requires_its_own_unlaunched_return(host, ma
     q.RUNNING.clear()
     retry = historical_successor(original, 3, "work-retry")
     assert retry["_attempt"] == 4 and "task_attempt" not in load_task_result(root, "work-retry")
-    assert tier(host, "fast", request_id="card", task_id="work-retry").status_code == 200
+    assert tier(host, "fast", request_id="card", task_id="work-retry", shown=A).status_code == 200
     expected = _if_current(attempt=None, source="owner", processing_request="card")
+    expected["chosen_on"] = [A, False]
     if fault == "foreign_source":
         write_task_result(root, "other", "running", task_attempt=3)
         assert wc.save_round(_loop_ctx(root, "other", attempt=3)[1], "post_batch")
@@ -1073,14 +1552,14 @@ def test_timeout_retry_with_a_new_id_requires_its_own_unlaunched_return(host, ma
     after = load_task_result(root, "work-retry")
     assert not mail and q.PENDING == [retry] and not q.RUNNING and retry["_attempt"] == 4
     if fault != "none":
-        assert response.status_code == 409 and after == before and retry["metadata"]["processing"] == FAST
+        assert response.status_code == 409 and after == before and retry["metadata"]["processing"] == _api_fast()
     else:
         assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
         assert after["metadata"]["processing"] == retry["metadata"]["processing"] == DEFAULT
         assert "task_attempt" not in after and after["timeout_retry_from"] == "work"
 
 
-def _direct_crash_retry(host, monkeypatch):
+def _direct_crash_retry(host, monkeypatch, *, bind=False):
     """Let the lane publish its retry while the replacement slot is still booting. Both inboxes are lists."""
     from ouroboros.agent import OuroborosAgent
     from ouroboros.working_checkpoint import save_round
@@ -1094,6 +1573,8 @@ def _direct_crash_retry(host, monkeypatch):
     slot = install_lane_spare(workers, 0)
     task = {"id": "work", "type": "task", "chat_id": 1, "_is_direct_chat": True,
             "metadata": {"lead": {"source": "main"}, "processing": {"source": "room", "tier": "fast"}}}
+    if bind:
+        task["metadata"] = _legacy_work()
     with q._queue_lock:
         first = lane.admit_turn(task, chat_id=1)
     lane.dispatch_admitted_turn(first)
@@ -1115,18 +1596,26 @@ def _direct_crash_retry(host, monkeypatch):
     return retry, spare
 
 
-def test_direct_crash_restore_reaches_the_next_carrier_without_waking_it(host, mail, monkeypatch):
+@pytest.mark.parametrize("bind", [False, True])
+def test_direct_crash_restore_reaches_the_next_carrier_without_waking_it(host, mail, monkeypatch, bind):
     from supervisor.conversation_lane import dispatch_admitted_turn
     from tests.conversation_carrier_support import dispatched_tasks
 
-    retry, spare = _direct_crash_retry(host, monkeypatch)
+    retry, spare = _direct_crash_retry(host, monkeypatch, bind=bind)
     task = retry["task"]
     saved = copy.deepcopy(task["_working_recovery"])
-    expected = _if_current(attempt=0)
+    expected = _codex_condition(task_attempt=0) if bind else _if_current(attempt=0)
     for ordinal in (1, 2):  # neither the checkpoint nor the next launch is the recorded physical attempt
-        assert _restore(host, expected=_if_current(attempt=ordinal)).status_code == 409
+        assert (_bind if bind else _restore)(host, expected={**expected, "task_attempt": ordinal}).status_code == 409
     assert act(host, "processing", processing="standard", if_current=expected).status_code == 409
     assert "owner_processing" not in load_task_result(host[0], "work")
+    if bind:
+        bound = _bind(host, expected=expected)
+        assert bound.status_code == 200 and bound.json()["applied"] == "at_start", bound.text
+        assert task_processing_preference(task, route=(CODEX, False, "")) == "fast"
+        assert task_processing_preference(task, route=(A, False, "")) == ""
+        assert not mail and not spare.in_q
+        expected = {**expected, "processing_request_id": "bind", "chosen_on": [CODEX, False]}
     response = _restore(host, expected=expected)
     assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
     stored = load_task_result(host[0], "work")
@@ -1490,7 +1979,9 @@ def test_conditional_contract_and_stale_or_partial_choices(host, mail):
     contract = contract_document()
     request = contract["schemas"]["TaskModelRequest"]
     assert set(request["properties"]["if_current"]["required"]) == _if_current().keys()
-    assert "restore_source" in request["properties"] and "if_current" not in request["required"]
+    optional = {"restore_source", "if_current", "bind_existing", "if_target"}
+    assert optional <= request["properties"].keys() and optional.isdisjoint(request["required"])
+    assert "chosen_on" in request["properties"]["if_current"]["properties"]
     _start_fast(host)
     for fields in ({"restore_source": "default"}, {"if_current": {"model": A}},
                    {"if_current": {**_if_current(), "use_local": 1}},
@@ -1554,7 +2045,7 @@ def test_hurry_card_cannot_stand_in_for_the_api_admission_receipt(host, monkeypa
             assert client.post("/api/tasks/work/hurry", json={"request_id": "hurry"}).status_code == 200
             seed = load_task_result(root, "work")
             assert seed["status"] == "scheduled" and seed["task_attempt"] == 1 and "api_admission" not in seed
-            responses.append(act(host, "processing", processing="fast", if_current=expected))
+            responses.append(act(host, "processing", processing="fast", if_target=_token(A), if_current=expected))
         return publish(reason=reason)
 
     with monkeypatch.context() as racing:
@@ -1568,15 +2059,15 @@ def test_hurry_card_cannot_stand_in_for_the_api_admission_receipt(host, monkeypa
     sent = list(mail)
     with monkeypatch.context() as changed:
         changed.setitem(task, "_admission_owner_token", "another")
-        responses.append(act(host, "processing", processing="fast", if_current=expected))
+        responses.append(act(host, "processing", processing="fast", if_target=_token(A), if_current=expected))
     assert len(responses) == 2
     for refused in responses:
         assert refused.status_code == 409 and refused.json()["reason_code"] == "model_control_unavailable", refused.text
     assert load_task_result(root, "work") == row and "owner_processing" not in row and "owner_processing" not in task
-    assert act(host, "processing", processing="fast", if_current={**expected, "task_attempt": None}).status_code == 409
-    response = act(host, "processing", processing="fast", if_current=expected)
+    assert act(host, "processing", processing="fast", if_target=_token(A), if_current={**expected, "task_attempt": None}).status_code == 409
+    response = act(host, "processing", processing="fast", if_target=_token(A), if_current=expected)
     assert response.status_code == 200 and response.json()["applied"] == "at_start", response.text
-    assert task["metadata"]["processing"] == FAST and mail == sent
+    assert task["metadata"]["processing"] == _api_fast() and mail == sent
 
 
 def test_bulk_compares_a_followed_primary_on_one_settings_read(host, monkeypatch, mail):
@@ -1672,24 +2163,24 @@ def test_live_conditional_tier_then_terminal_correction_keep_the_call_receipt_an
     _running_predecessor(root, "work")
     task = running(host, _attempt=1, task_attempt=1, metadata={"lead": {"source": "main"}, "processing": DEFAULT})
     tools, ctx = turn(host, monkeypatch, task["metadata"])
-    first = act(host, "processing", request_id="choose", processing="fast",
+    first = act(host, "processing", request_id="choose", processing="fast", if_target=_token(A),
                 if_current=_if_current(source="default", tier=""))
     assert first.status_code == 200 and first.json()["processing"]["choice"] == "fast"
     drain_and_apply(host, tools, ctx)
-    assert ctx.task_metadata["processing"]["tier"] == "fast"
+    assert ctx.task_metadata["processing"] == _api_fast()
     workers.RUNNING.clear()
     write_task_result(root, "work", "failed", reason_code="provider_failure", model_execution={"processing": RECEIPT})
     old = load_task_result(root, "work")
-    expected = _if_current(source="owner", processing_request="choose")
+    expected = {**_if_current(source="owner", processing_request="choose"), "chosen_on": [A, False]}
     answered = _restore(host, expected=expected, source="room", processing="standard")
     assert answered.status_code == 200 and answered.json()["applied"] == "on_continue", answered.text
     write_task_result(root, "work", "failed", metadata=old["metadata"], owner_processing=old["owner_processing"])
     final = load_task_result(root, "work")
     assert final["metadata"]["processing"] == {"source": "room", "tier": "standard"}
-    assert final["owner_processing"]["ending"] == {"processing": FAST, "request_id": "choose"}
+    assert final["owner_processing"]["ending"] == {"processing": _api_fast(), "request_id": "choose"}
     assert final["owner_processing"]["receipts"]["choose"] == old["owner_processing"]["receipts"]["choose"]
     assert final["model_execution"] == old["model_execution"]
-    assert act(host, "processing", request_id="choose", processing="fast",
+    assert act(host, "processing", request_id="choose", processing="fast", if_target=_token(A),
                if_current=_if_current(source="default", tier="")).json() == first.json()
     answer = admit_continuation("work", action_nonce=NONCE)
     assert answer["ok"], answer
@@ -1708,7 +2199,7 @@ def test_author_stop_keeps_the_original_act_call_and_mail_while_continue_inherit
     client.app.routes.append(Route("/api/tasks/{task_id}", api_task_get))
     _running_predecessor(root, "work")
     task = running(host, _attempt=1, task_attempt=1)
-    original = tier(host, "fast", request_id="manual")
+    original = tier(host, "fast", request_id="manual", shown=A)
     assert original.status_code == 200
     assert write_owner_message(root, "Keep the figures", "work", msg_id="letter")
     sent = list(mail)
@@ -1716,18 +2207,18 @@ def test_author_stop_keeps_the_original_act_call_and_mail_while_continue_inherit
     write_task_result(root, "work", "completed", task_completion={"action": "stop", "rationale": "More time needed"},
                       reason_code="final_message", model_execution={"processing": RECEIPT})
     prior = client.get("/api/tasks/work").json()
-    expected = _if_current(source="owner", processing_request="manual")
+    expected = {**_if_current(source="owner", processing_request="manual"), "chosen_on": [A, False]}
     restored = _restore(host, expected=expected)
     assert restored.json()["applied"] == "on_continue" and not q.PENDING
     write_task_result(root, "work", "completed", metadata=task["metadata"], owner_processing={})
     now = client.get("/api/tasks/work").json()
     assert now["metadata"]["processing"] == DEFAULT
-    assert now["owner_processing"]["ending"] == {"processing": FAST, "request_id": "manual"}
+    assert now["owner_processing"]["ending"] == {"processing": _api_fast(), "request_id": "manual"}
     assert now["owner_processing"]["receipts"]["manual"] == prior["owner_processing"]["receipts"]["manual"]
     assert now["continuation_offer"]["cause"] == "author_stop"
     for key in ("model_execution", "task_completion", "owner_mailbox"):
         assert now[key] == prior[key]
-    assert tier(host, "fast", request_id="manual").json() == original.json()
+    assert tier(host, "fast", request_id="manual", shown=A).json() == original.json()
     assert _restore(host, expected=expected).json() == restored.json() and mail == sent
     answer = admit_continuation("work", action_nonce=NONCE)
     assert answer["ok"], answer
@@ -1821,8 +2312,8 @@ def test_later_identical_card_choices_win_and_a_lost_conditional_delivery_rejoin
     assert owner_model.waiting_wake(waiter) == "owner_model"
     expected = {**_if_current(model_request="press"), "model": B}
     assert _restore(host, expected=expected).json()["reason_code"] == "model_choice_changed"
-    assert tier(host, "fast", request_id="first").status_code == 200
-    assert tier(host, "fast", request_id="again").status_code == 200
+    assert tier(host, "fast", request_id="first", shown=B).status_code == 200
+    assert tier(host, "fast", request_id="again", shown=B).status_code == 200
     expected.update(source="owner", model_request_id="same-model", processing_request_id="first")
     assert _restore(host, expected=expected).json()["reason_code"] == "model_choice_changed"
     assert load_task_result(host[0], "work")["owner_processing"]["request_id"] == "again"
@@ -1905,12 +2396,12 @@ def test_passive_restore_on_a_cold_pause_keeps_the_original_hold_and_a_late_resu
     root, q, workers, _ = host
     marker = {"reason": "sleep", "sleep": {"mode": "cold", "sleep_id": "nap"}, "exact_continuation": True}
     task = queued(host, _attempt=1, task_attempt=1, _budget_pause=marker)
-    assert tier(host, "fast", request_id="card").status_code == 200
+    assert tier(host, "fast", request_id="card", shown=A).status_code == 200
     stale = copy.deepcopy(task)
     q.BUDGET_ROOT_FENCES["work"] = {"status": "paused", "cause": "owner_pause"}
     write_task_result(root, "work", "scheduled", owner_pause={"state": "paused"},
                       budget_pause={**marker, "state": "paused"})
-    expected = _if_current(source="owner", processing_request="card")
+    expected = {**_if_current(source="owner", processing_request="card"), "chosen_on": [A, False]}
     assert act(host, "follow", if_current=expected).status_code == 409
     restored = _restore(host, expected=expected, source="owner", processing="standard")
     assert restored.status_code == 200, restored.text
@@ -1940,11 +2431,11 @@ def test_only_a_verified_successor_is_returned_and_newer_acts_on_it_win(host):
     expected = _if_current(attempt=None)
     assert _restore(host, successor, expected=expected).status_code == 200
     assert q.PENDING[0]["metadata"]["processing"] == DEFAULT
-    assert tier(host, "fast", task_id=successor, request_id="chosen-again").status_code == 200
+    assert tier(host, "fast", task_id=successor, request_id="chosen-again", shown=A).status_code == 200
     assert admit_continuation("pred-1", action_nonce=NONCE)["replay"]
     assert _restore(host, successor, expected=expected).status_code == 200  # first receipt
     assert load_task_result(root, successor)["owner_processing"]["request_id"] == "chosen-again"
-    assert q.PENDING[0]["metadata"]["processing"] == FAST
+    assert q.PENDING[0]["metadata"]["processing"] == _api_fast()
 
 
 def test_terminal_restore_follows_only_an_admitted_link_and_preserves_direct_fast_evidence(host):
@@ -1958,16 +2449,16 @@ def test_terminal_restore_follows_only_an_admitted_link_and_preserves_direct_fas
     client.app.routes.append(Route("/api/tasks/{task_id}", api_task_get))
     _running_predecessor(root, "work")
     running(host, _attempt=1, task_attempt=1)
-    assert tier(host, "fast", request_id="original").status_code == 200
+    assert tier(host, "fast", request_id="original", shown=A).status_code == 200
     q.RUNNING.clear()
     write_task_result(root, "work", "failed", reason_code="provider_failure")
     prior = client.get("/api/tasks/work").json()
-    expected = _if_current(attempt=prior["task_attempt"], source="owner", processing_request="original")
+    expected = {**_if_current(attempt=prior["task_attempt"], source="owner", processing_request="original"), "chosen_on": [A, False]}
     successor = admit_continuation("work", action_nonce=NONCE)["task_id"]
     assert _restore(host, expected=expected).json()["successor_task_id"] == successor
     actual = client.get(f"/api/tasks/{successor}").json()
     assert "owner_processing" not in actual and actual["metadata"]["processing"]["source"] == "owner"
-    inherited = _if_current(attempt=actual.get("task_attempt"), source="owner")
+    inherited = {**_if_current(attempt=actual.get("task_attempt"), source="owner"), "chosen_on": [A, False]}
     assert _restore(host, successor, expected=inherited).status_code == 200
     assert client.get(f"/api/tasks/{successor}").json()["metadata"]["processing"] == DEFAULT
     assert client.get("/api/tasks/work").json()["owner_processing"] == prior["owner_processing"]
@@ -2256,9 +2747,10 @@ def test_the_works_card_shows_its_tier_and_what_ran(host, monkeypatch):
         [work] = works_snapshot(host[0], owners, raw)["works"]
         assert activity["processing"] == work["processing"]
         assert work["processing"].pop("task_attempt") == 1, "every snapshot names the attempt its facts are of"
+        assert work["processing"].pop("processing_target")
         return work["processing"]
     assert card() == {"choice": "", "resolved": ""}, "admitted before tiers: the default resolution"
-    assert tier(host, "fast", request_id="tier").status_code == 200
+    assert tier(host, "fast", request_id="tier", shown=A).status_code == 200
     assert card() == {"choice": "fast", "resolved": "fast", "source": "owner"}
     _answered(SimpleNamespace(DRIVE_ROOT=host[0], RUNNING=host[2].RUNNING))
     assert card() == {"choice": "fast", "resolved": "fast", "source": "owner", "last": RECEIPT}
@@ -2274,7 +2766,9 @@ def test_a_queued_works_card_says_its_admitted_tier(host):
     raw, owners = {}, []
     [activity] = _chat_activities_snapshot_safe(host[0], work_facts=raw, decision_owners=owners)
     [work] = works_snapshot(host[0], owners, raw)["works"]
-    assert activity["processing"] == work["processing"] == {"choice": "economy", "resolved": "economy", "source": "room"}
+    assert activity["processing"] == work["processing"]
+    assert work["processing"].pop("processing_target")
+    assert work["processing"] == {"choice": "economy", "resolved": "economy", "source": "room"}
 
 
 def test_api_state_publishes_the_running_works_tier(host):
@@ -2293,9 +2787,59 @@ def test_api_state_publishes_the_running_works_tier(host):
     response = TestClient(app).get("/api/state")
     assert response.status_code == 200, response.text
     [work] = response.json()["works"]  # the one live root
+    assert work["processing"].pop("processing_target")
     assert work["processing"] == {"choice": "economy", "resolved": "economy", "source": "owner", "last": RECEIPT,
                                   "task_attempt": 1}
     assert response.json()["processing_tiers"] == {"main": "", "default": ""}
+
+
+def test_lane_and_gateway_read_the_card_target_outside_the_queue_lock(host, monkeypatch):
+    from ouroboros import lead_fact, provider_connections
+    from ouroboros.gateway import state
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.task_carrier import LANE_CONVERSATION
+    from supervisor import conversation_lane
+
+    root, q, workers, _ = host
+    running(host, _is_direct_chat=True)
+    meta = workers.RUNNING["work"]
+    meta.update(lane=LANE_CONVERSATION, worker_id=1, processing_last=RECEIPT)
+    expected = _token(A)
+    readings = []
+    project, account = lead_fact.lead_processing_fields, provider_connections.live_connection_account
+
+    def observe(read):
+        def capture(*args, **kwargs):
+            readings.append((read.__name__, q._queue_lock._is_owned()))
+            return read(*args, **kwargs)
+        return capture
+
+    monkeypatch.setattr(lead_fact, "lead_processing_fields", observe(project))
+    monkeypatch.setattr(provider_connections, "live_connection_account", observe(account))
+    # The history reader already owns Q. It needs the same turn, without any model or tier projection.
+    direct, *_ = state.copy_activity_inputs(root, owners_only=True)
+    assert [row["activity_id"] for row in direct] == ["work"] and not readings
+    [lane] = conversation_lane.lane_turn_rows()
+    assert lane["processing"]["processing_target"] == expected
+    assert (account.__name__, False) in readings
+    actor = {k: v for k, v in lane.items() if k != "processing"}
+    actor["turn_phase"] = "context_building"
+    with monkeypatch.context() as inline:
+        registry = SimpleNamespace(snapshot=lambda: [dict(actor)])
+        inline.setattr("supervisor.active_activity.get_direct_activity_registry", lambda: registry)
+        [merged] = state._direct_turns_snapshot_safe()
+        assert merged == {**actor, "processing": lane["processing"]}
+    copied = state.copy_activity_inputs(root)
+    with q._queue_lock:
+        meta["lead"].update(model=CODEX, basis="fallback")
+    facts, owners = {}, []
+    [row] = state._chat_activities_snapshot_safe(root, copied=copied, work_facts=facts, decision_owners=owners)
+    [work] = works_snapshot(root, owners, facts)["works"]
+    for view in (copied[0][0], row, work):
+        assert view["lead"]["model"] == A and view["processing"]["processing_target"] == expected
+        assert view["processing"]["last"] == RECEIPT
+    assert not any(held for _, held in readings), readings
+    assert tier(host, "fast", shown=A).status_code == 409
 
 
 def test_a_conversation_turns_admitted_tier_reaches_its_row(host, monkeypatch):
@@ -2329,12 +2873,13 @@ def test_an_older_admission_frame_never_replaces_the_owners_tier_act_on_the_row(
     host[2].RUNNING["work"].pop("lead")  # preparation: no lead fact yet
     assert tier(host, owner).status_code == 200
     decided = copy.deepcopy(task["metadata"]["processing"])
-    assert decided == ({"source": "owner", "tier": owner} if owner else DEFAULT)
+    assert decided == ({"source": "owner", "bound_tier": "fast", "chosen_on": []} if owner else DEFAULT)
     ctx = SimpleNamespace(RUNNING=host[2].RUNNING)
     conversation_lane.handle_direct_turn_bound({"type": "direct_turn_bound", "task_id": "work", "task_attempt": 1,
         "facts": {"processing": ROOM_ECONOMY, "project_id": "room-a"}}, ctx)
     assert task["metadata"]["processing"] == decided and task["project_id"] == "room-a"
-    assert processing_fields(task)["processing"]["choice"] == (owner or "")
+    projection = processing_fields(task)["processing"]
+    assert projection["choice"] == "" and projection.get("withheld", "") == owner
     # Control: a row without an owner act takes the admitted room tier from the same frame.
     task.pop("owner_processing")
     conversation_lane.handle_direct_turn_bound({"type": "direct_turn_bound", "task_id": "work", "task_attempt": 1,
@@ -2348,16 +2893,17 @@ def test_card_resolves_the_acting_fallback_and_pending_return_through_server(hos
     from ouroboros.model_slots import task_processing_preference
     from tests._task_settings_helpers import save_owner
 
-    save_owner({'OUROBOROS_PROCESSING_PREFERENCE': 'standard',
+    save_owner({**API_SETTINGS, 'OUROBOROS_PROCESSING_PREFERENCE': 'standard',
                 'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'fallback': ['economy']}})
+    save_role_choices({"main": (A, False)})
     task = live(host, {'lead': {'source': 'main'}, 'processing': DEFAULT})
     lead = {'model': B, 'use_local': False, 'basis': 'fallback', 'role': 'fallback:0',
             'primary': {'model': A, 'use_local': False, 'basis': 'main'}}
     host[2].RUNNING['work']['lead'] = lead
-    receipt = tier(host, own).json()['processing']
+    receipt = tier(host, own, shown=B).json()['processing']
     assert receipt['resolved'] == expected
     fact = lead_processing_fields(lead, {**task, 'processing_last': RECEIPT})['processing']
-    assert fact['resolved'] == task_processing_preference(task, model_role='fallback:0') == expected
+    assert fact['resolved'] == task_processing_preference(task, model_role='fallback:0', route=(B, False, '')) == expected
     assert fact['last'] == RECEIPT  # a new choice never rewrites the last actual call
     if not own:
         task['owner_model'] = {'request_id': 'return-to-main'}
@@ -2369,7 +2915,8 @@ def test_default_tier_receipt_during_pending_model_switch_and_wait_card_same_rou
     from ouroboros.lead_fact import processing_fields
     from tests._task_settings_helpers import save_owner
 
-    save_owner({'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
+    save_owner({**API_SETTINGS, 'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'fast', 'consciousness': 'economy'}})
+    save_role_choices({"main": (A, False)})
     live(host, {'lead': {'source': 'main'}})
     host[2].RUNNING['work']['lead'] = {'model': A, 'use_local': False, 'basis': 'main'}
     assert act(host, 'set', request_id='pend-set', model=B).status_code == 200

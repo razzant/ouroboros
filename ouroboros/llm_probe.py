@@ -601,7 +601,9 @@ def probe_provider_readiness(
             remote_client = client._new_remote_client(target)
 
             def send_openai(payload):
-                scoped = remote_client.with_options(timeout=timeout)
+                from ouroboros.net_transport import bind_openai_headers
+
+                scoped = bind_openai_headers(remote_client.with_options(timeout=timeout), target)
                 if "input" in payload:  # the connection's Responses API
                     return scoped.responses.create(**payload)
                 return scoped.chat.completions.create(**payload)

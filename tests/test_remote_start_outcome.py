@@ -341,10 +341,10 @@ def test_legacy_posting_checks_live_trust_and_period_together(tmp_path, monkeypa
 
     load, phase = settings_integrity.read_settings_json_strict, gateway._record_phase
 
-    def read_settings(source, *, behind_writer=False):
+    def read_settings(source, *, behind_writer=False, **kwargs):
         if source == path and behind_writer and 'transfer' in effects:
             reads.append(tuple(effects))  # count the entry read, not its torn-write recovery behind the lock
-        return load(source, behind_writer=behind_writer)
+        return load(source, behind_writer=behind_writer, **kwargs)
 
     def record_phase(key, name, **expected):
         phase(key, name, **expected)

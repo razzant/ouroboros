@@ -1225,13 +1225,16 @@ def reconcile_without_project_assignment() -> None:
 
 
 def lane_turn_rows(*, queue_held: bool = False) -> List[Dict[str, Any]]:
-    """Copy the lane's RUNNING turns. History can use its already-admitted Q lease.
+    """Copy RUNNING turns. History (``queue_held``) needs owners only and keeps its Q lease.
 
     ``phase`` is ``preparing`` until a carrier holds the turn, then ``working``;
     ``turn_phase`` follows the carrier's own start facts (``direct_turn_phase``
     frames) and ``model_activity`` its observed call, both frame-fed.
     """
+    from ouroboros.lead_fact import lead_processing_fields, running_route_inputs
+
     rows: List[Dict[str, Any]] = []
+    routes = []
     with nullcontext() if queue_held else _queue_lock:
         snapshot = [(tid, meta) for tid, meta in _pool().RUNNING.items() if conversation_row(meta)]
         for tid, meta in snapshot:
@@ -1260,11 +1263,12 @@ def lane_turn_rows(*, queue_held: bool = False) -> List[Dict[str, Any]]:
                 row["model_activity"] = dict(active["model_activity"])
             if isinstance(sent := meta.get("context_attempt"), dict) and sent.get("task_attempt") == attempt:
                 row["context_attempt"] = dict(sent)
-            from ouroboros.lead_fact import lead_processing_fields
-
-            row.update(lead_processing_fields(meta.get("lead"), {**task, "_lead_request_id": meta.get("_lead_request_id"),
-                                                                 "processing_last": meta.get("processing_last")}))
+            if not queue_held:
+                routes.append((row, {**task, **running_route_inputs(meta)}))
             rows.append(row)
+    # The destination token can require a settings read and the API connection's revision.
+    for row, view in routes:
+        row.update(lead_processing_fields(view["lead"], view))
     return rows
 
 

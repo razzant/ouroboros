@@ -150,7 +150,9 @@ def test_colab_rerun_proposes_main_and_catalog_on_the_effective_connections(tmp_
     disk = write_colab_settings(tmp_path, build_colab_settings({}, existing=existing)).read_text(encoding="utf-8")
     saved = json.loads(disk)
     assert "fixture-launch-key" not in disk
-    assert all(saved[key] == value for key, value in existing.items())
+    assert saved[legacy] is None
+    logical = config.role_tier_document(saved)
+    assert all(logical[key] == value for key, value in existing.items())
     assert saved["OUROBOROS_MODEL"].startswith("openai@work::")
     effective = config.settings_of_document(saved)
     # With no saved order, the launch row need not occupy the last position.

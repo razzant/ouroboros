@@ -795,6 +795,22 @@ def reprepare_wait_call(context: Any, step: Any, src_err: BaseException, attempt
         if not abandoned and getattr(rep_err, "physical_attempt_capture", None) is None and getattr(src_err, "physical_attempt_capture", None) is not None: rep_err.physical_attempt_capture = src_err.physical_attempt_capture
         if not abandoned and isinstance(rep_err, ModelWaitInterrupted) and rep_err.previous_error is None: rep_err.previous_error = src_err
         raise
+
+
+def reprepare_helper_rebind(context: Any, values: dict, error: BaseException, attempts: list) -> tuple | None:
+    """Rebind only followed helpers, retaining custody of attempts not abandoned by the receiver."""
+    from ouroboros.model_slots import apply_wait_rebind
+
+    target = getattr(error, "helper_rebind", None)
+    follows = values.get("follow_settings_slot", True) and getattr(values.get("model_account_override"), "follow_settings", True)
+    if target is None or context.closed or not follows:
+        return None
+    if not getattr(error, "receiver_abandoned", False):
+        last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
+        attempts[:] = dict.fromkeys(filter(None, [*attempts, *(getattr(error, "ledger_attempt_ids", None) or ()), last]))
+    return reprepare_wait_call(context, lambda: apply_wait_rebind(values, target), error, attempts)
+
+
 def publish_wait_entry(waiter: Any, row: dict, check_control: Any, before_retry: Any = None) -> None:
     import time; from ouroboros import config, llm_route_options
     wid, lock = row.get("wait_id"), (getattr(waiter, "lock", None) or contextlib.nullcontext())

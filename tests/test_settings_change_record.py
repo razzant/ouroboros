@@ -247,7 +247,7 @@ def test_the_mind_is_told_how_its_own_settings_write_declares_itself(tmp_path, m
 def test_the_main_chats_own_choice_is_said_in_the_capsules_words_never_by_its_setting_name():
     """A word to Ouroboros can change the model or tier new work in Main starts on; the row Main reads then says what
     changed as the capsule says it, an empty value by what it means and Ultrafast without the word it is saved with."""
-    from ouroboros.gateway.owner_settings import settings_change_text
+    from ouroboros.gateway.owner_settings import settings_change_notice, settings_change_text
 
     by_ouroboros = {"surface": "api", "actor": "ouroboros"}
     model = settings_change_text({"OUROBOROS_MAIN_CHAT_MODEL": {"old": "", "new": "vendor/chosen"}}, by_ouroboros)
@@ -257,6 +257,11 @@ def test_the_main_chats_own_choice_is_said_in_the_capsules_words_never_by_its_se
     tier = settings_change_text({"OUROBOROS_MAIN_CHAT_PROCESSING": {"new": "ultrafast@0123456789abcdef01234567"}},
                                 {"surface": "api", "actor": "owner"})
     assert tier == "Processing tier for new work in Main: Default → Ultrafast. Changed by you."
+    bound = 'fast@["openai@lab::synthetic",false,"api:openai@lab#revision"]'
+    for side in ("old", "new"):
+        text, meta = settings_change_notice({"OUROBOROS_MAIN_CHAT_PROCESSING": {side: bound}}, by_ouroboros)
+        assert meta["notice"]["parts"][0]["terms"][side] == {"text": "Fast", "code": "processing.tier.fast"}
+        assert "Fast" in text and all(word not in text + json.dumps(meta) for word in ("@", "synthetic", "revision"))
     flex = settings_change_text({"OUROBOROS_MAIN_CHAT_PROCESSING": {"old": "fast", "new": "economy"}}, by_ouroboros)
     assert flex == "Processing tier for new work in Main: Fast → Flex (economy). Changed by Ouroboros."
     for text in (model, back, tier):
@@ -278,6 +283,11 @@ def test_the_main_chats_own_choice_is_said_in_the_capsules_words_never_by_its_se
 @pytest.mark.parametrize("declared", [False, True])
 def test_composer_owner_endpoints_record_app_origin_without_echo(client, endpoint, body, key, declared):
     test_client, install, rows = client
+    if endpoint == "chat-processing":
+        from ouroboros.composer_cognition import main_chat_choice
+        from tests._task_settings_helpers import save_owner
+        save_owner(json.loads(install.read_text()))
+        body = {**body, "if_target": main_chat_choice(withheld=True)["processing_target"]}
     response = test_client.post("/api/owner/" + endpoint, json=body, headers=APP if declared else {})
     assert response.status_code == 200, response.text
     [record] = records(install)

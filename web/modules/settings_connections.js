@@ -195,7 +195,7 @@ export function referencesLine(outcome, connections = []) {
 
 /** Write the list of added keys from a fresh read: `change(rows, fresh)` answers the next list, or null when the key
  *  it meant is no longer there. One write at a time. */
-function writeKeyList(change, { ask, switchOnly = false } = {}) {
+function writeKeyList(change, { ask, switchOnly = false, recovery = {} } = {}) {
     const run = async () => {
         let fresh;
         try { fresh = await readSettings(); } catch (error) { return { state: 'refused', effect: 'now', withheld: '', message: String(error?.message || error), code: 'settings_unread' }; }
@@ -204,7 +204,7 @@ function writeKeyList(change, { ask, switchOnly = false } = {}) {
         if (!next) return { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
         const token = fresh._meta?.tokens?.[CONNECTIONS_KEY];
         if (!token) return { state: 'refused', effect: 'now', withheld: '', message: tx('Read Settings again before writing this list.'), code: 'settings_unread' };
-        return commitSetting({ ...LIST_ROW, readBack: !switchOnly }, next,
+        return commitSetting({ ...LIST_ROW, readBack: !switchOnly, processingRecovery: recovery }, next,
             { confirmed: true, ifUnchanged: { ...conditions, [CONNECTIONS_KEY]: token }, ask });
     };
     const queued = keyWrites.then(run);
@@ -213,7 +213,7 @@ function writeKeyList(change, { ask, switchOnly = false } = {}) {
 }
 
 /** Turn on only the binding the control displayed. Off still follows identity; a matching editor can get its own receipt. */
-export function setKeyEnabled({ kind, name = '' }, enabled, { ask, revision, editor = false } = {}) {
+export function setKeyEnabled({ kind, name = '' }, enabled, { ask, revision, editor = false, recovery } = {}) {
     if (enabled && !revision) return { state: 'refused', message: tx(KEY_UNREAD.text), code: 'settings_unread' };
     const stored = name || 'default';
     return writeKeyList((rows, fresh, conditions) => {
@@ -224,7 +224,7 @@ export function setKeyEnabled({ kind, name = '' }, enabled, { ask, revision, edi
         if (name) return at < 0 ? null : rows.map((row, i) => (i === at ? { ...row, enabled: Boolean(enabled) } : row));
         const rest = rows.filter((_, i) => i !== at);
         return enabled ? rest : [...rest, { kind, name: 'default', enabled: false }];
-    }, { ask, switchOnly: true });
+    }, { ask, switchOnly: true, recovery });
 }
 
 /**
@@ -305,9 +305,9 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         setResult(result, line || {});
         markTestCode(result, line?.code || '');
     };
-    // A built-in key's write: the flat settings of the fields that travel, as one row of the helper.
-    const flatRow = (fields) => ({ id: `accounts:key:${kind}`, keys: fields.map((field) => field.settingKey), page: 'accounts',
-        name: card().title, control: { kind: 'custom' }, writer: 'generic', readBack: true, keepDraftOnDecline: true });
+    const whilePressed = (at) => ({ current: () => !gone && generation === at, signal: lifetime.signal });  // held back: ask only then
+    const flatRow = (fields) => ({ id: `accounts:key:${kind}`, keys: fields.map((field) => field.settingKey), page: 'accounts',  // one row of the fields sent
+        name: card().title, control: { kind: 'custom' }, writer: 'generic', readBack: true, keepDraftOnDecline: true, processingRecovery: whilePressed(generation) });
     const storedRow = () => (key.name ? connectionRows(settings?.[CONNECTIONS_KEY]).find((row) => row.kind === kind && row.name === key.name) || null : null);
     const keys = () => apiConnections(settings || {});     // the read's keys, so a sentence names a key by its label
     const entry = () => keys().find((item) => item.id === id()) || null;
@@ -325,7 +325,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     const switchText = (on) => on ? 'Turn off' : 'Turn on';
     const keyLead = (doc, on) => `${usedWords(connectionUsage(doc, doc?._meta?.setup_contract?.modelSlots || []).get(id()))}.${on ? '' : ' It is off: nothing is sent through it.'}`;
     const matchesRead = (row, doc, comparison, revision) => row && JSON.stringify(row) === comparison && (!revision || revisionIn(doc) === revision);
-    const legacy = builtin && kind === 'openai' && { ...rowById('OPENAI_BASE_URL') };
+    const legacy = builtin && kind === 'openai' && { ...rowById('OPENAI_BASE_URL'), processingRecovery: { current: () => !gone, signal: lifetime.signal } };
     const shown = () => !gone && (ctx.onScreen?.(path) ?? true);
 
     function draw(reset = false) {
@@ -720,7 +720,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
                     if (!Object.hasOwn(row, 'enabled')) delete next.enabled;
                     return next;
                 });
-            }, { ask: ctx.ask });
+            }, { ask: ctx.ask, recovery: whilePressed(pressed) });
         }
         if (gone) return;
         if (landed(outcome) && key.fresh) {
@@ -779,7 +779,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
 
     async function toggle() {
         const enabled = !switchOn, pressed = generation, revision = binding();
-        const outcome = await setKeyEnabled({ kind, name: key.name }, enabled, { ask: ctx.ask, revision, editor: true });
+        const outcome = await setKeyEnabled({ kind, name: key.name }, enabled, { ask: ctx.ask, revision, editor: true, recovery: { current: () => !gone, signal: lifetime.signal } });
         if (gone) return;
         const saved = landed(outcome);
         // The switch touched only Enabled and compared the form's binding under the write lock. Only its receipt
@@ -822,7 +822,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
                 const ownSwitch = switchRevision && switchRevision === revisionIn(fresh);
                 return row && (ownSwitch || matchesRead(row, fresh, comparison, revision))
                     ? list.filter((row) => !(row.kind === kind && row.name === key.name)) : null;
-            }, { ask: ctx.ask });
+            }, { ask: ctx.ask, recovery: whilePressed(pressed) });
         }
         if (gone) return;
         if (held) {

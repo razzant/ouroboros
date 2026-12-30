@@ -45,10 +45,11 @@ export function agentsDouble(options, more = {}) {
 
 /**
  * Open setup. `bootstrap`: what differs from the fixture (`initialState` is merged); `fresh`: a new install; `server(call,
- * body)` answers a request with `{ status, body, headers }`, undefined for an empty 200; `bodies`: a step's own double.
+ * body)` answers a request with `{ status, body, headers }`, undefined for an empty 200; `bodies`: a step's own double;
+ * `ask`: the confirmation dialog's double.
  * Returns the page, its `env`, what was posted to Start, and `close()`.
  */
-export async function openSetup({ bootstrap = {}, state = {}, fresh = true, server = () => undefined, bodies = {}, win = {}, agents = {} } = {}) {
+export async function openSetup({ bootstrap = {}, state = {}, fresh = true, server = () => undefined, bodies = {}, win = {}, agents = {}, ask } = {}) {
     const dom = installCardDom();
     const { doc } = dom;
     const calls = [], posted = [], left = [], put = {};
@@ -84,7 +85,7 @@ export async function openSetup({ bootstrap = {}, state = {}, fresh = true, serv
         summary: (given) => ({ html: () => '<h2 class="step-title">summary</h2>', bind() {}, refresh() {}, lead() {}, ...bodies.summary?.(given) }),
     };
     const full = { ...BOOTSTRAP, freshInstall: fresh, ...bootstrap, initialState: { ...BOOTSTRAP.initialState, ...state } };
-    startSetup({ bootstrap: structuredClone(full), root, bodies: made });
+    startSetup({ bootstrap: structuredClone(full), root, bodies: made, ask });
     await settle();
     const button = (id) => doc.getElementById(id);
     const page = {

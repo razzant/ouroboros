@@ -1501,6 +1501,34 @@ def _ambient_sdk_environment(monkeypatch):
         monkeypatch.setenv(name, value)
 
 
+def test_direct_openai_probe_keeps_its_key_and_sdk_account_on_the_timeout_copy(install, monkeypatch):
+    from ouroboros import net_transport
+
+    _ambient_sdk_environment(monkeypatch)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "authorization: Bearer other\nopenai-project: resolved\nX-Trace: kept")
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx.Response(200, json=_response("completed", _response_call()))
+
+    def transport(**_kwargs):
+        # After target resolution, before both SDK constructions.
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer other\nOpenAI-Project: moved\nX-Trace: kept")
+        return httpx.Client(transport=httpx.MockTransport(answer))
+
+    monkeypatch.setattr(net_transport, "keepalive_http_client", transport)
+    _bypass_accounting(monkeypatch)
+    result = LLMClient().probe_provider_readiness(
+        "openai::fixture", settings={"OPENAI_API_KEY": "selected-key", "OPENAI_API_SURFACE": "responses"})
+    assert result["ok"], result
+    [request] = sent
+    assert str(request.url) == "https://api.openai.com/v1/responses"
+    assert request.headers.get_list("authorization") == ["Bearer selected-key"]
+    assert request.headers.get_list("openai-project") == ["resolved"]
+    assert request.headers["x-trace"] == "kept"
+
+
 def _assert_only_the_routes_own_credentials(request, extra=None):
     assert (request.url.scheme, request.url.host) == ("https", "api.aimlapi.com")
     assert request.url.path.startswith("/v1/")

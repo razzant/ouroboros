@@ -28,7 +28,7 @@ def test_addressed_notification_destination_beyond_both_list_caps(tmp_path, monk
         response = client.get('/api/projects', params={'chat_id': old['chat_id']})
         assert response.status_code == 200
         [room] = response.json()['projects']
-        assert set(room) == set(sidebar[0]), 'addressed and sidebar replies share the same projection'
+        assert set(room) == set(sidebar[0]) | {'processing_main_route'}
         assert room['name_is_fallback'] is False and sidebar[0]['name_is_fallback'] is True
         assert room['id'] == old['id']
         assert room['chat_id'] == old['chat_id']

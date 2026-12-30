@@ -60,38 +60,39 @@ Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_po
 
 Settings shows when each change takes effect.
 
-**A task keeps** its starting context mode, effort, review settings and helper catalog. Restoring work after a stop refreshes the last two. Changes to lifetime and when to flag silence apply immediately, so a shorter lifetime can end running work. Before every model call the task refreshes routes that follow Settings, keys, prices and permissions for other computers. Removing a provider key leaves work to use a fallback, wait or end. Skills and commands that name settings read them from disk. My GitHub tools read the token at each call and use the sign-in of `gh` if absent.
+**A task keeps** its starting context mode, effort, review settings, helper catalog and second Safety checker with its Fast payer. Restoring stopped work refreshes the last three. Lifetime and silence limits apply at once. A shorter lifetime can end work. Each call refreshes routes following Settings, keys, prices and remote permissions. Removing a key can cause fallback, a wait or failure. Skills and commands read settings from disk. My GitHub tools read the token per call, else use `gh`'s sign-in.
 
 If the running server loses access to the file, new tasks use the last values read except provider keys and other file-only values. Named reviewers are usually refused and never replaced by Main.
 
 **Each Project copies** Main's context mode, effort and helper switch once, usually excluding Low set only at launch. Settings → Agents can still turn helpers off everywhere.
 
-**Room edits.** Bulk edits cover open Projects. `switch_model` rejects lists with closed rooms and groups ids by prior choice. Filters skip Rules and Follow Main. A chosen Default survives tier migration. My human can restore tiers after closure if the profile (Reset can reuse ids) and room choices, including reselections, still match (CLIENT_CONTRACT §9).
+**Room edits.** Bulk changes target open Projects. `switch_model` rejects closed rooms and groups ids by prior choice. Filters skip Rules and Follow Main. Default survives migration. Even after closure, bind or restore on matching profile, choices and generation (Reset may reuse ids, CLIENT_CONTRACT §9).
 
 Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSettingsSnapshot`), `route_choice.py`, `composer_cognition.py`, `room_choices.py`.
 
 ### How a change is saved
 
-One writer locks, checks and saves settings for every endpoint and for my own edits under my own name and rights (CLIENT_CONTRACT §9). Register writers in `tests/_shared.py::SETTINGS_WRITERS`.
+Settings edits share a locked writer under the caller's name and rights (CLIENT_CONTRACT §9). All writers use `config.serialize_settings` and belong in `tests/_shared.py::SETTINGS_WRITERS`.
 
-**What lands** is the edit and its consequences. Displayed proposals and launch values usually stay unsaved so future access and launch changes reach them. `unset` restores the launch or default except for secrets, Access, grants, context mode, Safety levels and some other keys.
+Displayed proposals and launch values usually stay unsaved so later access and launch changes reach them. `unset` restores launch or default except for secrets, Access, grants, context mode, Safety levels and some other keys.
 
-Before the write, the whole file is judged:
+**Before saving** check the whole file against deployment rules.
 
-- Outside Cyber Pro only my human's own endpoints may lower a saved level of Safety or choose a smaller context mode.
-- The rules of the deployment must hold.
-- If calls of Main, of a role that follows it or of the Main chat would now go to an engine on another computer, my human has to confirm it first (CLIENT_CONTRACT §13).
-- A role that moves to another provider or engine loses, as a rule, the account and the window chosen for it.
+- Outside Cyber Pro only my human's endpoints may lower saved Safety levels or context mode.
+- Moving Main, a follower or Main chat to another computer's engine requires my human's confirmation (§13 of CLIENT_CONTRACT).
+- Provider or engine changes usually clear account and window. Payer changes (§6.2, including API edits except labels) end Fast for roles, followers, fallbacks and Second check. Proposals and Local count. Explicit choices win. Identified rows keep choices on reorder.
 
-**Concurrent edits.** The server checks the file it read. Where supported, `if_unchanged` protects the client's read (usually 409 on conflict). Settings checks and retries once. At `POST /api/owner/safety-mode` the last edit wins.
+**Fast.** Saves hide acceleration from older role readers. Safety and context boot upgrades leave its spelling alone. While an Update can roll back, `settings_tier_boot` keeps legacy spelling for unchanged payers and defers acceleration, binding and replacement destinations (`processing_update_pending`). Before a first incompatible assisted Update commits, `RecoveryRequest` lets my human confirm a provider change. If setup lacks a provider and must move Main off its former destination, **Use the default speed** can also clear Main's Ultrafast in that same save; no other tier changes. The old spelling stays unproven; a rollback may apply it. An old reader's save can clear a hidden choice. `plan_role_fast` binds payers under lock; `provider_connections` records proof. Fast on a launch-backed or unrecorded API payer expires on restart; a Settings save can also require reselection for a room or work. Direct OpenAI includes SDK organization and project. Unproven Fast stays inactive; Keep preserves proven Fast. Confirmation failure reports `saved: true`. Agents keep proof by id, rooms and work with the choice. Reselection ends undo. Agent edits and tier picks revise that row (CLIENT_CONTRACT §§5, 9).
 
-Many saves log an event without secrets in `events.jsonl` after writing the file, so a missing event cannot prove a choice absent. For saves outside the app's page Main usually gets a notice, except for dedicated Access, grant, effort and routing rule edits.
+**Concurrent edits.** The server checks its read. Supported `if_unchanged` guards the client's snapshot (usually 409 on conflict). Settings retries once. At `POST /api/owner/safety-mode` the last edit wins.
+
+Many saves then log to `events.jsonl` without secrets. Missing events prove nothing. Off-page saves usually notify Main except dedicated Access, grant, effort and routing rule edits.
 
 Code: `gateway/owner_settings.py` (`_owner_update_settings`), `gateway/owner_authorship.py` (what lands), `remote_recipients.py`, `colab_bootstrap.py` (Colab saves its whole document).
 
 ### Values given at launch
 
-The installation exports most settings to the processes it starts. The host keeps these copies apart from what the launch gave, so that Undo, `unset` and a restart can return to the launch's value. For secrets, Access, the trust in engines and a few others it cannot: once a saved value has replaced the launch's, clearing it surely brings the launch's back only when somebody launches anew with the variable; a Restart from the app only may.
+Child processes inherit most settings. The host distinguishes its copies from launch inputs so Undo, `unset` and restart can restore the original. For secrets, Access, engine trust and a few others, clearing a saved override reliably restores the variable only on a fresh launch with it. Restart from the app may suffice.
 
 Code: `settings_launch_inputs.py`, `config.py`.
 

@@ -219,7 +219,7 @@ def test_nanny_of_fallback_parent_inherits_primary_or_live_followed_role(monkeyp
     main, chosen, fallback = "claudexor::codex=main", "claudexor::codex=chosen", "claudexor::codex=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL", main)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"main":"main-pin","fallback":["fallback-pin"]}')
-    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", '{"main":"fast","fallback":["economy"]}')
+    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", '{"main":"economy","fallback":["standard"]}')
     monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "standard")
     lead = {"source": "owner", "model": chosen, "use_local": False} if own_primary else {"source": "main"}
     ctx = parent(task_metadata={"lead": lead}, context_fit_plan=SimpleNamespace(model_role="fallback:0"))
@@ -231,7 +231,7 @@ def test_nanny_of_fallback_parent_inherits_primary_or_live_followed_role(monkeyp
     assert route["model"] == (chosen if own_primary else main)
     assert route["source_role"] == ("lead" if own_primary else "main")
     assert route["credential_profile_id"] == ("" if own_primary else "main-pin")
-    assert route["processing_preference"] == ("standard" if own_primary else "fast")
+    assert route["processing_preference"] == ("standard" if own_primary else "economy")
     assert route["follows_role"] == ("" if own_primary else "main")
     assert route["chosen_by"] == ("parent_switch" if own_primary else "inherited")
 

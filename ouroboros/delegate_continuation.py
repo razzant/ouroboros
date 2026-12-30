@@ -431,19 +431,26 @@ def inherited_access(ctx: Any, run_id: Any) -> Optional[str]:
     return access if access in SESSION_ACCESS_LOWERING else None
 
 
-def inherited_processing(ctx: Any, run_id: Any) -> Optional[str]:
-    """The tier a ``continue_from`` keeps: the continued run's captured one ('' when it asked for none);
-    None when it recorded none or custody is unreadable, so the selected row's own resolution stands."""
-    from ouroboros.delegate_custody_current import run
+def inherited_processing(entry: Any, route: tuple) -> Optional[str]:
+    """The tier a ``continue_from`` placed on ``route`` keeps: the continued run's captured one ('' when it asked for
+    none); None when it recorded none or the new route falls outside the original choice."""
+    from ouroboros.execution_domain import recorded_ref
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    from ouroboros.remote_placement import session_processing
+    from ouroboros.supervisor_route import agent_tier_on_route, processing_source
 
-    drive = custody.custody_root(ctx)
-    try:
-        entry = None if custody.custody_log_unreadable(drive) else run(drive, str(run_id or "").strip())
-    except Exception:
-        log.debug("Continued run's processing unavailable for %s", run_id, exc_info=True)
-        return None
     captured = getattr(entry, "processing_preference", None)
-    return captured if isinstance(captured, str) else None
+    if not isinstance(captured, str):
+        return None
+    captured = captured.strip().lower()
+    if captured not in ACCELERATED_TIERS:
+        return captured
+    source = processing_source(getattr(entry, "processing_source", None))
+    chosen = source.get("processing_chosen_on")
+    tier = session_processing(captured, entry.route_id, recorded_ref(entry), chosen_on=chosen,
+                              model=getattr(entry, "model", ""), profile_id=getattr(entry, "profile_id", ""),
+                              recipient=source.get("processing_recipient"))
+    return agent_tier_on_route(tier, chosen, route) or None
 
 
 def payload_predecessor(ctx, drive, token, selector_root, bucket, skill_name):

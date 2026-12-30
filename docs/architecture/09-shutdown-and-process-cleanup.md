@@ -75,7 +75,7 @@ Code: `launcher.py`, `server.py`; `tests/test_process_custody.py`, `tests/test_m
 
 **Finished answers** not yet delivered are saved before the exit, and the next server delivers them (§5.1). A fault skips this but still saves the work; a Panic waits for neither.
 
-Code: `supervisor/restart_retention.py`, `supervisor/restart_returns.py` (names nobody has read yet), `store_switch.py`, `task_source_store.py`, `remote_engines.py`, `remote_capability.json`, `server.py`.
+Code: `supervisor/restart_{retention,returns}.py`, `store_switch.py`, `task_source_store.py`, `remote_engines.py`, `remote_capability.json`, `server.py`. `ouroboros/project_model_capability.json` declares what this version can read, for the version switcher's later target check without imports. `ignores_connection_tier` means it can retain a connection's shared tariff without applying it.
 
 ### What stays held after a stop
 

@@ -30,7 +30,7 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **What ends a wait.** A message or explicit model switch usually ends a wait for my human. Until they answer on the card, the question stays open and I can do only what needs no answer. For sleep see §6.8.
 
-**Bulk model and tier writes** check the root's recorded attempt and both choices without waiting for Q. They skip unconfirmed starts, holds, waits, seals and ending attempts. Passive tier restores reach sleepers and verified returns before dispatch, including direct retries. Bulk mail ends no wait (`owner_model.py`, CLIENT_CONTRACT §5).
+**Bulk model and tier writes** check the root's recorded attempt and both choices without waiting for Q. They skip unconfirmed starts, holds, waits, seals and ending attempts. Passive tier binds and restores reach sleepers and verified returns before dispatch, including direct retries. Bulk mail ends no wait (`owner_model.py`, CLIENT_CONTRACT §5).
 
 **A pause** goes from `pausing` to `paused` once saved in the queue and, for my human's Pause, once the task's own runs end. Reviewers may still be working.
 

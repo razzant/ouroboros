@@ -843,58 +843,58 @@ def _sdk_header_lines():
             yield line[:colon].strip(), line[colon + 1:].strip()
 
 
-def openai_sdk_account() -> Dict[str, str]:
-    """The organization and project the openai SDK itself would send, only where set (blank is sent as blank).
-
-    As the SDK builds a client it reads ``OPENAI_ORG_ID`` and ``OPENAI_PROJECT_ID`` and lays the lines of
-    ``OPENAI_CUSTOM_HEADERS`` over them; a line naming either header, in any case, decides it (the last such line).
-    The direct OpenAI target carries the result (``sdk_account``), so its client, the client cache and the digested
-    recipient (``context_window.bound_target_scope``) share one read. Values stay in the target, as its key does."""
-    account = {field: os.environ[name] for field, name in _SDK_ACCOUNT_ENV.items() if name in os.environ}
-    for name, value in _sdk_header_lines():
+def openai_sdk_account(target: Mapping | None = None) -> Dict[str, str]:
+    """Last custom header wins, even blank. Only routed headers can override a target's frozen SDK pair."""
+    if target is None:
+        account = {field: os.environ[name] for field, name in _SDK_ACCOUNT_ENV.items() if name in os.environ}
+        headers = _sdk_header_lines()
+    else:
+        account = dict(target.get("sdk_account") or {})
+        headers = (target.get("default_headers") or {}).items()
+    for name, value in headers:
         if field := _SDK_ACCOUNT_HEADERS.get(name.lower()):
             account[field] = value
     return account
 
 
+def _bound_sdk_header(name: str, direct: bool) -> bool:
+    """The selected key owns Authorization. Direct OpenAI also fixes all credential and account headers."""
+    from ouroboros.utils import is_credential_header_name
+
+    return name.lower() == "authorization" or (direct and (
+        name.lower() in _SDK_ACCOUNT_HEADERS or is_credential_header_name(name)))
+
+
 def sdk_environment_identity(target: Dict[str, Any]) -> list:
-    """What the openai SDK would add to ``target``'s requests from this process's environment beyond the account the
-    target resolved, by name only (values are never read out): each ``OPENAI_CUSTOM_HEADERS`` line, and
-    ``OPENAI_ORG_ID``/``OPENAI_PROJECT_ID`` where the target resolved no ``sdk_account``. A gateway may read any of
-    them as another account or tenant, so a send carrying an attached original goes only when none is listed
-    (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
-    organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
-    ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
-    (``profiled_client``: compatible profiles, AI/ML API, Z.ai)."""
+    """Environment variables whose extra headers might change the tenant of an original (``vision_media``).
+    Exclude headers the route supplies, those the client binds or omits, and the profiled client's whole environment."""
     if profiled_client(target):
         return []  # its client drops the SDK's environment (``_profiled_client_class``)
     direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}
-    keyless = _keyless(target)
     added = [] if direct else [name for name in _SDK_ACCOUNT_ENV.values() if name in os.environ]
     for name, _value in _sdk_header_lines():
-        lower = name.lower()
-        if name and name not in routed and not (direct and lower in _SDK_ACCOUNT_HEADERS) and not (
-                keyless and lower == "authorization"):
+        if name and name not in routed and not _bound_sdk_header(name, direct):
             added.append("OPENAI_CUSTOM_HEADERS")
     return list(dict.fromkeys(added))
 
 
-def new_openai_client(target: Dict[str, Any], **kwargs: Any):
-    """``target``'s SDK client, sending the organization and project the target resolved, or neither.
+def bind_openai_headers(client: Any, target: Mapping):
+    """The SDK rereads its environment at construction and on with_options. An ambient Authorization
+    replaces the selected key or, under another spelling, sends both. Keep unrelated headers."""
+    direct = target.get("sdk_account") is not None
+    if direct:
+        account = openai_sdk_account(target)
+        client.organization, client.project = account.get("organization"), account.get("project")
+    headers = getattr(client, "_custom_headers", None)
+    if isinstance(headers, Mapping) and not _keyless(target):
+        client._custom_headers = {k: v for k, v in headers.items() if not _bound_sdk_header(k, direct)}
+    return client
 
-    The SDK reads its environment again as it is built; what it took there for these two headers is replaced by the
-    target's pair, while a header the route passed itself (``default_headers``) still decides. A target that resolved
-    no ``sdk_account`` (every route but direct OpenAI) keeps the SDK's own construction."""
-    client_class = openai_client_class(target)
-    account = target.get("sdk_account")
-    if account is None:
-        return observe_sends(client_class(**kwargs))
-    client = client_class(**{field: account[field] for field in _SDK_ACCOUNT_ENV if field in account}, **kwargs)
-    client.organization, client.project = account.get("organization"), account.get("project")
-    routed = kwargs.get("default_headers") or {}
-    client._custom_headers = {name: value for name, value in client._custom_headers.items()
-                              if name.lower() not in _SDK_ACCOUNT_HEADERS or name in routed}
-    return observe_sends(client)
+
+def new_openai_client(target: Dict[str, Any], **kwargs: Any):
+    """Bind the SDK client to the selected key and direct OpenAI's frozen organization and project."""
+    client = openai_client_class(target)(**(target.get("sdk_account") or {}), **kwargs)
+    return observe_sends(bind_openai_headers(client, target))
 
 
 def _keyless_client_class(base):
@@ -979,12 +979,11 @@ def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any
 def web_search_openai_client(
     *, api_key: str, base_url: Optional[str], timeout: Optional[float] = None,
     default_headers: Optional[Dict[str, str]] = None, follow_redirects: bool = True,
+    sdk_account: Optional[Dict[str, str]] = None,
 ):
     """Web-search OpenAI client (Q16 coverage) on the keepalive transport.
 
     ``follow_redirects=False`` (DeepSeek Search) fails closed on an SDK without a usable Default client."""
-    from openai import OpenAI
-
     kwargs: Dict[str, Any] = {"api_key": api_key, "max_retries": 0}
     if base_url:
         kwargs["base_url"] = base_url
@@ -997,4 +996,5 @@ def web_search_openai_client(
         raise RuntimeError("this openai SDK cannot build a web search client that refuses redirects")
     if http_client is not None:
         kwargs["http_client"] = http_client
-    return observe_sends(OpenAI(**kwargs))
+    target = {"api_key": api_key, "sdk_account": sdk_account, "default_headers": default_headers}
+    return new_openai_client(target, **kwargs)

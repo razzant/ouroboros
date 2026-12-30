@@ -214,7 +214,14 @@ def composer(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixtu
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "_worker_pool_execution_state",
                         lambda *_a, **_kw: {"available": True, "disabled_reason": "", "worker_count": 1})
-    monkeypatch.setattr(config, "apply_settings_to_env", lambda *_a, **_kw: None)  # Safety's operation projects env
+    project = config.apply_settings_to_env
+
+    def project_for_readers(settings, *, environ=None, keys=None):
+        # Suppress the endpoint's process-wide write, but let route_choice build the send's private view.
+        if environ is not None:
+            project(settings, environ=environ, keys=keys)
+
+    monkeypatch.setattr(config, "apply_settings_to_env", project_for_readers)
     save_owner(_settings())  # Main on This Mac: nothing goes to a server, nothing is asked
     for pid, name in (("garden", "Garden Room"), ("atlas", "Atlas Room")):
         projects.create_project(isolated_runtime, pid, name=name, origin="owner_ui")
@@ -472,6 +479,25 @@ API_MAIN, API_SPARE = "openai::fixture-main", "openai::fixture-spare"
 CLAUDE, CODEX = "claudexor::claude=fixture-opus", "claudexor::codex=fixture-gpt"
 
 
+@pytest.mark.parametrize("managed", ["", "organization"])
+def test_main_move_clears_light_without_saving_the_managed_checkers_options(isolated_runtime, monkeypatch, managed):  # noqa: F811
+    from ouroboros import deployment_policy
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows
+
+    _write(_settings(CODEX, **{accounts: {"light": "old", "safety": "personal"},
+                               windows: {"light": 8192, "safety": 32000}}))
+    policy = deployment_policy.parse_policy(json.dumps({
+        "version": 1, "safety": {"checker": {"model": CODEX, "account": managed}},
+    }).encode())
+    with monkeypatch.context() as scoped:
+        scoped.setattr(deployment_policy, "current", lambda: policy)
+        _change(authority=True, OUROBOROS_MODEL=CLAUDE)
+        assert json.loads(config.load_settings()[accounts]).get("safety", "") == managed
+    for view in (_disk(), config.load_settings()):
+        assert json.loads(view[accounts]) == {"safety": "personal"}
+        assert json.loads(view[windows]) == {"safety": 32000}
+
+
 @pytest.mark.parametrize("launch", [False, True], ids=["whole-maps", "launch-maps"])
 def test_a_dormant_api_account_never_becomes_a_claude_pin(isolated_runtime, monkeypatch, launch):  # noqa: F811
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, normalize_model_role_options
@@ -559,6 +585,160 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     assert not _admitted(MEADOW, "main"), "another engine received nothing"
 
 
+def _bind_main_fast(client):
+    from ouroboros import provider_connections as pc
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.model_slots import FAST_BIND_PREFIX, MODEL_ROLE_OPTION_KEYS, MODEL_PROCESSING_PREFERENCES_KEY as tiers
+
+    guards = setting_tokens(_disk(), ["OUROBOROS_MODEL", "USE_LOCAL_MAIN", *MODEL_ROLE_OPTION_KEYS])
+    bound = client.post("/api/owner/safety-model", json={
+        "settings": {tiers: {"main": "fast"}}, "role_options": "main", "role_fast": "main",
+        "fast_bind_id": "c" * 32, "if_unchanged": guards})
+    assert bound.status_code == 200, bound.text
+    proof = pc.recorded_role_fast(pc.settings_snapshot())["main"]
+    assert proof[0] == FAST_BIND_PREFIX + "c" * 32
+    return proof
+
+
+@pytest.mark.parametrize("row,confirmed,expected", [
+    ("main", "main", "fast"), ("main", "", ""), ("light", "light", "fast"),
+    ("light", "main", ""), ("safety", "main", ""), ("safety", "safety", "fast"),
+])
+def test_keep_carries_only_the_fast_the_checker_was_using(composer, row, confirmed, expected):
+    from ouroboros import provider_connections as pc
+    from ouroboros.model_slots import FAST_BIND_PREFIX, MODEL_PROCESSING_PREFERENCES_KEY as tiers, send_processing_options
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    _write(_settings(**{tiers: {"main": "fast", row: "fast"}}))
+    if row == confirmed == "main":
+        _bind_main_fast(client)
+    else:
+        save_role_choices({confirmed: (HERE, False)} if confirmed else {})
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert _disk()["OUROBOROS_MODEL_SAFETY"] == HERE
+    assert json.loads(_disk()[tiers])["safety"] is None
+    assert json.loads(config.load_settings()[tiers])["safety"] == "fast"
+    proof = pc.recorded_role_fast(pc.settings_snapshot()).get("safety")
+    assert bool(proof) == bool(expected)
+    assert not proof or not proof[0].startswith(FAST_BIND_PREFIX)  # Main's undo cannot clear Safety's new row
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    assert not send_processing_options({}, THERE, False, "main")["processing_preference"]
+    assert not _admitted(THERE, "safety", in_check=True)
+
+
+def test_keep_leaves_undo_at_main_when_only_light_moves(composer):
+    from ouroboros import provider_connections as pc
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.model_slots import (
+        FAST_BIND_PREFIX, MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, send_processing_options,
+    )
+
+    _, client = composer
+    url = "/api/owner/safety-model"
+    # Light can reach the server only by following Main. Only local subscriptions can carry Undo,
+    # so Vision holds the unchanged binding on the same payer as Light.
+    _write(_settings(THERE, grants=[_grant("main"), _grant("consciousness")],
+                     OUROBOROS_MODEL_LIGHT=HERE, OUROBOROS_MODEL_VISION=HERE,
+                     **{tiers: {"light": "fast", "vision": "fast"}}))
+    light_keys = ["OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT"]
+    for role, ident, keys in (("light", "c" * 32, light_keys), ("vision", "d" * 32, ["OUROBOROS_MODEL_VISION"])):
+        guards = setting_tokens(_disk(), [*keys, *MODEL_ROLE_OPTION_KEYS])
+        bound = client.post(url, json={
+            "settings": {tiers: {role: "fast"}}, "role_options": role, "role_fast": role,
+            "fast_bind_id": ident, "if_unchanged": guards})
+        assert bound.status_code == 200, bound.text
+    original = pc.recorded_role_fast(pc.settings_snapshot())
+    assert original["light"][0] == FAST_BIND_PREFIX + "c" * 32
+    assert original["vision"][0] == FAST_BIND_PREFIX + "d" * 32
+    assert "safety" not in original
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+
+    guards = setting_tokens(_disk(), [*light_keys, "OUROBOROS_MODEL", "USE_LOCAL_MAIN", *MODEL_ROLE_OPTION_KEYS])
+    change = {"settings": {"OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": False}, "if_unchanged": guards}
+    shown = client.post(url, json={**change, recipients.CONFIRMATION_FIELD: {"preview": True}})
+    assert shown.status_code == 409, shown.text
+    preview = shown.json()
+    assert preview["code"] == "remote_recipient_preview" and preview["saved"] is False, preview
+    view = preview["recipients"]
+    assert _scopes(view) == {"light", "safety"}
+    assert view["checker"]["previous"]["follows"] == "light" and view["checker"]["keep"] is True
+    answer = {"fingerprint": view["fingerprint"], "checker": "keep"}
+    kept = client.post(url, json={**change, recipients.CONFIRMATION_FIELD: answer})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["ok"] is True
+    disk = _disk()
+    assert disk["OUROBOROS_MODEL"] == THERE and following_route("light", read=disk.get) == (THERE, False)
+    assert disk["OUROBOROS_MODEL_SAFETY"] == HERE
+    proofs = pc.recorded_role_fast(pc.settings_snapshot())
+    assert proofs["vision"] == original["vision"] and "light" not in proofs
+    assert proofs["safety"][1:] == original["light"][1:]
+    assert not proofs["safety"][0].startswith(FAST_BIND_PREFIX)
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+    assert not send_processing_options({}, THERE, False, "light")["processing_preference"]
+
+
+def test_keep_retains_the_checkers_api_revision_until_key_rotation(composer):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, send_processing_options
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    model = "openai::checker"
+    _write(_settings(model, OPENAI_API_KEY="fixture-old", **{tiers: {"main": "fast"}}))
+    save_role_choices({"main": (model, False)})
+    before = send_processing_options({}, model, False, "safety")
+    assert before["processing_preference"] == "fast" and before["processing_connection"][0].startswith("api:openai#")
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, model, False, "safety") == before
+    _change(OPENAI_API_KEY="fixture-replaced")
+    assert not send_processing_options({}, model, False, "safety")["processing_preference"]
+
+
+@pytest.mark.parametrize("row", ["main", "light", "safety", "vision"])
+def test_keep_pins_the_inherited_choice_beside_a_retained_tier(composer, row):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as legacy, send_processing_options
+    from ouroboros.settings_launch_inputs import role_map_layer_key
+    from tests._task_settings_helpers import save_role_choices
+
+    _, client = composer
+    document = _settings(**{tiers: {row: "fast"}, role_map_layer_key(tiers): True, legacy: "fast"})
+    if row == "vision":
+        document["OUROBOROS_MODEL_VISION"] = HERE
+    _write(document)
+    save_role_choices({row: (HERE, False)})
+    # A confirmed sibling on the same payer cannot turn the common tier's fill into a choice.
+    expected = "" if row == "vision" else "fast"
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == expected
+    saved = config.role_tier_document(_disk())
+    assert saved[legacy] == "fast" and saved[role_map_layer_key(tiers)] is True
+    assert json.loads(saved[tiers]).get("safety", "") == expected
+
+
+def test_keep_cannot_renew_a_launch_choice_from_another_role(composer, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as legacy, send_processing_options
+
+    _, client = composer
+    monkeypatch.setenv(tiers, '{"light":"fast"}')
+    _write(_settings(**{legacy: "fast"}))
+    view = _main(client, answer={"preview": True}).json()["recipients"]
+    kept = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+    assert kept.status_code == 200, kept.text
+    assert send_processing_options({}, HERE, False, "safety")["processing_preference"] == "fast"
+    monkeypatch.setenv(tiers, '{"main":"fast"}')
+    assert not send_processing_options({}, HERE, False, "safety")["processing_preference"]
+
+
 @pytest.mark.parametrize("keep", [False, True])
 def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_it(composer, monkeypatch, keep):
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
@@ -578,7 +758,7 @@ def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_i
     done = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep" if keep else "send"})
     assert done.status_code == 200, done.text
     assert following_route("safety", read=_disk().get) == (HERE if keep else THERE, False)
-    assert _disk()[legacy] == "fast" and tiers not in _disk()
+    assert config.role_tier_document(_disk())[legacy] == "fast" and tiers not in _disk()
     assert _admitted(THERE, "safety", in_check=True) is not keep
 
 
@@ -622,7 +802,7 @@ def test_keep_preserves_a_local_checkers_own_options_not_an_unused_main_account(
     before = _settings(**{"OUROBOROS_MODEL_LIGHT": "", "USE_LOCAL_LIGHT": True, MODEL_ACCOUNTS_KEY: accounts})
     changed = {**before, MODEL_ACCOUNTS_KEY: {**accounts, "main": "fixture-b"}}
     assert not safety_configuration_requires_owner(before, changed), "the local checker uses neither Main account"
-    assert recipients._keep_checker(changed, before, set())
+    assert recipients._keep_checker(changed, before, set(), stored=before)
     saved, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, changed[MODEL_ACCOUNTS_KEY])
     assert saved == {**accounts, "main": "fixture-b"}
     assert safety_configuration(changed)[:3] == safety_configuration(before)[:3]

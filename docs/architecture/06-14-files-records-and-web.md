@@ -88,9 +88,11 @@ When I report a finding from the web, I say which of the three ways brought it. 
 
 A task that sets the web or the network to false stops all three. One that disables only the tool `web_search` still has native search.
 
-**Which source answers `web_search`.** On Auto the host tries OpenAI, OpenRouter, Anthropic and DDGS, without those that lack a key or package; a Model saved in Settings can change the order and leave sources out. A Source that my human names is the only one used, and DeepSeek or a skill is reached only that way. A model named in the call is not replaced. If the outcome is unknown or the answer arrived broken, Auto does not go on to the next source, because that query may have been paid for.
+**Which source answers `web_search`.** Auto tries OpenAI, OpenRouter, Anthropic and DDGS with the required keys or packages. A saved Model can reorder or narrow the list. Naming a Source pins it and is required for DeepSeek or a skill. A call's model is never replaced. Auto stops on unknown or broken replies to avoid paying twice.
 
-**A skill as the source** (`plugin:<skill>`) needs my human's confirmation of the exact recipient, and a new release, installation or address needs a new one, so that no update can send my queries elsewhere unseen. The host does not see what the skill then sends; its review checks that in the code. Such a query is never repeated or sent to another source.
+Plan each leg's tier with its route. Fast belongs to the configured primary connection even if unavailable. Only Auto with no saved Model uses the first eligible model route. A substitute on another connection never inherits Fast.
+
+**A skill** (`plugin:<skill>`) needs my human's exact recipient confirmation, renewed on release, installation or address change. Review checks what the skill sends because the host cannot see it. Never retry or redirect that query.
 
 **The browser** is my own, without a window (§6.5 "My own browser"). A restricted helper (outside Cyber Pro every helper, in Cyber Pro one that just reads) reaches a private network address only if the task's `resource_policy.allowed_origins` names its origin; `localhost` and other loopback addresses need no grant. It can pass on only the origins it has.
 

@@ -59,6 +59,7 @@ from tests._model_choice_browser import (
     _row,
     _state,
     _work_of,
+    save_provider_settings,
 )
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_effort_range_browser import _launch
@@ -444,7 +445,8 @@ def _check_project_apply(page, look: _Look) -> None:
     prefix = _open_project(page, room)
     capsule = f"#{prefix}-model-mode"
     # A Project's existing Ultra is legitimate on its named model, but the Rules choice never transfers it.
-    _post(page, "/api/owner/chat-processing", {"project_id": room["id"], "processing": "ultrafast"})
+    _post(page, "/api/owner/chat-processing", {"project_id": room["id"], "processing": "ultrafast",
+                                               "if_target": room["processing_target"]})
     _refresh_visible_state(page)
     expect(page.locator(capsule)).to_have_attribute("data-tier", "ultrafast")
     _open_sheet(page, capsule)
@@ -602,7 +604,7 @@ def test_by_my_rules_chooses_the_lead_of_a_new_task(direct_server_with_data, eng
     settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=LIGHT, OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback",
                     OUROBOROS_MODEL_MAX_CONCURRENCY=2, OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off",
                     OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    save_provider_settings(server["data_dir"], settings)
     _install_router(server["data_dir"])
     provider = Provider()
     # Plain functions, so the handler class binds each request's handler as their argument.

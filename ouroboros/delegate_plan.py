@@ -324,6 +324,7 @@ def answer_plan(ctx, entry, answers, reply_to=None):
         return _fail("delegate_answer", "reply_to_mismatch", str(exc), run_id=entry.run_id)
     snapshot = {"schema": 1, "selected_subagent_id": entry.selected_subagent_id,
         "config_fingerprint": entry.config_fingerprint, "effort": entry.effort,
+        "processing_preference": entry.row_processing if entry.row_processing is not None else entry.processing_preference,
         "access": entry.authority_ceiling.get("allowed_access") or entry.access,
         "route": {"kind": "agent_session", "target_id": entry.route_id + (f"={entry.model}" if entry.model else ""),
                   "credential_profile_id": entry.profile_id}}

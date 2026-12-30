@@ -1101,9 +1101,15 @@ _FALLBACK = {"OUROBOROS_PROCESSING_PREFERENCE": "", "OUROBOROS_MODEL_FALLBACKS":
              "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "standard", "fallback": ["economy"]})}
 _SENDS = {  # settings, metadata, the step's acting role (live fit or cold-restored), its route, the wait card, what was asked
     "main_with_the_works_tier": (
-        {"OUROBOROS_PROCESSING_PREFERENCE": "economy", "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main": "standard"}'},
-        {"processing": {"source": "owner", "tier": "fast"}}, ("main", ""), ("author/model", False), {},
+        {"OUROBOROS_MODEL": "author/model", "OUROBOROS_PROCESSING_PREFERENCE": "economy",
+         "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main": "standard"}'},
+        "confirmed", ("main", ""), ("author/model", False), {},
         {"model": "author/model", "use_local": False, "model_role": "main", "account": None, "processing": "fast"}),
+    "main_with_legacy_fast": (
+        {"OUROBOROS_MODEL": "author/model", "OUROBOROS_PROCESSING_PREFERENCE": "economy",
+         "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main": "standard"}'},
+        "legacy", ("main", ""), ("author/model", False), {},
+        {"model": "author/model", "use_local": False, "model_role": "main", "account": None, "processing": "standard"}),
     "local_main_with_its_rooms_tier": (
         {"OUROBOROS_PROCESSING_PREFERENCE": "", "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main": "standard"}'},
         {"processing": {"source": "room", "tier": "economy"}}, ("main", ""), ("local/model", True), {},
@@ -1144,6 +1150,15 @@ def test_the_repair_asks_what_its_author_asked(tmp_path, monkeypatch, case):
     settings, metadata, (fit_role, restored_role), (model, use_local), card, asked = _SENDS[case]
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
+    target = {"provider": "openrouter", "model": model}
+    if metadata in ("confirmed", "legacy"):
+        from ouroboros import provider_connections, route_choice
+
+        revision = f"api:{provider_connections.api_connection_for_model(model, False)}#" + "a" * 32
+        monkeypatch.setattr(provider_connections, "live_connection_account", lambda _model: revision)
+        target["dispatch_account"] = revision
+        place = [model, use_local] if metadata == "confirmed" else None
+        metadata = {"processing": route_choice.processing_carrier("owner", "fast", place, connection=revision)}
     if metadata == "configured":
         from ouroboros.subagent_runtime import select_subagent_snapshot
         from tests.test_processing_preferences import actor_settings
@@ -1157,7 +1172,7 @@ def test_the_repair_asks_what_its_author_asked(tmp_path, monkeypatch, case):
         sent.append(row)
         return {"role": "assistant", "content": _REPLY}, {}
 
-    monkeypatch.setattr(LLMClient, "_resolve_remote_target", lambda _self, name: {"provider": "openrouter", "model": name})
+    monkeypatch.setattr(LLMClient, "_resolve_remote_target", lambda _self, name: {**target, "model": name})
     monkeypatch.setattr(LLMClient, "_chat_remote", lambda _self, target, _m, _t, effort, *_a, model_role="",
                         model_account_override=None, **_k: answer({
                             "model": target["model"], "use_local": False, "model_role": model_role,

@@ -679,7 +679,8 @@ def inspect_route(
     if is_public_or:
         from ouroboros.model_slots import resolve_processing_preference
 
-        proc_mode = str(resolve_processing_preference(str(role or "").strip().lower()) or "").strip()
+        proc_mode = (subagent_view["configured"]["processing_on_route"] if subagent_view is not None else
+                     resolve_processing_preference(role_key, model=resolved_route, use_local=False))
         catalog_view = _openrouter_catalog_view(
             resolved_route,
             effective_routing,

@@ -380,6 +380,27 @@ def connection_id(kind: str, name: str = "") -> str:
     return f"{kind}@{name}" if name else kind
 
 
+def payment_source(model: Any = "", use_local: bool | None = None) -> tuple[str, ...]:
+    """What a route is paid to: this computer's lane, one API connection, or one harness of one subscription engine.
+    Never the model or the account: a change of either stays on the same source, and an agent row on its harness's
+    default model (``claudexor::codex=``) names it as well. ``()`` for a route that names none."""
+    if not isinstance(model, str) or (use_local is not None and not isinstance(use_local, bool)):
+        return ()
+    route = parse_model_route(model, use_local=use_local)
+    if route.local:
+        return ("local",)
+    source, separator, _native = route.model.partition("=")
+    if not route.valid or not source.strip() or (route.kind == "claudexor" and not separator):
+        return ()
+    return (route.kind, route.connection, source.strip()) if route.kind == "claudexor" else (route.kind, route.connection)
+
+
+def same_payment_source(one: Any, other: Any) -> bool:
+    """Whether two ``(model, use_local, ...)`` routes are proven to be paid to one source: a route naming none never is."""
+    first, second = (payment_source(*route[:2]) if isinstance(route, (list, tuple)) else () for route in (one, other))
+    return bool(first) and first == second
+
+
 def provider_for_model(model: str, *, use_local: bool | None = None) -> str:
     """Return the execution provider for a model id (``local`` for local lanes; ``use_local``: ``parse_model_route``)."""
     return parse_model_route(model, use_local=use_local).kind

@@ -53,7 +53,8 @@ def _effect(key):
 class FakeSettings:
     """The settings document behind the pages: reads, both write endpoints with their receipt, the tool status."""
 
-    def __init__(self, ui, **values):
+    def __init__(self, ui, *, fast_meta=None, **values):
+        self.fast_meta = fast_meta or {}
         self.posts = []          # (path, settings, if_unchanged)
         self.stale_next = False  # the next write finds the list changed by another device
         self.versions = {}
@@ -80,7 +81,7 @@ class FakeSettings:
 
     def document(self):
         return {**json.loads(json.dumps(self.values)), "_meta": {
-            "setup_contract": self.setup_contract, "effects": {key: _effect(key) for key in self.values},
+            **self.fast_meta, "setup_contract": self.setup_contract, "effects": {key: _effect(key) for key in self.values},
             "role_options_saved": {key: list(value) for key, value in self.values.items() if key in ROLE_MAPS},
             "tokens": {key: self._token(key) for key in self.values if not key.endswith("_API_KEY")}}}
 
@@ -113,6 +114,7 @@ class FakeSettings:
             return
         body = request.post_data_json or {}
         role = body.pop("role_options", None)
+        fast = body.pop("role_fast", None)
         settings = body.get("settings") if path == "/api/owner/safety-model" else {key: value for key, value in body.items() if key != "if_unchanged"}
         held = body.get("if_unchanged") or {}
         self.posts.append((path, settings, held))
@@ -120,11 +122,16 @@ class FakeSettings:
             self.stale_next = False
             self.values["MCP_SERVERS"][0]["enabled"] = not self.values["MCP_SERVERS"][0]["enabled"]
             self.versions["MCP_SERVERS"] = self.versions.get("MCP_SERVERS", 0) + 1
-        stale = [key for key, token in held.items() if token != self._token(key)]
+        revisions = {row["revision"] for row in self.fast_meta.get("connections", [])}
+        stale = [key for key, token in held.items() if (token not in revisions if key == "connection" else token != self._token(key))]
         if stale:
             route.fulfill(status=409, content_type="application/json", body=json.dumps(
                 {"saved": False, "code": "settings_changed_elsewhere", "error": f"{stale[0]} changed on another device."}))
             return
+        if fast:
+            assert role == fast and settings["OUROBOROS_MODEL_PROCESSING_PREFERENCES"][role] == "fast"
+            assert held["connection"] in revisions
+            self.fast_meta["role_fast_withheld"].remove(role)
         changes = {}
         for key, value in settings.items():
             old = self.values.get(key)
@@ -837,10 +844,15 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     elsewhere while the page waited (Main from the composer, another device) stays."""
     from playwright.sync_api import expect
 
-    page, server = _page(subscription_ui, 1087, 740, OUROBOROS_MODEL_VISION="openai::gpt-vision-old")
+    connection = {"id": "openai", "kind": "openai", "configured": True, "revision": "openai#" + "a" * 24}
+    page, server = _page(subscription_ui, 1087, 740, OUROBOROS_MODEL_VISION="openai::gpt-vision-old",
+                         OUROBOROS_MODEL_PROCESSING_PREFERENCES={"vision": "fast"},
+                         fast_meta={"connections": [connection], "role_fast_withheld": ["vision"], "fast_bind_ids": {"roles": {}}})
     editor = _open_role(page, "vision")
     expect(editor.locator("[data-model-role-model]")).to_have_value("gpt-vision-old")
     editor.locator(".model-role-details > summary").click()  # processing and window wait behind More
+    expect(editor.locator("[data-model-role-processing]")).to_have_value("withheld")
+    expect(editor.locator("[data-fast-reset]")).to_contain_text("Fast is inactive")
     editor.locator("[data-model-role-processing]").select_option("fast")
     go_back(page)
     server.values["OUROBOROS_MODEL_VISION"] = "openai::gpt-vision-new"  # chosen elsewhere while the page waited aside
@@ -848,7 +860,10 @@ def test_a_kept_role_saves_only_what_was_changed_and_a_model_chosen_elsewhere_me
     editor.locator(".model-role-details").evaluate("node => { node.open = true; }")
     assert editor.locator("[data-model-role-processing]").input_value() == "fast", "the typed field stays"
     assert press_editor_save(page).startswith("Saved")
-    path, written, _held = server.posts[-1]
+    expect(editor.locator("[data-fast-reset]")).to_be_hidden()
+    expect(editor.locator("[data-editor-discard]")).to_be_hidden()
+    path, written, held = server.posts[-1]
+    assert held["connection"] == connection["revision"] and server.fast_meta["role_fast_withheld"] == []
     assert "OUROBOROS_MODEL_VISION" not in written, written
     assert written.get("OUROBOROS_MODEL_PROCESSING_PREFERENCES", {}).get("vision") == "fast", written
     assert server.values["OUROBOROS_MODEL_VISION"] == "openai::gpt-vision-new"

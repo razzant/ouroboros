@@ -24,26 +24,21 @@ from ouroboros.transport_custody import (_capture_on_chain, http_response_on_cha
                                          note_standard_retry_answer, release_pre_dispatch_attempt,
                                          standard_retry_sink, stream_incomplete_on_chain)
 from ouroboros.usage_accounting import (
-    AttemptRequest,
-    PhysicalAttemptCapture,
-    UsageAccountingError,
-    UsageScope,
-    capture_attempt_ids,
-    current_usage_scope,
-    execute_physical_attempt,
-    mark_dispatched,
-    mark_unresolved,
-    release_attempt,
-    reserve_attempt,
-    settle_attempt,
+    AttemptRequest, PhysicalAttemptCapture, UsageAccountingError, UsageScope,
+    capture_attempt_ids, current_usage_scope, execute_physical_attempt, mark_dispatched,
+    mark_unresolved, release_attempt, reserve_attempt, settle_attempt,
 )
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import runtime_setting
+from ouroboros.route_choice import live_route_scope
 from ouroboros import search_sources
 
 log = logging.getLogger(__name__)
 
-from ouroboros.search_routes import MODELLESS_SOURCES, SEARCH_MODELS, named_connection_routes, resolve_web_search_route
+from ouroboros.search_routes import (
+    MODELLESS_SOURCES, SEARCH_MODELS, named_connection_routes, resolve_web_search_route,
+    search_attempts, search_processing_preference,
+)
 
 DEFAULT_SEARCH_MODEL = SEARCH_MODELS["openai"]
 DEFAULT_SEARCH_CONTEXT_SIZE = "medium"
@@ -304,7 +299,7 @@ def _emit_simple_usage(ctx: ToolContext, *, provider: str, model: str, api_key_t
 
 
 def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search_context_size: str = "",
-                           processing_preference: Optional[str] = None, connection: str = "") -> str:
+                           processing_preference: Optional[str] = None, connection: str = "", processing_connection=None) -> str:
     if _web_search_deadline_exhausted(ctx):
         return _web_search_deadline_result()
     try:
@@ -330,7 +325,8 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
                 search_context_size=search_context_size or DEFAULT_SEARCH_CONTEXT_SIZE,
                 accounting_scope=_accounting_scope(ctx, "web_search.openrouter"),
                 timeout=_web_search_transport_timeout(ctx),
-                processing_preference=processing_preference,
+                processing_preference=search_processing_preference(target, active_model, processing_preference,
+                    options={"processing_connection": processing_connection}),
                 **_web_search_caller_deadline(ctx),
             )
         from ouroboros._usage_response import failed_chat_completion, usage_from_response
@@ -372,7 +368,7 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
 
 
 def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
-                          processing_preference: Optional[str] = None, connection: str = "") -> str:
+                          processing_preference: Optional[str] = None, connection: str = "", processing_connection=None) -> str:
     if _web_search_deadline_exhausted(ctx):
         return _web_search_deadline_result()
     active_model = _leg_model("anthropic", model)
@@ -393,7 +389,8 @@ def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
                 query=query,
                 accounting_scope=_accounting_scope(ctx, "web_search.anthropic"),
                 timeout=_web_search_transport_timeout(ctx),
-                processing_preference=processing_preference,
+                processing_preference=search_processing_preference(target, active_model, processing_preference,
+                    options={"processing_connection": processing_connection}),
                 **_web_search_caller_deadline(ctx),
             )
         blocks = search_api.plain(getattr(response, "content", []) or [])
@@ -619,11 +616,9 @@ def _web_search_openai(
     _processing_preference: Optional[str] = None,
     _processing_submission: Optional[str] = None,
     connection: str = "",
+    processing_connection=None,
     _resolved_target: Optional[dict] = None,
 ) -> str:
-    from ouroboros.model_slots import resolve_processing_preference
-
-    preference = resolve_processing_preference("websearch", override=_processing_preference)
     if _web_search_deadline_exhausted(ctx):
         return _web_search_deadline_result()
     def failed(message, **facts):
@@ -634,6 +629,8 @@ def _web_search_openai(
     provider = str(resolved.get("provider") or "openai") if resolved else "openai"
     if not resolved or not str(resolved.get("api_key") or "").strip():
         return failed("Official OpenAI search is unavailable")
+    options = {"processing_connection": processing_connection}
+    preference = search_processing_preference(resolved, active_model, _processing_preference, options=options)
     active_context = search_context_size or DEFAULT_SEARCH_CONTEXT_SIZE
     active_effort = reasoning_effort or DEFAULT_REASONING_EFFORT
     reservation = None
@@ -656,7 +653,7 @@ def _web_search_openai(
         # configured paid cascade rather than acting as the socket timeout.
         client = web_search_openai_client(
             api_key=resolved["api_key"], base_url=resolved["base_url"],
-            default_headers=resolved.get("default_headers"),
+            default_headers=resolved.get("default_headers"), sdk_account=resolved.get("sdk_account"),
             timeout=transport_timeout,
         )
         target, candidate, request, before_dispatch = _responses_search_candidate(ctx, query, resolved, {
@@ -863,31 +860,27 @@ def _web_search_openai(
             return _web_search_openai(
                 ctx, query, model=active_model, search_context_size=search_context_size,
                 reasoning_effort=reasoning_effort, _attempt=1,
-                _processing_preference=preference,
+                _processing_preference=preference, **options,
                 _resolved_target=resolved,
                 _processing_submission="standard" if processing_refused else _processing_submission,
-                **({"connection": connection} if connection else {}),
             )
         return failed(f"OpenAI web search failed ({type(e).__name__}): {detail}")
 
 
 def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_size: str = "",
                 reasoning_effort: str = "", *, _execute_result: Any = None) -> Any:
-    from ouroboros.model_slots import resolve_processing_preference
-
     # A model this call names is mandatory (per_call); an empty one is an ordinary omission.
     call_model = str(model or "").strip()
-    route = resolve_web_search_route(model=call_model or None, per_call=bool(call_model))
+    with live_route_scope():
+        route = resolve_web_search_route(model=call_model or None, per_call=bool(call_model))
+        attempts = search_attempts(route, per_call=bool(call_model))
     tried, adapter = [], None
-    preference = resolve_processing_preference("websearch")
     unavailable = (f"web_search unavailable: no configured built-in route can send {call_model}, the model this call "
                    "named (route.unavailable says why); omit model to use the configured Source and Model."
                    if call_model else f"web_search unavailable: source {route['source']} has no configured search backend "
                    "that succeeded. Configure a search API key or install optional ddgs.")
     result = {"error": route.get("error") or unavailable, "backend": route["source"]}
-    # Auto tries eligible routes; a pinned source always reaches its own backend,
-    # which reports its own missing credential or accounting refusal.
-    for leg in route["legs"] + ([] if route["source"] == "auto" else route["unavailable"]):
+    for leg, preference, options in attempts:
         if _web_search_deadline_exhausted(ctx):
             result = json.loads(_web_search_deadline_result())
             break
@@ -900,13 +893,13 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
                 named = {"connection": leg["connection"]} if leg.get("connection") else {}
                 if leg["source"] == "openai":
                     raw = _web_search_openai(ctx, query, model=leg["model"], search_context_size=search_context_size,
-                                             reasoning_effort=reasoning_effort, _processing_preference=preference, **named)
+                                             reasoning_effort=reasoning_effort, _processing_preference=preference, **named, **options)
                 elif leg["source"] == "openrouter":
                     raw = _web_search_openrouter(ctx, query, model=leg["model"], search_context_size=search_context_size,
-                                                 processing_preference=preference, **named)
+                                                 processing_preference=preference, **named, **options)
                 elif leg["source"] == "anthropic":
-                    raw = _web_search_anthropic(ctx, query, model="anthropic::" + leg["model"], processing_preference=preference,
-                                                **named)
+                    raw = _web_search_anthropic(ctx, query, model="anthropic::" + leg["model"],
+                                               processing_preference=preference, **named, **options)
                 elif leg["source"] == "deepseek":
                     raw = _web_search_deepseek(ctx, query, **named)
                 elif "extension_source" in route:

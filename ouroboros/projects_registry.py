@@ -17,7 +17,7 @@ from typing import AbstractSet, Any, Dict, Iterator, List, Literal, Optional
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, ensure_project_cognition, main_cognition,
                                           new_room_choice, new_room_cognition, project_cognition, project_model_choice,
-                                          project_processing_choice)
+                                          project_processing_fields)
 from ouroboros.contracts.schema_versions import with_schema_version
 from ouroboros.project_facts import (
     can_be_workspace_shelf, has_project_name_fallback, keyed_project_name, project_display_name, sanitize_project_id,
@@ -27,7 +27,7 @@ from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
 from ouroboros.store_capture import capture
 from ouroboros.store_hot_facts import CHAT_VERSION
-from ouroboros import project_registry_recovery as recovery, room_choices, store_bindings, utils
+from ouroboros import project_registry_recovery as recovery, store_bindings, utils
 from ouroboros.project_registry_recovery import (
     PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_LIFECYCLES as PROJECT_LIFECYCLES, PROJECT_TOMBSTONED,
     registry_path as _registry_path, routing_row as _routing_row, witness_path as _registry_witness_path,
@@ -1438,7 +1438,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
                      project_id: Any = None, include_pinned: bool = False, closed: Optional[bool] = None,
                      oldest_first: bool = False, start: int = 0,
                      sidebar_rows: Optional[List[Dict[str, Any]]] = None, by_message: bool = False,
-                     keep: Any = ()) -> List[Dict[str, Any]]:
+                     keep: Any = (), main_route=None) -> List[Dict[str, Any]]:
     """Strict chat (active) or id (also deleting) lookup, else sidebar (``limit=None`` for all). ``sidebar_rows`` shares
     the caller's coverage snapshot. Only complete imports prove inactivity. With pins, append ``keep`` chat ids past the
     recent limit in list order. ``by_message`` sorts by ``last_message_at`` or omits it and uses activity if undated."""
@@ -1474,7 +1474,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
     elif not addressed and limit is not None:
         start = max(0, int(start))
         projects = projects[start:start + max(1, int(limit))]
-    return _summary_rows(drive_root, projects, facts, cognition, bound=bound, addressed=addressed)
+    return _summary_rows(drive_root, projects, facts, cognition, bound=bound, addressed=addressed, main_route=main_route)
 
 
 def _direct_activity(project, room):
@@ -1482,11 +1482,13 @@ def _direct_activity(project, room):
                 or room.get("revision") or room.get("activity_at") or room.get("last_seq") is not None)
 
 
-def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, addressed=False, activity_complete=None):
+def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, addressed=False, activity_complete=None, main_route=None):
     """Pages supply binding evidence and coverage. Addressed reads warm the display map only on demand."""
     from ouroboros import dialogue_store as ds
+    from ouroboros.route_choice import following_route
 
     out, legacy = [], activity_complete is None
+    accounts, main = {}, main_route or (following_route("main") if projects else None)
     for project in projects:
         room = facts.get(project["chat_id"]) or {}
         active = _direct_activity(project, room)
@@ -1515,10 +1517,9 @@ def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, address
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),
-            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
-            **({"processing_choice_copied": True} if room_choices.processing_is_copy(project) else {}),
-            "provenance": project.get("provenance") or "",
-            "last_active_at": project.get("last_active_at") or "",
+            "model_choice": project_model_choice(project), **project_processing_fields(project, main=main, accounts=accounts),
+            **({"processing_main_route": {"model": main[0], "use_local": main[1]}} if addressed else {}),
+            **{key: project.get(key) or "" for key in ("provenance", "last_active_at")},
             **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),
             **({"closed": dict(project["closed"])} if "closed" in project else {}),
             "lifecycle": project.get("lifecycle") or PROJECT_ACTIVE,

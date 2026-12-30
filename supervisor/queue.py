@@ -393,6 +393,22 @@ def _reads_main_chat(task: Dict[str, Any]) -> bool:
             and not (LEAD_KEY in metadata and PROCESSING_KEY in metadata))
 
 
+def _root_lead_inputs(task: Dict[str, Any]) -> tuple[dict | None, dict]:
+    """Read the current settings and resolve the Main chat's payer off Q."""
+    from ouroboros.composer_cognition import main_chat_choice, main_chat_saved
+    from ouroboros.config import load_settings
+    from ouroboros.settings_integrity import SettingsIntegrityError
+
+    capture_tier = _reads_main_chat(task)
+    settings = load_settings() if capture_tier or _reads_subagents_settings(task) else None
+    try:
+        choice = main_chat_choice(settings) if capture_tier else {"model_choice": main_chat_saved(settings or {})[0]}
+    except (OSError, ValueError, SettingsIntegrityError):
+        log.warning("Main chat choice unreadable for admission", exc_info=True)
+        choice = {}  # unproved; the stamp must not try a second read under Q
+    return settings, choice
+
+
 @contextlib.contextmanager
 def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
     """Resolve what a root's admission reads BEFORE the caller takes ``_queue_lock``: its billing (the money
@@ -401,11 +417,8 @@ def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
     same. ``resolved``: a ``prepare_root_billing`` result read before Q. The consciousness allowance window is
     the producer's own off-lock read, passed to ``enqueue_task`` explicitly.
     """
-    from ouroboros.config import load_settings
-
     billing = prepare_root_billing(task) if resolved is _UNRESOLVED else resolved
-    prepared = {"billing": billing,
-                "settings": load_settings() if _reads_subagents_settings(task) or _reads_main_chat(task) else None}
+    prepared = {"billing": billing, "lead_inputs": _root_lead_inputs(task)}
     token = _PREPARED_ROOT_BILLING.set((str(task.get("id") or "").strip(), prepared))
     try:
         with bindings_before_q():  # and the task bindings: Q spans memory only
@@ -514,12 +527,9 @@ def enqueue_task(
             t["_consciousness_continuation"] = True
     prepared = _PREPARED_ROOT_BILLING.get()  # a caller holding Q read these off the lock (``prepared_root_billing``)
     prepared = prepared[1] if prepared is not None and prepared[0] == task_id else None
-    subagents_settings = lead_settings = None
-    if not restoring_snapshot and (_reads_subagents_settings(t) or _reads_main_chat(t)):
-        from ouroboros.config import load_settings
-        lead_settings = prepared["settings"] if prepared is not None and prepared["settings"] else load_settings()
-        if _reads_subagents_settings(t):
-            subagents_settings = lead_settings
+    lead_settings, main_chat = ((None, {}) if restoring_snapshot else prepared["lead_inputs"]
+                                if prepared is not None else _root_lead_inputs(t))
+    subagents_settings = lead_settings if _reads_subagents_settings(t) else None
     attach_task_contract(apply_consciousness_authority(t))
     from ouroboros.tool_access_roots import freeze_tool_profile
     freeze_tool_profile(t)
@@ -740,7 +750,7 @@ def enqueue_task(
                         promoted = require_unique_id and t.get("source") == "promote_chat_to_task"
                         if promoted and (refusal := start_refusal(t, project)):
                             raise ProjectAdmissionError("project_routing_fence_changed", refusal)
-                        capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
+                        capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings, main_chat=main_chat)
                         if promoted and is_own_work(t["metadata"]):  # old event or ruled room, same host-stamped origin
                             from ouroboros.route_rules import INTENT_KEY
 

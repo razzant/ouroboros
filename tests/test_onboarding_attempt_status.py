@@ -19,11 +19,13 @@ import time
 from collections import OrderedDict
 
 import pytest
+from tests.test_onboarding_connections import CODE, _entry, cards, skills as skills
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from ouroboros.settings_setup_contract import ONBOARDING_ATTEMPT_KEY, ONBOARDING_COMPLETED_KEY
+from tests._task_settings_helpers import assisted_update as assisted_update
 from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD
 from tests.test_onboarding_complete_endpoint import onboarding as onboarding  # noqa: F401  (the real-write fixture)
 
@@ -176,6 +178,107 @@ def test_a_refusal_before_the_write_reads_back_as_nothing_saved(wizard, monkeypa
     assert not wizard.settings_path.exists()
 
 
+def test_start_can_restore_the_access_an_unfinished_assisted_update_needs(wizard, assisted_update):
+    """That Update can end back at a version that would use an older Fast on the new access. Start asks about it once,
+    saves nothing meanwhile, and takes the answer only beside the same body and attempt."""
+    from ouroboros.settings_tier_boot import RECOVERY_CODE, RECOVERY_FIELD
+
+    asked = _post(wizard, ATTEMPT_A)
+    offer = asked.json()
+    assert offer.keys() == {"error", "saved", "code", "message", RECOVERY_FIELD}, asked.text
+    assert (asked.status_code, offer["saved"], offer["code"]) == (409, False, RECOVERY_CODE)
+    assert "OpenRouter" in offer["message"] and API_ONLY["OPENROUTER_API_KEY"] not in asked.text
+    assert _read(wizard, ATTEMPT_A) == {"saved": False, "error": offer["error"], "code": RECOVERY_CODE}
+
+    answer = {RECOVERY_FIELD: offer[RECOVERY_FIELD]}
+    for other in (_post(wizard, ATTEMPT_B, **answer), _post(wizard, ATTEMPT_A, TOTAL_BUDGET=26.0, **answer)):
+        assert (other.status_code, other.json()["code"]) == (409, RECOVERY_CODE), other.text
+        assert other.json()[RECOVERY_FIELD] != offer[RECOVERY_FIELD]
+    assert not wizard.settings_path.exists()
+
+    started = _post(wizard, ATTEMPT_A, **answer)
+    assert started.status_code == 200, started.text
+    saved = wizard.saved()
+    assert (saved["OPENROUTER_API_KEY"], saved[ONBOARDING_ATTEMPT_KEY]) == (API_ONLY["OPENROUTER_API_KEY"], ATTEMPT_A)
+    assert RECOVERY_FIELD not in saved and offer[RECOVERY_FIELD] not in json.dumps(saved)
+    assert _read(wizard, ATTEMPT_A) == {"saved": True, "receipt": started.json()}
+
+
+@pytest.mark.parametrize("retired_economy", [False, True])
+def test_providerless_start_clears_only_main_ultrafast_after_both_choices(wizard, assisted_update, retired_economy):
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.model_slots import model_role_option
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD, setup_tier_read_token
+    from ouroboros.settings_tier_boot import CODE, RECOVERY_CODE, RECOVERY_FIELD
+
+    key = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
+    original = {key: {"main": "ultrafast", "light": "economy"}}
+    if retired_economy:
+        original = {key: {"main": "ultrafast"}, "OUROBOROS_PROCESSING_PREFERENCE": "economy",
+                    "OUROBOROS_MODEL_LIGHT": "openai/gpt-6-luna"}
+    older = json.dumps(original).encode()
+    wizard.settings_path.write_bytes(older)
+    kept = _post(wizard, ATTEMPT_A)
+    assert kept.status_code == 400 and "Ultrafast" in kept.text, kept.text
+    current, stored = _setup_read()
+    guard = {TIERS_READ_FIELD: setup_tier_read_token(current, stored)}
+    changed = _post(wizard, ATTEMPT_A, **{key: {"light": "standard"}, **guard})
+    assert (changed.status_code, changed.json()["code"]) == (409, CODE), changed.text
+    selected = {key: {"light": "economy"}, **guard}
+    asked = _post(wizard, ATTEMPT_A, **selected)
+    assert (asked.status_code, asked.json()["code"]) == (409, RECOVERY_CODE), asked.text
+    assert wizard.settings_path.read_bytes() == older
+    started = _post(wizard, ATTEMPT_A, **{**selected, RECOVERY_FIELD: asked.json()[RECOVERY_FIELD]})
+    assert started.status_code == 200, started.text
+    saved = wizard.saved()
+    assert "main" not in json.loads(saved[key])
+    current, _ = _setup_read()
+    assert model_role_option(key, "light", settings=current) == "economy"
+    assert saved["OPENROUTER_API_KEY"] == API_ONLY["OPENROUTER_API_KEY"]
+
+
+def test_providerless_start_cannot_clear_main_ultrafast_for_an_unrelated_provider(wizard, assisted_update):
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD, setup_tier_read_token
+    from ouroboros.settings_tier_boot import CODE
+
+    key = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
+    model = "anthropic::claude-sonnet-4-6"
+    older = json.dumps({"OUROBOROS_MODEL": model, key: {"main": "ultrafast"}}).encode()
+    wizard.settings_path.write_bytes(older)
+    current, stored = _setup_read()
+    reply = _post(wizard, ATTEMPT_A, **{"OUROBOROS_MODEL": model, key: {},
+                                        TIERS_READ_FIELD: setup_tier_read_token(current, stored)})
+    assert (reply.status_code, reply.json()["code"], reply.json()["saved"]) == (409, CODE, False), reply.text
+    assert wizard.settings_path.read_bytes() == older
+
+
+def test_a_start_answered_after_the_update_ended_saves_nothing(wizard, assisted_update):
+    from ouroboros.settings_tier_boot import CODE, LATE_ANSWER, RECOVERY_FIELD
+    from supervisor import update_merge
+
+    answer = {RECOVERY_FIELD: _post(wizard, ATTEMPT_A).json()[RECOVERY_FIELD]}
+    update_merge._update_tx_marker_path().unlink()
+    late = _post(wizard, ATTEMPT_A, **answer)
+    assert (late.status_code, late.json()) == (409, {"error": LATE_ANSWER, "saved": False, "code": CODE}), late.text
+    assert not wizard.settings_path.exists()
+    assert _post(wizard, ATTEMPT_A).status_code == 200
+
+
+def test_a_start_that_only_asks_leaves_an_older_document_as_it_was(wizard, assisted_update):
+    """An ordinary Start first saves the upgrades its document still owes. One that may only ask keeps every byte."""
+    from ouroboros import config
+    from ouroboros.settings_tier_boot import RECOVERY_CODE
+
+    older = json.dumps({"TOTAL_BUDGET": 25.0}).encode()
+    wizard.settings_path.write_bytes(older)
+    asked = _post(wizard, ATTEMPT_A)
+    assert (asked.status_code, asked.json()["code"]) == (409, RECOVERY_CODE), asked.text
+    assert wizard.settings_path.read_bytes() == older
+    config.load_settings(migrate=True)
+    assert wizard.settings_path.read_bytes() != older  # the step it left alone
+
+
 def test_a_failure_after_the_commit_reads_back_as_saved_with_its_stage(wizard, monkeypatch):
     import ouroboros.gateway.settings as gw_settings
 
@@ -222,3 +325,26 @@ def test_the_attempt_id_is_disk_only_and_no_generic_save_authors_or_clears_it(mo
     assert not _merge_settings_payload({}, {ONBOARDING_ATTEMPT_KEY: ATTEMPT_B}).get(ONBOARDING_ATTEMPT_KEY)
     monkeypatch.setenv(ONBOARDING_ATTEMPT_KEY, ATTEMPT_C)
     assert json.dumps(config.load_settings()).count(ATTEMPT_C) == 0, "an environment value never becomes the receipt"
+
+
+def test_a_finish_that_only_asks_about_its_provider_has_recorded_no_card(
+        onboarding, skills, monkeypatch, assisted_update):
+    """An unfinished Update may need that provider, so the first reply is a question and leaves nothing behind. The
+    Finish it allows records the card as ever, before its bytes land."""
+    from ouroboros import skill_starter
+    from ouroboros.settings_tier_boot import RECOVERY_CODE, RECOVERY_FIELD
+
+    drive, saved, real = onboarding.settings_path.parent, [], cards._record_consent
+    monkeypatch.setattr(cards, "_record_consent",
+                        lambda *a, **k: saved.append(onboarding.settings_path.exists()) or real(*a, **k))
+    monkeypatch.setattr(cards, "settle_later", lambda *_a: None)
+    draft = {**WIZARD_PAYLOAD, "subscriptionsConnected": False, "connections": _entry()}
+    asked = onboarding.client.post("/api/onboarding/complete", json=draft)
+    assert (asked.status_code, asked.json()["code"]) == (409, RECOVERY_CODE), asked.text
+    assert CODE not in asked.text and "1:abc" not in asked.text
+    assert saved == [] and not skill_starter.marker_path(drive).exists() and not onboarding.settings_path.exists()
+    answered = {**draft, RECOVERY_FIELD: asked.json()[RECOVERY_FIELD]}
+    finished = onboarding.client.post("/api/onboarding/complete", json=answered)
+    assert finished.status_code == 200, finished.text
+    [record] = skill_starter.read_marker(drive)["connections"]
+    assert (record["skill"], record["code"], saved) == ("demo", CODE, [False])

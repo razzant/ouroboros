@@ -1280,6 +1280,37 @@ def attach_quote_sources(verdicts: list[dict[str, Any]], bundle: Any, shown_args
             item["quote_source"] = locate_safety_quote(quote, bundle, shown_args)
 
 
+RECHECK_FAST = "safety_recheck_fast"  # among ``TaskSettingsSnapshot.answers``
+
+
+def keep_recheck_fast(work: Any, seen: dict | None) -> Any:
+    """Keep the payer confirmed for the second checker's Fast as this work starts (this key takes no launch value).
+    ``seen`` is a read without the settings file's lock: a writer may confirm another key behind it, so only the
+    document its ``stamp`` names can confirm. None: the lock is held, and the file is still the document just read."""
+    from ouroboros.provider_connections import recorded_role_fast, settings_snapshot
+    from ouroboros.safety_config import SAFETY_RECHECK_PROCESSING_KEY
+
+    if work.settings.get(SAFETY_RECHECK_PROCESSING_KEY) == "fast":
+        stamp = settings_snapshot() if seen is None else seen.get("stamp")
+        work.answers[RECHECK_FAST] = recorded_role_fast(stamp).get("safety_recheck")
+    return work
+
+
+def _recheck_fast(place: tuple, settings: Any, options: dict, work: Any) -> str:
+    """Fast for one second check, else "". A running work has only what it started with: a confirmation made since, on
+    this key or another, belongs to the next one. ``options`` takes the payer this send must still reach."""
+    from ouroboros.model_slots import _bind_fast, _fast_witness, _row_tier_on_route
+    from ouroboros.route_choice import live_route_scope, witnessed_settings_snapshot
+    from ouroboros.settings_integrity import skill_environ
+
+    with live_route_scope():
+        if work is None:
+            return _row_tier_on_route("safety_recheck", "fast", place, settings=settings, options=options)
+        stamp, environ = witnessed_settings_snapshot(), skill_environ()
+        payer = _fast_witness(work.answers.get(RECHECK_FAST), place, stamp, environ=environ)
+        return _bind_fast(place, stamp, options, payer, environ=environ) if payer else ""
+
+
 def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = None,
                                 declined_ids: Any = (), reader: Any = None) -> dict:
     """Protected admission of the optional blind second Safety reader (dedicated top-level keys first; absent an
@@ -1292,13 +1323,14 @@ def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = No
     from ouroboros.safety_config import (
         SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_PROCESSING_KEY,
     )
-    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+    from ouroboros.settings_integrity import _TASK_SETTINGS, SettingsDocumentUnknown, runtime_catalog_settings
     from ouroboros.utils import sanitize_tool_result_for_log
 
     base = {"active": False, "source": "off", "model": "", "use_local": False,
             "account": "", "processing": "", "effort": "high", "row_id": "", "refusal": ""}
     if checker() is not None:
         return {**base, "source": "deployment_policy"}
+    work = _TASK_SETTINGS.get() if settings is None else None
     if settings is None:
         try:
             settings = (reader or runtime_catalog_settings)()
@@ -1315,9 +1347,13 @@ def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = No
                     "refusal": f"the second check names {remote}, and reads a flagged step only on this computer's engine or a key; nothing was sent"}
         if declined_ids and route_identity(model, use_local) in declined_ids:
             return {**base, "source": "dedicated", "model": model, "refusal": "its model declined this check earlier"}
+        tier = str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip()
+        options = {}
+        if tier == "fast" and not (tier := _recheck_fast((model, use_local), settings, options, work)):
+            options["processing_held"] = True
         return {**base, "active": True, "source": "dedicated", "model": model, "use_local": use_local,
                 "account": str(settings.get(SAFETY_RECHECK_ACCOUNT_KEY) or "").strip(),
-                "processing": str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip(), "effort": "high"}
+                "processing": tier, "effort": "high", **options}
     if dedicated_authored:
         return base
     raw = settings.get("OUROBOROS_SUBAGENTS")
@@ -1339,9 +1375,16 @@ def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = No
     if declined_ids and route_identity(model, use_local) in declined_ids:
         return {**base, "source": "legacy_subagent", "row_id": row.subagent_id,
                 "refusal": "its model declined this check earlier"}
+    from ouroboros.supervisor_route import actor_processing, row_processing
+
+    intent = row_processing(row, settings)
+    options = {}
+    tier = actor_processing(intent, (model, use_local), options=options, settings=settings)
+    if intent["processing_preference"] and not tier:
+        options["processing_held"] = True  # send explicit Default, never resolve a withheld choice a second time
     return {**base, "active": True, "source": "legacy_subagent", "model": model, "use_local": use_local,
-            "account": str(row.route.credential_profile_id or ""), "processing": str(row.processing_preference or ""),
-            "effort": str(row.effort or "low"), "row_id": row.subagent_id}
+            "account": str(row.route.credential_profile_id or ""), "processing": tier,
+            "effort": str(row.effort or "low"), "row_id": row.subagent_id, **options}
 
 
 def _safety_deadline_epoch(ctx: Any) -> float | None:
