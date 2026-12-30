@@ -35,6 +35,7 @@ export const CHECKPOINT_LABELS = {
     budget_pause_hold: 'The state of this work cannot be saved or read yet; Ouroboros tries again',
     continuation_tools_changed: 'Tools changed since this work last ran',
     host_state_retired: 'Outdated status notes removed from the context',
+    focus_recovery: 'Repeated focus-only rounds replaced by a factual host record (original retained)',
     image_refusal_retry: 'A request with images did not go through',
     media_refusal_retry: 'A request with files did not go through',
     task_input_by_source: 'The task text did not fit whole: Ouroboros has a saved copy to read',

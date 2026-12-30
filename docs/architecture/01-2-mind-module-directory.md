@@ -19,7 +19,7 @@ outcomes.py, _outcome_tool_errors.py, _outcome_receipts.py, outcome_receipt_stor
 mutation_attribution.py — which files changed while a root ran (§6.4)
 post_task_synthesis.py, post_task_checkpoint.py, synthesis_cost_text.py — a root's late work after its answer (§6.5)
 owner_mailbox.py, owner_relay.py, owner_held_state.py, note_signature.py — my human's words and notes to running work (§10 invariant 26)
-main_room_state.py, live_works.py, peer_roster.py, focus.py, task_activity_facts.py, return_facts.py — what a work learns of other works and rooms (§6.7)
+main_room_state.py, live_works.py, peer_roster.py, focus.py, focus_recovery.py, task_activity_facts.py, return_facts.py — what a work learns of other works and rooms (§6.7)
 owner_pause.py, budget_pause.py, control_actor.py, external_runs.py, work_stop.py, work_stop_view.py, parked_deadline.py — Pause, Stop and Resume of work (§6.8)
 working_checkpoint.py, working_checkpoint_encoding.py, owner_wait.py, owner_wait_restart.py — saved state of a running or waiting work (§6.8)
 model_sleep.py, native_task_wait.py, model_detach.py, sleep_custody.py, start_lease.py — my own sleep and waits, and waking from them (§6.8)

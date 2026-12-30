@@ -341,6 +341,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/checkpoint_waits.py" = "D16"
 "ouroboros/agent.py" = "D01"
 "ouroboros/focus.py" = "D01"
+"ouroboros/focus_recovery.py" = "D01"
 "ouroboros/agent_dispatch.py" = "D01"
 "ouroboros/agent_startup_checks.py" = "D01"
 "ouroboros/agent_task_pipeline.py" = "D01"
