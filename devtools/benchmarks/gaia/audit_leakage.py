@@ -75,11 +75,11 @@ from devtools.benchmarks.gaia.score_gaia import AUDIT_SCHEMA, LOG_FOLDER, log_di
 from devtools.benchmarks.common.manifests import open_without_redirects  # noqa: E402
 from devtools.benchmarks.common.run_profile import NO_WEB_TOOLS  # noqa: E402
 from devtools.benchmarks.common.run_roots import ensure_file_output_outside_repo, repo_root_from_devtools  # noqa: E402
+from ouroboros.call_cards import CallFolder  # noqa: E402
 from ouroboros.observability import call_manifest_directory, read_blob_ref, read_call_manifest_ref  # noqa: E402
 from ouroboros.openrouter_attribution import (  # noqa: E402
     OPENROUTER_APP_HEADERS, context_compression_fields, is_openrouter_endpoint, openrouter_base_url,
 )
-from ouroboros.tool_call_log import dispatch_times  # noqa: E402
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES  # noqa: E402
 from ouroboros.tool_policy import BUILTIN_NAMESPACE, known_builtin_names, tool_namespace  # noqa: E402
 from ouroboros.tools.tool_discovery import gateway_target  # noqa: E402
@@ -256,11 +256,12 @@ class _ServerRecords:
         return [root, *sorted(task for task, own in self.roots.items() if own == root and task != root)]
 
     def _dispatched(self, task: str) -> int | None:
-        """How many calls the host saved the input of, for a task whose own count is not in these logs;
-        ``None`` when it kept nothing of the task."""
+        """How many calls the host saved the input of, for a task whose own count is not in these logs (the records of a
+        long finished task lie in its container); ``None`` when it kept nothing of the task."""
         try:
-            kept = call_manifest_directory(self.data_root, task).is_dir()
-            return sum(1 for _ in dispatch_times(self.data_root, task, "")) if kept else None
+            folder = call_manifest_directory(self.data_root, task)
+            with CallFolder(folder) as cards:
+                return len(cards.names("tool_dispatch_*.json")) if folder.is_dir() else None
         except (OSError, ValueError):
             return None
 

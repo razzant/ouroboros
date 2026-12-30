@@ -222,7 +222,8 @@ def test_skill_author_can_finish_without_fabricating_first_feedback(tmp_path, ac
     from ouroboros.skill_loader import load_review_state, save_enabled
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tools import skill_exec
-    from tests.test_skill_exec import _build_skill, _make_ctx
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _make_ctx
 
     ctx = _make_ctx(tmp_path)
     directory = _build_skill(ctx.drive_root / "skills" / "external", "demo")
@@ -249,7 +250,8 @@ def test_skill_review_texts_state_the_gate_skill_exec_obeys(tmp_path, access, mo
     """#1735: no skill_review text promises a lock Cyber Pro does not apply."""
     from ouroboros.skill_loader import save_enabled
     from ouroboros.tools import review_change, skill_exec
-    from tests.test_skill_exec import _build_skill, _make_ctx, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx
 
     ctx = _make_ctx(tmp_path)
     skills_root = tmp_path / "skills"

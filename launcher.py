@@ -769,6 +769,11 @@ def _panic_exit(sweep: bool = True) -> None:
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] = None) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes. ``carried``: a handed Panic mark (#5015)."""
     global _external_host_result, _generation_at, _generation_binding, _start_output
+    # The first server may change the checkout and leave the first ledger or server record to inspect.
+    from ouroboros import process_census, server_entrypoint  # noqa: F401 — conditional cleanup reads below
+    from ouroboros.delegate_recovery import acknowledge_observed_restart_exit as legacy_ack
+
+    choose_ack = getattr(sys.modules["ouroboros.delegate_recovery"], "launcher_acknowledger", None)
     crash_times: list[float] = []
     served = unresolved = False  # served: a generation of this launcher proved healthy (#5185)
     renderer = getattr(_background, "renderer", None)
@@ -836,10 +841,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             _agent_exit_before_ready.set()  # a child that died before serving: the UI wait fails now, not at a deadline
         if exit_code == RESTART_EXIT_CODE and not stopping():
             try:
-                from ouroboros.delegate_recovery import acknowledge_observed_restart_exit as acknowledge
-
-                if choose_ack := getattr(sys.modules["ouroboros.delegate_recovery"], "launcher_acknowledger", None):
-                    acknowledge = choose_ack(REPO_DIR)
+                acknowledge = choose_ack(REPO_DIR) if choose_ack else legacy_ack
                 if not acknowledge(DATA_DIR, supervisor_pid=proc.pid, exit_code=exit_code):
                     log.info("No prepared delegated-restart transaction required acknowledgement.")
             except Exception:

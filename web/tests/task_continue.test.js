@@ -112,11 +112,7 @@ test('a lost answer is retried under the SAME nonce; an already accepted press n
     assert.doesNotMatch(toasts[0][0], /network timeout/);
     assert.equal(await continueTaskAction('root-1', { request, storage, toast }), 'root-1-cabc');
     assert.equal(seen[0][1], seen[1][1], 'the retry carries the same action nonce');
-    // Held without named blockers: the fact, never a promise that earlier work is merely settling (#1721). It starts
-    // by itself once that work settles: no Resume is offered for it.
-    assert.equal(toasts[1][0], "Continue accepted; it starts by itself when the earlier attempt's work finishes: "
-        + 'earlier work is not proven settled.');
-    assert.doesNotMatch(toasts[1][0], /Resume/);
+    assert.equal(toasts[1][1], 'ok');
     assert.ok(!toasts[1][0].includes('root-1-cabc'), 'compact acknowledgement hides opaque identity');
     const refused = async () => { throw Object.assign(new Error('continue refused: already_continued'), {
         body: { reason_code: 'already_continued', successor_task_id: 'root-1-cabc' } }); };
@@ -590,6 +586,37 @@ test('a held Continue toasts the blockers its census observed, not a generic wai
     assert.deepEqual(toasts, [["Continue accepted; it starts by itself when the earlier attempt's work finishes: "
         + 'a delegated start has an unknown outcome (no run was recorded); process exit has not been confirmed; '
         + 'its custody record could not be read.', 'ok']]);
+});
+
+test('a retry after Pause or Panic reports the current hold even if Continue first waited for an earlier attempt', async () => {
+    const storage = memoryStorage(), notices = [], nonces = new Set();
+    const writers = [{ kind: 'running_member', task_id: 'kid' }];
+    async function press(held, blockers) {
+        const request = async (_id, nonce) => {
+            nonces.add(nonce);
+            return { ok: true, successor_task_id: 'held-next', replay: Boolean(notices.length), held, blockers };
+        };
+        assert.equal(await continueTaskAction('held-replay', { request, storage, toast: (text) => notices.push(text) }),
+            'held-next');
+        return notices.at(-1);
+    }
+    const automatic = await press(true, writers);
+    assert.ok(automatic.includes('kid'));
+    const paused = await press(true, undefined);
+    assert.ok(paused && paused !== automatic && !paused.includes('kid'));
+    for (const blockers of [[], [null, {}]]) assert.equal(await press(true, blockers), paused);
+    const released = await press(false, writers);
+    assert.ok(released && released !== paused && !released.includes('kid'));
+    assert.equal(nonces.size, 1);
+});
+
+test('a scheduled replay before queue restore confirms admission without predicting a start or prescribing Resume', async () => {
+    const notices = [];
+    const request = async () => ({ ok: true, successor_task_id: 'saved-next', replay: true, status: 'scheduled' });
+    assert.equal(await continueTaskAction('saved-root', {
+        request, storage: memoryStorage(), toast: (...args) => notices.push(args),
+    }), 'saved-next');
+    assert.deepEqual(notices, [['Continue accepted. Current status unknown.', 'info']]);
 });
 
 test('an accepted Continue names the records its census did not wait for in its own warning, never as another task\'s', async () => {

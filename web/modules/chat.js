@@ -513,10 +513,10 @@ export function createChatInstance({
         }
     }
     let activeLiveGroupId = '';
-    const { mountTyping, seedStatus, syncChatStatus, retranslateStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
+    const { mountTyping, typingUnder, seedStatus, syncChatStatus, retranslateStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
         historyUpdating, noteHistoryActivity, measureTimelinePin } = createChatStatus({ statusBadge, ws, hostStart,
         workState: () => workState, liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active,
-        isAway: () => leaving, withStableViewport, paintRoomWork: () => roomWork?.update() });
+        isAway: () => leaving, withStableViewport, paintRoomWork: () => roomWork?.update(), stood: () => readReceipt.note() });
     // A return's or reconnect's read: status once out past its bound, ↓ Retry once it ends unconfirmed (shown only,
     // as a hidden feed reads as at its end).
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
@@ -721,10 +721,7 @@ export function createChatInstance({
             return false;
         }
         return withStableViewport(() => {
-            // Typing stays last in this room's own column.
-            const last = messagesDiv.lastElementChild;
-            const typing = last?.classList?.contains('typing-bubble') ? last : messagesDiv.querySelector('.typing-bubble');
-            insertTimelineNode(messagesDiv, node, typing, replaySelection, options.predecessor);
+            insertTimelineNode(messagesDiv, node, typingUnder(node), replaySelection, options.predecessor);
             if (!isMounted && node.dataset.pendingRow) rowReceipts?.drew(node);
             if (!isMounted && historyInsertions && _historyRow && !node.classList.contains('chat-live-card')) {
                 historyInsertions.set(node, _historyRow);

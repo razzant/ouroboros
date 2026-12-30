@@ -343,8 +343,7 @@ html[data-layout="docked"] #primary-sidebar {
 
 /* The rail (owner 24.11, «Рельс снаружи»; pages.js renderNavRail): the sections at its top and, at its foot,
    Dashboard and Settings. Each place is its glyph alone in a round target, its word its name and its
-   tooltip, as the shell's other icon controls have; the chosen one is the strong crimson disc (.nav-row.active), and
-   Settings stands chosen for Extensions, which opens through its door (owner 24.11, «как задумано»). It runs the
+   tooltip, as the shell's other icon controls have; the chosen one is the strong crimson disc (.nav-row.active). It runs the
    column's height beside it, its first line on the head's and its last on the bottom inset; in a window that scrolls
    the whole column it stays in view, and where it is taller than the window it scrolls with the column, its foot at
    the end. In the drawer the drawer's × caps it (stack layout below), as the traffic lights cap it on a Mac. */
@@ -1315,7 +1314,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 #page-chat { display: flex; }
 
 /* An open place is one window over everything (place_window.js; DESIGN "Shell"): the veil takes every press outside it, and
-   the box holds the six pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
+   the box holds the five pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
    until the window has gone (`data-leaving`). Its width is a share of the app's box, never of 100vw, which an Interface
    size makes wider; the page's notices, which stand in it, and a sheet opened from it read the same lengths. */
 :root {
@@ -2477,9 +2476,11 @@ html[data-layout="stack"] .chat-find {
 .chat-saved-preview > .chat-load-older-note { align-self: center; }
 /* The transcript's typing bubble: the shared mark (status_mark.js) on a line of its own height, its moving dots in the
    live chip's ink, its still ones grey. */
-.typing-bubble { color: var(--text-meta); }
-.typing-bubble > .typing-mark { height: 20px; }
-.typing-bubble > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
+:is(.typing-bubble, .typing-picture) { color: var(--text-meta); }
+:is(.typing-bubble, .typing-picture) > .typing-mark { height: 20px; }
+:is(.typing-bubble, .typing-picture) > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
+/* The bubble's picture in the first corner of the answer that grows out of it, on the answer's own fill (chat_status.js). */
+.typing-picture { position: absolute; inset-block-start: -1px; inset-inline-start: -1px; padding: 12px 18px 10px; border: 1px solid transparent; border-radius: inherit; background: inherit; pointer-events: none; }
 
 
 .onboarding-overlay {
@@ -8911,7 +8912,6 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
     /* The chosen list row names its pane; the heading remains available to readers. */
     .section-lead-page > [data-dashboard-lead-name],
     #page-settings[data-settings-depth="1"] .section-lead-page > [data-settings-lead-name],
-    #page-skills[data-extensions-depth="1"] .section-lead-page > [data-extensions-lead-name],
     html[data-host-back][data-layout="docked"] .section-place > .app-page-header[data-return-named] .app-page-title {  /* Telegram's Back leads there; the page's name stands alone */
         position: absolute;
         width: 1px;
@@ -8927,20 +8927,6 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         height: auto;
         margin: 0;
         clip-path: none;
-    }
-    /* Extensions says no name of its own over its list: the return stands there, in the window's corner, where Settings
-       keeps its search. */
-    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .section-lead { position: relative; }
-    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .section-lead-page { container-type: normal; }
-    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .app-page-return {
-        position: absolute;
-        inset-block: 0;
-        inset-inline-start: 0;
-        --return-words: block;
-        --return-width: auto;
-        --return-pad: var(--space-1) var(--space-3);
-        --return-nudge: none;
-        --return-cap: 16rem;
     }
     /* A touch window's band says the place's name while no page control or return stands in it. On a desk it always
        holds the Dashboard's name over its list, so it stays in flow on every page. */
@@ -8981,53 +8967,6 @@ html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):n
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
 }
-
-/* Extensions is a place with pages (extensions.js), drawn as the Dashboard is: the section list (Skills, MCP servers,
-   then the skill catalog's Browse and Sources) beside the open page from a 40rem box, the list or the page alone below
-   it. MCP servers, a server's page and a skill's own form are pages of the page registry (settings.css); the three
-   skill views are one block in the page's column, each view's search row over their one scroller. The band ends with
-   the open skill view's actions (Update all, Refresh); a page without them hides that end. */
-.extensions-mark[hidden] { display: none; }
-.extensions-toolbar { margin-inline-start: auto; }
-.extensions-toolbar[hidden] { display: none; }
-html[data-layout="stack"] #page-skills > .app-page-header .app-page-title-block { display: contents; }
-html[data-layout="stack"] #page-skills > .app-page-header .app-page-lead { grid-area: lead; min-height: var(--touch-target-min); }
-/* A return lives in the page column even when the list still fits beside it. */
-html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
-@container sectionplace (max-width: calc(40rem - 0.02px)) {
-    html[data-layout="stack"] #page-skills[data-section-view="home"] > .app-page-header:not([data-return]) .app-page-lead { display: none; }
-    #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-page { display: flex; }
-    #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-rail { display: none; }
-    html[data-layout="stack"] #page-skills > .app-page-header[data-return] .app-page-title-row,
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header .app-page-title-row { display: none; }
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
-}
-.extensions-shell > .settings-levels > .extensions-views {
-    grid-area: 1 / 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-}
-.extensions-shell > .settings-levels > .extensions-views[hidden] { display: none; }
-.extensions-views:focus { outline: none; }
-.extensions-views > .skills-search-chrome { margin-top: var(--space-2); }
-@container sectionplace (min-width: 40rem) {
-    /* The lead spans the whole header and accounts for the full rail. */
-    html[data-layout="stack"] #page-skills > .app-page-header[data-return] .section-lead {
-        grid-template-columns: calc(var(--section-rail-w) - var(--page-header-padding-x) - var(--section-rail-end)) minmax(0, 1fr);
-    }
-    .extensions-shell[data-section-view="page"] .extensions-views > :is(.skills-search-chrome, .skills-scroll) { padding-inline-start: var(--space-4); }
-}
-/* A view arrives as a registry page does (settings.css): opacity and 8 px on --motion-fade. */
-.extensions-views[data-settings-arrive="wait"] { opacity: 0; }
-.extensions-views[data-settings-arrive="in"] { animation: settings-page-in var(--motion-fade) var(--ease-sheet); }
-@media (prefers-reduced-motion: reduce) {
-    .extensions-views[data-settings-arrive="in"] { animation-name: settings-page-fade; }
-}
-/* The Sources page is named by the band over it; its card keeps its status and Add source, its heading for readers. */
-.extensions-views .skills-sources-id > h3 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .dashboard-panels,
 .dashboard-panel {
@@ -9304,8 +9243,6 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overflow: hidden;
 }
 
-/* Extensions (the skill views' place) and Widgets. */
-#page-skills,
 #page-widgets {
     flex-direction: column;
     min-height: 0;
@@ -9317,32 +9254,28 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: var(--space-4) var(--space-5) var(--space-5);
+}
+/* A skill page of Settings (skills.js): its search row, then its scroller, both on the page's own inset, beside the list
+   the inset of every page there (settings.css). On a phone Browse's category strip cancels exactly that inset: it runs to
+   the page's edges without leaving the pane. */
+.skills-scroll { padding: 0 var(--page-header-padding-x) var(--space-5); }
+@container sectionplace (min-width: 40rem) {
+    .settings-shell[data-section-view="page"] :is(.skills-scroll, .skills-search-chrome) { padding-inline-start: var(--space-4); }
 }
 /* The board's width never waits on its own height: its scroll bar's room is kept whether it scrolls or not, so a new
    width comes only from the page and is laid out before it paints (masonry.js `followWidthOf`). Where the page draws
    that bar itself (`::-webkit-scrollbar`: 6 px on a clear track) `scroll` keeps it, as on .dashboard-body: WebKit on
    macOS keeps no scrollbar-gutter for it, and it shows nothing where nothing scrolls. */
-.widgets-scroll { scrollbar-gutter: stable; }
+.widgets-scroll { padding: var(--space-4) var(--space-5) var(--space-5); scrollbar-gutter: stable; }
 @supports selector(::-webkit-scrollbar) {
     .widgets-scroll { overflow-y: scroll; }
 }
 
-/* Extensions keeps the sectionplace container; its skill views own only their search and scrolling content.
-   The chrome row keeps the page's inline inset as the scroller does, so on a phone the filter strip's
-   edge-to-edge bleed cancels exactly that inset: it runs to the page's edges without leaving the pane. */
-#page-skills .skills-scroll { padding-top: 0; }
-#page-skills :is(.skills-scroll, .skills-search-chrome) { padding-inline: var(--page-header-padding-x); }
-
 .skills-search-chrome {
     flex: 0 0 auto;
-    margin: 2px 0 12px;
-    padding: 0;
+    margin: var(--space-2) 0 12px;
+    padding: 0 var(--page-header-padding-x);
     container: skillschrome / inline-size;
-}
-
-.skills-search-chrome[hidden] {
-    display: none !important;
 }
 
 /* Storage's folds (largest parts and items, the paths a Free goes over): their own quiet line, with the shared caret
@@ -9469,6 +9402,26 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overscroll-behavior: contain;
 }
 .chat-file-dialog > .toast-stack--room { position: fixed; }
+/* A notice with a way back on a page of Settings (a removed skill, a chat switched off; the section's shell is its host)
+   stands in the middle of that page's foot, in a row of its own: it covers no control, the page ends above it with its own
+   fade. Its words, its Undo and its × share one line, and only words that do not fit wrap; the row stays until it has faded. */
+.section-shell:has(> .toast-stack--room) { grid-template-rows: minmax(0, 1fr) auto; }
+.section-shell > .toast-stack--room {
+    position: relative;
+    inset: auto;
+    box-sizing: border-box;
+    min-height: calc(var(--control-h-sm) + 2 * var(--space-2) + var(--space-3) + var(--space-4));
+    padding: var(--space-3) var(--space-4) var(--space-4);
+}
+.section-shell > .toast-stack--room:empty { display: none; }
+.section-shell > .toast-stack--room > .toast { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--space-4); }
+.section-shell > .toast-stack--room .toast-action { grid-area: 1 / 2; margin: 0; }
+.section-shell > .toast-stack--room .toast-dismiss { grid-area: 1 / 3; }
+@media (pointer: coarse) { .section-shell > .toast-stack--room > .toast { column-gap: var(--space-5); } }
+@container sectionplace (min-width: 40rem) {
+    .section-shell[data-section-view="page"] > .section-rail:has(~ .toast-stack--room) { grid-row: 1 / -1; }
+    .section-shell[data-section-view="page"] > .toast-stack--room { grid-column: 2; }
+}
 /* The words are only words (owner 26.11, A): read and selected, a press on them does nothing. Their padding centres a
    first line on the close. */
 .toast > .toast-words { grid-column: 1; min-width: 0; padding: var(--space-1) 0; -webkit-user-select: text; user-select: text; cursor: text; }
@@ -9577,11 +9530,6 @@ html[data-place-open][data-telegram-fullscreen] #toast-stack { max-inline-size: 
    switch is the run state; a chip beside it says only a state the switch cannot show; what needs the owner is an
    attention tray (one sentence and its actions), visible on touch.
    Work shows only as the three-dot loop. Values are ui.css tokens (docs/DESIGN.md "Airy dopamine", §8). */
-.skills-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-}
 .skills-card {
     container: skillcard / inline-size;
     display: flex;
@@ -9594,17 +9542,18 @@ html[data-place-open][data-telegram-fullscreen] #toast-stack { max-inline-size: 
 .skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
-/* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
-   says what the switch cannot, then the switch and ⋯ at its end; the name wraps rather than push them off. A narrow card
-   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
-   stand on the name's first line: the switch and ⋯, a small control taller than that line, are centred on it, so a name
-   or marks that wrap (under a finger their lines part further) never take them down between the lines. */
+/* An installed skill's first line is a row at every width (DESIGN §6): the name and marks, the chip that says what the
+   switch cannot, then its controls, the switch at the very end, where a folded row holds it; the name wraps rather than
+   push them off. A narrow card gives the chip its own line under it. The purpose, the who line and the facts run the
+   card's width below. Its parts stand on the name's first line, --head-line tall, and the controls are centred on it, so
+   a name or marks that wrap (under a finger their lines part further) never take them down between the lines. */
 .skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
-.skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
+.skills-card-words { display: contents; }
+.skills-card-words > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
 .skills-card-status:empty,
-.skills-card-toggle:empty { display: none; }
-.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2);
-    margin-block-start: min(0px, (var(--type-section) * var(--line-title) - var(--control-h-sm)) / 2); }
+.skills-card-toggle:empty,
+.skills-card-row { display: none; }
+.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2); height: var(--head-line); }
 .skills-head-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
 /* A head that wraps (a long name, its marks on the next line) parts its lines under a finger by the two reaches between
    them (a name's and a mark's overshoot, together less than the touch minimum less --space-4), so neither covers the
@@ -9766,15 +9715,84 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-card-warnings ul { margin: var(--space-1) 0 0; padding-left: 18px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
 
-/* Page chrome: the Installed search and quiet filters; Browse search, Source, Sort and Official only. */
+/* The installed skills (skill_columns.js): `On` and `Switched off` side by side while the page holds both, one under the
+   other below that; a phone shows the one its strip chooses, and the strip says its name and number. Each is one object
+   of rows, its name on the rows' own inset. */
+.skills-list { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: var(--space-5) var(--space-4); }
+.skills-list[hidden],
+.skills-sides { display: none; }
+.skills-column { min-width: 0; scroll-margin-block-start: var(--space-2); }
+.skills-column > :is(.section-group-title, .ui-empty) { padding-inline: calc(var(--space-2) + var(--space-3) + 1px); }
+.skills-column-count { margin-inline-start: 2px; color: var(--text-meta); font-weight: 400; }
+.skills-sides .skills-column-count { margin-inline-start: 0; color: inherit; }
+.skills-rows { --card-pad: var(--space-2); }
+.skills-side-mark { margin-inline-start: var(--space-2); }
+@container skillspane (min-width: 540px) {
+    .skills-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container skillschrome (max-width: 539.98px) {
+    html[data-layout="stack"] .skills-sides:not([hidden]) { display: flex; width: 100%; margin-block-start: var(--space-3); }
+}
+@container skillspane (max-width: 539.98px) {
+    html[data-layout="stack"] .skills-list[data-side="on"] > [data-skills-column="off"],
+    html[data-layout="stack"] .skills-list[data-side="off"] > [data-skills-column="on"],
+    html[data-layout="stack"] .skills-column > .section-group-title { display: none; }
+}
+
+/* A card in its column has the row's inset and no surface of its own: the column is the object. Folded it is one row, its
+   name and one fact, and the whole of it is the name's press, the switch above that. A source gives way to the name, cut at
+   its end; what does not fit beside the name even so stands under it. The name does not move as the card opens. */
+.skills-installed-card {
+    --head-line: 24px;
+    position: relative;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-inner);
+    scroll-margin-block: var(--edge-length);
+}
+.skills-installed-card .skills-card-name { font-size: var(--type-body); }
+.skills-installed-card .skills-head-title,
+.skills-installed-card[data-folded] .skills-card-words { padding-block-start: calc((var(--head-line) - var(--type-body) * var(--line-title)) / 2); }
+.skills-installed-card:not([data-folded]) { padding-block-end: var(--space-4); }
+.skills-installed-card[data-folded] > :not(.skills-card-head),
+.skills-installed-card[data-folded] .skills-card-title > :not(.skills-card-head-row),
+.skills-installed-card[data-folded] :is(.skills-card-icon, .skills-card-marks, .skills-card-menu, .ui-door-sign) { display: none; }
+.skills-installed-card[data-folded] .skills-card-words { display: flex; flex: 1 1 0; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-2); min-width: 0; }
+.skills-installed-card[data-folded] :is(.skills-head-title, .skills-card-row, .skills-card-status) { display: contents; }
+.skills-installed-card[data-folded] .skills-chip { flex: none; margin-block: -3px; }
+:is(.skills-card-source, .skills-card-waits) { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); white-space: nowrap; }
+.skills-card-source { flex: 1 1 0; min-width: 4rem; overflow: hidden; text-overflow: ellipsis; }
+.skills-card-waits { flex: none; }
+.skills-installed-card[data-folded] .skills-card-name { position: static; outline: none; }
+.skills-installed-card[data-folded] .skills-card-name::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius-inner); }
+.skills-installed-card[data-folded] .skills-card-name:focus-visible::after { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.skills-installed-card[data-folded] .skills-card-name:active::after { background: var(--tone-quiet-hover); }
+.skills-installed-card[data-folded] .skills-card-toggle { position: relative; z-index: 1; }
+@media (hover: hover) { .skills-installed-card[data-folded]:hover { background: var(--tone-quiet-hover); } }
+/* Show less ends the line of Details, as quiet as its word; what Details opens runs under both. */
+.skills-card-details { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.skills-card-details > .skills-details { grid-area: 1 / 1 / 2 / -1; }
+.skills-card-fold {
+    --fold-line: calc(var(--type-meta) * var(--line-meta));
+    grid-area: 1 / 2;
+    z-index: 1;
+    margin-block-start: calc((var(--fold-line) - var(--control-h-sm)) / 2);
+    margin-inline-end: calc(-1 * var(--space-2));
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+@media (pointer: coarse) {
+    .skills-installed-card { --head-line: 30px; }
+    .skills-card-toggle { gap: var(--space-3); }  /* the reach of ⋯ ends where the switch's begins */
+    .skills-card-fold { --fold-line: var(--touch-target-min); }
+}
+
+/* Page chrome: the Installed search; Browse search, Source, Sort, Official only and the door to Sources. */
 .skills-search-chrome .skills-search { flex: 1 1 260px; min-width: min(200px, 100%); }
-.skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.skills-filter-strip,
 .skills-category-strip { display: flex; flex-wrap: wrap; gap: 2px var(--space-1); min-width: 0; }
-/* On a phone the filters and the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe
-   leaves it to the strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with
-   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
-html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
+/* On a phone the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe leaves it to the
+   strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with the column's inset
+   inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
+html[data-layout="stack"] .skills-category-strip {
     flex-wrap: nowrap;
     overflow-x: auto;
     margin-inline: calc(-1 * var(--page-header-padding-x));
@@ -9783,49 +9801,30 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
     overscroll-behavior-x: contain;
     scrollbar-width: none;
 }
-html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-webkit-scrollbar { display: none; }
+html[data-layout="stack"] .skills-category-strip::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) {
     /* The scrolling strip clips reach, and the wrapping strip has neighbours above and below (DESIGN "Touch and containment"). */
-    :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
-    /* A short room can scroll the search and filters together even without keyboard-open. Move some of the existing
-       air inside the scroll box so it does not clip focus rings at ordinary height. */
-    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] {
-        flex-shrink: 1;
-        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
-        margin-block: var(--space-1) var(--space-2);
-        padding-block: var(--space-1);
-        overflow: hidden auto;
-    }
-    /* Give the search and the results room for one touch row each. If even those rows don't both fit,
-       the containing view scrolls as needed; the results still keep their own scroller and end gap. */
-    html[data-layout="docked"] .extensions-views:has(> .skills-search-chrome[data-chrome-pane="installed"]:not([hidden])) {
+    .skills-category-strip { --control-h: var(--touch-target-min); }
+    /* In a short room (a tablet's keyboard is up) the results keep one row's room: the page scrolls past its search then,
+       and the results keep their own scroller and end gap. */
+    html[data-layout="docked"] .settings-live-page:has(> .skills-search-chrome[data-chrome-pane="installed"]) {
         overflow-y: auto;
     }
-    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) ~ .skills-scroll {
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] ~ .skills-scroll {
         min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
         padding-bottom: 0;
     }
     html[data-layout="docked"] #skills-pane-installed { padding-bottom: var(--space-5); }
 }
-/* With the keyboard up, keep Installed's filters on a single sideways strip. Browse's categories already scroll
-   with the results. */
-html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-}
-html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip::-webkit-scrollbar { display: none; }
-.skills-filter-strip { flex-basis: 100%; }
-html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
 .skills-category-strip[hidden] { display: none; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
-.skills-list-status:empty { display: none; }
-.skills-list-status { margin-bottom: var(--space-2); }
+.skills-browse-sources { margin-inline-start: auto; }
+.skills-list-state { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); }
+.skills-list-state > :is(.ui-status:not(:empty), .btn) { margin-block-end: var(--space-3); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
 /* The card that starts Skills: one row per page module that stopped or is held here (skill_card_renderer.js
    paintPageModuleCases), the owner's dot before its words. */
@@ -9843,6 +9842,12 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     .skills-browse-filter { flex: 1 1 auto; }
     .skills-browse-filter > select.ui-control { flex: 1 1 auto; }
     .skills-search-chrome .skills-search { flex-basis: 100%; }
+}
+/* On a phone the door to Sources ends the line of the Source filter, which gives way to it, rather than take one of its own. */
+@container skillschrome (max-width: 539.98px) {
+    .skills-search + .skills-browse-filter { flex-basis: 160px; }
+    .skills-browse-sources { align-self: flex-end; margin-block-end: calc((var(--touch-target-min) - var(--control-h-sm)) / 2); }  /* level with the filter, whose name may stand over it */
+    .skills-browse-filter ~ :not(.skills-browse-sources) { order: 1; }
 }
 
 /* Browse: groups and the masonry board (masonry.js writes only custom properties; these rules apply them). */
@@ -9883,7 +9888,8 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-sources-card { gap: var(--space-3); }
 .skills-sources-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-3); }
 .skills-sources-id { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
-.skills-sources-id h3 { margin: 0; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
+/* The page is named by the band over it; the card keeps its status and Add source, its heading for readers. */
+.skills-sources-id h3 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skills-sources-copy { margin: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .skills-source-rows { display: grid; gap: var(--space-2); }
 .skills-source-row {

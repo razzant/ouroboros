@@ -635,9 +635,11 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         _consciousness = None
     prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
-    def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
-        return (stop.is_set() or (body_stop is not None and body_stop.is_set())
-                or _boot_stopping(include_restart=include_restart))
+    def server_stopping(*, include_restart=True) -> bool:
+        return (body_stop is not None and body_stop.is_set()) or _boot_stopping(include_restart=include_restart)
+
+    def stop_requested(*, include_restart=True) -> bool:
+        return _watchdog_stop.is_set() or server_stopping(include_restart=include_restart)
     bootstrap_ok = None
     try:
         _apply_settings_to_env(settings)
@@ -692,7 +694,8 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             terminalized=interrupted_running, waiting=saved_queue, stop_requested=stop_requested))
         if restored_pending is None or stop_requested():  # the restore may already own the saved rows
             return server_boot.stopped_before_init(_watchdog_stop, BOOT)
-        _start_preparation_generation(stop=stop_requested)
+        # A failed pool start ends the watchdog, but the Host still serves Presence on the restored queue.
+        _start_preparation_generation(stop=stop_requested, host_stop=server_stopping)
         run_startup_phase(_loop_liveness, "startup:old_workers_stop", lambda: kill_workers(preserve_pending=True, startup=True))
         run_startup_phase(_loop_liveness, "startup:worker_spawn", lambda: None if stop_requested() else spawn_workers())
         if stop_requested():

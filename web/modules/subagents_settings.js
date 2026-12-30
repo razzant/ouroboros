@@ -448,6 +448,7 @@ function rowDetailsHtml(row, state, rowKey) {
     return `<details class="model-role-details available-subagent-details ui-disclosure" data-subagent-details>
                 <summary>Details &amp; history</summary>
                 <dl class="available-subagent-facts">
+                    ${fact('Engine’s reason', rowStatus(row, state).quoted || '', 'data-subagent-engine-reason')}
                     <div${reviewCost(row, state) ? '' : ' hidden'}><dt>Review cost</dt><dd data-subagent-review-facts>${escapeHtml(reviewCost(row, state))}</dd></div>
                     <div${modelTariff(row, state) ? '' : ' hidden'} data-subagent-tariff><dt>Model tariff</dt><dd data-i18n-fmt="model price">${escapeHtml(modelTariff(row, state))}</dd></div>
                     ${fact('Last review', review, 'data-subagent-last-review')}
@@ -628,7 +629,7 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
         state.snapshot?.harnesses || [], accountRows(state.snapshot), state.snapshot?.quota || [],
         state.snapshot?.subagent_last_delegation || null,
         (state.setting?.items || []).map((row) => row?.route?.kind === ROUTE_KIND_AGENT_SESSION
-            ? sessionRouteVerdict(row, state, nowMs).text : ''),
+            ? sessionRouteVerdict(row, state, nowMs) : ''),
         state.apiModels, state.sourceDescriptors, state.modelSources, state.sourcesKnown, state.sourcesComplete, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
         state.providers, state.connections, state.providerProfiles, state.reviewPool, state.allowEmptyReviewPool,
         state.filter, state.choice?.changes, state.tickCaption, state.unsavedId, state.computers, state.remoteEngines,
@@ -829,7 +830,8 @@ export function createAvailableSubagentsEditor({
             const measured = el.querySelector('[data-subagent-review-facts]');
             if (measured) measured.textContent = reviewCost(row, state);
             if (measured?.parentElement) measured.parentElement.hidden = !reviewCost(row, state);
-            for (const [selector, text] of [['[data-subagent-tariff]', modelTariff(row, state)],
+            for (const [selector, text] of [['[data-subagent-engine-reason]', status.quoted || ''],
+                ['[data-subagent-tariff]', modelTariff(row, state)],
                 ['[data-subagent-last-review]', lastReview(row, state)],
                 ['[data-subagent-last-task]', rowTaskRun(row, state)],
                 ['[data-subagent-stored]', String(row.route.target_id || '').trim()]]) {

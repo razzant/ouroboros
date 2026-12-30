@@ -36,7 +36,7 @@ from ouroboros.owner_wait import set_owner_wait
 from ouroboros.store import acquisition_budget
 from supervisor.queue import _queue_lock
 from supervisor.worker_pool_lifecycle import (
-    _serialized_worker_lifecycle, is_worker_slot, retire_or_replace_worker, retire_quiescent_worker,
+    _serialized_worker_lifecycle, is_worker_slot, project_fenced, retire_or_replace_worker, retire_quiescent_worker,
 )
 
 log = logging.getLogger(__name__)
@@ -246,9 +246,20 @@ def handle_owner_wait(event: dict, ctx: Any) -> None:
         _command(worker, task_id, written, "parked")
 
 
+def _returns_closed() -> bool:
+    """Only readiness exhaustion spares conversation slots. A named restart or Panic owns both lanes."""
+    from ouroboros.server_control import panic_termination_requested
+    from supervisor import queue
+
+    pool = _pool()
+    return (pool._WORKER_POOL_DISABLED_REASON not in ("", "worker_readiness_exhausted")
+            or bool(queue.RETURNS_NAMED) or panic_termination_requested())
+
+
 def _resume_memory_allowed(task_id: str, meta: dict, worker: Any) -> bool:
     """Under Q, memory only: the same physical attempt, on a live worker, still allowed to write."""
     return (_pool().RUNNING.get(task_id) is meta and not worker.reaping
+            and not _returns_closed() and not project_fenced(worker)
             and worker.busy_task_id == task_id and worker.proc.is_alive()
             and _pool().repo_writer_task_allowed(meta["task"]))
 
@@ -440,11 +451,10 @@ def grant_warm_returns() -> None:
     """
     pool = _pool()
     with _queue_lock:
-        if (not pool.WORKERS or pool._WORKER_POOL_DISABLED_REASON
-                or all(getattr(w, "active_capacity", True) for w in pool.WORKERS.values())):
-            return  # no slot is parked: nothing waits to return
+        if all(getattr(w, "active_capacity", True) for w in pool.WORKERS.values()) or _returns_closed():
+            return
         left = [w for w in pool.WORKERS.values()
-                if not getattr(w, "active_capacity", True) and w.busy_task_id is None]
+                if not getattr(w, "active_capacity", True) and w.busy_task_id is None and not project_fenced(w)]
     for worker in left:
         if not worker.proc.is_alive():
             try:

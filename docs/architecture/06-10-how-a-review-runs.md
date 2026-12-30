@@ -84,7 +84,7 @@ Code: `review_native_episode.py`, `review_native_images.py`, `loop_tool_executio
 
 **Reading is free.** A review returns a `review_reference`. `review_change(read=true)` with it gives back the saved answers at $0 and sends nothing. Without `read` the same call may send a saved start or pay my Light model. The answers of a commit review I collect with `commit_reviewed`, of a skill with `skill_review`, of a plan with `plan_task`. A Continue may decide on the commit review of the earlier task and conclude its code reviews (`author_conclusion`); the others it can only read.
 
-**A stopped reviewer can go on.** If an outside agent stopped before its answer and the engine can resume it, my review as a rule offers me the seat, and I choose it with `continue_seats`. It goes on with the same question in the same round, in what is left of its original time. If its folder was registered with the engine, it needs that registration: after `registration_released` only a fresh review can ask again. It keeps a copy it could write in; anything else it reads must be exactly what it read before. One choice starts one run at most. If my choice is saved but nothing was sent, the answer is `decided_unsent`; I repeat the call, which goes on or offers the seat again while its time lasts.
+**A stopped reviewer can go on.** If resumable, I choose it with `continue_seats`. It keeps its question, round, remaining time and writable copy; other files must match. After `registration_released` it needs a fresh review. One choice starts at most one run, even in Skills without a waiting task. After `decided_unsent`, repeating the call continues or offers the seat again while time remains. With claims, a time or spend refusal closes only a proven empty start. Skills releases an idle job when every open choice needs its author to retry the first send or resolve a returned sender’s claim. Reading never sends.
 
 **I need not wait.** As a rule a message to me ends the wait. With `wake_on` I name a task, a run, a counted reviewer or a time to wait for; Pause, Stop, a word of my human, a helper's letter and a run's question then still wake me. No message ends the wait for a reviewer that reads the live files of my body, or for the review of my whole body. Being woken is not having read: an outcome counts as received only once the text that shows it is saved with my transcript. If I answer in plain text while a review I left is open, I return as a rule to the wait, until I complete explicitly.
 
@@ -94,7 +94,7 @@ Code: `review_continuation.py`, `review_waiting.py`, `owner_wait.py`.
 
 ### Paid stamp and owner custody
 
-**One round counts as one paid review.** The host writes a paid stamp on the row of the round in `state/advisory_review.json`, once for the whole panel, right before the first request that can reach a reviewer. If it cannot be written, no reviewer is asked, because after a crash no record would know of the money and the round could be bought again. A round refused before the stamp does not count, one that crashes after it does. The stamp proves neither that a request arrived nor what it cost. Questions about a plan and `/review` get no stamp. A commit writes its review record only when its call stops waiting, so a missing record does not prove that nobody was paid.
+**One paid stamp per round.** Before the first physical send the host must mark the panel's row in `state/advisory_review.json`, or a crash could buy it twice. A refusal before the stamp costs no round. A crash after it costs one, even if no request arrived. The stamp says nothing about the bill. Plan questions and `/review` have none. A commit records its review only when it stops waiting, so a missing review record can still mean a paid round.
 
 **For a hosted seat** the exact request is saved first, then the stamp, then the request goes out. Right before the engine creates the run the host looks once more at Stop, Pause, Restart, the time and, where credits are used, the money.
 
@@ -121,7 +121,7 @@ Code: `review_state_custody.py`, `review_price.py`. The ledger: `docs/USAGE_STOR
 
 ### Physical custody
 
-**The request belongs to the review, not to the call that waits for it.** Mail or a wake time ends only my wait; the reviewers stay at work, and a later call finds them without buying them twice.
+**Each round owns its seats from launch.** Mail or a wake time ends only my wait. Reviewers and collectors keep the clock, limits and progress address without my transcript. Late answers settle their own operations and update Settings’ last execution except during final unattended collection. Rereading is free.
 
 **Stop and Pause are read once more right before the send.** A Stop also asks the engine to cancel a reviewer's run (§6.9 "Ending a run"). A seat that had not started when a Pause came is refused, also after Resume, while one that had started finishes its check. Only a reviewer that I continue keeps its unsent start.
 
@@ -167,6 +167,6 @@ While a counted seat is open, too few have answered or Part 2 has no answer, a c
 
 **What a reader sees.** The Reviews pages show the saved words of each answer, with secrets masked.
 
-**One history per task.** All its reviews except plans, with those of the tasks it continues, form one history, and the next code review is shown it. With `compact_context.review_notes` I can put a short note in the place of a decision, in my own view and in the briefs of later reviews, and take it back; the note closes nothing and changes no verdict. A change counts as finished only by a recorded fact: a completed merge, a commit that landed (for a candidate of my body, once it is adopted) or my own word (`author_conclusion`), and not while I hold a finding `partial` or `deferred`. In an emergency cut of my context, reviews of finished work shrink to their decisions before my human's words give way (§6.6).
+**One history per task.** The next code review sees all reviews except plans, including those of tasks I continue. With `compact_context.review_notes` I can replace a decision by a short note in my view and later briefs, and undo it. This closes nothing and changes no verdict. A change is finished by a completed merge, a landed commit (for my body's candidate, once adopted) or my word (`author_conclusion`), never while a finding is `partial` or `deferred`. In an emergency cut, finished reviews shrink to decisions before my human's words give way (§6.6).
 
 Code: `review_ledger.py`, `gateway/task_reviews.py`, `review_projection.py` (the pages), `review_history.py`, `review_history_brief.py` (what the next round sees), `review_history_view.py`, `review_resident_rows.py` (my context), `review_doctrine.py` (when a change is finished), `tools/plan_review_artifacts.py`.

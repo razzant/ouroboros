@@ -11,8 +11,10 @@ the origin a ref-less one gains) only its admitted delta, and the maintenance jo
 last covered, every room of a binding written since (``BINDINGS_KEY``: a bind that dated its room moves that witness
 only from exactly its own start). A witness of another epoch or a later sequence (a replaced or restored store, or
 the identity an earlier body kept) takes the generation's full correction. ``THROUGH_KEY`` covers appends; old-body
-writes leave the job owed. Only a full correction replaces incorrect old maxima. The public revision hashes Project times; technical activity, unread revisions,
-raw rows and read cursors stay what they were. Retained binding origins share history's canonical reader.
+writes leave the job owed. A full correction lowers a maximum only on complete evidence. A recorded gap keeps
+that room's maximum and is logged. A failed read leaves the pass owed. The public revision hashes Project times;
+technical activity, unread revisions, raw rows and read cursors stay what they were. Retained binding origins
+share history's canonical reader.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from ouroboros.store_capture import capture
 from ouroboros.subagent_messages import DELIVERY_KINDS, is_conversation_card_content, is_task_card_message
 
 log = logging.getLogger(__name__)
@@ -93,7 +96,6 @@ def _legacy_roles(rooms: Any, task_ids: Iterable[str]) -> Optional[Dict[str, Dic
     cannot answer now (a body that is not JSON among them, too), except that a strict reader keeps contention typed,
     as the lineage read does (``projects_registry._read_lineage``)."""
     from ouroboros.store import StoreBusy, open_store
-    from ouroboros.store_capture import capture
 
     try:
         with open_store(rooms.root, write=False) as txn:
@@ -121,8 +123,12 @@ def note(conn: Any, times: Iterable[Tuple[Any, str]]) -> None:
     conn.executemany("INSERT INTO room_messages (chat_id, at) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE "
                      "SET at=excluded.at WHERE excluded.at > room_messages.at", pairs)
     if conn.total_changes != before:
-        conn.execute("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE "
-                     "SET value=CAST(value AS INTEGER)+1", (REVISION_KEY,))
+        _advance(conn)
+
+
+def _advance(conn: Any) -> None:
+    conn.execute("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE "
+                 "SET value=CAST(value AS INTEGER)+1", (REVISION_KEY,))
 
 
 def shown(entries: Iterable[Any], projects: Any, rooms: Any) -> List[Tuple[int, str]]:
@@ -141,20 +147,68 @@ def shown(entries: Iterable[Any], projects: Any, rooms: Any) -> List[Tuple[int, 
     return pairs
 
 
+def _date_table(conn):
+    """The caller's dialogue snapshot. A dated history can still lack the lazily created table."""
+    from ouroboros import dialogue_store as ds
+
+    if ds._meta(conn, GENERATION_KEY) != GENERATION:
+        return False, None
+    revision = f"{GENERATION}.{int(ds._meta(conn, REVISION_KEY) or 0)}"
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_messages'").fetchone()
+    return bool(table), revision
+
+
+def _dates_by_chat(dates, revision, wanted=None):
+    if revision is None:
+        return None
+    if dates is None:
+        return {}
+    return {int(chat): str(at) for chat, at in dates.tuples() if wanted is None or chat in wanted}
+
+
 def read(root: Any, *, chat_id: Optional[int] = None) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
     """``(times by chat id, revision)``, both ``None`` until this generation has dated the history.
     A chat address narrows the times only. The revision moves whenever any time does and when history is dated."""
     from ouroboros import dialogue_store as ds
 
+    where, params = ("", ()) if chat_id is None else (" WHERE chat_id=?", (chat_id,))
     with ds.transaction(root, write=False) as conn:
-        if ds._meta(conn, GENERATION_KEY) != GENERATION:
-            return None, None
-        revision = f"{GENERATION}.{int(ds._meta(conn, REVISION_KEY) or 0)}"
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_messages'").fetchone():
-            return {}, revision
-        sql = "SELECT chat_id, at FROM room_messages"
-        rows = conn.execute(sql) if chat_id is None else conn.execute(sql + " WHERE chat_id=?", (chat_id,))
-        return {int(row["chat_id"]): str(row["at"]) for row in rows}, revision
+        table, revision = _date_table(conn)
+        dates = (capture(conn, "SELECT chat_id, at FROM room_messages" + where, params, ("chat_id", "at"))
+                 if table else None)
+    return _dates_by_chat(dates, revision), revision
+
+
+def project_snapshot(root: Any, chat_ids: Iterable[int]) -> Tuple[Optional[Dict[int, str]], Dict[int, dict]]:
+    """Dates and room facts from the same commit of the existing store, decoded after release.
+    A page derives its own revision from these Projects alone. The store's includes Main."""
+    from ouroboros import dialogue_store as ds
+
+    wanted = set(chat_ids)
+    encoded = json.dumps(list(wanted))
+    # Each table can be sparse independently (a binding can date a room without
+    # a row in rooms). Probe at most one key per four requests. A smaller range
+    # can be captured whole and filtered after release. Text bounds also accept
+    # legacy ids wider than a SQLite integer parameter.
+    budget = len(wanted) // 4
+    bounds = (str(min(wanted)), str(max(wanted))) if budget else None
+
+    def take(conn, table, columns):
+        span = f"{table} WHERE chat_id BETWEEN ? AND ?"
+        probe = f"SELECT 1 FROM {span} LIMIT 1 OFFSET ?"
+        if bounds and conn.execute(probe, (*bounds, budget - 1)).fetchone() is None:
+            source, params = span, bounds
+        else:
+            # Drive integer primary key lookups even when most stored rooms are foreign.
+            source, params = f"json_each(?) AS q CROSS JOIN {table} ON chat_id=q.value", (encoded,)
+        return capture(conn, f"SELECT {', '.join(columns)} FROM {source}", params, columns)
+
+    with ds.transaction(root, write=False, existing_only=True) as conn:
+        table, revision = _date_table(conn)
+        dates = take(conn, "room_messages", ("chat_id", "at")) if table else None
+        rooms = take(conn, "rooms", ("chat_id", "revision", "last_seq", "activity_at"))
+    facts = {row["chat_id"]: row for row in rooms.rows() if row["chat_id"] in wanted}
+    return _dates_by_chat(dates, revision, wanted), facts
 
 
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
@@ -180,54 +234,110 @@ def _times(conn: Any, keys: Iterable[Tuple[str, Any]], upper: int) -> Dict[int, 
     from ouroboros import dialogue_store as ds
 
     seqs = ds._probe_seqs(conn, "chat", keys, before=upper)
-    return {int(seq): str(ts or "") for seq, ts in conn.execute(
+    times = {int(seq): str(ts or "") for seq, ts in conn.execute(
         "SELECT seq, ts FROM dialogue WHERE stream='chat' AND seq IN (SELECT value FROM json_each(?))",
         (json.dumps(sorted(seqs)),))} if seqs else {}
+    if len(times) != len(seqs):
+        raise ds.StoreLost("An indexed message is missing")
+    return times
 
 
-def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optional[int] = None) -> str:
+def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optional[int] = None,
+           errors: Optional[list] = None) -> str:
     """The newest original time of a message a Project shows: every candidate of its canonical read
     (``chat_chain.room_keys``: its own rows, late bindings, rows shown from elsewhere, the owner rows its bindings
     name) by ``(seq, ts)``, then bodies in that time's order to the first one that counts and is the room's. The
-    order rows were written in never stands in for their time; bodies past the answer stay unread."""
-    from ouroboros import chat_chain, dialogue_store as ds
+    order rows were written in never stands in for their time; bodies past the answer stay unread.
+    A maintenance read collects gaps alongside proven dates. A direct read propagates the failure."""
+    from ouroboros import chat_chain, dialogue_store as ds, room_appearances
     from ouroboros.project_dialogue import project_origin_rows
-    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.projects_registry import RoomResolver, _binding_chat, reserved_rooms
 
-    keys, identities, admits, upper = chat_chain.room_keys(root, chat, binding=binding, upper=upper)
-    retained = max((str(row["ref"].get("ts") or "") for row in project_origin_rows(
-        root, chat, bindings=[binding] if binding is not None else None)), default="")
-    rooms = RoomResolver(root, strict=True)
+    class HistoryRooms(RoomResolver):
+        def binding_chat(self, task_id):
+            # Read current facts strictly, but place old speech as history does, without rerouting it.
+            return _binding_chat(self.bindings.get(task_id))
+
+    rooms = HistoryRooms(root, strict=True, reserved={row["id"]: row for row in reserved_rooms(root)})
+    keys, identities, admits, upper = chat_chain.room_keys(
+        root, chat, binding=binding, upper=upper, strict=True, resolver=rooms)
+
+    def unreadable(exc):
+        if errors is None or not isinstance(exc, ds.HistoryGap):
+            raise exc
+        errors.append(exc)
+
+    if errors is not None:
+        shown = [key for field, key in keys if field == "appearance"]
+        try:
+            if room_appearances.unknown_targets(root, shown, 0, upper, chat=chat, strict=True):
+                errors.append(ds.HistoryGap(room_appearances.REPLY_TARGET_UNREADABLE))
+        except ds.HistoryGap as gap:  # a target in a mismatched segment
+            errors.append(gap)
+    origins = project_origin_rows(root, chat, bindings=[binding] if binding is not None else None,
+                                  on_unreadable=unreadable)
+    retained = max((str(row["ref"].get("ts") or "") for row in origins), default="")
     with ds.transaction(root, write=False) as conn:
         times = _times(conn, keys, upper)
     times.update((seq, str(entry.row.get("ts") or "")) for seq, entry in identities.items())
-    order = sorted(times, key=lambda seq: (times[seq], seq), reverse=True)
+    order = sorted((seq for seq in times if times[seq] > retained), key=lambda seq: (times[seq], seq), reverse=True)
     for start in range(0, len(order), _PAGE):
         page = {**ds.rows_at(root, "chat", order[start:start + _PAGE]), **identities}
         counted = {id(row) for row in classified((entry.row for entry in page.values()), rooms)}
         for seq in order[start:start + _PAGE]:
             entry = page.get(seq)
-            if times[seq] <= retained:
-                return retained
-            if entry is not None and id(entry.row) in counted and admits(entry.row):
-                return times[seq]
+            if entry is None:
+                raise ds.StoreLost("Message disappeared during dating")
+            try:
+                if id(entry.row) in counted and admits(entry.row):
+                    return times[seq]
+            except ds.HistoryGap as gap:
+                unreadable(gap)
     return retained
 
 
+def _coverage(conn: Any, root: Any, upper: int) -> str:
+    """Check before lowering a date. A real import can finish beside a mismatch; the appearance
+    job itself waits for a clean archive, so its mark cannot turn that recorded gap into a retry."""
+    from ouroboros import dialogue_store as ds, room_appearances
+
+    missing = ds._unimported(conn, root, "chat", 0, ds._bound(None))
+    if missing == "mismatch" and (not ds._planned(conn, root) or conn.execute(
+            "SELECT 1 FROM import_ledger INDEXED BY ledger_state WHERE stream='chat' AND state='pending' LIMIT 1").fetchone()):
+        return "pending"
+    return missing or ("pending" if room_appearances.pending_in(conn, upper) else "")
+
+
 def reread(root: Any, chat: int, *, replace: bool = False) -> bool:
-    """Date one Project; a new generation corrects old maxima, only under the stream end it read."""
+    """Proven messages can raise a date. Lowering or removing it also needs a complete read."""
     from ouroboros import dialogue_store as ds
 
     upper = ds.stream_end(root, "chat")
-    at = newest(root, chat, upper=upper)
+    errors = []
+    if replace:
+        with ds.transaction(root, write=False) as conn:
+            before = _coverage(conn, root, upper)
+    at = newest(root, chat, upper=upper, errors=errors)
     with ds.transaction(root, write=True) as conn:
         if replace:
             if conn.execute("SELECT next_seq FROM streams WHERE stream='chat'").fetchone()[0] != upper:
                 return False  # a concurrent append may be below the incorrect old maximum: read again
             conn.execute(DDL)
-            conn.execute("DELETE FROM room_messages WHERE chat_id=? AND at!=?", (chat, at))
+            previous = conn.execute("SELECT at FROM room_messages WHERE chat_id=?", (chat,)).fetchone()
+            if previous and previous[0] > at:
+                after = _coverage(conn, root, upper)
+                if "pending" in (before, after):
+                    raise ds.StoreMigrating("Room message indexing is still in progress")
+                if errors:
+                    raise errors[0]
+                ds._raise_unimported(before or after)
+                conn.execute("DELETE FROM room_messages WHERE chat_id=?", (chat,))
+                if not at:  # note advances the revision for a nonempty replacement
+                    _advance(conn)
         if at:
             note(conn, [(chat, at)])
+    if errors:
+        log.warning("Room %s dated from confirmed messages with %d history gaps (%s)", chat, len(errors), errors[0])
     return True
 
 
@@ -245,6 +355,13 @@ def _covered(witness: Any, current: list) -> bool:
         and type(witness[1]) is int and witness[1] <= current[1]
 
 
+def _advance_bindings(conn: Any, start: Optional[list], end: Optional[list]) -> None:
+    """A binding and an incremental pass cover only the interval each read."""
+    if start is not None and end is not None and start != end:
+        conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
+                     (json.dumps(end), BINDINGS_KEY, json.dumps(start)))
+
+
 def bound(root: Any, binding: dict, start: Optional[list], end: Optional[list]) -> None:
     """A binding or its enrichment (the bindings going from revision ``start`` to ``end``) makes its task tree's
     rows and the owner message it names its Project's: date the room now, without waiting for a lock, and move the
@@ -260,8 +377,7 @@ def bound(root: Any, binding: dict, start: Optional[list], end: Optional[list]) 
             at = newest(root, chat, binding=binding)
             with ds.transaction(root, write=True, wait_sec=0) as conn:
                 note(conn, [(chat, at)])
-                conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
-                             (json.dumps(end), BINDINGS_KEY, json.dumps(start)))
+                _advance_bindings(conn, start, end)
     except Exception:
         log.debug("Room %s waits for the room_messages job", chat, exc_info=True)
 
@@ -280,7 +396,7 @@ def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> b
             ds.require_imported(root, "chat")
         except ds.StoreMigrating:
             return False  # dated once the archive arrived; a segment that cannot be imported holds nothing to date
-        except ds.StoreError:
+        except ds.HistoryGap:
             pass
         through = ds.meta(root, THROUGH_KEY)
         return (ds.meta(root, GENERATION_KEY) != GENERATION or ds.meta(root, BINDINGS_KEY) != bindings_witness(root)
@@ -317,7 +433,12 @@ def run(root: Any, should_stop: Any) -> Dict[str, Any]:
     for chat in sorted(rooms):
         # A concurrent append need not throw away the completed prefix or wait for the next sweep.
         # One immediate reread handles the ordinary collision; repeated contention yields with its cursor.
-        if not reread(root, chat, replace=dating) and not (dating and reread(root, chat, replace=True)):
+        try:
+            settled = reread(root, chat, replace=dating) or (dating and reread(root, chat, replace=True))
+        except ds.HistoryGap as gap:
+            log.warning("Room %s kept its previous message time (%s)", chat, gap)
+            settled = True
+        if not settled:
             if dating:
                 maintenance_jobs.record(root, JOB, state="pending", cursor=cursor, generation=GENERATION, history=history)
             return {"state": "pending", "items": items}
@@ -336,7 +457,9 @@ def run(root: Any, should_stop: Any) -> Dict[str, Any]:
         if dating:
             ds._set_meta(conn, GENERATION_KEY, GENERATION)
             ds._set_meta(conn, THROUGH_KEY, end)
-        ds._set_meta(conn, BINDINGS_KEY, witness)
+            ds._set_meta(conn, BINDINGS_KEY, witness)
+        else:
+            _advance_bindings(conn, held, witness)
     maintenance_jobs.record(root, JOB, state="done", cursor=0, history=None)
     return {"state": "done", "items": items}
 

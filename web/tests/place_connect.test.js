@@ -288,6 +288,30 @@ test('Add starts with the words: what the place is and what Ouroboros is for; th
     assert.ok(document.body.querySelector('dialog'));
 });
 
+test('pressed for one connector, Add goes from the words to where on it; Back leads to the others, and one that is off is chosen among them', async (t) => {
+    setup(t);
+    const slack = normalizeConnector({ ...raw, connector: 'slack', label: 'Slack', source: { url: '/api/extensions/slack/status' } }), asked = [];
+    const open = (connector, connectors) => {
+        const sheet = openConnectPlace({ connector, read: async () => ({ connectors, places: [] }), readStatus: async (each) => { asked.push(each.connector); return { text: 'Ready', connect: rows }; } });
+        t.after(() => sheet.close());
+        return { sheet, click: async (act) => { await sheet.body.fire('click', { target: sheet.body.querySelector(`[data-connect-act="${act}"]`) }); await new Promise((resolve) => setImmediate(resolve)); } };
+    };
+    const chosen = open(github, [slack, github]);
+    assert.deepEqual(asked, [], 'the words come first, as ever');
+    await typeWords(chosen.sheet, 'Our project repository.');
+    await chosen.click('next');
+    assert.match(chosen.sheet.body.textContent, /Where · .*example\/project|example\/project/);
+    assert.deepEqual(asked, ['github'], 'the choices of that one alone are read');
+    await chosen.click('back');
+    assert.match(chosen.sheet.body.textContent, /Where is it\?/);
+    assert.equal(chosen.sheet.body.querySelectorAll('[data-connector]').length, 2);
+    const off = open(github, [slack, { ...github, readiness: { text: 'Off in Skills', tone: 'warn' } }]);
+    await typeWords(off.sheet, 'Our project repository.');
+    await off.click('next');
+    assert.match(off.sheet.body.textContent, /Where is it\?/, 'its row says why, and how to turn it on');
+    assert.deepEqual(asked, ['github']);
+});
+
 test('the live Add flow fetches choices lazily, retries a failure, and lands the new place with its words in one write', async (t) => {
     const { document } = setup(t);
     let reads = 0;

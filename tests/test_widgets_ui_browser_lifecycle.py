@@ -21,7 +21,6 @@ import pytest
 
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 from tests._shell_navigation import open_nav
-from tests.settings_section_helpers import press_nav
 
 direct_server_with_data = _direct_server_with_data
 
@@ -407,9 +406,6 @@ _HOST_FETCH_PROBE_SCRIPT = r"""
 
 
 def _click_nav(page, target: str) -> None:
-    if target == "skills":  # no row of its own: Settings' door (owner 24.11)
-        press_nav(page, target)
-        return
     page.evaluate(
         """(target) => {
             const button = [...document.querySelectorAll(`[data-nav-page="${target}"]`)]
@@ -923,7 +919,7 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
 
                 # Leave, then disable the skill while Widgets is hidden: the kept frame
                 # is force-stopped without a visit; the return finds the cards gone.
-                # The read is HELD across dashboard -> skills: unrelated navigation must not cancel it.
+                # The read is HELD across dashboard -> settings: unrelated navigation must not cancel it.
                 _click_nav(page, "dashboard")
                 wait_active(page, False)
                 page.wait_for_timeout(300)
@@ -934,7 +930,7 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 deadline = time.monotonic() + 10
                 while not held and time.monotonic() < deadline: page.wait_for_timeout(50)
                 assert held, "the disable did not start the hidden retention read"
-                _click_nav(page, "skills")
+                _click_nav(page, "settings")
                 page.wait_for_timeout(300)
                 assert frame_count(page, "kept") == 1, "the read is still held; nothing may stop yet"
                 shown_page = """() => {

@@ -70,9 +70,13 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
     (``conversation_lane.handle_direct_turn_bound``) lands; a stop between them leaves the row without it.
     Only that gap is filled: the result is this task's, of the row's attempt (a direct first launch records
     0 for the row's 1, as ``task_admission._working_attempt_unstarted`` reads it), for the room the row names.
-    A basis the row carries, attested absence, another room or attempt, or a result without one adds
-    nothing: restore still holds that row, and the room's current row is never read in its place."""
-    if "_project_admission" in task or task.get("_project_scope_none") is True or not isinstance(
+    A deferred program note's legacy stamp is provisional: only its carrier binds the actual folder.
+    Never replace a real binding or attested absence, or look up today's folder to fill the gap."""
+    prior = task.get("_project_admission")
+    note = task.get("admission_author")
+    provisional = (note and isinstance(prior, dict) and prior.get("legacy_basis") is True
+                   and prior.get("project_id") == task.get("project_id"))
+    if ("_project_admission" in task and not provisional) or task.get("_project_scope_none") is True or not isinstance(
             stored.get("_project_admission"), dict):
         return {}
     pid, recorded, owner = str(task.get("project_id") or "").strip(), stored.get("task_attempt"), stored.get("execution_owner")
@@ -82,6 +86,15 @@ def returned_basis(task: dict, stored: dict, attempt: int) -> dict:
             or stored["_project_admission"].get("project_id") != pid
             or type(recorded) is not int or recorded != attempt and not first_direct):
         return {}
+    if note:
+        try:
+            basis = validate_project_admission(stored["_project_admission"])
+        except ProjectAdmissionError:
+            return {}
+        room = basis["project"]
+        if (not basis["frozen"] or basis.get("legacy_basis") or room is None
+                or not room["chat_id"] == task.get("chat_id") == stored.get("chat_id")):
+            return {}
     return carried_basis(stored)
 
 
@@ -254,6 +267,88 @@ def by_chats(root: Any, chat_ids: Iterable[int]) -> dict[int, dict]:
     return {row["chat_id"]: _routing_row(row) for row in reserved_rooms(root) if row["chat_id"] in wanted}
 
 
+def _addressed_rows(rows: list, ids: set[str], chats: set[int]) -> Iterable[dict]:
+    """Raw matches on either key, including a damaged row that still claims one of them."""
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        pid, chat = raw.get("id"), raw.get("chat_id")
+        if isinstance(pid, str) and pid in ids:
+            yield raw
+        elif chats:
+            if "chat_id" not in raw:
+                try:
+                    chat = _routing_row(raw, identity_only=True)["chat_id"]
+                except ValueError:
+                    continue  # no legacy address can be derived
+            if type(chat) is int and chat in chats:
+                yield raw
+
+
+_SIDEBAR_LIFECYCLES = (PROJECT_ACTIVE, PROJECT_DELETING)
+
+
+def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
+    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("id")
+    if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
+        return None
+    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
+    if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
+        return None  # invalid identity cannot mint a substitute chat reservation
+    if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
+        return row
+    if not isinstance(row["lifecycle"], str):
+        row["lifecycle"] = "invalid"
+    for field in ("routing_generation", "visible_revision"):
+        try:
+            row[field] = max(0, int(row.get(field) or 0))
+        except (TypeError, ValueError):
+            row[field] = 0
+    if not isinstance(row.get("working_dir", ""), str):
+        row["working_dir"] = ""
+    return row
+
+
+def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = ()) -> list[dict]:
+    """Display matches in file order, retaining duplicates and every lifecycle. Document errors propagate."""
+    wanted, chats = _batch_keys(ids, str), _batch_keys(chat_ids, int)
+    if not wanted and not chats:
+        return []
+    data, _ = _registry_snapshot(root, allow_missing=True)
+    return [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+
+
+def _read_mark_claims(rows: list, requested: set[str], stamped: set[int]) -> Iterable[dict]:
+    """A competing reservation can precede the row that tells us its other key."""
+    ids, chats = set(), set()
+    for raw in _addressed_rows(rows, requested, stamped):
+        row = _routing_row(raw, identity_only=True)
+        ids.add(row["id"])
+        chats.add(row["chat_id"])
+    if ids:
+        yield from _addressed_rows(rows, ids, chats)
+
+
+def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> tuple[dict[str, int], dict[int, str]]:
+    """Map requested active ids to chats and all selected chats back to their reserving ids.
+
+    A read mark needs an unambiguous identity, never a launch route. History keeps the reservation
+    through deletion. A missing document cannot confirm a mark and needs no search of past dialogue.
+    """
+    requested, stamped = _batch_keys(ids, str), _batch_keys(chat_ids, int)
+    if not requested and not stamped:
+        return {}, {}
+    data, _ = _registry_snapshot(root)
+    claims = _read_mark_claims(data["projects"], requested, stamped)
+    rows = validated_registry({**data, "projects": claims}, identity_only=True)["projects"]
+    active = {row["id"]: row["chat_id"] for row in rows
+              if row["id"] in requested and row["lifecycle"] == PROJECT_ACTIVE}
+    return active, {row["chat_id"]: row["id"] for row in rows}
+
+
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
     """Strict execution chat routing: every row's identity, then the matched room's routing; ``rows`` is a
     ``reserved_rooms`` read the caller already holds.
@@ -278,7 +373,7 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
     ``prove_absence`` asks that evidence of the sidebar's completeness alone: the same rows, and
     a missing file complete only on first use (a lost or unconfirmed registry proves no absence).
     """
-    from ouroboros.projects_registry import PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_TOMBSTONED, _registry_witness_path
+    from ouroboros.projects_registry import PROJECT_TOMBSTONED, _registry_witness_path
 
     data, present = _registry_snapshot(
         drive_root, allow_missing=True, require_known_absence=require_known_absence)
@@ -286,30 +381,15 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
         raise FileNotFoundError("Project registry is missing beside its commit witness")
     rows, tombstones, invalid_lifecycle = [], 0, False
     for raw in data["projects"]:
-        if not isinstance(raw, dict):
+        row = display_row(raw, sidebar=sidebar)
+        if row is None:
             continue
-        pid = raw.get("id")
-        if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
-            continue
-        row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
-        if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
-            continue  # invalid identity cannot mint a substitute chat reservation
-        if sidebar:
+        if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
             if row["lifecycle"] == PROJECT_TOMBSTONED:
                 tombstones += 1
-                continue
-            if row["lifecycle"] not in (PROJECT_ACTIVE, PROJECT_DELETING):
+            else:
                 invalid_lifecycle = True
-                continue
-        if not isinstance(row["lifecycle"], str):
-            row["lifecycle"] = "invalid"
-        for field in ("routing_generation", "visible_revision"):
-            try:
-                row[field] = max(0, int(row.get(field) or 0))
-            except (TypeError, ValueError):
-                row[field] = 0
-        if not isinstance(row.get("working_dir", ""), str):
-            row["working_dir"] = ""
+            continue
         rows.append(row)
     complete = (present or require_readable) and len(data["projects"]) == len(rows) + tombstones
     if require_readable and not rows and not complete:

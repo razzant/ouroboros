@@ -547,8 +547,8 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
 
     Queue admission supplies its committed registry row under Q (``admitted=True``, None for Main)
     and the settings it read before Q (``settings``: the Main chat's choice is read from them), so
-    this stamp performs no IO under Q. Conversation admission reads the canonical root and the
-    settings document before Q (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
+    this stamp performs no IO under Q. Conversation admission can supply the same strict room
+    read before Q while taking live settings (``worker_chat_lane._stamp_admitted_choice``; the carrier's first
     step only where that stamped nothing). An existing carrier wins, including a recorded follow;
     a room whose choice is the routing rules adds their intent (``route_rules.admission_carriers``).
     Unreadable rooms leave no carrier and follow Main with a warning, so a later door can still
@@ -602,7 +602,7 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         return
     copied, bound = False, {}
     try:
-        room = project if admitted else read_room(canonical_root, project_id)
+        room = project if admitted or project is not None else read_room(canonical_root, project_id)
         if room is not None:
             choice, own = project_model_choice(room), project_processing_choice(room)
             copied = room.get("model_choice_copied") is True
@@ -792,34 +792,30 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
             ctx.task_use_local_override = bool(task_metadata.get("use_local_model"))
 
 
-def refresh_primary(ctx: Any, primary: dict, role: str, llm: Any = None) -> None:
+def refresh_primary(ctx: Any, primary: dict, role: str, llm: Any = None, *, reconcile: bool = True) -> None:
     """Refresh a followed primary under the caller's settings view, on the work or its preview."""
     from ouroboros.compatible_profiles import route_choice_excluded
-    if role and not route_choice_excluded(ctx, role):
+    if role and not route_choice_excluded(ctx, role, reconcile=reconcile):
         primary["model"], primary["use_local"] = following_route(role, llm)
-
-
-def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[str, bool]]:
+def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool], *, reconcile: bool = True) -> Optional[Tuple[str, bool]]:
     """Only a Settings move changes a following binding. A pending return can still point to an older save."""
     choice = getattr(ctx, "route_choice", None)
-    if not isinstance(choice, dict):
-        return None
-    from ouroboros.compatible_profiles import carry_followed_move_exclusion, route_choice_excluded
-    with live_route_scope():
-        if isinstance(primary := getattr(ctx, "primary_route", None), dict) and primary.get("model"):
-            refresh_primary(ctx, primary, follows(opening_choice(ctx)), llm)
-        if not (role := follows(choice)) or route_choice_excluded(ctx, role): return None
+    if not isinstance(choice, dict): return None
+    from ouroboros.compatible_profiles import _reconcile_lock, carry_followed_move_exclusion, route_choice_excluded
+    opening, primary, rec = opening_choice(ctx), getattr(ctx, "primary_route", None), reconcile
+    with _reconcile_lock(ctx), live_route_scope():
+        if (open_role := follows(opening)) and isinstance(primary, dict) and primary.get("model"):
+            refresh_primary(ctx, primary, open_role, llm, reconcile=rec); rec = False
+        if not (role := follows(choice)) or route_choice_excluded(ctx, role, reconcile=rec): return None
         acting = (str(acting[0] or ""), bool(acting[1]))
         bound = tuple(getattr(ctx, "_route_binding", None) or acting)
         current = following_route(role, llm)
         if current in (acting, bound):
             pending = (getattr(ctx, "active_model_override", None), bool(getattr(ctx, "active_use_local_override", False)))
-            if not pending[0] or not getattr(ctx, "active_role_override", None) or current == pending:
-                return None
-        if not carry_followed_move_exclusion(ctx, role, current): return None
+            if not pending[0] or not getattr(ctx, "active_role_override", None) or current == pending: return None
+        if not carry_followed_move_exclusion(ctx, role, current, reconcile=False): return None
         ctx._route_binding = current
-        if "attempt_source" in choice:
-            ctx.route_choice = following(role)  # the old send's chooser does not sign a Settings move
+        if "attempt_source" in choice: ctx.route_choice = following(role)  # the old send's chooser does not sign a Settings move
     return current
 
 
@@ -860,11 +856,12 @@ def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
 
 
 def _fallback_watch_state() -> tuple:
-    from ouroboros.model_slots import kept_route_binding, parse_fallback_chain
+    from ouroboros import config
+    from ouroboros.model_slots import kept_route_binding
 
     local = _local_flag("USE_LOCAL_FALLBACK")
-    return tuple((kept_route_binding(model, local, f"fallback:{i}"), api_connection_watch_state(model, local))
-                 for i, model in enumerate(parse_fallback_chain()))
+    return tuple((kept_route_binding(t.model_id, local, f"fallback:{i}"), api_connection_watch_state(t.model_id, local))
+                 for i, t in enumerate(config.fallback_candidate_targets(preserve_slots=True)))
 
 
 local_flag = _local_flag
@@ -876,18 +873,19 @@ def primary_wait_holds(ctx: Any, role: str) -> bool:
                 and role == (getattr(ctx, "primary_route", None) or {}).get("role"))
 
 
+def _followed_round_role(ctx: Any) -> str:
+    if followed := follows(getattr(ctx, "route_choice", None)): return followed
+    ptf = getattr(ctx, "_primary_trial_follows", None)
+    return str(ptf[0]) if isinstance(ptf, tuple) and len(ptf) == 2 and ptf[0] else ""
 def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
-                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None) -> dict[str, Any]:
+                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None, follow_settings: bool = True) -> dict[str, Any]:
     """Watch from entry, the pre-dispatch Safety slot or the saved connection the refused send used."""
-    from ouroboros.compatible_profiles import is_acting_forced_call
-    from ouroboros.model_slots import SAFETY_SLOT_WATCH
-    from ouroboros.provider_connections import refused_dispatch_account
-    ctx = getattr(waiter, "tool_context", None)
-    slot_entry = None
+    from ouroboros.compatible_profiles import is_acting_forced_call; from ouroboros.model_slots import SAFETY_SLOT_WATCH; from ouroboros.provider_connections import refused_dispatch_account
+    ctx, slot_entry = getattr(waiter, "tool_context", None), None
     if round_wake:
-        if followed := follows(getattr(ctx, "route_choice", None)):
+        if followed := _followed_round_role(ctx):
             slot_entry = (followed, _slot_role_binding(followed))
-    elif _helper_role_follows_settings(waiter, role):
+    elif follow_settings and _helper_role_follows_settings(waiter, role):
         watch = SAFETY_SLOT_WATCH.get() if role == "safety" else None
         slot_entry = (role, watch.binding if watch else _slot_role_binding(role))
     watch_fb = round_wake and not is_acting_forced_call() and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or primary_wait_holds(ctx, role)))
@@ -896,18 +894,16 @@ def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
         connection = (account, connection[1])
     elif connection is not None and getattr(getattr(refused, "physical_attempt_capture", None), "refused_key", ""):
         connection = ("", False)  # Recheck the payer even if this alias was repaired before wait entry.
-    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
+    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake), "follow_settings": bool(follow_settings),
             "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
             "connection_entry": connection}
-
-
 def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tuple = ()) -> Tuple[str, Any]:
     """Observe a moved slot or key; ignore only the binding and fallback connection observed by its own save."""
     from ouroboros.llm_route_options import _fallback_entry_changed, same_route_binding, slot_is_excluded
     if (slot_entry := state.get("slot_entry")) is not None:
         watched_role, entry_binding = slot_entry
         round_wake, ctx = state.get("round_wake"), getattr(waiter, "tool_context", None)
-        eligible = (follows(getattr(ctx, "route_choice", None)) == watched_role if round_wake
+        eligible = (_followed_round_role(ctx) == watched_role if round_wake
                     else _helper_role_follows_settings(waiter, watched_role))
         current = _slot_role_binding(watched_role) if eligible else ()
         if eligible and not slot_is_excluded(watched_role, current, ignored_slot):
@@ -920,14 +916,13 @@ def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tu
         if conn_now is not None and ((conn_now[0] and conn_now[0] != conn_entry[0]) or (not conn_entry[1] and conn_now[1])):
             return CONNECTION_UPDATED_WAKE, None
     return "", None
-
-
-def following_moved(ctx: Any, current: Tuple[str, bool] | None = None) -> bool:
+def following_moved(ctx: Any, current: Tuple[str, bool] | None = None, *, reconcile: bool = True) -> bool:
     """Read-only ``round_route`` test, including a Settings move made before the wait took its baseline."""
     from ouroboros.compatible_profiles import _same_route_dest, route_choice_excluded
-
+    if isinstance(ptf := getattr(ctx, "_primary_trial_follows", None), tuple) and len(ptf) == 2 and ptf[0]:
+        return (not route_choice_excluded(ctx, str(ptf[0]), reconcile=reconcile)) and not _same_route_dest(current or following_route(str(ptf[0])), ptf[1])
     role = follows(getattr(ctx, "route_choice", None))
-    if not role or route_choice_excluded(ctx, role):
+    if not role or route_choice_excluded(ctx, role, reconcile=reconcile):
         return False
     acting = (str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)))
     bound = tuple(getattr(ctx, "_route_binding", None) or acting)

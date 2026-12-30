@@ -249,6 +249,28 @@ def test_failed_commit_roster_reservation_drops_unsent_process_local_reservation
     assert getattr(ctx, "_review_reserved_operations", {}) == {}
 
 
+def test_failed_panel_returns_detaches_and_loss_without_claiming_an_unseen_execution(tmp_path, monkeypatch):
+    import json
+
+    from ouroboros.tools import review_multi_model
+    from ouroboros.tools.tool_context import ToolContext
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    left = {"slot_id": "first", "operation_id": "op-first", "reason": "owner_pause"}
+
+    async def failed(_content, _prompt, _models, call, *_args, **_kwargs):
+        call._review_detached_operations.append(left)
+        call._review_custody_lost = True
+        call._last_review_slot_executions["second"] = {"profile": "not handed back"}
+        raise RuntimeError("no panel result")
+
+    monkeypatch.setattr(review_multi_model, "_multi_model_review_async", failed)
+    text = review_multi_model._handle_multi_model_review(ctx, models=["first", "second"])
+    assert json.loads(text) == {"error": "Review failed: no panel result"}
+    assert ctx._review_detached_operations == [left] and ctx._review_custody_lost
+    assert ctx._last_review_slot_executions == {}
+
+
 def test_spent_owner_window_does_not_stamp_zero_dispatch_commit_roster(
     monkeypatch,
 ):

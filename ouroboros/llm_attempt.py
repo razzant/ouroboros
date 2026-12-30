@@ -133,6 +133,10 @@ def require_physical_dispatch_window(*, raise_busy: bool = True) -> Optional[flo
     remaining = dispatch_deadline_remaining_sec()
     if remaining is not None and remaining <= 0:
         raise _PhysicalSendNotStarted("deadline")
+    if owner is not None:
+        from ouroboros.llm_route_options import returning_primary_moved
+        if returning_primary_moved(owner):
+            raise _PhysicalSendNotStarted("route_moved")
     return remaining
 
 

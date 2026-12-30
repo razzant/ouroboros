@@ -27,9 +27,10 @@ import uuid
 from contextlib import suppress
 from importlib.util import MAGIC_NUMBER
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from ouroboros.deployment_policy import body_owner, body_replacement_refusal, body_status
+from ouroboros.git_observation import TargetReadError, local_git_objects, read_target_files
 
 
 def _go():
@@ -112,9 +113,10 @@ class IndexLockRefusal(subprocess.CalledProcessError):
 _LOCK_REFUSAL = re.compile(r"fatal: Unable to create '(.+)': File exists\.")
 
 
-def effective_index_path() -> pathlib.Path:
+def effective_index_path(*, bounded: bool = False) -> pathlib.Path:
     """Ask Git, including linked worktrees and an inherited GIT_INDEX_FILE."""
-    rc, path, error = _go().git_capture(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"])
+    capture = _go().rescue_git_capture if bounded else _go().git_capture
+    rc, path, error = capture(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"])
     if rc != 0:
         raise RuntimeError(error or "Git could not locate its index")
     if len(path.splitlines()) == 1 and pathlib.Path(path).is_absolute():
@@ -125,7 +127,7 @@ def effective_index_path() -> pathlib.Path:
     if alternate:
         index = pathlib.Path(alternate)
     else:
-        rc, git_dir, error = _go().git_capture(["git", "rev-parse", "--git-dir"])
+        rc, git_dir, error = capture(["git", "rev-parse", "--git-dir"])
         if rc != 0 or len(git_dir.splitlines()) != 1:
             raise RuntimeError(error or "Git could not locate its directory")
         index = pathlib.Path(git_dir) / "index"
@@ -142,14 +144,14 @@ def observe_index_lock() -> dict:
     return {"path": str(path), "exists": True, "inode": stat.st_ino, "size": stat.st_size}
 
 
-def _index_lock_refused(cmd, result) -> bool:
+def _index_lock_refused(cmd, result, *, bounded: bool = False) -> bool:
     """This attempt died acquiring this checkout's index lock (C-locale Git, first stderr line)."""
     if result.returncode != 128 or [str(part) for part in cmd[:2]] not in (["git", "reset"], ["git", "checkout"]):
         return False
     stderr = result.stderr.decode("utf-8", "replace") if isinstance(result.stderr, bytes) else str(result.stderr or "")
     match = _LOCK_REFUSAL.fullmatch((stderr.splitlines() or [""])[0].strip())
     try:
-        return bool(match) and pathlib.Path(match.group(1)).resolve() == pathlib.Path(str(effective_index_path()) + ".lock").resolve()
+        return bool(match) and pathlib.Path(match[1]).resolve() == pathlib.Path(str(effective_index_path(bounded=bounded)) + ".lock").resolve()
     except (OSError, RuntimeError):
         return False
 
@@ -331,11 +333,110 @@ def _admission_gate_for_unsynced_tree(
     return None
 
 
-def _target_lacks_store(sha: str) -> bool:
-    """Whether ``sha`` is a tree the store switch must reach (``store_switch.switch_needs``)."""
-    from ouroboros.store_switch import switch_needs
+class _SkippedReplay(NamedTuple):
+    """Check the unchanged tree without authorizing a fallback to a different checkout."""
 
-    return switch_needs(_go().REPO_DIR, sha)["facts"]
+    ok: bool
+    message: str
+    before_tree_effects = True
+
+
+def _skip_replay(reason: str, detail: str) -> Tuple[bool, str]:
+    from ouroboros.store_switch import UnappliedCheckout
+
+    message = f"Managed update replay skipped. {detail}"
+    log.warning("%s", message)
+    if reason == "bootstrap":
+        return _SkippedReplay(True, message)
+    return UnappliedCheckout(False, message)
+
+
+_RESTART_REQUESTS = {"owner_restart", "agent_restart_request"}
+
+
+@local_git_objects()
+def _unarmed_replace(reason: str, branch: str) -> Optional[Tuple[bool, str]]:
+    """After replay or busy cleanup the transaction can outlive its Git intent. Never reset it again."""
+    if reason not in _RESTART_REQUESTS:
+        return None
+    from ouroboros.installation_stop import confirm_absent
+    from ouroboros.store_switch import read_switch_intent, refused_switch, target_readers
+    from supervisor.update_merge import read_update_tx_strict
+
+    status, tx = read_update_tx_strict()
+    root = _go().current_drive_root()
+    try:
+        if status == "absent" or (status == "valid" and tx.get("strategy") != "replace"):
+            pending = read_switch_intent(root, strict=True)
+            if pending is None or pending.get("door") != "update_replace":
+                return None
+        elif status == "valid" and tx.get("phase") == "pending_boot_smoke" and tx.get("pre_restart_smoke") == "passed":
+            confirm_absent(_go()._update_intent_marker_path())  # the ordinary reader also hides damaged files
+            target = tx.get("target_sha")
+            if not refused_switch(root, "update_replace", tx.get("attempt_id"), target):
+                readers = target_readers(root, _go().REPO_DIR, target, replace=True)
+                if readers.constitution:
+                    return _replay_handoff(root, reason, tx, readers, branch, head=None)
+    except InterruptedError:
+        raise
+    except (OSError, RecursionError) as exc:
+        return _skip_replay(reason, f"Could not verify the managed update intent: {exc}")
+    return _skip_replay(reason, "Could not confirm the managed update intent.")
+
+
+@local_git_objects()
+def _landed_replace(reason: str, tx: dict, branch: str, target: str) -> Tuple[bool, str]:
+    """Check the tree Replace already installed, even if boot has consumed its Git intent."""
+    from ouroboros.update_channels import get_rescue_git_timeout_sec
+    from supervisor.update_merge import _assisted_boot_merge_head
+
+    base, dirty, attempt = tx.get("pre_update_sha"), tx.get("pre_update_dirty_count"), tx.get("attempt_id")
+    if not (tx.get("phase") == "pending_boot_smoke" and tx.get("pre_restart_smoke") == "passed"
+            and tx.get("target_sha") == tx.get("merge_commit") == target and tx.get("pre_update_branch") == branch
+            and isinstance(attempt, str) and attempt.isalnum()
+            and isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base)
+            and (base != target or (type(dirty) is int and dirty > 0))):
+        return _skip_replay(reason, "Could not confirm the completed replacement.")
+    capture = functools.partial(_go().git_capture, timeout=get_rescue_git_timeout_sec(), require_settled=True)
+    try:
+        if (capture(["git", "symbolic-ref", "-q", "HEAD"])[:2] == (0, f"refs/heads/{branch}")
+                and capture(["git", "rev-parse", "--verify", "HEAD"])[:2] == (0, target)
+                and capture(["git", "status", "--porcelain"])[:2] == (0, "")
+                and _assisted_boot_merge_head() == ""):
+            return _SkippedReplay(True, f"Replacement {target[:12]} already landed.")
+    except (ValueError, subprocess.SubprocessError) as exc:
+        return _skip_replay(reason, f"Could not verify the replacement checkout: {exc}")
+    return _skip_replay(reason, f"Could not confirm a clean checkout of {target[:12]} on {branch}.")
+
+
+def _replay_handoff(root: pathlib.Path, reason: str, tx: dict, readers, branch: str,
+                    head: str | None) -> Optional[Tuple[bool, str]]:
+    """Only the original door can hand stores to an older body. Restart now may still take it to exit."""
+    from ouroboros.store_switch import defers_switch, read_switch_intent
+
+    sha, attempt = readers.sha, tx.get("attempt_id")
+    if readers.reset_refusal:
+        return _skip_replay(reason, readers.reset_refusal)
+    pending = read_switch_intent(root, strict=True)
+    if defers_switch(readers.needs):
+        if (reason == "owner_restart" and tx.get("strategy") == "replace" and tx["phase"] == "pending_boot_smoke"
+                and tx.get("pre_restart_smoke") == "pending" and head and head == tx.get("pre_update_sha")
+                and attempt and pending and pending.get("door") == "update_replace"
+                and pending.get("attempt_id") == attempt and pending.get("target_sha") == sha):
+            return _SkippedReplay(True, f"The store switch will apply {sha[:12]} at restart exit.")
+        return _skip_replay(reason, f"Only the store switch can apply {sha[:12]}.")
+    if pending is not None:
+        return _skip_replay(reason, "A store switch is still pending.")
+    if reason in _RESTART_REQUESTS and tx.get("strategy") == "replace":
+        if head is None or head == sha:  # no armed intent, or the target is already checked out
+            return _landed_replace(reason, tx, branch, sha)
+        if not head or head != tx.get("pre_update_sha") or tx.get("pre_restart_smoke") == "passed":
+            return _skip_replay(reason, "Could not confirm the original replacement checkout.")
+    if readers.bindings_out:
+        if head == sha:  # the original door already moved the checkout and owns its export
+            return _SkippedReplay(True, f"Replacement {sha[:12]} already landed.")
+        return _skip_replay(reason, f"Replace must export the task bindings before applying {sha[:12]}.")
+    return None
 
 
 def _drop_stale_bytecode(repo: pathlib.Path, before: str, after: str) -> None:
@@ -378,9 +479,48 @@ def _drop_stale_bytecode(repo: pathlib.Path, before: str, after: str) -> None:
                         compiled.unlink()
 
 
+def _checkout_recovery_branch(branch: str, sha: str, before_head: str, policy: str) -> Optional[Tuple[bool, str]]:
+    """Check both tips before each attempt. Git can still resolve the name after our last read."""
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.store_switch import UnappliedCheckout, rev_parse
+    from ouroboros.update_channels import get_rescue_git_timeout_sec
+
+    repo, ref = _go().REPO_DIR, f"refs/heads/{branch}"
+    steps = [["git", "reset", "--hard", "HEAD"], ["git", "clean", "-fd"]] if policy == "rescue_and_reset" else []
+    # Let Git enforce worktree ownership. Never force the branch back to the inspected SHA.
+    steps.append(["git", "checkout", "--no-guess", "--no-overwrite-ignore", branch, "--"])
+    timeout = get_rescue_git_timeout_sec()
+    with local_git_objects():
+        for position, cmd in enumerate(steps):
+            for attempt in range(5):
+                if not before_head or rev_parse(repo, "HEAD") != before_head or rev_parse(repo, ref) != sha:
+                    message = f"Could not confirm HEAD and the recovery point {branch} before git {cmd[1]}."
+                    return (False, message) if position else UnappliedCheckout(False, message)
+                _go()._guard_live_repo_destructive_git(cmd)
+                try:
+                    rc, out, err = _go().git_capture(cmd, timeout=timeout, require_settled=True)
+                except (subprocess.SubprocessError, UnicodeError) as exc:
+                    return False, f"Recovery git {cmd[1]} outcome unconfirmed: {exc}"
+                if not rc:
+                    break
+                if not _index_lock_refused(cmd, subprocess.CompletedProcess(cmd, rc, out, err), bounded=True):
+                    raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
+                if attempt == 4:
+                    refusal = IndexLockRefusal(rc, cmd, output=out, stderr=err)
+                    refusal.before_tree_effects = not position
+                    raise refusal
+                time.sleep(1)
+        if (_go().rescue_git_capture(["git", "symbolic-ref", "-q", "HEAD"])[:2] != (0, ref)
+                or _go().rescue_git_capture(["git", "status", "--porcelain", "--untracked-files=no"])[:2] != (0, "")
+                or rev_parse(repo, "HEAD") != sha):
+            return False, f"Could not confirm checkout of the recovery point {branch} at {sha[:12]}."
+    return None
+
+
 def checkout_and_reset(branch: str, reason: str = "unspecified",
-                       unsynced_policy: str = "ignore") -> Tuple[bool, str]:
-    from ouroboros.store_switch import UnappliedCheckout
+                       unsynced_policy: str = "ignore", *, recovery_sha: str = "",
+                       verified_replace_sha: str = "") -> Tuple[bool, str]:
+    from ouroboros.store_switch import UnappliedCheckout, refused_switch, target_readers
 
     if refusal := body_replacement_refusal():  # the administrator's tree: no fetch, checkout, reset, clean or record
         return UnappliedCheckout(False, refusal)
@@ -389,19 +529,23 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     if refusal := _go()._update_checkout.boot_checkout_refusal(_go().current_repo_dir()):
         return UnappliedCheckout(False, refusal)
     receipt = _bootstrap_receipt()
-    if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
+    if not recovery_sha and reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():
             _record_checkout_facts({"current_branch": branch, "current_sha": receipt["head"]},
                                    invalidate_bootstrap=False)
             return True, "unchanged bootstrap"
     _forget_bootstrap_receipt()
-    rc_head, before_head, _ = _go().git_capture(["git", "rev-parse", "HEAD"])
     managed_meta = _go()._read_managed_repo_meta()
     fetch_remote = target_ref = ""
     pin_bundle_sha = _go()._pin_to_bundle_sha_on_bootstrap(reason, managed_meta)
     update_intent = _go()._read_update_intent()
+    if update_intent and reason in _RESTART_REQUESTS and not recovery_sha:
+        with local_git_objects():
+            rc_head, before_head, _ = _go().rescue_git_capture(["git", "rev-parse", "HEAD"])
+    else:
+        rc_head, before_head, _ = _go().git_capture(["git", "rev-parse", "HEAD"])
     update_intent_target = intent_keep_branch = ""
-    if managed_meta and not pin_bundle_sha and update_intent:
+    if not recovery_sha and managed_meta and not pin_bundle_sha and update_intent:
         intent_branch = str(update_intent.get("branch") or _go().BRANCH_DEV)
         intent_sha = str(update_intent.get("target_sha") or "").strip()
         if intent_branch == branch:
@@ -409,33 +553,36 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
 
             tx_status, update_tx = read_update_tx_strict()
             tx_phase = str(update_tx.get("phase") or "")
-            tx_matches = bool(
-                tx_status == "valid"
+            valid = bool(
+                intent_sha and tx_status == "valid"
                 and tx_phase in {"applying_replace", "pending_boot_smoke"}
                 and str(update_tx.get("target_sha") or "").strip() == intent_sha
                 and str(update_tx.get("pre_update_branch") or _go().BRANCH_DEV) == branch
             )
-            rc_intent, intent_commit = -1, ""
-            if intent_sha:
-                rc_intent, intent_commit, _sha_err = _go().git_capture(
-                    ["git", "rev-parse", "--verify", f"{intent_sha}^{{commit}}"]
-                )
-            constitution_ok = bool(
-                tx_matches
-                and intent_sha
-                and rc_intent == 0 and intent_commit
-                and _go()._update_source.official_ref_has_constitution(
-                    intent_sha, repo_dir=_go().REPO_DIR
-                )
-            )
-            if constitution_ok:
-                # Only the authority switch's own door checkout reaches a store-less target, after its
-                # export; a bootstrap or restart replay leaves the armed intent to the boot finalizer.
-                if str(reason or "") == "ui_update_apply" or not _target_lacks_store(intent_sha):
-                    update_intent_target = intent_sha
-                    target_ref = intent_commit  # the commit just verified: nothing below resolves the intent again
-                    intent_keep_branch = str(update_intent.get("keep_branch") or "").strip()
-            else:
+            if valid and reason == "ui_update_apply":
+                # The exit seam proved this exact commit before exporting. Standalone Apply checks it here.
+                try:
+                    valid = verified_replace_sha == intent_sha or bool(
+                        read_target_files(_go().REPO_DIR, intent_sha, ("BIBLE.md",))["BIBLE.md"])
+                except TargetReadError as exc:
+                    return UnappliedCheckout(False, f"Could not verify BIBLE.md at {intent_sha[:12]}: {exc}")
+            elif valid:
+                # The finalizer settles this attempt at its pinned base. Never move that base first,
+                # even if the Git object that caused the refusal is readable again.
+                root = _go().current_drive_root()
+                try:
+                    if refused_switch(root, "update_replace", update_tx.get("attempt_id"), intent_sha):
+                        return _skip_replay(reason, f"The switch to {intent_sha[:12]} was refused.")
+                    readers = target_readers(root, _go().REPO_DIR, intent_sha, replace=True)
+                    valid = readers.constitution
+                    head = "" if rc_head else before_head
+                    if valid and (held := _replay_handoff(root, reason, update_tx, readers, branch, head)):
+                        return held
+                except InterruptedError:
+                    raise
+                except (OSError, RecursionError) as exc:
+                    return _skip_replay(reason, f"Could not verify {intent_sha[:12]}: {exc}")
+            if not valid:
                 cleared = _go()._clear_update_intent()
                 _go().append_jsonl(
                     _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
@@ -455,7 +602,13 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
                     f"Managed update intent is invalid ({detail}); checkout was left unchanged. "
                     + ("The marker was cleared." if cleared else "The marker could not be cleared.")
                 )
-    if not managed_meta and not pin_bundle_sha and _go()._has_remote("origin"):
+            update_intent_target = target_ref = intent_sha
+            intent_keep_branch = str(update_intent.get("keep_branch") or "").strip()
+    if verified_replace_sha and target_ref != verified_replace_sha:
+        return UnappliedCheckout(False, "The managed update intent changed after the store export.")
+    if not recovery_sha and not update_intent_target and (outcome := _unarmed_replace(reason, branch)):
+        return outcome
+    if not recovery_sha and not managed_meta and not pin_bundle_sha and _go()._has_remote("origin"):
         fetch_remote = "origin"
 
     if fetch_remote:
@@ -487,6 +640,8 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         if not (rc_branch == 0 and resolved) and (rc_branch, resolved, branch_err) != (1, "", ""):
             return UnappliedCheckout(False, f"Could not look up branch {branch} ({branch_err or f'exit {rc_branch}'}); "
                                             "checkout was left unchanged.")
+    if recovery_sha and resolved != recovery_sha:
+        return UnappliedCheckout(False, f"The recovery point {branch} changed before checkout.")
     if policy != "ignore":
         admission_result = _go()._admission_gate_for_unsynced_tree(
             branch, reason, policy, update_intent_target,
@@ -509,7 +664,11 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     if not same_boot_tree and (blocked := reader.retire_for_checkout(_go().current_drive_root())):
         return UnappliedCheckout(False, blocked)
     done: List[str] = []  # tree-mutating commands completed by this call (`_tree_step`)
-    if target_ref:
+    if recovery_sha:
+        failure = _checkout_recovery_branch(branch, recovery_sha, before_head if not rc_head else "", policy)
+        if failure is not None:
+            return failure
+    elif target_ref:
         if update_intent_target:
             preserve_ok, preserve_msg = _go()._preserve_branch_for_official_reset(
                 branch, target_ref, update_intent,
@@ -550,7 +709,7 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         if policy == "rescue_and_reset":
             _tree_step(done, ["git", "clean", "-fd"])
 
-    st = {"current_branch": branch, "current_sha": subprocess.run(
+    st = {"current_branch": branch, "current_sha": recovery_sha or subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(_go().REPO_DIR),
         capture_output=True, text=True, check=True,
     ).stdout.strip()}
@@ -738,18 +897,23 @@ def _recovery_checkout(reason: str, handoff) -> Tuple[bool, str]:
     from ouroboros import store_switch
 
     repo, stable, why = _go().REPO_DIR, _go().BRANCH_STABLE, f"{reason}_fallback_stable"
-    target = store_switch.rev_parse(repo, stable)
-    if target and any(store_switch.switch_needs(repo, target).values()):
+    target = store_switch.rev_parse(repo, f"refs/heads/{stable}")
+    if not target:
+        return False, f"Could not resolve the local recovery branch {stable}. Checkout was left unchanged."
+    root = _go().current_drive_root()
+    try:
+        readers = store_switch.target_readers(root, repo, target)
+    except TargetReadError as exc:
+        return False, f"Could not verify the recovery point {stable} ({target[:12]}): {exc}"
+    if any(readers.needs.values()):
         _rc, dev_head, _ = _go().git_capture(["git", "rev-parse", "HEAD"])
         return False, (f"recovery_point_predates_stores: {_go().BRANCH_DEV} {dev_head.strip()[:12] or '?'} failed its "
                        f"import smoke and the recovery point {stable} ({target[:12]}) cannot read this "
                        "installation's stores, so it was not started; use Restore on the Updates page")
-    if not target:  # nothing to examine: the checkout itself reports it
-        return _checkout_outcome(stable, why, "rescue_and_reset")
-    ok, message, _deferred = store_switch.switch_or_reset(_go().current_drive_root(), repo, target_sha=target, target_ref=stable,
-                                                          reason=why, door="safe_restart_fallback",
-                                                          reset=lambda: _checkout_outcome(stable, why, "rescue_and_reset"),
-                                                          handoff=handoff)
+    ok, message, _deferred = store_switch.switch_or_reset(
+        root, repo, target_sha=target, target_ref=stable, reason=why, door="safe_restart_fallback",
+        reset=lambda: _checkout_outcome(stable, why, "rescue_and_reset", recovery_sha=target),
+        handoff=handoff, readers=readers)
     return ok, message
 
 
@@ -762,10 +926,10 @@ def _forget_dependency_fingerprint() -> None:
         log.warning("Dependency fingerprint not cleared after a failed import test", exc_info=True)
 
 
-def _checkout_outcome(branch: str, reason: str, unsynced_policy: str) -> Tuple[bool, str]:
+def _checkout_outcome(branch: str, reason: str, unsynced_policy: str, **options: str) -> Tuple[bool, str]:
     """Record the checkout refusal once, preserving Git's words and whether the tree was touched."""
     try:
-        return _go().checkout_and_reset(branch, reason=reason, unsynced_policy=unsynced_policy)
+        return _go().checkout_and_reset(branch, reason=reason, unsynced_policy=unsynced_policy, **options)
     except subprocess.CalledProcessError as exc:
         cmd, detail = refusal_parts(exc)
         _go().append_jsonl(
@@ -814,6 +978,9 @@ def safe_restart(
     owner = body_owner()
     kept = _go()._restart_keeps_checkout(owner)
     if kept:
+        if kept["event"] == "unmanaged_checkout_kept":
+            if (outcome := _unarmed_replace(reason, _go().BRANCH_DEV)) and not outcome[0]:
+                return outcome
         _go().append_jsonl(
             _go().current_drive_root() / "logs" / "supervisor.jsonl",
             {"ts": _go().utc_now_iso(), "type": kept["event"],
@@ -832,7 +999,8 @@ def safe_restart(
                            f"tried. {body_status()}")
         return False, f"Import test failed {kept['where']}{_go()._import_failure(t)}; the checkout was left untouched."
 
-    ok, err = _checkout_outcome(_go().BRANCH_DEV, reason, unsynced_policy)
+    checkout = _checkout_outcome(_go().BRANCH_DEV, reason, unsynced_policy)
+    ok, err = checkout
     if not ok:
         return False, f"Failed checkout {_go().BRANCH_DEV}: {err}"
 
@@ -842,13 +1010,16 @@ def safe_restart(
 
     t = _go().import_test()
     if t["ok"]:
-        return True, f"OK: {_go().BRANCH_DEV}"
+        return True, err if isinstance(checkout, _SkippedReplay) else f"OK: {_go().BRANCH_DEV}"
 
     _go().append_jsonl(_go().current_drive_root() / "logs" / "supervisor.jsonl",
                        {"ts": _go().utc_now_iso(), "type": "safe_restart_dev_import_failed",
                         "reason": reason, "branch": _go().BRANCH_DEV,
                         "stdout": t.get("stdout", ""), "stderr": t.get("stderr", ""),
                         "returncode": t.get("returncode", -1)})
+
+    if isinstance(checkout, _SkippedReplay):
+        return False, f"Import test failed on the unchanged checkout{_go()._import_failure(t)}. {err}"
 
     from ouroboros.store_switch import current_history_handoff
 

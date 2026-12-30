@@ -12,7 +12,7 @@ remain the same disclosed gap as exit zero.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 import logging
 import os
 import threading
@@ -34,6 +34,24 @@ def invocation_binding() -> dict:
             "launch_operation_id": active[2].get("operation_id", "")}
 
 
+def carry_invocation(context: Context) -> None:
+    """Give nested work the same claim and closure, without lending it the tool's inputs.
+
+    The admission context owns the caller's controls until tool_handoff closes it.
+    Only the matching live call's key can travel beyond that, never its reader.
+    """
+    from types import SimpleNamespace
+    from ouroboros.owner_pause import _CALL_END, _TOOL_OPERATION
+
+    if active := _TOOL_OPERATION.get():
+        source, tool, outcome = active
+        member = SimpleNamespace(drive_root=outcome["claim_root"], root_task_id=outcome["root_task_id"],
+                                 task_id=outcome["task_id"], task_lifecycle_bound=outcome["task_lifecycle_bound"])
+        end = _CALL_END.get()
+        member._call_end_key = end[2] if end and end[0] is source else getattr(source, "_call_end_key", None)
+        context.run(_TOOL_OPERATION.set, (member, tool, outcome))
+
+
 def invocation_outcome(source: Any, name: str, operation_id: str = "", *, future_owned: bool = False) -> dict:
     """One invocation, shared by its real worker and settlement owners."""
     from ouroboros.owner_pause import _member_coordinates
@@ -45,7 +63,7 @@ def invocation_outcome(source: Any, name: str, operation_id: str = "", *, future
     bound = owner is not None and owner.task_id == task and not owner.closed
     return {"not_started": True, "operation_id": operation_id or uuid.uuid4().hex,
             "claim_root": root, "claim_task": task, "task_id": task, "root_task_id": tree,
-            "tool": name, "claimed_at": utc_now_iso(), "source": source,
+            "tool": name, "claimed_at": utc_now_iso(), "task_lifecycle_bound": getattr(source, "task_lifecycle_bound", None),
             "local_owner": ({"pid": os.getpid(), "process_birth": owner.answer_owner_birth,
                              "task_attempt": owner.attempt} if bound else {}),
             "owner_proof": owner_proof(),
@@ -151,7 +169,7 @@ def retain_invocation(outcome: dict, update=None) -> None:
                 holder = outcome["root_task_id"]
             outcome["claim_task"] = holder
             if not exists(root, holder):
-                if getattr(outcome["source"], "task_lifecycle_bound", None) is not False:
+                if outcome.get("task_lifecycle_bound") is not False:
                     raise OwnerPauseRefused("owner_pause_authority_unreadable")
                 return
         outcome["durable_attempted"] = True  # an unknown COMMIT still needs settlement

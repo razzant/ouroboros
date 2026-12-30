@@ -172,22 +172,25 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
 def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them. ``engine``, asked only by Restore's dialog (Update and Replace say the
-    engine from their own preflight and pay no second handshake), adds the same target's effect on this computer's
-    own engine (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak
-    of connected computers alone, and a target that knows them all skips the report
-    (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
+    absent target is not known to support them. ``records`` is what that tree cannot read of this install's saved calls
+    (``update_impact.records_impact``), for a door that lands on it exactly: Restore and Replace. ``engine``, asked only by
+    Restore's dialog (Update and Replace say the engine from their own preflight and pay no second handshake), adds the same
+    target's effect on this computer's own engine (``update_impact.engine_impact``). Both are computed apart from that
+    report: ``supported`` and ``lines`` speak of connected computers alone, and a target that knows them all skips the
+    report (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
     from ouroboros import config, remote_engines
-    from ouroboros.update_impact import engine_impact
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.update_impact import engine_impact, records_impact
     from supervisor.git_ops import git_capture
 
     sha = unresolved = ""
     if target:
-        rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        with local_git_objects(enabled=engine):  # Only Restore asks for this computer's engine.
+            rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
         unresolved = "" if sha else f"{target} did not resolve to a commit: {error.strip() or f'git exited {rc}'}"
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    answer = {"target": sha, "supported": not lines, "lines": lines}
+    answer = {"target": sha, "supported": not lines, "lines": lines, "records": records_impact(config.REPO_DIR, sha)}
     return {**answer, "engine": engine_impact(config.REPO_DIR, sha, unresolved=unresolved)} if engine else answer
 
 

@@ -202,6 +202,10 @@ def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str
     Both Restart doors name their ``door`` here, closing automatic admission (``RETURNS_NAMED``): the owner's takes
     this one list, after its grace began. The managed update names none and may have no grace. It and the planned
     Restart name later work once more (``restart_retention.name_late_returns``) within what remains of the same wait."""
+    if door and (pending is None or pending is PENDING):
+        from supervisor.conversation_lane import queue_unstarted_turns
+
+        queue_unstarted_turns()
     settle_durable_admissions()
     with _queue_lock:
         close_durable_admissions(update_return_id=update_return_id)
@@ -343,12 +347,20 @@ _PREPARED_ROOT_BILLING: contextvars.ContextVar = contextvars.ContextVar("prepare
 
 
 def prepare_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Ordinary admissions turn every unavailable authority into a refusal, never a group."""
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable
+
+    try:
+        return read_root_billing(task)
+    except BillingAuthorityUnavailable as exc:
+        return {"billing_authority_unavailable": exc.kind}
+
+
+def read_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The whole-work binding of a ROOT about to be admitted, resolved OFF the queue lock.
 
-    The lookup may read the money ledger (its own cross-process lock; in a cold
-    process a full parse), so a caller that holds ``_queue_lock`` for its own
-    admission transaction resolves this first, inside ``prepared_root_billing``.
-    ``None`` for a child: nothing to resolve.
+    Keep the ledger's typed failure for Restart's one preparation probe.
+    A child has no binding to resolve here.
     """
     root_id = str(task.get("id") or "").strip()
     if not root_id or str(task.get("root_task_id") or root_id) != root_id:
@@ -356,15 +368,10 @@ def prepare_root_billing(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     from ouroboros.config import runtime_setting
     from ouroboros.usage_admission import task_billing_fields
 
-    from ouroboros.usage_ledger import BillingAuthorityUnavailable
-
     limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
-    try:
-        return task_billing_fields(task, root_id, limit if limit > 0 else None,
-                                   task.get("budget_drive_root") or DRIVE_ROOT, pin_initial=True,
-                                   persist_initial=False)
-    except BillingAuthorityUnavailable as exc:
-        return {"billing_authority_unavailable": exc.kind}  # admission blocks typed, never a group
+    return task_billing_fields(task, root_id, limit if limit > 0 else None,
+                               task.get("budget_drive_root") or DRIVE_ROOT, pin_initial=True,
+                               persist_initial=False)
 
 
 _UNRESOLVED = object()
@@ -706,8 +713,7 @@ def enqueue_task(
                         project_admission["legacy_basis"] = True
             if project_admission is not None and project_admission["project_id"] != project_id:
                 raise ProjectAdmissionError("project_routing_fence_changed", "The prepared Project scope changed.")
-            # Preparation/allowance reads precede these short control locks.
-            # Restoring custody is not a new admission or permission to launch.
+            # Take control locks after preparation and allowance reads. Restore grants no permission to launch.
             lookup = "followup_control_wait"
             with (contextlib.nullcontext(True) if restoring_snapshot else scheduled_start(DRIVE_ROOT, t)) as allowed:
                 lookup = "project_routing_fence_lookup_failed"
@@ -716,8 +722,9 @@ def enqueue_task(
                     return t
                 with (project_admission_guard(DRIVE_ROOT, project_admission, admitted=accepted, bound=known_room) if project_id else contextlib.nullcontext(None)) as project:
                     if project_id:
-                        # Recovery keeps the resource actually admitted, without a
-                        # transient derived-selection census or current-folder substitution.
+                        if not accepted and t.get("admission_author") and "closed" in (project or {}):
+                            raise ProjectAdmissionError("project_routing_fence", "The Project is closed to agent notes.")
+                        # Keep the admitted folder across recovery, without the transient folder census.
                         t["_project_admission"] = {key: value for key, value in project_admission.items()
                                                    if key != "workspace_claims"}
                         t["_project_admission"]["frozen"] = True
@@ -780,9 +787,38 @@ _RECEIPT_MISSING = {"_admission_blocked": "scheduled_result_persist_failed",
 _RECORD_TAKEN = {"_admission_blocked": "duplicate_task_id", "_admission_detail": "another record holds this task id"}
 
 
+def _transfer_control_seed(row: dict, prior: dict) -> bool:
+    """After the unbound turn left RUNNING, no control can create a running card for it anymore.
+
+    Hurry may already have done so. Keep that card and use the existing zero-call return
+    proof on the saved row, just as for a stopped carrier. A later control can only seed
+    this admission's pending receipt, which the ordinary receipt writer completes.
+    """
+    from ouroboros.task_results import STATUS_RUNNING, load_task_result
+    from supervisor.restart_returns import queued_stopped_seed
+    from supervisor.task_admission import seed_returnable
+
+    tid = row["id"]
+    try:
+        stored = load_task_result(DRIVE_ROOT, tid, strict=True) or {}
+    except (OSError, ValueError, RuntimeError):
+        return False  # still publish under the hold; only a proved receipt can release it
+    if (stored.get("task_id") != tid or stored.get("status") != STATUS_RUNNING or stored.get("task_attempt") != 1
+            or "admitted_dispatch_attempt" in stored or stored.get("admission_outcome") == "never_admitted"
+            or stored.get("origin_message_ref") != row.get("origin_message_ref")
+            or not seed_returnable(DRIVE_ROOT, row, 1)):
+        return False
+    with _queue_lock:
+        if not any(item is row for item in PENDING) or row.get("_terminalization_retry"):
+            return False
+        row.update(queued_stopped_seed(row, prior, {"source_task_id": tid, "from_attempt": 1}))
+        return True
+
+
 def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bool = True,
                                    prepare_admission: Optional[Callable[[dict], bool]] = None, durable: bool = False,
-                                   mark: str = "", update_return_id: str = "", **enqueue_kwargs: Any) -> Any:
+                                   mark: str = "", update_return_id: str = "", transfer_from: Optional[dict] = None,
+                                   **enqueue_kwargs: Any) -> Any:
     """Admit a host producer's row together with its positive scheduled receipt (``task_admission._host_receipt``).
 
     Optional host preparation runs after queue validation, before any publication; a refusal removes the row no
@@ -811,7 +847,9 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     its card is read absent and no saved queue holds the row; or ``_admission_uncertain``, the saved outcome unknown
     with the id kept and nothing to repeat (and ``_admission_blocked`` once the row no longer queues here). A card that
     may read as its own pending seed, unreadable or another record keeps a durable row under its hold, saved or not:
-    no unknown outcome dispatches it, and unnamed it is held after a restart. A receipt proved missing withdraws the
+    no unknown outcome dispatches it, and unnamed it is held after a restart. A transfer from a live, unassigned
+    conversation has already been accepted: even a missing receipt keeps its queued row under that same hold.
+    For new work a receipt proved missing withdraws the
     row (after a publication, the next one confirms it; unconfirmed, the row queues again under its hold), or keeps it
     receipt-less when not ``receipt_required``; an unsaved row under another record's id is withdrawn
     (``duplicate_task_id``). A consciousness root's allowance is read before Q, as ``enqueue_task`` does.
@@ -829,16 +867,22 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     # A required receipt's row is held from its append until its outcome is proved: a reader off Q (Evolution's status)
     # never sees it queued while its receipt is still being written (#2799). Q-holding readers see no change.
     held = receipt_required and not restoring
-    with capture_admitted_closure(task) as admitted_closure, prepared_root_billing(task), _queue_lock:
+    # A conversation transfer can already hold this task's off-Q reads so it can retry
+    # a busy preparation without ever repeating the append or its receipt.
+    inputs = _PREPARED_ROOT_BILLING.get() if transfer_from is not None else None
+    billing = contextlib.nullcontext() if inputs and inputs[0] == task["id"] else prepared_root_billing(task)
+    with capture_admitted_closure(task) as admitted_closure, billing, _queue_lock:
         # An optional receipt keeps its former synchronous sequence (an update's resolver, under its own Q):
         # enqueue_task's own barrier, then the receipt; a refused barrier answers its old block, never a hold.
         admitted = enqueue_task({**task, ADMISSION_RECEIPT_HOLD: token} if held else task,
                                 defer_barrier=receipt_required, durable=durable, **enqueue_kwargs)
         if not isinstance(admitted, dict) or admitted.get("_admission_blocked"):
             return _unheld(admitted) if isinstance(admitted, dict) else admitted
-        if prepare_admission is not None:
+        if prepare_admission is not None or transfer_from is not None:
             try:
-                prepared = prepare_admission(admitted)
+                prepared = (transfer_from is None or held and durable and RUNNING.get(admitted["id"]) is transfer_from
+                            and transfer_from.get("worker_id") is None)
+                prepared = prepared and (prepare_admission is None or prepare_admission(admitted))
             except Exception:
                 log.warning("Host admission preparation failed; unobserved row removed", exc_info=True)
                 prepared = False
@@ -846,6 +890,8 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
                 PENDING[:] = [row for row in PENDING if row is not admitted]
                 return {**_unheld(admitted), "_admission_blocked": "admission_preparation_failed",
                         "_admission_never_admitted": True}
+            if transfer_from is not None:
+                RUNNING.pop(admitted["id"])  # the held row owns the id from this same Q transaction
         kept = None
         if restoring or not receipt_required or not (durable or agent_restart_pending()):
             receipt = _host_receipt(DRIVE_ROOT, admitted, token, physical_root=not receipt_required)
@@ -871,6 +917,7 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
             persist_queue_snapshot(reason=mark)
         return kept
     try:
+        returned = transfer_from is not None and _transfer_control_seed(admitted, transfer_from)
         published = _admission_snapshot_confirmed(admitted, "agent_restart_admission")
         with _queue_lock:
             missed = _settle_durable(token) == "missed"  # a returning stop's list was taken without it
@@ -879,7 +926,9 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
                         and not row.get("_terminalization_retry")), None)  # a copy in a stop's terminal custody is taken
             if row is not None:  # its card is read whether or not it was saved: a control may have seeded it
                 published = published and admission_saved(row, token)  # this row itself in the bundle written last
-                receipt = _host_receipt(DRIVE_ROOT, row, token, write=published and not missed)
+                if returned and (row is not admitted or not published or missed):
+                    return {**_unheld(row), "_admission_uncertain": "the control seed transfer was not confirmed"}
+                receipt = "landed" if returned else _host_receipt(DRIVE_ROOT, row, token, write=published and not missed)
                 if published and receipt == "landed":
                     reopen_admitted_project(DRIVE_ROOT, row.get("project_id"), str(row["id"]), admitted_closure)
                     row.pop(ADMISSION_RECEIPT_HOLD, None)
@@ -888,6 +937,8 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
                     if receipt == "unknown" and published and not missed:  # saved, then written but read back unknown
                         UNREAD_RECEIPTS[token] = str(row.get("id") or "")
                     return _receipt_answer(row, receipt, True)
+                if transfer_from is not None:  # never publish a withdrawal of already accepted words
+                    return {**_unheld(row), "_admission_uncertain": "the transfer has no scheduled receipt"}
                 PENDING[:] = [entry for entry in PENDING if entry is not row]  # no card: withdrawn, then confirmed
                 WITHDRAWING[str(row.get("id") or "")] = token
     finally:

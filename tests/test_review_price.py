@@ -508,7 +508,7 @@ def test_durable_skill_bill_on_a_different_readers_drive(root, monkeypatch):  # 
         record = review_ledger.write_record(root, record)
     assert record["cost"] == {"usd": .04, "unknown": False}
     assert "$0.04" in _render_ledger_review_detail(root, "weather", record)["markdown"]
-    from tests.test_skill_exec import _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
 
     _build_skill(root / "skills" / "external", "weather")
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
@@ -587,7 +587,7 @@ def test_a_continuation_never_sent_keeps_the_answered_advisers_measured_bill(roo
     from ouroboros import review_ledger
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.skill_exec import _handle_review_skill
-    from tests.test_skill_exec import _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
 
     wave = "continued-purchase"
     stopped = [dict(row, review_skill="weather") for row in _attempt(1, wave=wave, row="voter", model=MODEL,
@@ -637,7 +637,7 @@ def test_pending_wave_cost_is_a_subtotal_on_record_and_free_read(root, monkeypat
     from ouroboros import review_ledger
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.skill_exec import _handle_review_skill
-    from tests.test_skill_exec import _build_skill
+    from tests._skill_review_shared import _build_script_skill as _build_skill
 
     wave = "pending-purchase"
     completed = _attempt(1, wave=wave, row="critic", model=MODEL, cost=.04, review_skill="weather",

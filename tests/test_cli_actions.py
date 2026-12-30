@@ -11,6 +11,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from ouroboros.cli_interactive import RoomView, Session
 from ouroboros.cli_interactive_wire import Gateway as Client
+from ouroboros.cli_interactive_wire import WrongProfile
 from ouroboros.cli_rooms import Room
 from ouroboros.project_dialogue import project_question_pointer
 from tests._terminal_gateway import Gateway
@@ -71,6 +72,45 @@ async def act(s, label, confirm=lambda: "y"):
     if s.state_task:
         await s.state_task
     return owner.text
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["new-pause", "earlier-pause-unconfirmed"])
+def test_changed_binding_before_pause_preserves_only_the_earlier_request(retry):
+    s = session_for(Client("http://127.0.0.1:1", local=True))
+    state = {"works": [work(offer("pause", "current"))]}
+    earlier = {"current": "lost-receipt"} if retry else {}
+    s.work_actions.pauses.update(earlier)
+    s.gateway.call = AsyncMock(side_effect=[state, state, WrongProfile("Address changed")])
+    text = asyncio.run(act(s, "Retry Pause" if retry else "Pause"))
+    assert s.gateway.call.await_args.args[:2] == ("POST", "/api/tasks/current/pause")
+    assert not s.ready and not s.online and s.ws is None
+    assert s.work_actions.pauses == earlier
+    assert "not sent" in text and "Use Retry Pause" not in text and "outcome unconfirmed" not in text
+
+
+@pytest.mark.parametrize("reconnected", [False, True], ids=["same-socket", "new-socket"])
+def test_profile_loss_mid_stop_keeps_receipts_and_skips_remaining_targets(reconnected):
+    s = session_for(Client("http://127.0.0.1:1", local=True))
+    state = {"works": [work(*(offer("stop", task, scope="cascade") for task in ("current", "prior", "last")))]}
+    replacement = object()
+    requests = []
+
+    async def call(method, path, body=None):
+        requests.append((method, path))
+        if method == "GET":
+            return state
+        if path == "/api/tasks/current/cancel":
+            return {"ok": True}
+        if reconnected:
+            s.ws = replacement
+        raise WrongProfile("Address changed")
+
+    s.gateway.call = call
+    text = asyncio.run(act(s, "Stop"))
+    assert requests[2:] == [("POST", "/api/tasks/current/cancel"), ("POST", "/api/tasks/prior/cancel")]
+    assert "current — stopped" in text and "prior — not sent" in text and "last — not sent" in text
+    assert "1 of 3 task trees confirmed stopped" in text
+    assert s.ready is reconnected and s.ws is (replacement if reconnected else None)
 
 
 @pytest.mark.parametrize("earlier_only", [False, True], ids=["all-roots", "earlier-subset"])

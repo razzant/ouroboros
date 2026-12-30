@@ -341,10 +341,11 @@ class Service(Notices, Authority):
                                   or c.letter_taken(previous))
         where = origin["return_to"]
         if (profile and not confirmed and previous.get("return_to") == where
-                and (where == {"chat_id": 1} or where.get("incarnation")) and c.letter_fate(previous) == c.WATCH_ENDED):
+                and (where == {"chat_id": 1} or where.get("incarnation"))
+                and (c.letter_fate(previous) == c.WATCH_ENDED or previous.get("state") == WAITING
+                     and previous.get("transport_status") == c.SENT_UNCONFIRMED)):
             # A Project id alone cannot bind a late take after the room closed and reopened.
-            bound = claude_code.bound_transcript(previous)
-            confirmed = bound and self._late_take(bound)
+            confirmed = claude_code.can_follow(previous)
         unbound = same and program == "claude_code" and not (profile and confirmed)
         result = (_result(c.FAILED, "the earlier Claude letter does not prove delivery in a named profile; nothing sent")
                   if unbound else self._send(
@@ -688,8 +689,8 @@ class Service(Notices, Authority):
         if program == "codex":
             return codex.reply_progress(record, self.outbox)
         if program in ("claude_code", "antigravity"):
-            state, reply, observed = (claude_code.progress(mark, corr_id) if program == "claude_code" else
-                                      antigravity.progress(mark, corr_id, record["session_id"]))
+            observe = claude_code.progress if program == "claude_code" else antigravity.progress
+            state, reply, observed = observe(mark, corr_id, record["session_id"])
             if state in ("queued", "running") and not c.letter_taken(record, observed):
                 state = "unconfirmed"  # neither adapter observes a native queue entry for this exact letter
             return state, reply, observed

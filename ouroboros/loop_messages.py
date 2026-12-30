@@ -586,19 +586,20 @@ def work_reply_finish_hold(tools: Any, messages: List[Dict[str, Any]], content: 
     return True
 
 
-def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
-    """Typed kinds of drained mailbox entries carrying owner authority (excluding passive carriage, context-only task
-    mail, and note-only ``tell_task`` relays — matching the ordinary drain's owner-corpus boundary)."""
-    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail
+def owner_authority_kinds(entries: List[Dict[str, Any]], *, ids: bool = False) -> List[str]:
+    """Kinds or ids of owner input. Tier and bulk changes, passive carriage, context-only task mail and
+    note-only ``tell_task`` relays can wait for the ordinary drain."""
+    from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail, tier_only
     from ouroboros.owner_relay import is_plain_relay_note
 
     kinds: List[str] = []
     for entry in entries:
-        if passive_mail(entry) or is_plain_relay_note(entry):
+        if tier_only(entry) or passive_mail(entry) or is_plain_relay_note(entry):
             continue
         kind, provenance = str(entry.get("kind") or KIND_OWNER_TEXT), str(entry.get("provenance") or "ancestor_task")
         if kind != KIND_TASK_MESSAGE or provenance not in CONTEXT_ONLY_TASK_PROVENANCES:
-            kinds.append(f"{kind}:{provenance}" if kind == KIND_TASK_MESSAGE else kind)
+            label = f"{kind}:{provenance}" if kind == KIND_TASK_MESSAGE else kind
+            kinds.append(str(entry.get("msg_id") or "") if ids else label)
     return kinds
 
 
@@ -612,11 +613,10 @@ def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if drive_root is None or not task_id:
         return direct
-    entries = [entry for entry in drain_owner_entries(
+    entries = drain_owner_entries(
         pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
-        getattr(ctx, "task_attempt", None) or 1) if owner_authority_kinds([entry])]
-    return direct + ([str(entry.get("msg_id") or "") for entry in entries] if ids
-                     else owner_authority_kinds(entries))
+        getattr(ctx, "task_attempt", None) or 1)
+    return direct + owner_authority_kinds(entries, ids=ids)
 
 
 def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None) -> None:

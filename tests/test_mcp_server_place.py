@@ -23,7 +23,7 @@ DOCS = {"label": "Docs", "url": "https://example.com/docs"}
 
 @pytest.fixture
 def saved(tmp_path, monkeypatch):
-    """Extensions → MCP servers as saved: a server that signs in, a switched-off one known by its name, and one whose
+    """Settings → Extensions as saved: a server that signs in, a switched-off one known by its name, and one whose
     settings do not parse. Nothing here may configure MCP or reach a server."""
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
@@ -83,7 +83,7 @@ def _phone_copy(root, monkeypatch, event, **phone):
 
 
 def _where(label, server):
-    return f"{label}: on the computer running Ouroboros, open Extensions › MCP servers › {server}."
+    return f"{label}: on the computer running Ouroboros, open Settings › Extensions › {server}."
 
 
 def test_a_server_place_is_exactly_a_canonical_server_id_and_a_batch_is_still_refused_whole():
@@ -119,7 +119,7 @@ def test_a_server_place_names_a_saved_server_and_an_unsaved_one_sends_nothing(sa
                         for server in ("notes", "local_files", "keyed_api")])
     for ctx in (_ctx(saved, _Events()), _ctx(saved)):
         result = _send_links(ctx, links=[DOCS, {"label": "Open settings", "place": "mcp-server/new"}], title="new")
-        assert result.startswith("⚠️ SEND_LINKS_ARG_ERROR: no MCP server new is saved in Extensions → MCP servers")
+        assert result.startswith("⚠️ SEND_LINKS_ARG_ERROR: no MCP server new is saved in Settings → Extensions")
         assert result.endswith("No links were sent.")
         assert ctx.pending_events == [] and (ctx.event_queue is None or ctx.event_queue.items == [])
 

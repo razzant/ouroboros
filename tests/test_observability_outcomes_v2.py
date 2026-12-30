@@ -562,7 +562,7 @@ def test_a_call_container_of_another_schema_or_program_leaves_the_call_recorded(
     container = tss.call_container_path(tmp_path, task)
     with contextlib.closing(sqlite3.connect(str(container))) as conn:
         if damage == "future_schema":
-            conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+            conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
             conn.commit()
         else:
             conn.execute("PRAGMA application_id = 1")

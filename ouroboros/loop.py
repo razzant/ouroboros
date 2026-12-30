@@ -830,6 +830,9 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
 
 def _reset_turn_state(ctx: Any) -> None:
     """Clear the per-turn state this turn owns; nothing durable is touched."""
+    from ouroboros.review_waiting import begin_review_wait
+
+    begin_review_wait(ctx)
     # A reused context cannot acknowledge a previous turn's unsaved mail.
     # Its durable mailbox will deliver those entries to the next real consumer.
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
@@ -855,7 +858,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._owner_model_applied_id = ctx._owner_model_request_id = ctx._owner_processing_applied_id = None
     ctx._owner_model_primary_changed = False
     ctx._primary_view = None  # a return resumes only the view this turn left (primary_route_observation.held_primary_view)
-    ctx._accepted_model_route = ctx._left_review_wait = None  # a new turn waits on no left review
+    ctx._accepted_model_route = None
     ctx._pending_task_wait = None  # nor owes an earlier turn's native task wait (``native_task_wait``)
     ctx._child_resumes_before_sleep = {}  # belongs to the live turn, never to a restored grant
     ctx._pre_delivery_noticed = ctx._red_check_noticed = False  # each notice part is told once per turn (a continuation restores its own)
@@ -1091,11 +1094,9 @@ def run_llm_loop(
     append_opening_reply(messages, ctx, _initialize_owner_directives(ctx, messages))  # beside the opening words
     (active_model, active_effort, active_use_local, _preferred_context_mode, active_context_mode,
      context_fit_plan) = _initial_round_route(ctx, llm, initial_effort)
-    llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}
-    if isinstance(getattr(ctx, "memory_view_facts", None), dict):  # this task's view fact (read back as a memory shortage)
-        from ouroboros.memory_inventory import VIEW_TRACE_KEY
+    from ouroboros.memory_occasion import start_trace
 
-        llm_trace[VIEW_TRACE_KEY] = dict(ctx.memory_view_facts)
+    llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": [], **start_trace(ctx)}
     accumulated_usage: Dict[str, Any] = {"_task_attempt": getattr(ctx, "task_attempt", None)}
     ctx._accumulated_usage = ctx.model_turn_state.usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress

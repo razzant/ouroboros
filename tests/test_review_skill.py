@@ -19,8 +19,8 @@ from ouroboros import review_ledger
 from ouroboros.skill_loader import load_review_state
 from ouroboros.tools.registry import ToolContext
 from tests import _contributor_packet_shared as shared
+from tests._skill_review_shared import _build_script_skill as _build_skill
 from tests.review_pool_rosters import set_review_pool
-from tests.test_skill_exec import _build_skill
 
 CLEAN = "[]\nNO_FINDINGS"
 HARD = json.dumps([{"item": "no_repo_mutation", "verdict": "FAIL", "severity": "advisory",
@@ -1430,6 +1430,67 @@ def _settled_notices(L):
             if str(entry.get("msg_id") or "").startswith("skill-review-settled:")]
 
 
+@pytest.mark.parametrize("first", ["skill", "change"])
+def test_late_skill_or_change_cannot_replace_the_other_wait(leaving, monkeypatch, first):
+    """Return A's handler after B's, with the real skill job still awaiting its seat."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import preflight_receipts
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools import review_change, skill_exec
+
+    h = leaving.h
+    entered, release = threading.Event(), threading.Event()
+    run, waits = review_change.run_review_change, {}
+
+    def interleave(author, **kwargs):
+        if kwargs["subject"] == "skill":
+            result = run(author, **kwargs)
+            key = "skill"
+        else:  # stand in for the unrelated change's panel
+            key, result = "change", {"state": "pending"}
+            author._left_review_wait = {"surface": key, "retry_key": key, "msg_id": "change-review-settled:b"}
+            author._review_detached_operations.append({"retry_key": key, "reason": "addressed_event"})
+        waits[key] = author._left_review_wait
+        if key == first:
+            entered.set()
+            assert release.wait(60)
+        return result
+
+    monkeypatch.setattr(preflight_receipts, "execution_exhibit", lambda _ctx: {"status": "unobserved"})
+    monkeypatch.setattr(review_change, "run_review_change", interleave)
+    calls = {"skill": lambda: _leave(leaving), "change": lambda: review_change._handle_review_change(h.ctx, subject="index")}
+    second = "skill" if first == "change" else "change"
+    module, name = (skill_exec, "_handle_review_skill") if first == "skill" else (review_change, "_handle_review_change")
+    handler = getattr(module, name)
+
+    def outlived(*args, **kwargs):  # a call outlives its caller's wait only in its own invocation, as the loop runs it
+        with invocation_scope({}):
+            return handler(*args, **kwargs)
+    monkeypatch.setattr(module, name, outlived)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        late = pool.submit(calls[first])
+        try:
+            assert entered.wait(60)
+            results = {second: calls[second]()}
+            selected, detached = h.ctx._review_wait_selection, h.ctx._review_detached_operations
+        finally:
+            release.set()
+        results[first] = late.result(timeout=60)
+    assert results["change"].startswith("An addressed message reached you")
+    assert h.ctx._left_review_wait is waits[second]
+    assert h.ctx._review_wait_selection is selected and h.ctx._review_detached_operations is detached
+    ref = results["skill"]
+    assert waits["skill"]["record_id"] == ref["record_id"]
+    read = skill_exec._handle_review_skill(h.ctx, skill="weather", review_reference=ref)
+    assert "Recorded skill review read at $0" in read and h.ctx._left_review_wait is waits[second]
+    leaving.gate.set()
+    _until(lambda: waits["skill"].get("done"))
+    assert [row["msg_id"] for row in _settled_notices(leaving)] == [waits["skill"]["msg_id"]]
+    assert len(_physical_sends(h)) == 1
+
+
 def test_the_authors_read_takes_a_neighbours_saved_answer_while_another_seat_still_answers(leaving):
     """The author left a wave of two seats. While t1 still answers in this process, s1's producer has saved its answer
     and the ledger, written when the last seat ends, does not hold it yet. The author's bare reference returns at once
@@ -1906,6 +1967,11 @@ def test_the_tool_author_hears_mail_while_the_wave_runs_and_a_left_wave_is_reiss
     assert reference["record_id"] == _state(h).record_id and reference["content_hash"] == _state(h).content_hash
     [binding] = bindings
     assert binding and binding["task_id"] == "task-skill" and binding["drive_root"] == h.drive
+    with real_author(binding):
+        collector = review_pause.receptive_binding(h.ctx, state={"selection": {}})
+    assert "report_running_after" in binding and "report_running_after" not in collector
+    assert collector["author_launch_fence"] == binding["author_launch_fence"]
+    assert collector["seen"] == binding["seen"] and collector["peek"] is binding["peek"]
     [kwargs] = watched
     assert kwargs["surface"] == "skill" and kwargs["record_id"] == reference["record_id"]
     assert kwargs["reissue"] == "skill_review"

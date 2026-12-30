@@ -135,7 +135,7 @@ export function bindMainMemoryMeter(container, { path, ctx, paint }) {
         rechecked = false;
         void memoryBudget.refresh(null);
     };
-    const onShown = (event) => { if (event.detail?.path === path && (!event.detail.place || event.detail.place === 'settings')) void read(); else hideMeter(); };
+    const onShown = (event) => { if (event.detail?.path === path) void read(); else hideMeter(); };
     const onSaved = (event) => { if (event.detail?.source === 'settings-row') void read(); };
     const listeners = [
         [globalThis.window, 'ouro:settings-page-shown', onShown],

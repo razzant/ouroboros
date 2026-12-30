@@ -616,6 +616,7 @@ def _set_aside(root, outcome):
 ])
 def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, phase, target, can_switch):
     from ouroboros import projects_registry as projects, store_switch
+    from tests._workspace_git import stub_switch_target
 
     assert state.init_state().quality == "current"
     projects.create_project(root, "previous")
@@ -627,9 +628,8 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         assert [entry.name for entry in (root / "projects").iterdir()] == [container.name]
     else:
         state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
-    monkeypatch.setattr(store_switch, "target_file_bytes", lambda *_: target)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {})
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
+    initializer = "supervisor/state_initialization.py"
+    reads = stub_switch_target(monkeypatch, {initializer: target})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: "")
     owners = []
 
@@ -641,7 +641,10 @@ def test_only_an_unfinished_reset_restricts_a_version_switch(root, monkeypatch, 
         root, None, target_sha="synthetic", target_ref="test", door="ui_rollback", reason="test",
         reset=handoff_owner)
     assert (ok, deferred, owners) == (can_switch, False, ["called"] if can_switch else [])
-    assert can_switch or message == "The target version cannot preserve the unfinished Reset."
+    [required] = [paths for _, _, paths in reads if "ouroboros/store.py" in paths]
+    assert sum(initializer in paths for _, _, paths in reads) == (phase == "resetting")
+    assert (initializer in required) == (phase == "resetting")
+    assert can_switch or ("cannot finish" in message and "Reset" in message and "Choose" in message)
     if phase == "complete":
         # Neither this body nor the store readers of a rollback target see a room in the dot folder.
         assert projects.reconcile_projects(root) == 0 and projects.list_projects(root) == []

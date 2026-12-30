@@ -913,6 +913,29 @@ def test_under_cyber_pro_the_red_preflight_text_says_the_panel_goes_on(monkeypat
     assert "neither reviewed nor committed" not in message
 
 
+@pytest.mark.parametrize("cyber", [False, True])
+@pytest.mark.parametrize("free, left", [(1 << 29, ""), (12 << 30, "worker exit unconfirmed")])
+def test_managed_resolution_memory_stop_reaches_the_review_status_preview(monkeypatch, free, left, cyber):
+    from ouroboros.preflight_diagnosis import lane_block
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.review_state_records import CommitAttemptRecord
+    from ouroboros.review_status_projection import _review_status_attempt_payload
+
+    monkeypatch.setattr(git, "cyber_review_authority", lambda: cyber)
+    stop = OverloadStop("low memory", 32 << 30, 6 << 30, free, 2 << 30, MemberMemory(7, 5 << 30, "worker"))
+    _, diagnosis = lane_block("the parallel-12 pass", left, stop, git.MAX_TEST_OUTPUT)
+    message = git._tests_preflight_block_message(True, diagnosis)
+    attempt = CommitAttemptRecord("t", "resolve", "blocked", block_details=message)
+    preview = _review_status_attempt_payload(attempt)["block_details_preview"]
+    assert all(fact in preview for fact in ("PREFLIGHT_MEMORY_STOP", "parallel-12", "32.0 GiB", f"{free / 1024**3:.1f} GiB",
+                                             "Free memory or reduce OUROBOROS_PREFLIGHT_TEST_WORKERS."))
+    if left:
+        assert "critical pressure" in preview and "PREFLIGHT_CONTAINMENT_FAILED" in preview
+        assert all(fact in message for fact in (left, "start time", "command line"))
+    assert all(fact in message for fact in (diagnosis, "skip_tests", "OUROBOROS_PRE_PUSH_TESTS"))
+    assert ("rollback" in message) is not cyber
+
+
 def test_the_authors_request_reaches_the_seats_whole_even_when_a_module_is_not_run(candidate, monkeypatch):
     """Every requested module as supplied (one the preflight cannot run included) and an all-default request
     are kept as the author's words."""

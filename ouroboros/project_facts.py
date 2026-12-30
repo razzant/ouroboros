@@ -22,6 +22,9 @@ import pathlib
 import re
 from typing import Any, Dict, Iterable
 
+from ouroboros import project_folders
+from ouroboros.project_folders import _normalized_workspace
+
 _SAFE = re.compile(r"[^a-zA-Z0-9_.-]")
 # A character a slug cannot carry: whitespace maps to "-" deterministically, so it
 # is not loss; anything else disappears and two different names can collapse onto
@@ -177,15 +180,6 @@ def can_be_workspace_shelf(project_id: str) -> bool:
     return project_id.startswith("proj_") and explicit_project_id_ok(project_id)
 
 
-def _normalized_workspace(workspace: str) -> str:
-    """normcase(realpath) of a workspace path — the canonical key used for BOTH the
-    derived-id hash and the registry-first match, so a folder maps to ONE identity on
-    case-insensitive filesystems (identity on case-sensitive Linux)."""
-    import os
-
-    return os.path.normcase(str(pathlib.Path(workspace).resolve(strict=False)))
-
-
 def _registered_project_for_workspace(canon_workspace: str) -> str:
     """v6.58.0 (slice 0) — registry-first: return the id of a REGISTERED project whose
     normalized working_dir equals ``canon_workspace``, else "". So a `/api/tasks`
@@ -207,57 +201,19 @@ def _registered_project_for_workspace(canon_workspace: str) -> str:
     return ""
 
 
-def _folder_identity(path: pathlib.PurePath) -> Any:
-    """``(device, inode)`` of an existing folder, else None. Normalized spelling cannot tell that ``repo/Sub`` and
-    ``repo/sub`` are one folder on a filesystem that ignores letter case (macOS, Windows); the folder itself can."""
-    import os
-
-    try:
-        found = os.stat(str(path))
-    except (OSError, ValueError):
-        return None
-    return (found.st_dev, found.st_ino) if found.st_ino else None
-
-
 def open_project_for_folder(drive_root: Any, folder: str) -> Dict[str, Any]:
-    """The open Project whose room a program working in ``folder`` speaks to: the one whose ``working_dir`` is that
-    path or its closest ancestor (whole path components). ``{status: exact | ancestor | ambiguous | no_match, project,
-    candidates}``; a tie is ``ambiguous``, never a guess, and a worktree is not followed to its parent repository.
-    An existing folder is matched by what it is (one stat each, ``_folder_identity``), so two spellings of one folder
-    reach one room; a path that does not exist is matched by its name.
+    """Address a note to the nearest open Project. An unreadable registry raises.
 
-    It addresses words only. A task's scope keeps the exact folder, closed Projects included
-    (``project_admission.project_scope_admission``, ``_registered_project_for_workspace``): work started in a
-    subfolder is never adopted by the Project above it. A registry that cannot be read whole raises, as it does
-    there: a folder it may hide is not ``no_match``."""
-    from ouroboros.projects_registry import list_projects
-
-    _absolute_folder(folder)
-    return folder_owner(list_projects(drive_root, strict=True, closed=False), folder)
-
-
-def _absolute_folder(folder: str) -> None:
-    if not pathlib.PurePath(str(folder or "")).is_absolute():
-        raise ValueError("workspace_path must be an absolute path")
+    Work keeps its exact folder, closed Projects included (``project_admission.project_scope_admission``).
+    """
+    rows, _ = project_folders.folder_candidates(drive_root, project_folders.FolderQuery(folder, include_closed=False))
+    return folder_owner(rows, folder)
 
 
 def folder_owner(projects: Iterable[Dict[str, Any]], folder: str) -> Dict[str, Any]:
-    """``open_project_for_folder``'s answer over rows a caller already read whole: the open Projects (``id``,
-    ``name``, ``chat_id``, ``working_dir``). The terminal client matches its caller's folder this way against the
-    list its server answered (``GET /api/projects?all=1`` with ``complete: true``, ``cli_rooms``)."""
-    _absolute_folder(folder)
-    here = pathlib.PurePath(_normalized_workspace(folder))
-    owners: Dict[Any, list] = {}
-    for project in projects:
-        if working_dir := project.get("working_dir"):
-            path = pathlib.PurePath(_normalized_workspace(working_dir))
-            owners.setdefault(_folder_identity(path) or path, []).append(project)
-    keyed = ((path, _folder_identity(path) or path) for path in (here, *here.parents))
-    home, key = next(((path, key) for path, key in keyed if key in owners), (None, None))
-    if home is None:
-        return {"status": "no_match", "project": None, "candidates": []}
-    found = owners[key]
-    return {"status": "ambiguous" if len(found) > 1 else "exact" if home == here else "ancestor",
+    """Address words to a room. The address grants no folder access."""
+    status, found = project_folders.nearest_folder(projects, folder, for_note=True)
+    return {"status": status,
             "project": found[0] if len(found) == 1 else None,
             "candidates": [{"project_id": row["id"], "name": str(row.get("name") or ""), "chat_id": row["chat_id"],
                             "working_dir": row["working_dir"]} for row in found]}

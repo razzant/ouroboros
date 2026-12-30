@@ -302,6 +302,7 @@ class LLMClient(
         *,
         tools_optional: bool = False,
         default_response_format: Optional[Dict[str, Any]] = None,
+        follow_settings_slot: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage).
 
@@ -389,6 +390,7 @@ class LLMClient(
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
                     **({"stream": True} if stream else {}),
                     **({"tools_optional": tools_optional} if tools_optional else {}),  # a reader stays one
+                    **({"follow_settings_slot": False} if not follow_settings_slot else {}),
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
@@ -558,6 +560,7 @@ class LLMClient(
         purpose: str = "vlm",
         caller_dispatch_deadline_ts: Optional[float] = None,
         media: Optional[List[Dict[str, Any]]] = None,
+        follow_settings_slot: bool = True,
     ) -> Tuple[str, Dict[str, Any]]:
         """Run a lightweight vision query; image dicts use url or base64+mime.
 
@@ -625,6 +628,7 @@ class LLMClient(
             processing_preference=processing_preference,
             **({"caller_dispatch_deadline_ts": caller_dispatch_deadline_ts}
                if caller_dispatch_deadline_ts is not None else {}),
+            **({"follow_settings_slot": False} if not follow_settings_slot else {}),
         ))
         with waiter.register_reprepare(model_role, prepare) if waiter else nullcontext():
             try:

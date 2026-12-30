@@ -37,8 +37,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, 
 from ouroboros.gateways import claudexor_metadata
 from ouroboros.gateways.claudexor_metadata import model_gateway, remembered_engine
 from ouroboros.llm_claudexor_inputs import (
-    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, request_account,
-    refused_input, require_model_inputs, with_input_requirements)
+    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, repair_admitted_account, request_account,
+    refused_input, require_model_inputs, revalidate_input_account, with_input_requirements)
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
 from ouroboros.llm_capability_policy import (
@@ -655,6 +655,7 @@ class _ModelInvocation:
         self.standard_retry = standard_retry_attempt() if standard else None
         self.model_turn_state = parameters.get("model_turn_state")
         self.role = str(parameters.get("model_role") or "")
+        self.account_override = parameters.get("model_account_override")
         self.output_reserve = int(parameters.get("max_tokens") or 0)
         self.timeout = llm_transport_timeout_sec(parameters.get("timeout"))
         self.gateway = None
@@ -834,6 +835,7 @@ class _ModelInvocation:
         self.check_control(before_upload=True)  # also on an engine opened earlier (``binds_row``)
         try:
             admit_inline_originals(self)  # a server engine's media consent, read again right before the first byte
+            revalidate_input_account(self.target, self.payload, self.role, self.account_override)
             refuse_replaced_engine(self.target, self.payload, self.gateway)
             self.request_ref = timed("daemon.upload", self.gateway.upload_model_request, canonical_bytes, sha256=sha256,
                                      size_bytes=size_bytes, idempotency_key=self.invocation_id)
@@ -1422,7 +1424,7 @@ def _processing_repair(target: dict, payload: dict, parameters: dict, invocation
         return None
     repaired.add("processing")
     updated = {**payload, "options": {**options, "processingPreference": "standard"}}
-    parameters = {**parameters, "_processing_submission": "standard"}
+    parameters = repair_admitted_account(target, {**parameters, "_processing_submission": "standard"})
     prepared = _retry_preparation(target, updated, parameters, error)
     return (updated, parameters, prepared) if prepared is not None else None
 
@@ -1494,7 +1496,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
                         invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]})
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
-                    invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
+                    invocation.output_reserve, invocation.account_override = int(prepared.get("max_tokens") or invocation.output_reserve), prepared.get("model_account_override")
                 request, before = _accounted_request(invocation)
                 with defer_api_review_paid_stamp(invocation.native_credit_boundary) as invocation.create_stamp:
                     result = execute_physical_attempt(request, invocation.receive, extractor=invocation.extract_usage,
@@ -1569,7 +1571,13 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     and capture.submitted_processing_mode == "standard"):
                 error.processing_replacement = processing_replacement_key(target, invocation.payload, invocation.role)
             cause = error.__cause__
+            if isinstance(cause, ModelWaitInterrupted):
+                if capture is not None and getattr(cause, "physical_attempt_capture", None) is None:
+                    cause.physical_attempt_capture = capture
+                raise cause from None
             if isinstance(cause, ClaudexorModelError):
+                if capture is not None and getattr(cause, "physical_attempt_capture", None) is None:
+                    cause.physical_attempt_capture = capture
                 quota_attempt_ids = record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
                 substitution.stands_over(_reached_no_engine(cause))
                 asks_again, (target, payload, parameters) = cause, build_again(given, messages, tools, parameters, invocation.payload,

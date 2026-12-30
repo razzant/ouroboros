@@ -59,6 +59,30 @@ def setup(tmp_path, monkeypatch):
                            selector={"root": "active_workspace", "path": "replacement"})
 
 
+@pytest.mark.parametrize("case", ["installed", "candidate", "other_author"])
+def test_a_refused_skill_review_or_another_authors_job_keeps_the_live_wait(setup, monkeypatch, case):
+    from ouroboros import review_waiting as waiting, skill_review_runner
+    from ouroboros.skill_loader import compute_content_hash
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    skill, ctx = setup, setup.ctx
+    left, selected, detached = {"record_id": "awaited"}, {"selection": {}}, [{"retry_key": "awaited"}]
+    waiting.take_review_wait(ctx, (left, selected, detached))
+    if case == "other_author":
+        job = {"job_id": "other-job", "status": "running", "task_id": "other", "record_id": "rl-other-review",
+               "content_hash": compute_content_hash(skill.installed), "progress": {"rounds": 1}}
+        monkeypatch.setattr(skill_review_runner, "read_review_job", lambda *_a, **_k: job)
+        text = _handle_review_skill(ctx, skill="weather")
+        assert job["record_id"] in text and job["job_id"] not in text  # reported without issuing its reference
+    else:
+        ctx._active_builtin_tool_result = None
+        text = _handle_review_skill(ctx, skill="weather", reviewers=["unknown-reviewer"],
+                                    candidate=skill.selector if case == "candidate" else None)
+        assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR" and "REVIEWER_UNKNOWN" in text
+    assert not skill.sent and ctx._left_review_wait is left
+    assert ctx._review_wait_selection is selected and ctx._review_detached_operations is detached
+
+
 def _call(h, **kwargs):
     registry = ToolRegistry(repo_dir=h.ctx.repo_dir, drive_root=h.drive)
     registry._ctx = h.ctx

@@ -37,7 +37,7 @@ globalThis.getComputedStyle = (part) => ({ overflowX: part.overflowX || 'visible
 // History drew each bubble (`historyId`); a `live` one only a frame drew.
 function feedOf(nodes, band = { top: 100, bottom: 500 }) {
     const state = { scroll: 0 };
-    const elements = nodes.map(({ address, revisions, top, height, folded = false, parts = [], hiddenPart = false, live = false }) => {
+    const elements = nodes.map(({ address, revisions, top, height, folded = false, growing = false, parts = [], hiddenPart = false, live = false }) => {
         const content = { overflowX: 'visible', overflowY: 'visible', scrollWidth: 600, clientWidth: 600,
             scrollHeight: height, clientHeight: height,
             querySelector: (selector) => (hiddenPart && selector.includes('[hidden]') ? {} : null),
@@ -46,7 +46,7 @@ function feedOf(nodes, band = { top: 100, bottom: 500 }) {
             dataset: { rowAddress: address, roomRevisions: JSON.stringify(revisions), ...(live ? {} : { historyId: `chat:${top}` }) },
             height, top, width: 600,
             querySelector: (selector) => (selector === ':scope > .message' ? content : null),
-            closest: (selector) => (folded && selector.includes('.is-folded') ? node : null),
+            growing, closest: (selector) => (folded && selector.includes('.is-folded') || node.growing && selector.includes('[data-growing]') ? node : null),
             getBoundingClientRect: () => ({ top: node.top - state.scroll, bottom: node.top - state.scroll + node.height,
                 height: node.height, width: node.width, left: 0, right: node.width }),
         };
@@ -98,6 +98,18 @@ test('a row only a live frame drew is read by parts as usual and reported once h
     short.elements[0].dataset.historyId = 'chat:31';   // history revised it longer: its top alone is in view
     revised.sample();
     assert.deepEqual(posted, ['row:1@l#live'], 'revised words of another size are read anew');
+});
+
+test('a row that still grows out of the dots is not read; as it stands it is', () => {
+    const posted = [];
+    const view = feedOf([{ address: 'row:1@g#grows', revisions: { 1: 7, 5551: 3 }, top: 150, height: 200, growing: true }]);
+    const tracker = createSharedReadTracker({ chatId: 1, feed: view.feed, band: view.band, shown: () => true,
+        post: async (address) => { posted.push(address); return true; } });
+    tracker.sample();
+    assert.deepEqual(posted, []);
+    view.elements[0].growing = false;
+    tracker.sample();
+    assert.deepEqual(posted, ['row:1@g#grows']);
 });
 
 test('a resize starts the reading again; folded, hidden and own-room-only rows are never recorded', () => {

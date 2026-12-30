@@ -12,7 +12,7 @@ import copy
 
 import pytest
 
-from tests._skills_page_harness import URL, capture, no_overflow, open_skills, skills_browser as _skills_browser
+from tests._skills_page_harness import URL, capture, no_overflow, open_rows, open_skills, skills_browser as _skills_browser
 
 pytestmark = [pytest.mark.ui_browser]
 skills_browser = _skills_browser
@@ -54,6 +54,7 @@ def test_the_card_continues_the_saved_review_only_as_its_own_choice_beside_a_new
         page = browser.new_page(viewport={"width": width, "height": 900})
         skills = open_skills(page, extensions=[STOPPED])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         tray = page.locator(".skills-tray", has_text="The review didn’t finish")
         resume, again = tray.get_by_role("button", name="Continue review"), tray.get_by_role("button", name="Try again")
         assert resume.is_visible() and again.is_visible() and no_overflow(page)

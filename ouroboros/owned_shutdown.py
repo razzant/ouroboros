@@ -37,7 +37,7 @@ rest ``unconfirmed_since`` without waiting for a lock once the deadline passed, 
 exit owner exits. A target recorded after the stop began (the owner Restart stops before the
 server exits) is born stamped; the begun door also closes tracked-command admission
 (``stop_begun``, read by ``tools/shell_process.tracked_start``) to all but the restart exit's
-own finalization after the stop (the store switch's door owner, ``exit_finalization``), and
+own finalization (engine reader and pin checks, then the store switch, ``exit_finalization``), and
 starters stop their late publications. What an in-memory owner leaves unconfirmed (a live handle,
 a start still in flight, an owner unfinished or failed at the deadline) is reported as
 ``memory_unconfirmed`` beside the durable ids and keeps the outcome unconfirmed: no record names
@@ -320,7 +320,9 @@ def _update(root: Any, change: Callable[[Dict[str, Any]], bool], *, timeout_sec:
     lock_path = jsonl_append_lock_path(ledger_path(root))
     lock_fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec, stale_sec=10.0, owner_aware_stale=True)
     if lock_fd is None:
-        log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable", root)
+        from ouroboros.platform_lock_stamp import stamped_pid
+        log.warning("Owned-process set of %s unchanged: the process-custody lock is unavailable (stamp_pid=%s)",
+                    root, stamped_pid(lock_path))
         return False
     try:
         unread: set = set()

@@ -520,7 +520,8 @@ def test_stop_during_wake_admission_barrier_keeps_custody(lane, monkeypatch, rou
     free = wake()
     free_row = workers.RUNNING[free["task_id"]]
     if route == "degraded":
-        assert inline == [(free_row, {"executor": EXECUTOR_INLINE_DEGRADED, "reason": "carrier_spawn_refused:OSError"})]
+        assert inline == [(free_row, {"executor": EXECUTOR_INLINE_DEGRADED, "reason": "carrier_spawn_refused:OSError",
+                                      "gate": ("", "absent", {})})]
     else:
         assert free_row["worker_id"] == lane.spare.wid and lane.spare.in_q.get_nowait()["id"] == ids[1]
         assert not inline

@@ -368,7 +368,7 @@ def test_declared_batch_items_keep_write_and_append_on_every_root(tmp_path, monk
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(owner_home))
     selectors = {}
     if root == "skill_payload":
-        from tests.test_skill_exec import _build_skill
+        from tests._skill_review_shared import _build_script_skill as _build_skill
 
         _build_skill(ctx.drive_root / "skills" / "external", "alpha")
         selectors = {"bucket": "external", "skill_name": "alpha"}

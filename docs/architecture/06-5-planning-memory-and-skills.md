@@ -76,7 +76,7 @@ Code: `deep_self_review.py`, `tools/review_change.py`.
 
 I write my lessons myself, and the host writes none. I put a lesson where it acts: into a test, a tool, a prompt, a setting, a skill, a note or a mark tied to an action. Nothing after a task buys a reflection, rewrites my notes, or ranks or closes entries of the `improvement-backlog`. The accepted price: an experience may stay unrecorded after a crash or while my wakes are off.
 
-**The late phase of a root** begins when its result is saved. The host writes a free row of facts, and up to two paid stages follow:
+**The late phase of a root** begins when its result is saved. The host writes a free row of facts. If the talk new to my memory has outgrown its room, it also puts a work about that into the schedule (§6.11 "How memory is digested"). Up to two paid stages follow:
 
 - Unless background consciousness is known to be on, the Light model may draft one piece of memory (§6.11 "The older kinds, and what the host writes").
 - If my human switched on evolution after tasks, a chooser may propose one improvement (§6.13 "Evolution").

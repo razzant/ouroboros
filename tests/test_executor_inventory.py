@@ -122,7 +122,7 @@ INVENTORY: Dict[Site, Row] = {
     # A live voice call: the loop body is the native session, with a process-local hub and an in-process feature handler.
     ("supervisor/worker_chat_lane.py", "handle_chat_direct", "run_inline_turn"): Row(INLINE_CALL, "an owner's call"),
     ("supervisor/inline_carrier.py", "run_inline_turn", "start_inline_turn"): Row(INLINE_CALL, "its thread"),
-    ("supervisor/inline_carrier.py", "start_inline_turn", "_realtime_turn"): Row(INLINE_CALL, "an owner's call binds its turn"),
+    ("supervisor/inline_carrier.py", "_bind_inline_turn", "_realtime_turn"): Row(INLINE_CALL, "an owner's call binds its turn"),
     ("ouroboros/agent.py", "OuroborosAgent._handle_task_scoped", "_realtime_turn"): Row(INLINE_CALL, "the native session"),
     ("ouroboros/agent.py", "OuroborosAgent._prepare_task_context", "_realtime_turn"): Row(INLINE_CALL, "its context"),
     ("ouroboros/presence_runner.py", "run_presence_turn._run_current", "_realtime_turn"): Row(
@@ -134,7 +134,7 @@ INVENTORY: Dict[Site, Row] = {
         INLINE_DEGRADED, "at admission, on inline_carrier.refused_carrier_reason, a physical fact"),
     ("supervisor/conversation_lane.py", "dispatch_awaiting_turns", "start_inline_turn"): Row(
         INLINE_DEGRADED, "a turn already waiting, on the same physical fact"),
-    ("supervisor/inline_carrier.py", "start_inline_turn.body", "run_worker_task"): Row(
+    ("supervisor/inline_carrier.py", "_bind_inline_turn.body", "run_worker_task"): Row(
         INLINE_DEGRADED, "the worker's task body on this process's thread, the pseudo-slot's (a live call's too)"),
     ("supervisor/workers.py", "_get_chat_agent", "make_agent"): Row(INLINE_DEGRADED, "an inline row's fresh actor (a live call's too)"),
     # Not cognition, or not a focus: named so that they stay what they are.

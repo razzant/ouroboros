@@ -859,6 +859,8 @@ def unsent_decisions(drive: Any, doc: Dict[str, Any], seats: List[Dict[str, Any]
         settlement.update(live_operations=live_ops, accept=accept, confirmed_seats=confirmed_seats)
     return [{"slot_id": sid, "operation_id": op, "operation_state": "not_dispatched", "status": "not_dispatched",
              "parts": list((rows_by_seat.get(sid) or {}).get("parts") or []), "late_result_pending": False,
+             # A stored row can still carry the predecessor's price. Only the local refusals prove a new zero.
+             "cost_usd": 0.0 if preview.get("failure_code") in _UNSENT_CAUSES else preview.get("cost_usd"),
              "failure_code": str(preview.get("failure_code") or START_UNSENT),
              **{key: str(preview.get(key) or "continuation decided, never sent") for key in ("reported_cause", "error")}}
             for (sid, op), preview in planned.items()]
@@ -1114,7 +1116,7 @@ def _settle_unsent(drive: Any, record: Dict[str, Any], unsent: Dict[str, Tuple[D
     from ouroboros.review_ledger import settle_from_collected
 
     raws = [{"slot_id": seat_id, "operation_id": decision["operation_id"], "status": "not_dispatched",
-             "operation_state": "not_dispatched", "failure_code": code, "reported_cause": _UNSENT_CAUSES[code]}
+             "operation_state": "not_dispatched", "cost_usd": 0.0, "failure_code": code, "reported_cause": _UNSENT_CAUSES[code]}
             for seat_id, (decision, code) in unsent.items()]
     return settle_from_collected(drive, str(record["record_id"]), raws) or record
 
@@ -1145,6 +1147,7 @@ def unsent_row(row: Dict[str, Any], decision: Dict[str, Any], binding: Dict[str,
     """The roster row of a successor settled as never sent: it names the successor and carries no token."""
     kept = {key: value for key, value in row.items() if key not in (*_CLEARED_ROW_KEYS, "pending_invocation_id", "usage")}
     return {**kept, "operation_id": decision["operation_id"], "operation_state": "not_dispatched", "status": "not_dispatched",
+            "cost_usd": 0.0, "cost_kind": "measured", "cost_estimate": None,
             "late_result_pending": False, "failure_code": code, "reported_cause": _UNSENT_CAUSES[code],
             "error": _UNSENT_CAUSES[code], "not_dispatched_reason": _UNSENT_CAUSES[code], "usage": {},
             "recovery_binding": {key: value for key, value in binding.items() if key != "pending_invocation_id"},

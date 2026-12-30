@@ -7,7 +7,7 @@ predecessor, never a write. The authority is the host-written occurrence receipt
 (``/api/tasks`` refuses or strips caller lineage, ``/api/schedules`` refuses or ignores caller
 provenance), and task metadata an ordinary admission accepted proves nothing. Real producers: the
 ``schedule_followup`` tool, the schedule table, occurrence admission (``check_scheduled_tasks``), the
-real worker start that builds the ToolContext (``agent_start``), the ``schedule_subagent`` tool and
+real worker start that builds the ToolContext (``capture_start``), the ``schedule_subagent`` tool and
 its supervisor admission, a stored pre-upgrade timeout retry (``tests._silence_reaper_support``; no
 producer mints one now), both public APIs, the tool registry, ``write_file`` artifact registration,
 terminal-file settlement and the drive-retention prune. Missing scratch after retention is an honest
@@ -27,7 +27,7 @@ from ouroboros.tool_access import lineage_task_ids, scheduled_origin
 from ouroboros.tools.followup import _handle_schedule_followup
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from supervisor import queue, workers
-from tests._execution_clock_seams import agent_start
+from tests._execution_clock_seams import capture_start
 from tests.test_predecessor_lineage_read import predecessor_envelope
 from tests.test_schedule_followup import _ctx
 from tests.test_swarm_host_admission import host  # noqa: F401
@@ -69,7 +69,7 @@ def _fire(host, ctx, relation):  # noqa: F811
 def _started_registry(host, task, monkeypatch):  # noqa: F811
     """The ToolContext the real worker start builds for ``task`` (metadata, contract, drives)."""
     with monkeypatch.context() as patched:
-        ctx = agent_start(task, host.root, patched).tool_context
+        ctx = capture_start(task, host.root, patched).ctx
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     registry.set_context(ctx)
     return registry, ctx

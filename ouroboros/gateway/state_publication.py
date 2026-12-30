@@ -25,7 +25,7 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``stores``   ``meta.commit_seq`` of the data root's current store and of the last production's
              owned auxiliary stores (a task's ``budget_drive_root``); ``usage`` the usage ledger's
              ``publication_marker`` of the same roots, its count of local days and the local day now;
-``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
+``dialogue`` the file, both stream ends and the revisions of changes outside append, in one snapshot;
 ``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
              evolution campaign; ``places`` those of the place store and the link registry, which the
@@ -52,7 +52,7 @@ mid-production makes the next probe differ: one more production, never a stale b
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
-or a current/usage revision probe could not read (``census_reusable``, #4788): a failed probe says nothing about
+or a current, usage or dialogue revision probe failed (``census_reusable``, #4788): a failed probe says nothing about
 what a later production can read, even when two probes fail in the same way. A gap covered by the revision
 (a turn not written yet, a send proved malformed), or a stable refusal of another install's payer, can be reused.
 
@@ -76,6 +76,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
+
+from ouroboros.store_access import published_dialogue_reads
 
 log = logging.getLogger(__name__)
 
@@ -142,10 +144,6 @@ def response_body(publication: Publication, live: Dict[str, Any], *, bindings_un
 def _unprovable() -> object:
     """A component that cannot prove itself unchanged: a fresh object equals no other key."""
     return object()
-
-
-def _failure(exc: BaseException) -> Tuple[str, str]:
-    return ("unavailable", type(exc).__name__)
 
 
 def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
@@ -242,19 +240,27 @@ def _ledger_revisions(primary: str, roots) -> tuple:
 
 
 def _dialogue_revision(root: str) -> Any:
-    """Every room's revision, read revision, last row and activity, folded: each only grows; and the generation
-    and revision of the rooms' message times (``room_messages``), which dating the history moves alone."""
-    from ouroboros import dialogue_store, room_messages
+    """Appends already advance next_seq, including a change below another room's maximum.
+    Only keyed reads. A confirmed empty root has its own key, a failed observation has none."""
+    from ouroboros import dialogue_store as ds, room_messages, store
+    from ouroboros.installation_stop import confirm_absent
 
     try:
-        with dialogue_store.transaction(root, write=False) as conn:
-            record = conn.execute("SELECT count(*), total(revision), total(read_revision), max(last_seq), "
-                                  "max(activity_at) FROM rooms").fetchone()
-            dated = tuple(dialogue_store._meta(conn, key) for key in (room_messages.GENERATION_KEY,
-                                                                      room_messages.REVISION_KEY))
-        return tuple(record) + dated
-    except Exception as exc:
-        return _failure(exc)
+        path = ds.path(root)
+        identity = store.file_identity(path)
+        if identity is None:
+            if ds.holds_dialogue_files(root, strict=True):
+                return None
+            confirm_absent(path)
+            return ()
+        with ds.transaction(root, write=False, existing_only=True) as conn:
+            ends = tuple(conn.execute("SELECT next_seq FROM streams WHERE stream=?", (stream,)).fetchone()[0]
+                         for stream in ds.STREAMS)
+            marks = tuple(ds._meta(conn, key) for key in ("created_at", "chat_text_revision", ds.STATE_REVISION,
+                                                          room_messages.GENERATION_KEY, room_messages.REVISION_KEY))
+        return (identity, ends, marks) if store.file_identity(path) == identity else None
+    except Exception:
+        return None
 
 
 def _bindings_revision(root: str) -> Any:
@@ -262,8 +268,8 @@ def _bindings_revision(root: str) -> Any:
 
     try:
         return bindings_revision(root) or _unprovable()
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return _unprovable()
 
 
 def _file_stamps(paths) -> Tuple[Any, ...]:
@@ -277,8 +283,8 @@ def _file_stamps(paths) -> Tuple[Any, ...]:
         except FileNotFoundError:
             stamps.append(None)
             continue
-        except OSError as exc:
-            stamps.append(_failure(exc))
+        except OSError:
+            stamps.append(_unprovable())
             continue
         if max(info.st_mtime_ns, info.st_ctime_ns) >= started - utils._RACY_NS:
             return (_unprovable(),)
@@ -326,8 +332,8 @@ def _post_task_owners(root: str) -> Tuple[Any, ...]:
         if owner is not None and not getattr(owner, "closed", False):
             try:
                 waits = json.dumps(owner.snapshot(), sort_keys=True, default=str)
-            except Exception as exc:
-                waits = _failure(exc)
+            except Exception:
+                waits = _unprovable()
         facts.append((str(task), waits))
     return tuple(facts)
 
@@ -340,8 +346,8 @@ def _presence_authors(root: str, census: Any = None) -> Any:
     try:
         census = live_presence_roots(root) if census is None else census
         return tuple(sorted((str(row["task_id"]), bool(row["local"])) for row in census["roots"])), census["complete"]
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return _unprovable()
 
 
 def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
@@ -450,6 +456,7 @@ class Publisher:
         with self._lock:
             self._settings_revision += 1
 
+    @published_dialogue_reads()
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                 supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
         """On the executor, probe and reuse or produce. Both key and body share one observation of direct turns,
@@ -468,7 +475,7 @@ class Publisher:
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
                       authors=authors, folder_waits=folder_waits, model_catalog=model_catalog, spend=spend),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
-        probed = ("stores", None) not in key and ("usage", None) not in key
+        probed = all((source, None) not in key for source in ("stores", "usage", "dialogue"))
         if (held is not None and probed and held.census_reusable and held.key == key
                 and held.settings_revision == settings_revision and held.covers_clock(time.time())):
             if not held.member_run_activity:

@@ -1975,13 +1975,13 @@ def test_overlapping_plan_asks_keep_their_reserved_api_operation_through_recover
     messages = ("First reply after the timeout", "Second reply from the new ask")
     costs = (0.01, 0.02)
     entered, proceed = ({name: Event() for name in ("a1", "a2")} for _ in range(2))
-    calls, workers, observed, faults = [], [], {}, []
+    calls, workers, observed, faults, asked = [], [], {}, [], {}
     run = review_substrate.run_review_request
     release_roster, store_task = review_wave.ReviewWave.release_roster, store.Txn.store_task
 
     def held_before_custody(request, **kwargs):
-        assert kwargs["usage_ctx"] is ctx
         ask = request.reconciliation_identity["plan_ask_id"]
+        asked[ask] = kwargs["usage_ctx"]
         entered[ask].set()
         assert proceed[ask].wait(20)
         return run(request, **kwargs)
@@ -2028,6 +2028,12 @@ def test_overlapping_plan_asks_keep_their_reserved_api_operation_through_recover
                 assert first.running()
                 second = next_ask.submit(late._call, ctx, ask=["s1"])
                 assert entered["a2"].wait(20)
+                # Each ask has a task context of its own over the author's one set of review tables.
+                assert len({id(c) for c in (ctx, asked["a1"], asked["a2"])}) == 3
+                assert len({id(c.task_metadata) for c in (ctx, asked["a1"], asked["a2"])}) == 3
+                for c in asked.values():
+                    assert c.task_id == ctx.task_id == task and c.event_queue is ctx.event_queue
+                    assert c._task_reviews is ctx._task_reviews and c.messages is None
                 late._call(harness.make_ctx())  # a reserved address alone proves no send, loss, refusal or cost
                 asks = late.plan_record_now(harness)["asks"]
                 expected = {a["retry_key"]: a["participants"][0]["operation_id"] for a in asks}

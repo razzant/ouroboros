@@ -10,9 +10,10 @@ import sys
 import zlib
 from pathlib import Path
 
-from ouroboros import observability, usage_store
+from ouroboros import call_cards, observability, usage_store
 from ouroboros.evidence_packs import EvidenceUnavailable
 from ouroboros.model_send_seal import SEAL_VERSION
+from ouroboros.task_source_store import SourceSizeExceeded
 from ouroboros.usage_ledger import HTTP_REFUSED
 
 _PAGE_SIZE = 40
@@ -39,7 +40,7 @@ _USAGE_COUNTS = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "comple
 
 
 class _RecordTooLarge(Exception):
-    """The attempt's sealed record (its call manifest) lies loose, larger than this read admits: a gap, not an error."""
+    """The attempt's sealed record (its call manifest) is larger than this read admits: a gap, not an error."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -47,10 +48,10 @@ class _RecordTooLarge(Exception):
 
 
 def _admit_record(limit: int):
-    """``read_call_manifest_ref``'s admission: the loose record, its file's size its recorded one, is measured before
-    it is opened; the bounded read and the digest check still follow for what is admitted."""
+    """``read_call_manifest_ref``'s admission: the record at its address (a file, or a card its finished task's container
+    holds) is measured before it is opened; the bounded read and the digest check still follow for what is admitted."""
     def admit(path: Path) -> None:
-        if path.suffix == ".json" and (size := path.stat().st_size) > limit:
+        if path.suffix == ".json" and (size := call_cards.size(path) or 0) > limit:
             raise _RecordTooLarge(size)
     return admit
 
@@ -179,10 +180,15 @@ def read_attempt(root: Path, task_id: str, attempt_id: str, *, max_bytes: int | 
         raise ValueError("Attempt and manifest identifiers differ")
     body_limit, record_limit = max(max_bytes or 0, _BODY_LIMIT), max(max_bytes or 0, _MANIFEST_LIMIT)
     try:
-        record, manifest = observability.read_call_manifest_ref(
-            root, ref, task_id=task_id, max_bytes=record_limit, admit=_admit_record(record_limit),
-            call_types=("physical_llm_candidate",), with_raw=True,
-        )
+        try:
+            record, manifest = observability.read_call_manifest_ref(
+                root, ref, task_id=task_id, max_bytes=record_limit, admit=_admit_record(record_limit),
+                call_types=("physical_llm_candidate",), with_raw=True,
+            )
+        except SourceSizeExceeded as exc:  # a card its finished task's container holds is refused by its size alone
+            if not (size := getattr(exc, "size", 0)):
+                raise
+            raise _RecordTooLarge(size) from None
         seal = manifest.get("model_send_seal")
         digest, size, basis = (row.get(k) for k in (
             "candidate_raw_sha256", "candidate_raw_size_bytes", "candidate_measurement_kind"))

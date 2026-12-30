@@ -435,12 +435,13 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats, revise_record
     from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
-    from ouroboros.review_wave import review_wave_scope, start_observed
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_wave import review_call, review_wave_scope, start_observed
     from ouroboros.store import StoreError
     from ouroboros.tool_custody import hold_invocation
     from ouroboros.tools.review_change import review_result
     from ouroboros.tools.review_change_custody import (
-        collect_recorded_commit_actor, reconcile_collected_attempt, recorded_change_panel, settle_collected_attempt,
+        change_task, collect_recorded_commit_actor, reconcile_collected_attempt, recorded_change_panel, settle_collected_attempt,
     )
 
     # What a later collection of this wave's own reference may cost (``_row_deferred``); a skill review's only reads.
@@ -485,10 +486,9 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
             result["attempt_row"] = _row_deferred(exc, collect=collect)
         release_recorded_frames(ctx, attempt, record)  # settled while its author was away: the frames' copies go
         return result
-    collector = copy.copy(ctx)
+    collector = review_call(ctx if attempt.tool_name == "commit_reviewed" else change_task(ctx))
     collector._pending_review_attempt = attempt
     collector._current_review_retry_key = attempt.review_retry_key
-    collector._review_detached_operations = []
     collector._review_continuation_sends = {} if sends is None else sends  # this call's own
     collector._review_reconcile_only = True
     collector._review_read_only = bool(read_only)
@@ -497,7 +497,6 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     if attempt.tool_name != "commit_reviewed":  # a commit's collection keeps its own gate's stamp
         # A carried start this collection may send first pays the reserved row it collects, once, before that POST: its
         # coordinates are this row's, taken now, and a row gone or rekeyed refuses the send (``mark_review_attempt_paid``).
-        from ouroboros.review_dispatch import ReviewPaidStamp
         from ouroboros.review_state import mark_review_attempt_paid
         owed = not read_only and not attempt.paid and attempt.task_id == str(ctx.task_id)
         collector._review_paid_stamp = ReviewPaidStamp(partial(
@@ -520,8 +519,11 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
             return {**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
                     "model": raw.get("model") or raw.get("model_id"),
                     "raw_text": raw.get("raw_text") or raw.get("text") or ""}
-        futures = [start_observed(collect_seat, seat, hold := hold_invocation(), unstarted=hold) for seat in panel.seats]
-        seats = [future.result() for future in futures]
+        try:
+            futures = [start_observed(collect_seat, seat, hold := hold_invocation(), unstarted=hold) for seat in panel.seats]
+            seats = [future.result() for future in futures]
+        finally:
+            ctx._review_detached_operations = list(collector._review_detached_operations)
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}
     settled, durable = _write_collected(ledger_root(ctx), record,
@@ -529,7 +531,6 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         keep_preview=late or (attach and not read_only and attempt.task_id == str(ctx.task_id)))
     if settled is None:
         raise StoreError("the original review record could not be durably collected")
-    ctx._review_detached_operations = collector._review_detached_operations
     handoff = {"record_id": record["record_id"], "state": settled.get("state"), "degraded_reasons": []}
     row_deferred, foreign = None, attempt.task_id != str(ctx.task_id)
     if durable:
@@ -802,7 +803,7 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None, decide_claim=Fa
             actor = recover_review_producer(root, request, slot, row, raise_unread=True)
             if addressed and slot.route == "agent_session" and (actor is None or actor.operation_state == "in_flight"):
                 owned_claim = decide_claim and seat.get("additional") and not seat.get("superseded_operation_ids")
-                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx,
+                actor = observe_recorded_review_start(root, request, slot, row, usage_ctx=ctx, producer=actor,
                                                       decision_attempt=attempt if owned_claim else None)
         except FileNotFoundError:
             gaps.append(f"{slot_id}: original assignment missing")
@@ -817,7 +818,8 @@ def _recorded_producers(root, record, *, ctx=None, attempt=None, decide_claim=Fa
             why = (actor.error or actor.reported_cause) if actor is not None and (
                 actor.operation_state == "custody_lost" or actor.failure_code == "review_subject_unavailable") else ""
             gaps.append(f"{slot_id}: no verified complete producer outcome" + (f" ({why})" if why else ""))
-            continue
+            if actor is None or actor.operation_state != "in_flight" or not actor.usage.get("delegated_run_id"):
+                continue
         actors.append({**asdict(actor), "model_id": actor.model, "cost_usd": reported_review_cost(actor.usage)})
     settled, durable = (_write_collected(root, record, partial(settle_from_collected, root, record["record_id"], actors),
                                          keep_preview=record.get("state") == "settled") if actors else (record, True))

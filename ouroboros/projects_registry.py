@@ -63,7 +63,7 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 from ouroboros.project_admission import (  # noqa: E402, F401
     ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot, require_project_name,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
+    project_scope_admission, read_mark_rooms, reserved_rooms, task_project_membership, validate_project_admission,
 )
 
 
@@ -774,18 +774,10 @@ def list_sidebar_projects(drive_root: Any, *, require_readable: bool = False, wi
 
 
 def reserved_project_chat_ids(drive_root: Any, *, strict: bool = False) -> set:
-    """The set of chat_ids reserved by every Project lifecycle state.
-
-    The TRUTH source for "is this chat a project thread" — a bare numeric range
-    cannot disambiguate from large external-transport (e.g. Telegram) chat ids,
-    so routing/history/UI classify by registry membership instead.
-
-    NOT an isolation boundary (full project awareness, v6.32.0): the one identity
-    sees ALL threads in its unified memory. This classifier drives (a) the UI
-    history/fan-out partition that organizes threads into panels, (b) message
-    routing, and (c) the project TASK's FOCUSED passive context (build_recent_
-    sections shows the task its own thread). ``strict=True`` RAISES on an
-    unreadable registry instead of answering "no Projects".
+    """All Project reservations, even tombstones. Only membership distinguishes these chats
+    from external ones whose numbers overlap. It determines UI history and fan-out, routing
+    and a Project task's own thread in context. Unified memory still sees every thread.
+    An unreadable registry raises for strict readers and yields an empty set for display.
     """
     if not strict:
         return readable_rooms(drive_root) or set()
@@ -1429,15 +1421,17 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
 
 def _with_dialogue_facts(project: Dict[str, Any], room: Optional[dict],
                          messages: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
-    """Room facts over the registry row; with dated ``messages`` (``room_messages.read``) also its newest
-    message's time, or its creation while it has none (a registry row made again today keeps its old time), with
-    which of the two it is (``room_messages.dated``): a client says "Last message" or "Created" from that fact."""
+    """A dated room also tells clients which label to use, Last message or Created (room_messages.dated)."""
     from ouroboros.room_messages import dated
 
     facts = room or {}
     when = {} if messages is None else dict(zip(("last_message_at", "last_message_source"), dated(project, messages)))
     return {**project, "visible_revision": int(facts.get("revision") or 0), **when,
             "last_active_at": max(str(project.get("last_active_at") or ""), str(facts.get("activity_at") or ""))}
+
+
+def _display_bound_ids(root):
+    return {str(row.get("project_id") or "") for row in store_bindings.display(root).values() if isinstance(row, dict)}
 
 
 def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any = None,
@@ -1450,14 +1444,9 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
     recent limit in list order. ``by_message`` sorts by ``last_message_at`` or omits it and uses activity if undated."""
     from ouroboros import dialogue_store as ds, room_messages
 
-    def bound_ids():
-        return {str(row.get("project_id") or "") for row in store_bindings.display(drive_root).values()
-                if isinstance(row, dict)}
-
-    out: List[Dict[str, Any]] = []
     cognition = main_cognition()
     addressed = chat_id is not None or project_id is not None
-    bound = None if addressed else bound_ids()
+    bound = None if addressed else _display_bound_ids(drive_root)
     if addressed:
         if chat_id is not None:
             address = int(chat_id)
@@ -1485,29 +1474,39 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
     elif not addressed and limit is not None:
         start = max(0, int(start))
         projects = projects[start:start + max(1, int(limit))]
-    absence_covered = False
+    return _summary_rows(drive_root, projects, facts, cognition, bound=bound, addressed=addressed)
+
+
+def _direct_activity(project, room):
+    return bool(project.get("origin") == "owner_ui" or project.get("thread_activity_seen")
+                or room.get("revision") or room.get("activity_at") or room.get("last_seq") is not None)
+
+
+def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, addressed=False, activity_complete=None):
+    """Pages supply binding evidence and coverage. Addressed reads warm the display map only on demand."""
+    from ouroboros import dialogue_store as ds
+
+    out, legacy = [], activity_complete is None
     for project in projects:
         room = facts.get(project["chat_id"]) or {}
-        active = bool(project.get("origin") == "owner_ui" or project.get("thread_activity_seen")
-                      or room.get("revision") or room.get("activity_at") or room.get("last_seq") is not None
-                      or project["id"] in (bound if bound is not None else bound_ids()))
+        active = _direct_activity(project, room)
+        if not active and bound is None:
+            bound = _display_bound_ids(drive_root)
+        active = active or project["id"] in bound
         if not active and room:
-            # A progress row without a timestamp still proves activity. A bare read
-            # marker can create an empty room too, so presence of the room alone cannot.
-            active = bool(ds.probe_rows(drive_root, "progress", [("chat_id", project["chat_id"])], limit=1))
-        if not active and absence_covered is False:  # None: already unknown for this request
+            # Untimed progress counts. A read marker alone also creates an empty room.
+            active = ds.has_probe_rows(drive_root, "progress", [("chat_id", project["chat_id"])], lower=0, before=None)
+        if not active and activity_complete is None:
             try:
-                for stream in ("chat", "progress"):
+                for stream in ds.STREAMS:
                     ds.require_imported(drive_root, stream)
                     if ds.range_coverage(drive_root, stream)["gaps"]:
                         raise ds.StoreError("dialogue history has gaps; room activity is unknown")
-                absence_covered = True
-            except (ds.StoreMigrating, ds.StoreError):
+                activity_complete = True
+            except ds.StoreError:
                 if addressed:
-                    raise  # the addressed room answers its typed outcome
-                # The sidebar keeps every room while the archive imports: an unproved room reads as
-                # not yet active (as before the import found its rows), never as a missing project.
-                absence_covered = None
+                    raise
+                activity_complete = False  # the old sidebar shows false until activity is known
         out.append({
             "id": project.get("id"),
             "name": project.get("name"),
@@ -1526,7 +1525,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "routing_generation": int(project.get("routing_generation") or 0),
             "visible_revision": int(project.get("visible_revision") or 0),
             "delete_error": project.get("delete_error") or "",
-            "has_thread_activity": active,
+            **({"has_thread_activity": active} if active or legacy or activity_complete else {}),
         })
     return out
 
@@ -1539,8 +1538,8 @@ __all__ = [
     "all_task_bindings",
     "begin_project_deletion",
     "bind_task_to_project",
-    "by_chats",
-    "by_ids",
+    "by_chats", "by_ids",
+    "read_mark_rooms",
     "complete_project_deletion",
     "create_project",
     "delete_project",

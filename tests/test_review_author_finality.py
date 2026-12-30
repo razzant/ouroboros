@@ -100,7 +100,8 @@ def test_skill_author_finish_uses_existing_review_without_dispatch_same_hash(
     from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_review_state
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tools import skill_exec as skill_exec_mod
-    from tests.test_skill_exec import _build_skill, _make_ctx
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _make_ctx
 
     skills_root = tmp_path / "skills"
     skill_dir = _build_skill(skills_root, "demo")
@@ -140,7 +141,8 @@ def test_skill_author_finish_binds_changed_hash_after_preflight_without_panel(
     from ouroboros.skill_loader import SkillReviewState, compute_content_hash, load_review_state, save_review_state
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tools import skill_exec as skill_exec_mod
-    from tests.test_skill_exec import _build_skill, _make_ctx
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _make_ctx
 
     skills_root = tmp_path / "skills"
     skill_dir = _build_skill(skills_root, "demo", script_body="print('old')\n")
@@ -207,7 +209,8 @@ def test_repeated_skill_finish_preserves_critic_evidence_and_runs_the_current_by
     from ouroboros.tools import skill_exec
     from ouroboros.gateway.extensions import _review_fields
     from ouroboros.extension_liveness import _extension_runtime_state
-    from tests.test_skill_exec import _build_skill, _make_ctx
+    from tests._skill_review_shared import _build_script_skill as _build_skill
+    from tests.test_skill_exec import _make_ctx
 
     ctx = _make_ctx(tmp_path)
     skills = ctx.drive_root / "skills" / "external"

@@ -242,7 +242,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_maybe_repair_git_index", "_restart_keeps_checkout", "_pin_to_bundle_sha_on_bootstrap",
         "_preserve_branch_for_official_reset", "_read_managed_repo_meta",
         "_read_update_intent", "_ref_points_at_ref", "_rescue_untracked_incomplete",
-        "_run_git_process_bounded", "_run_git_resilient", "_update_checkout", "_update_source", "append_jsonl",
+        "_run_git_process_bounded", "_run_git_resilient", "_update_checkout", "append_jsonl",
         "git_capture", "host_git_env",
         "checkout_and_reset", "current_drive_root", "current_repo_dir", "import_test",
         "preserve_local_ref_branch", "rescue_git_capture", "update_state",

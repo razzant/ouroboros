@@ -50,7 +50,7 @@ test('leaving a retained form stops its test but keeps the controls bound for re
     let resolve, stopped = 0;
     const f = fixture(() => new Promise(done => { resolve = done; }));
     const track = () => Object.assign(new EventTarget(), { stop() { stopped++; } });
-    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place:'skills' } }));
+    const levelShown = path => f.env.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     try {
         f.click('mic');
         levelShown('skill/live_conversation');

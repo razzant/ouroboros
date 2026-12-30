@@ -1,8 +1,7 @@
 """Settings contains its controls (docs/DESIGN.md "Settings"): the home and every page fit their column on a phone,
 and fit a narrow column inside a wide window too, where no viewport rule could rescue a track: the layout reads the
-Settings box, never the window. The pages that moved to Extensions (MCP servers, a server's page, a skill's form, the
-skill sources) are walked by their old addresses and measured in Extensions' box, under the same rule; the pages
-Settings shows beside the Dashboard (live_pages.js) are measured at their one body, the scroller in Settings' level."""
+Settings box, never the window. The pages Settings shows beside the Dashboard (live_pages.js) are measured at their one
+body, the scroller in Settings' level; the skill pages (skills.js) at their search row and their scroller."""
 from __future__ import annotations
 
 import json
@@ -18,7 +17,7 @@ pytestmark = [pytest.mark.ui_browser]
 
 OVERFLOW = """() => {
     const column = [...document.querySelectorAll('#page-settings .settings-home, #page-settings .settings-page, '
-        + '#page-settings .settings-live-page > .dashboard-body, #page-skills .section-rail, #page-skills .settings-page')]
+        + '#page-settings .settings-live-page > :is(.dashboard-body, .skills-search-chrome, .skills-scroll)')]
         .filter((box) => box.getClientRects().length);
     return column.length ? Math.max(...column.map((box) => box.scrollWidth - box.clientWidth)) : NaN;
 }"""
@@ -38,7 +37,7 @@ def webkit(monkeypatch):
 def _walk(page):
     results = {}
     views = walk_settings(page, lambda view: results.__setitem__(view, page.evaluate(OVERFLOW)), skill="gate_skill")
-    assert "skill-sources" in views and "skill/gate_skill" in views, views
+    assert {"skill-sources", "skill/gate_skill", "extensions", "extensions/skills", "extensions/browse", "extensions/sources"} <= set(views), views
     return results
 
 
@@ -71,11 +70,10 @@ def test_a_narrow_column_in_a_wide_window_is_laid_out_as_a_phone(subscription_ui
     page.locator(HOME).wait_for(state="visible")
     # The window is wide; the Settings box is not. One column, the page's Back in the header, nothing wider than its
     # column.
-    page.add_style_tag(content="#page-settings, #page-skills { max-width: 250px; }")
+    page.add_style_tag(content="#page-settings { max-width: 250px; }")
     results = _walk(page)
     assert all(extra <= 1 for extra in results.values()), json.dumps(results, indent=2)
-    # Skill sources is a page of Extensions: one column there too, its Back in the header, its list not beside it.
+    # A page deep in Extensions: one column there too, its Back in the header, the list not beside it.
     level = open_settings(page, "skill-sources")
     assert level.is_visible() and header_back(page).is_visible() and not page.locator(HOME).is_visible()
-    assert not page.locator("#page-skills [data-extensions-rail]").is_visible()
     page.close()

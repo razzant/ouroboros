@@ -640,7 +640,17 @@ def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness
     slots = {s.slot_id: s for s in sub.calls[0]["slots"]}
     actor = ReviewActorRecord(slot_id="s1", model="m/a", status="ok", raw_text=_reply("Late answer.", objections=[("o9", "late objection")]),
                               operation_id="op-s1-1", operation_state="late_settled", usage={"cost": 0.02, "resolved_model": "m/a"})
-    plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=actor, slot=slots["s1"], settled_wave={}, roster_size=3)
+    # The author has already taken the first delivery. A fresh decision may arrive even
+    # while the next update is being read. Acknowledging the older view must leave it due.
+    from ouroboros.review_history_view import acknowledge_review_context, queue_review_history_context
+    assert sub.usage_ctx is not ctx
+    ctx._pending_review_context = {}
+    queue_review_history_context(ctx, family="plan")
+    reading = ctx._pending_review_context
+    plan_ask.settle_released_reply(sub.usage_ctx, request=request, task_id="task-1", actor=actor, slot=slots["s1"],
+                                   settled_wave={}, roster_size=3)
+    acknowledge_review_context(ctx, reading)
+    assert ctx._pending_review_context == {"plan": ""}
     record = _record(harness)
     s1 = record["asks"][0]["participants"][0]
     assert s1["status"] == "answered" and s1["reply"]["objections"] == [{"id": "o9", "text": "late objection"}] and s1["cost"] == 0.02

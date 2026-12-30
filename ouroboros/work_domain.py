@@ -144,46 +144,46 @@ def _service_entry(path: pathlib.Path) -> tuple[bool, pathlib.Path | None]:
         raise WorkDomainRefused(f"Cannot examine the service prefix {path}: {exc}") from exc
 
 
-def _work_spelling(domain: Any, lexical: str, service_entry: Callable[[pathlib.Path], tuple[bool, pathlib.Path | None]]
-                   = _service_entry) -> str:
-    if _mapping_of(domain, lexical) is not None:
-        return lexical
+def resolve_service_prefix(domain: Any, path: pathlib.Path, service_entry: Callable, *,
+                           check_ascent: bool = False) -> tuple[pathlib.Path, bool]:
+    """Expand service links; leave the mapped suffix intact."""
+    def is_mapped(at):
+        return domain is not None and _mapping_of(domain, str(at)) is not None
 
-    def enter(path: pathlib.Path, parts: tuple[str, ...], links: frozenset[pathlib.Path] = frozenset()
-              ) -> tuple[pathlib.Path, bool]:
+    def enter(path, parts, links=frozenset()) -> tuple[pathlib.Path, bool]:
         for index, part in enumerate(parts):
+            if check_ascent and part == "..":
+                service_entry(path / part)  # stat of the parent alone would miss EACCES
             path = path.parent if part == ".." else path / part
-            if _mapping_of(domain, str(path)) is not None:
+            if is_mapped(path):
                 return path.joinpath(*parts[index + 1:]), True
             traversable, link = service_entry(path)
             if path in links:
                 raise WorkDomainRefused(f"Cannot resolve a service link loop at {path}")
             if not traversable and ".." not in (tail := parts[index + 1:]):
-                # A missing name and a file both end descent. As in non-strict resolution,
-                # a later '..' in a link target can still return to a mapped ancestor.
                 path = path.joinpath(*tail)
-                return path, _mapping_of(domain, str(path)) is not None
+                return path, is_mapped(path)
             if link is not None:
-                # Even a link's target can enter the work: retain all remaining components there.
                 start = pathlib.Path("/") if link.is_absolute() else path.parent
                 path, mapped = enter(start, link.parts[1:] if link.is_absolute() else link.parts, links | {path})
                 if mapped:
                     return path.joinpath(*parts[index + 1:]), True
         return path, False
 
-    path, mapped = enter(pathlib.Path("/"), pathlib.Path(lexical).parts[1:])
-    if not mapped:
-        return ""
-    if ".." in path.parts:
+    return (path, True) if is_mapped(path) else enter(pathlib.Path("/"), path.parts[1:])
+
+
+def _work_spelling(domain: Any, lexical: str, service_entry: Callable = _service_entry) -> str:
+    path, mapped = resolve_service_prefix(domain, pathlib.Path(lexical), service_entry)
+    if mapped and ".." in path.parts:
         raise WorkDomainRefused(f"{lexical} enters a mapped folder before a parent traversal")
-    return str(path)
+    return str(path) if mapped else ""
 
 
 def work_spelling(path: Any) -> str:
     """The service's spelling of ``path`` in the work domain, else "" (unmanaged, or the service's own path).
 
-    A path inside a mapping by spelling is the work's whatever its resolution says now (an employee may have made
-    one of its folders a link); resolve service-side links only up to the first mapped prefix."""
+    A mapped spelling always belongs to work. Resolve only service links before the first mapped prefix."""
     domain = _domain()
     if domain is None or path is None or os.fspath(path) == "":
         return ""

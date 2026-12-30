@@ -887,16 +887,24 @@ def test_a_version_switch_chooses_its_words_by_its_typed_cause_and_its_step_by_w
     monkeypatch.setattr(bus, "send_with_budget", lambda chat, text, **kw: sent.append((text, kw)))
     progress = {"outcomes": [
         {"intent": {"door": "boot_smoke_rollback", "target_ref": "v7.6.0"}, "message": "the export failed twice and was abandoned"},
-        {"intent": {"door": "ui_rollback", "target_ref": "v7.6.0"}, "reason": "second_failure"}]}
+        {"intent": {"door": "ui_rollback", "target_ref": "v7.6.0"}, "reason": "second_failure"},
+        {"intent": {"door": "update_replace", "target_ref": "v7.6.0"}, "reason": "target_unreadable",
+         "message": "missing local blob 1234567890ab"},
+        {"intent": {"door": "update_replace", "target_ref": "tag"}, "reason": "missing_constitution"}]}
     (tmp_path / store_switch.PROGRESS_REL).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / store_switch.PROGRESS_REL).write_text(json.dumps(progress), encoding="utf-8")
     store_switch.report_outcomes(tmp_path, 7)
-    (free, free_kw), (typed, typed_kw) = sent
+    (free, free_kw), (typed, typed_kw), (unreadable, unreadable_kw), (invalid, invalid_kw) = sent
+    assert "BIBLE.md" in invalid and "step" not in invalid_kw["progress_meta"]["notice"]
     assert free == "Automatic rollback did not happen. The app is running the current version."
     assert "step" not in free_kw["progress_meta"]["notice"]
     assert free_kw["progress_meta"]["notice"]["details"].endswith(": the export failed twice and was abandoned")
     assert typed == "Rollback did not happen: the export failed twice and was abandoned. The app is running the current version."
     assert typed_kw["progress_meta"]["notice"]["step"] == "press_again"
+    notice = unreadable_kw["progress_meta"]["notice"]
+    assert "could not read the selected version" in unreadable and notice["step"] == "press_again"
+    assert "missing local blob 1234567890ab" in notice["details"] and "1234567890ab" not in unreadable
+    assert "target_unreadable" not in unreadable and unreadable in host_notice.legacy_fixed_sources()
 
 
 def test_a_switch_failure_names_its_own_record_which_the_next_switch_never_overwrites(tmp_path, monkeypatch):

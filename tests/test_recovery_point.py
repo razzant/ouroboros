@@ -798,6 +798,115 @@ def _store_aware_point(repo, *, reads_references=True):
     return dev_head, stable
 
 
+@pytest.mark.parametrize("fault", ["tag_only", "missing_blob", "moved", "moved_during_rescue"])
+def test_an_unverified_recovery_branch_cannot_start_a_checkout(managed, monkeypatch, fault):
+    from ouroboros import store_switch
+
+    repo, _, _, first = managed
+    dev_head, stable = _store_aware_point(repo)
+    name = "ouroboros-stable"
+    _git(repo, "tag", name, stable)
+    if fault == "tag_only":
+        _git(repo, "branch", "-D", name)
+    elif fault == "missing_blob":
+        oid = _git(repo, "rev-parse", f"{stable}:ouroboros/store.py")
+        (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(repo / ".git" / "missing-store")
+    elif fault == "moved":
+        def move(*_args):
+            _git(repo, "update-ref", "refs/heads/" + name, first, stable)
+            return ""
+
+        monkeypatch.setattr(store_switch, "_hand_off_stores", move)
+    else:
+        (repo / "value.txt").write_bytes(b"unstaged owner work\n")
+        (repo / "draft.txt").write_bytes(b"untracked owner work\n")
+        rescue = git_ops._create_rescue_snapshot
+
+        def move_during_rescue(**kwargs):
+            saved = rescue(**kwargs)
+            _git(repo, "update-ref", "refs/heads/" + name, first, stable)
+            return saved
+
+        monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")
+        monkeypatch.setattr(git_ops, "_create_rescue_snapshot", move_during_rescue)
+    monkeypatch.setattr(git_ops, "_guard_live_repo_destructive_git", lambda *_: pytest.fail("unverified tree move"))
+    if fault in ("tag_only", "missing_blob"):
+        monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_kw: pytest.fail("unverified checkout"))
+        monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: pytest.fail("unverified handoff"))
+    ok, error = git_ops_reset._recovery_checkout("bootstrap", store_switch.HistoryHandoff())
+    assert not ok and name in error, error
+    assert _git(repo, "rev-parse", "HEAD") == dev_head
+    assert _git(repo, "symbolic-ref", "HEAD") == "refs/heads/ouroboros"
+    if fault == "moved_during_rescue":
+        assert _git(repo, "rev-parse", "refs/heads/" + name) == first
+        assert (repo / "value.txt").read_bytes() == b"unstaged owner work\n"
+        assert (repo / "draft.txt").read_bytes() == b"untracked owner work\n"
+
+
+@pytest.mark.parametrize("change", [
+    "during_cleanup", "after_checkout", "same_tree_other_commit", "same_commit_other_branch",
+])
+def test_fallback_never_smokes_or_rewinds_a_changed_recovery_point(managed, monkeypatch, change):
+    repo, _drive, _calls, first = managed
+    dev, stable = _store_aware_point(repo)
+    stable_ref = "refs/heads/ouroboros-stable"
+    _git(repo, "branch", "other", stable)
+    replacement = (_git(repo, "commit-tree", f"{stable}^{{tree}}", "-p", stable, "-m", "same tree")
+                   if change == "same_tree_other_commit" else first)
+    capture, smokes = git_ops.git_capture, []
+
+    def change_branch(cmd, **kwargs):
+        result = capture(cmd, **kwargs)
+        if change == "during_cleanup" and cmd[1:] == ["clean", "-fd"] and smokes:
+            _git(repo, "update-ref", stable_ref, first, stable)
+        elif cmd[1] == "checkout" and smokes:
+            if change == "same_commit_other_branch":
+                _git(repo, "symbolic-ref", "HEAD", "refs/heads/other")
+            elif change != "during_cleanup":
+                _git(repo, "update-ref", stable_ref, replacement, stable)
+        return result
+
+    monkeypatch.setattr(git_ops, "git_capture", change_branch)
+    monkeypatch.setattr(git_ops, "import_test", lambda: smokes.append(_git(repo, "rev-parse", "HEAD")) or {"ok": False})
+    monkeypatch.setattr("ouroboros.store_switch._hand_off_stores", lambda _root: "")
+
+    ok, message = git_ops.safe_restart(reason="bootstrap")
+
+    assert not ok and "Failed checkout ouroboros-stable" in message, message
+    assert smokes == [dev] and _git(repo, "rev-parse", "ouroboros") == dev
+    assert _git(repo, "rev-parse", stable_ref) == (stable if change == "same_commit_other_branch" else replacement)
+    if change == "during_cleanup":
+        assert _git(repo, "rev-parse", "HEAD") == dev
+    else:
+        assert (repo / "ouroboros" / "store.py").exists()  # no reset to the moved branch
+        assert _git(repo, "symbolic-ref", "HEAD") == (
+            "refs/heads/other" if change == "same_commit_other_branch" else stable_ref)
+
+
+def test_recovery_rechecks_the_branch_after_index_lock_refusal(managed, monkeypatch):
+    from types import SimpleNamespace
+
+    repo, _, _, _ = managed
+    dev, stable = _store_aware_point(repo)
+    ref = "refs/heads/ouroboros-stable"
+    moved = _git(repo, "commit-tree", f"{stable}^{{tree}}", "-p", stable, "-m", "concurrent advance")
+    lock = repo / ".git" / "index.lock"
+    lock.touch()
+
+    def advance_during_retry(_seconds):
+        _git(repo, "update-ref", ref, moved, stable)
+        lock.unlink()
+
+    monkeypatch.setattr(git_ops_reset, "time", SimpleNamespace(sleep=advance_during_retry))
+    failure = git_ops_reset._checkout_recovery_branch("ouroboros-stable", stable, dev, "block")
+
+    assert failure and not failure[0] and "ouroboros-stable" in failure[1]
+    assert _git(repo, "rev-parse", ref) == moved
+    assert _git(repo, "symbolic-ref", "HEAD") == "refs/heads/ouroboros"
+    assert _git(repo, "rev-parse", "HEAD") == dev
+    assert not (repo / "ouroboros" / "store.py").exists()
+
+
 def test_a_recovery_point_whose_dialogue_store_reads_no_reference_is_never_started(managed, monkeypatch):
     """Its body would read a thread held by reference as ``{"$shared": …}`` objects: only the switch seam a door's
     restart runs writes those rows whole first, so the fallback refuses it as it refuses any other need."""
@@ -814,6 +923,7 @@ def test_a_recovery_point_that_reads_the_stores_is_handed_off_and_checked_out_de
     the accepted wake transitions are written back in the form it reads first (``store_switch.lacks_wake_chain_reader``)."""
     repo, _drive, _calls, _first = managed
     dev_head, stable = _store_aware_point(repo)
+    _git(repo, "tag", "ouroboros-stable", _first)  # a short name would select the store-less tag
     handed, exported = [], []
     monkeypatch.setattr("ouroboros.store_switch._hand_off_stores", lambda root: handed.append(root) or "")
     monkeypatch.setattr("ouroboros.consciousness_transitions.export_for_older_body",
@@ -823,6 +933,7 @@ def test_a_recovery_point_that_reads_the_stores_is_handed_off_and_checked_out_de
     assert handed, "the stores were handed off before the checkout"
     assert len(exported) == 1, "the accepted wake transitions were written back for a body without their reader"
     assert _git(repo, "rev-parse", "HEAD") == stable and _git(repo, "rev-parse", "ouroboros") == dev_head
+    assert _git(repo, "symbolic-ref", "HEAD") == "refs/heads/ouroboros-stable"
 
 
 
@@ -880,8 +991,8 @@ def test_stable_checkout_handoff_reopens_inline_history_only_if_serving_continue
 
         checkout = git_ops_reset._checkout_outcome
 
-        def lost_reset_result(branch, reason, unsynced_policy):
-            result = checkout(branch, reason, unsynced_policy)
+        def lost_reset_result(branch, reason, unsynced_policy, **kwargs):
+            result = checkout(branch, reason, unsynced_policy, **kwargs)
             return (False, "synthetic lost reset result") if branch == git_ops.BRANCH_STABLE else result
 
         monkeypatch.setattr(git_ops_reset, "_checkout_outcome", lost_reset_result)

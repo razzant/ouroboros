@@ -27,6 +27,7 @@ import json
 import math
 import pathlib
 import re
+from contextlib import ExitStack
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1479,12 +1480,13 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
 
 def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, binding: Dict[str, Any],
                          *, declared_by: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], bool]:
-    """Bind this action on the predecessor BEFORE any effect; ``(claim, created)``.
+    """Bind before effects. Return (claim, created), replaying the recorded claim for its nonce.
 
-    Same nonce: the recorded claim (replay). Another nonce while a claim
-    exists: ``ValueError("already_continued:<successor>")``. A predecessor that
-    turned ineligible refuses. Every refusal writes nothing.
+    Another nonce raises ``ValueError("already_continued:<successor>")``. A newly ineligible
+    predecessor refuses. Every refusal writes nothing.
     """
+    from ouroboros.owner_keep import claim_lock
+
     outcome: Dict[str, Any] = {}
 
     def update(current: dict) -> Optional[dict]:
@@ -1495,6 +1497,10 @@ def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, 
                 outcome.update(claim=dict(claim), created=False)
                 return None
             raise ValueError(f"already_continued:{claim.get('successor_task_id') or ''}")
+        # Only a new claim takes the deletion interlock, without waiting, through commit.
+        # A stale nonce must leave it free for the publisher the transaction already found.
+        if not held.enter_context(claim_lock(drive_root, predecessor_task_id)):
+            raise ValueError("continuation_custody_busy")
         verdict = continuation_eligibility(current, predecessor_task_id)
         if not verdict["eligible"]:
             raise ValueError(verdict["refusal"])
@@ -1507,13 +1513,7 @@ def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, 
         outcome.update(claim=claim, created=True)
         return stamp_task_result_schema({**current, "continued_by": claim})
 
-    from ouroboros.owner_keep import claim_lock
-
-    # Take the predecessor's claim alone. Whoever accepts a deletion of its material takes this same
-    # lock first, then removes bytes off-lock; carrying its history home, which can take hours, does not.
-    with claim_lock(drive_root, predecessor_task_id) as locked:
-        if not locked:
-            raise ValueError("continuation_custody_busy")
+    with ExitStack() as held:
         patch_document(pathlib.Path(drive_root), predecessor_task_id, update)
     return dict(outcome["claim"]), bool(outcome["created"])
 

@@ -73,6 +73,16 @@ export function play(el, frames, duration, { delay = 0, easing = '', fill = 'bac
     try { return el.animate(keyframes, { duration, delay, easing: easing || sheetTiming().ease, fill }); } catch { return null; }
 }
 
+// The rows of a feed that ride for a moment (the answer out of its dots, chat_status.js), by feed: what puts them where they stand.
+const riding = new WeakMap();
+export const rowsRide = (feed, stand) => { riding.set(feed, stand); };
+/** Whoever places a reader by a feed's rows, and a hand that takes them, has them stand first. */
+export function rowsStand(feed) {
+    const stand = riding.get(feed);
+    riding.delete(feed);
+    stand?.();
+}
+
 /** What closes leaves as its picture: a copy of `el` (no ids, inert, hidden from assistive tech) plays `frames` where
  * `el` stood while `el` itself goes at once, so a close decides nothing later than it did. Reduced motion, a dialog
  * (the top layer) or an engine without element animations: nothing. */

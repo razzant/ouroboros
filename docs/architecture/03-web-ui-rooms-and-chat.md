@@ -161,7 +161,7 @@ Code: `project_reference.js`.
 
 The status in a room's bar opens a list of its works, unconfirmed messages and open questions. New Project offers four choices: no folder, a new folder that I manage, an existing folder or a Git address. The consent to make a folder a Git repository, which commits its files, holds only for that folder. Deleting a Project keeps its working folder, chat history and memory.
 
-A room is unread if its last revision is newer than the mark that all pages share. All of it counts as read once the message that arrived last has come with the history and is painted in a focused window with nothing over it. A helper's words in its card and its questions to its parent do not make it unread; what it sends to the chat does.
+Unread counts arrivals past the shared mark, less those read elsewhere. Painting the last arrival from history in a focused, unobscured window clears unread through it. Helper cards and questions to parents don't count; chat messages do. The server checks addressed revisions off its event loop.
 
 Drafts stay in the browser, per address, data profile and room.
 

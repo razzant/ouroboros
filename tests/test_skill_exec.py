@@ -37,6 +37,7 @@ from ouroboros.contracts.task_constraint import TaskConstraint
 
 from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 from tests._shared import clean_extension_runtime_state
+from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
 
 
 @pytest.fixture(autouse=True)
@@ -44,45 +45,6 @@ def _clean_extension_runtime():
     clean_extension_runtime_state()
     yield
     clean_extension_runtime_state()
-
-
-def _valid_script_manifest(
-    name: str = "weather",
-    *,
-    runtime: str = "python3",
-    timeout_sec: int = 30,
-    scripts_only: bool = True,
-) -> str:
-    return (
-        "---\n"
-        f"name: {name}\n"
-        "description: Simple greeter.\n"
-        "version: 0.1.0\n"
-        f"type: {'script' if scripts_only else 'extension'}\n"
-        f"runtime: {runtime}\n"
-        f"timeout_sec: {timeout_sec}\n"
-        "scripts:\n"
-        "  - name: hello.py\n"
-        "    description: Print hello.\n"
-        "---\n"
-        "# body\n"
-    )
-
-
-def _build_skill(
-    skills_root: pathlib.Path,
-    name: str,
-    *,
-    script_body: str = "print('hello from skill')\n",
-    manifest: str | None = None,
-) -> pathlib.Path:
-    skill_dir = skills_root / name
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    (skill_dir / "SKILL.md").write_text(manifest or _valid_script_manifest(name), encoding="utf-8")
-    scripts = skill_dir / "scripts"
-    scripts.mkdir(exist_ok=True)
-    (scripts / "hello.py").write_text(script_body, encoding="utf-8")
-    return skill_dir
 
 
 def _make_ctx(tmp_path: pathlib.Path) -> ToolContext:

@@ -1,13 +1,7 @@
-"""Human/test-visible HTTP endpoint index for the browser gateway ABI.
+"""Gateway ABI index, re-exported by contracts.py and checked against the router.
 
-Routers own the executable Route objects; this tuple is the reviewable
-contract index consumed by the parity/reliability suites. It lives apart from
-the TypedDict envelopes in ``gateway/contracts.py``, which re-exports it.
-
-``HTTP_SHAPES`` and ``WS_SHAPES`` bind contract TypedDicts (by name) to entries
-of the two frozen index tuples; ``GET /api/contract`` derives the published
-ABI from them (``gateway/schema.py::contract_document``). A token without a
-shape is published as untyped: an explicit gap, never an empty schema.
+HTTP_SHAPES and WS_SHAPES bind route and message names to TypedDicts for
+GET /api/contract (schema.contract_document). Missing shapes publish as untyped.
 """
 
 from __future__ import annotations
@@ -151,6 +145,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/evolution-data",
     "GET /api/projects",
     "POST /api/projects",
+    "POST /api/projects/page",
+    "POST /api/projects/resolve-folder",
     "POST /api/projects/from-task",
     "POST /api/projects/{project_id}/update",
     "POST /api/projects/{project_id}/delete",
@@ -584,12 +580,17 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="stop_action_id identifies one Stop; an exact retry joins a pending Stop; after teardown it may return 404; 202 = the Stop is recorded and still pending (graceful, or an immediate teardown not yet confirmed)"),
     "POST /api/tasks/{task_id}/hurry": Shape(f"200:TaskHurryResponse {_TASK_ERRORS}", "TaskHurryRequest"),
     "POST /api/tasks/{task_id}/model": Shape(
-        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|ErrorResponse", "TaskModelRequest"),
+        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|TaskModelSuccessor|ErrorResponse",
+        "TaskModelRequest", note="if_current selects active work only. With restore_source, restore a tier without waking "
+                                 "the work. on_continue changes only future inheritance. Follow only an already_continued receipt."),
     "POST /api/tasks/{task_id}/owner-keep": Shape(f"200:OwnerKeepResponse {_TASK_ERRORS}", "OwnerKeepRequest",
                                                   note="keeps exactly this task's materials; status says what the answer could truthfully promise"),
     "POST /api/tasks/{task_id}/pause": Shape(f"200,202:TaskPauseResponse {_TASK_ERRORS}", "TaskPauseRequest"),
-    "POST /api/tasks/{task_id}/continue": Shape(f"200:TaskContinueResponse {_TASK_ERRORS}", "TaskContinueRequest",
-                                                note="a timeout is not a refusal: retry with the same action_nonce"),
+    "POST /api/tasks/{task_id}/continue": Shape(
+        "200:TaskContinueResponse 400,404,409,503:TaskContinueResponse|ErrorResponse", "TaskContinueRequest",
+        headers="X-Ouroboros-Surface X-Ouroboros-Actor X-Ouroboros-Task-Id",
+        note="Retry a timeout or 503 with the same action_nonce. A 409 with state=bound names the nonce to retry. "
+             "On success, absent held means the current hold is unknown."),
     "POST /api/tasks/{task_id}/resume": Shape("200:TaskResumeResponse 400,404,409,503:ErrorResponse", "TaskResumeRequest",
                                               note="a budget-paused task; not idempotent: a repeat is refused; "
                                                    "a 409 may list acceptable_unknown ids to name in the body; "
@@ -634,10 +635,17 @@ HTTP_SHAPES: dict[str, Shape] = {
     "DELETE /api/chat/upload": Shape("200:ChatUploadDeleteResponse 400,404,409:ErrorResponse", "ChatUploadDeleteRequest",
                                      note="pending uploads only; a repeat answers 404"),
     "GET /api/projects": Shape("200:ProjectListResponse 500:ErrorResponse", query="all chat_id id"),
+    "POST /api/projects/page": Shape(
+        "200:ProjectPageResponse 400,409,503:ErrorResponse", "ProjectPageRequest",
+        note="read-only. Restart without after on 409 error_code project_catalog_changed"),
     "POST /api/projects": Shape("200:ProjectCreateResponse 400,401,409,500,503:ErrorResponse", "ProjectCreateRequest",
                                 note="401 error_code auth_required: the git clone needs credentials (not the network gate); "
                                      "503 error_code project_folder_unsettled: no project registered; "
                                      "with init_git inspect the folder before retrying"),
+    "POST /api/projects/resolve-folder": Shape(
+        "200:ProjectFolderResolveResponse 400,403,503:ErrorResponse", "ProjectFolderResolveRequest",
+        headers="Content-Type!", note="Read-only, direct loopback only. Managed execution requires a permitted mapped path. "
+                                     "Send application/json. A miss is 200. An incomplete lookup is 503."),
     "POST /api/projects/from-task": Shape("200:ProjectFromTaskResponse 400,409,500:ErrorResponse", "ProjectFromTaskRequest",
                                           note="409 reason_code: a naming refusal that leaves the work in Main (error is its one "
                                                "sentence), stale routing, or the task belongs to another project"),
@@ -746,7 +754,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         "SkillUpdateRequest",
         note=f"replace answers the started job; keep and merge answer when done; {_IN_LANE}"),
     "POST /api/skills/{skill}/uninstall": Shape("200:SkillUninstallResponse 404,409:SkillUninstallResponse",
-                                                note=_IN_LANE),
+                                                "SkillRevisionRequest", note=_IN_LANE),
     "GET /api/onboarding/starter-skills": Shape("200:StarterSkillsResponse 500:ErrorResponse",
                                                 note="local data; may start a background fetch of the hub"),
     "GET /api/schedules": Shape("200:ScheduledTasksResponse 503:ErrorResponse"),
@@ -901,7 +909,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/update/remote-impact": Shape(
         "200:RemoteImpactResponse", query="target engine", note="what a code change to target does to connected "
         "computers (the same report the door says in Main), read before Restore, Replace or Update Apply is confirmed; "
-        "engine=1 (Restore) adds this computer's own engine (engine): passive, one attach-only handshake, never a start"),
+        "records: the saved calls that version cannot read; engine=1 (Restore) adds this computer's own engine (engine): "
+        "passive, one attach-only handshake, never a start"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),

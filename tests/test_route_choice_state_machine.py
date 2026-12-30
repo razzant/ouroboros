@@ -249,3 +249,69 @@ def test_primary_answer_after_fallback_walk_rejoins_its_own_choice(tmp_path, stu
     assert calls == [(D, "fallback:0"), (primary, "main" if source == "main" else "lead")]
     assert ctx.route_choice == (route_choice.following("main") if source == "main" else route_choice.explicit("owner"))
     assert ctx.primary_route["model"] == primary
+
+
+def test_saved_blank_settings_rejects_abandoned_api_primary_while_absent_settings_skips(tmp_path, monkeypatch):
+    """A saved settings.json with blank Main and blank Consciousness resolves to the factory default Main route
+    and must reject an abandoned API primary in prepare_primary_trial; only absent settings with unset env skips."""
+    from ouroboros import lead_fact, model_wait
+
+    for key in ("OUROBOROS_MODEL", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_CONSCIOUSNESS", "USE_LOCAL_CONSCIOUSNESS"):
+        monkeypatch.delenv(key, raising=False)
+    missing = tmp_path / "absent-settings.json"
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(missing))
+    monkeypatch.setattr(config, "SETTINGS_PATH", missing)
+    owner = SimpleNamespace(overrides={})
+    ctx = SimpleNamespace(
+        task_id="t-consc-blank", task_metadata={"model_role": "consciousness"},
+        route_choice=route_choice.explicit("fallback"),
+        _opening_route_choice=route_choice.following("consciousness"),
+    )
+    # 1. Working synthetic case: no settings.json on disk and unset env -> None (skip validation).
+    assert route_choice.route_settings_view() is route_choice._ABSENT
+    with route_choice.live_route_scope():
+        assert lead_fact._configured_following_primary("consciousness") is None
+    assert lead_fact.prepare_primary_trial(ctx, "consciousness", "openai::old-consc", False, True, None, owner) == (None, None)
+    # 2. Blocked real-install case: saved settings.json with blank Main and cleared Consciousness -> factory default.
+    save_owner(_document("", OUROBOROS_MODEL_CONSCIOUSNESS=""))
+    assert route_choice.route_settings_view() is not route_choice._ABSENT
+    with route_choice.live_route_scope():
+        assert lead_fact._configured_following_primary("consciousness") == route_choice.following_route("consciousness")
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+        lead_fact.prepare_primary_trial(ctx, "consciousness", "openai::old-consc", False, True, None, owner)
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+@pytest.mark.parametrize("departure", ["switch_model", "wait_card"])
+def test_departed_switch_model_and_wait_card_refresh_following_primary_on_settings_move(tmp_path, monkeypatch, departure):
+    """When a Settings-following task temporarily departed via switch_model or wait_card and Main moved A -> C,
+    live_primary_candidate refreshes stale primary A to C and named_route_binding rejects stale A's foreign account;
+    explicit owner primaries and unset route_choice stay untouched."""
+    from ouroboros import lead_fact
+
+    sub_a = "claudexor::codex=model-a"
+    sub_c = "claudexor::codex=model-c"
+    save_owner(_document(sub_c, OUROBOROS_MODEL_ACCOUNTS=json.dumps({"main": "acct-c"})))
+    # 1. Departed following task refreshes primary A -> C and rejects A's foreign account.
+    ctx_dep = SimpleNamespace(
+        task_id=f"t-dep-{departure}", task_metadata={},
+        route_choice=route_choice.explicit(departure),
+        _opening_route_choice=route_choice.following("main"),
+        primary_route={"model": sub_a, "use_local": False, "role": "main"},
+        active_model=B, active_use_local=False,
+    )
+    prim = dict(ctx_dep.primary_route)
+    assert lead_fact.live_primary_candidate(ctx_dep, prim) == (sub_c, "main", False, True)
+    assert prim["model"] == sub_c
+    # Stale primary A is rejected as foreign against Main's live slot C.
+    assert lead_fact.named_route_binding(sub_a, False, "main", tool_ctx=ctx_dep) == (sub_a, False, None)
+    # 2. Control: explicit owner-chosen primary and synthetic route_choice=None keep primary A untouched.
+    for rc, opening in ((route_choice.explicit("owner"), route_choice.explicit("owner")), (None, None)):
+        ctx_keep = SimpleNamespace(
+            task_id="t-keep", task_metadata={}, route_choice=rc, _opening_route_choice=opening,
+            primary_route={"model": sub_a, "use_local": False, "role": "main"},
+            active_model=B, active_use_local=False,
+        )
+        prim_keep = dict(ctx_keep.primary_route)
+        assert lead_fact.live_primary_candidate(ctx_keep, prim_keep) == (sub_a, "main", False, True)
+        assert prim_keep["model"] == sub_a

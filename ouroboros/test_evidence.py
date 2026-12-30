@@ -702,10 +702,11 @@ class FileOutput:
 
 
 class CapturedPass(tuple):
-    """The existing three-value lane API, plus independent diagnostic status, the lane's token and its peak memory."""
-    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token="", peak_rss_bytes=0):
+    """The existing three-value lane API, plus independent diagnostic status, the lane's token, peak memory and memory stop."""
+    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token="", peak_rss_bytes=0, overload_stop=None):
         result = super().__new__(cls, (returncode, output, containment_error))
-        result.evidence_errors, result.containment_token, result.peak_rss_bytes = list(evidence_errors), containment_token, peak_rss_bytes
+        result.evidence_errors, result.containment_token = list(evidence_errors), containment_token
+        result.peak_rss_bytes, result.overload_stop = peak_rss_bytes, overload_stop
         return result
 
 
@@ -787,10 +788,9 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
     record = {"verdict": verdict, "phase": phase, "reused_from": evidence.get("reused_from"),
               "execution": evidence.get("reuse", evidence.get("execution", "not_run")),
               "scratch": str(cleanup[1]) if cleanup else None, "scratch_ownership": evidence.get("scratch_ownership"),
-              "containment_error": cleanup[4] if cleanup else None,
-              "lanes": evidence.get("lanes", []), "workers": evidence.get("workers"),
-              "budget_seconds": evidence.get("budget_seconds"), "elapsed_seconds": evidence.get("elapsed_seconds"),
-              **{key: evidence[key] for key in ("block_cause", "whose") if key in evidence},
+              "containment_error": cleanup[4] if cleanup else None, "lanes": evidence.get("lanes", []),
+              **{key: evidence.get(key) for key in ("workers", "budget_seconds", "elapsed_seconds")},
+              **{key: evidence[key] for key in ("block_cause", "overload_stop", "whose") if key in evidence},
               "diagnostics_incomplete": bool(evidence.get("evidence_errors")) or not release_allowed,
               "evidence_errors": errors,
               "retention_reason": reason, "cleanup": "pending" if cleanup else "not_created",
