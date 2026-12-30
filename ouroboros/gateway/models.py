@@ -43,6 +43,7 @@ from ouroboros.provider_models import (
     compatible_endpoint_configured,
     connection_id,
     endpoint_identity,
+    model_catalog_rows,
     parse_model_route,
 )
 from ouroboros import hopscotch, qwencloud
@@ -107,17 +108,6 @@ def _build_model_catalog_entry(
     }
 
 
-def _catalog_rows(payload: object) -> list[dict]:
-    """A failed /models read must not replace a key's known capabilities with an empty list."""
-    if not isinstance(payload, dict) or payload.get("error") is not None or not isinstance(payload.get("data"), list):
-        # The server's message may echo its Authorization header. Only this fixed reason reaches logs and the UI.
-        raise ValueError("Provider returned an error or invalid model catalog")
-    rows = [row for row in payload["data"] if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()]
-    if payload["data"] and not rows:
-        raise ValueError("Provider returned no usable model IDs")
-    return rows
-
-
 async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
     api_key: str, base_url: str,
@@ -131,7 +121,7 @@ async def _fetch_openrouter_model_catalog(
     response = await client.get(base + "models",
                                 headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
-    raw_models = _catalog_rows(response.json())
+    raw_models = model_catalog_rows(response.json())
 
     if record_image_input:  # a saved connection's read states its route's image, video, audio and file inputs
         from ouroboros.vision_routing import record_catalog_image_input
@@ -192,7 +182,7 @@ async def _fetch_openai_compatible_model_catalog(
         **({"follow_redirects": False} if (target or {}).get("follow_redirects") is False else {}),
     )
     response.raise_for_status()
-    raw_models = _catalog_rows(response.json())
+    raw_models = model_catalog_rows(response.json())
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
@@ -249,7 +239,7 @@ async def _fetch_anthropic_model_catalog(
     )
     response.raise_for_status()
     data = response.json()
-    raw_models = _catalog_rows(data)
+    raw_models = model_catalog_rows(data)
     if data.get("has_more"):
         raise ValueError("the Anthropic /models catalog did not fit in one page of 1000 models")
 

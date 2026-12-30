@@ -255,7 +255,8 @@ class _CapabilityPolicyMixin:
                 )
                 failed()
                 return
-            rows = resp.json().get("data", []) or []
+            from ouroboros.provider_models import model_catalog_rows
+            rows = model_catalog_rows(resp.json())
             from ouroboros.response_limits import record_catalog_limits
             from ouroboros.capability_evidence import canonical_evidence_root
             record_catalog_limits(canonical_evidence_root(),

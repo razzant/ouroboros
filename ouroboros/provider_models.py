@@ -1121,6 +1121,29 @@ def compute_direct_review_seats(
     return [seats.get(role, seats["main"]) for role in roles]
 
 
+def model_catalog_rows(payload: object, *, server_metadata: bool = False) -> list[dict]:
+    """Only a successful /models listing can replace a route's evidence, including with an empty list.
+
+    Local server metadata also accepts a bare list and models identified by name.
+    """
+    if isinstance(payload, dict):
+        data = payload.get("data") if payload.get("error") is None else None
+    else:
+        data = payload if server_metadata else None
+    if not isinstance(data, list):
+        # An upstream error message may echo the Authorization header.
+        raise ValueError("Provider returned an error or invalid model catalog")
+    rows = []
+    for row in data:
+        if isinstance(row, dict):
+            model = row.get("id") or (row.get("name") if server_metadata else None)
+            if isinstance(model, str) and model.strip():
+                rows.append(row)
+    if data and not rows:
+        raise ValueError("Provider returned no usable model IDs")
+    return rows
+
+
 def image_input_from_modalities(value: Any) -> bool | None:
     """Image input stated by one input-modality list: True/False, or None when it says nothing.
 

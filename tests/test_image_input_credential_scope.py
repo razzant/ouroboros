@@ -108,6 +108,38 @@ def test_a_rotated_key_reads_unknown_without_a_read_while_aliases_of_one_key_sha
     assert not any(key in _store_text(gateway.root) for key in (KEY_A, KEY_B, KEY_C))
 
 
+def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkeypatch):
+    import requests
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_capability_policy import recorded_openrouter_catalog
+    from tests._shared import _PROVIDER_CATALOG_PRISTINE, _restore_provider_catalog
+
+    row = {"id": "vendor/m", **SEES, "context_length": 80000, "supported_parameters": ["tools"],
+           "top_provider": {"max_completion_tokens": 4096}}
+    answer = SimpleNamespace(status_code=200, json=lambda: {"data": [row]})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: answer)
+    _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
+    try:
+        LLMClient._read_openrouter_catalogue()
+        before = _store_text(gateway.root)
+        catalog = recorded_openrouter_catalog()
+        assert catalog[0]["vendor/m"]["context_length"] == 80000
+        assert gateway.recorded == [""]
+        for payload in ({"error": "refused"}, {"error": "refused", "data": [{"id": "other/m"}]},
+                        {}, {"data": None}, {"data": [{"name": "no ID"}]}):
+            answer.json = lambda: payload
+            LLMClient._read_openrouter_catalogue()
+            assert LLMClient._CAPABILITIES_FETCH_OK is False and LLMClient._CAPABILITIES_FAILED_AT
+            assert LLMClient._CONTEXT_LENGTH_CACHE == {"vendor/m": 80000}
+            assert LLMClient._SUPPORTED_PARAMS_CACHE == {"vendor/m": {"tools"}}
+            assert recorded_openrouter_catalog() == catalog
+            assert _store_text(gateway.root) == before
+            assert gateway.recorded == [""]
+    finally:
+        _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
+
+
 def test_openrouter_catalog_stays_public_while_its_refusals_keep_their_key(gateway, monkeypatch):
     import requests
 
