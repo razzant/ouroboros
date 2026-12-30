@@ -62,7 +62,7 @@ from ouroboros import (body_git_store, call_record_fold, delegate_capture_job, d
                        dialogue_conversation_index, dialogue_word_index, drive_pass, evidence_index_retry,
                        historical_retirement, maintenance_jobs, maintenance_retirement, plan_collection_job,
                        record_compression, room_appearances, room_messages, store, store_checkpoint, subagent_metrics,
-                       task_store)
+                       store_bindings, task_store)
 from ouroboros.held_launches import end_held_launches, settle_held_launch, still_ending
 from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, read_job_report, spawn_maintenance_job
 
@@ -370,9 +370,8 @@ def _hot_facts_run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[
     return {"state": str(row.get("state") or "unknown"), "items": int(row.get("done") or 0)}
 
 
-# name -> (due(root, row, store facts, child), run(root, should_stop)); the child runs them in this
-# order. ``child`` is False for the server's look: a job may then decline to be a reason to spawn
-# (it still runs whenever the child runs for another reason).
+# In child order, each job supplies due(root, row, facts, child) and run(root, should_stop).
+# When child=False a job can defer to the next child launched for another reason.
 JOBS: Dict[str, tuple] = {
     # Captures already addressed by the server must not queue behind a history import.
     "delegate_capture": (delegate_capture_job.due, delegate_capture_job.run),
@@ -389,6 +388,7 @@ JOBS: Dict[str, tuple] = {
     "dialogue_conversations": (dialogue_conversation_index.due,
                                _resumable("dialogue_conversations", "ouroboros.dialogue_conversation_index")),
     "hot_facts": (_hot_facts_due, _hot_facts_run),
+    "binding_keys": (store_bindings.index_due, _resumable("binding_keys", "ouroboros.store_bindings", "fill_index")),
     "list_order": (task_store.list_order_due, _resumable("list_order", "ouroboros.task_store", "settle_list_order")),
     "ended_plan_asks": (plan_collection_job.due, plan_collection_job.run),
     "custody_trash": (_trash_due, _trash_run),  # before retirement: a removed drive's bytecode goes in the same pass

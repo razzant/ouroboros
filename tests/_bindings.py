@@ -3,7 +3,8 @@
 ``save_bindings`` replaces the whole map with exactly the given rows (malformed ones included), as a test arranges a
 world; ``load_bindings`` reads every row back with its retained copy; ``break_bindings`` makes the store's bindings
 unreadable the way a failed import records it (every reader then answers typed-unavailable) and ``heal_bindings``
-lifts that. Production code writes through ``projects_registry.bind_task_to_project`` only.
+lifts that; ``_traced`` records every statement ``store.open_store`` transactions run while patched. Production code
+writes through ``projects_registry.bind_task_to_project`` only.
 """
 from __future__ import annotations
 
@@ -45,3 +46,26 @@ def heal_bindings(root: Any) -> None:
     with store.open_store(root, write=True) as txn:
         txn.set_meta(sb.IMPORT, {"state": "done"})
     sb.forget(root)
+
+
+def _traced(monkeypatch, *, steps=None):
+    """Every statement the store's transactions run while patched (``store.open_store``)."""
+    import contextlib
+
+    seen, real = [], store.open_store
+
+    @contextlib.contextmanager
+    def traced(*args, **kwargs):
+        with real(*args, **kwargs) as txn:
+            txn.conn.set_trace_callback(seen.append)
+            if steps is not None:
+                txn.conn.set_progress_handler(lambda: steps.append(1) or 0, 1)
+            try:
+                yield txn
+            finally:
+                if steps is not None:
+                    txn.conn.set_progress_handler(None, 0)
+                txn.conn.set_trace_callback(None)
+
+    monkeypatch.setattr(store, "open_store", traced)
+    return seen

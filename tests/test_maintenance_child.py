@@ -457,6 +457,13 @@ def _setup_job(name, data, monkeypatch):
         write_task_result(data, "older", "completed", result="answer")
         with store.open_store(data, write=True) as txn:  # an older writer left the hot columns unset
             txn.conn.execute("UPDATE tasks SET owner_pause_state=NULL WHERE task_id='older'")
+    elif name == "binding_keys":
+        from ouroboros import store, store_bindings
+
+        store_bindings.prepare(data)
+        with store.open_store(data, write=True) as txn:  # a writer that does not compute the derived keys
+            txn.conn.execute("INSERT INTO task_bindings(task_id,first_seq,seq,facts) VALUES ('older',1,1,'{}')")
+            txn.set_meta(store_bindings.SEQ, 1)
     elif name == "list_order":
         from ouroboros import store
 

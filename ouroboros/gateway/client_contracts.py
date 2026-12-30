@@ -991,7 +991,8 @@ class ChatUploadDeleteResponse(TypedDict):
 class ProjectListResponse(TypedDict):
     """``GET /api/projects``: up to 200 active/deleting projects by newest message (``?all=1``: all).
     ``?id=`` selects an active/deleting project, ``?chat_id=`` the room's active project; no match returns none.
-    Compact ProjectEntry rows as in ``GET /api/state``, including the effective tier and its target."""
+    Compact ProjectEntry rows as in ``GET /api/state``, including the effective tier and its target.
+    Missing ``has_thread_activity`` means that activity is unknown."""
 
     projects: List[ProjectEntry]
     media_recipients: NotRequired[Dict[str, str]]  # one room's read: its own model's word, as ``GET /api/state`` spells it

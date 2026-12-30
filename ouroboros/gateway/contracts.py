@@ -601,7 +601,7 @@ class ProjectClosure(TypedDict):
 
 
 class ProjectEntry(TypedDict, total=False):
-    """Full on create/update (repeat: created false), compact with has_thread_activity on lists."""
+    """Full on create/update (repeat: created false); compact on lists, with an optional has_thread_activity hint."""
 
     id: str
     name: str

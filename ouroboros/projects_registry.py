@@ -364,8 +364,8 @@ def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = Fa
         try:
             with nullcontext() if strict else acquisition_budget(0):  # a display never waits
                 held, row = store_bindings.task_row(drive_root, tid)
-        except StoreError:
-            if strict:
+        except StoreError as exc:
+            if strict or isinstance(exc, store_bindings.UnreadableBinding):
                 raise
             log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
             held, row = False, store_bindings.last_known(drive_root).get(tid)
@@ -1439,10 +1439,6 @@ def _with_dialogue_facts(project: Dict[str, Any], room: Optional[dict],
             "last_active_at": max(str(project.get("last_active_at") or ""), str(facts.get("activity_at") or ""))}
 
 
-def _display_bound_ids(root):
-    return {str(row.get("project_id") or "") for row in store_bindings.display(root).values() if isinstance(row, dict)}
-
-
 def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any = None,
                      project_id: Any = None, include_pinned: bool = False, closed: Optional[bool] = None,
                      oldest_first: bool = False, start: int = 0,
@@ -1455,7 +1451,6 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
 
     cognition = main_cognition()
     addressed = chat_id is not None or project_id is not None
-    bound = None if addressed else _display_bound_ids(drive_root)
     if addressed:
         if chat_id is not None:
             address = int(chat_id)
@@ -1483,7 +1478,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
     elif not addressed and limit is not None:
         start = max(0, int(start))
         projects = projects[start:start + max(1, int(limit))]
-    return _summary_rows(drive_root, projects, facts, cognition, bound=bound, addressed=addressed, main_route=main_route)
+    return _summary_rows(drive_root, projects, facts, cognition, addressed=addressed, main_route=main_route)
 
 
 def _direct_activity(project, room):
@@ -1492,39 +1487,29 @@ def _direct_activity(project, room):
 
 
 def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, addressed=False, activity_complete=None, main_route=None):
-    """Pages supply binding evidence and coverage. Addressed reads warm the display map only on demand."""
-    from ouroboros import dialogue_store as ds
+    """Only quiet rows on the selected page need binding and progress probes."""
+    from ouroboros import room_messages
     from ouroboros.route_choice import following_route
 
-    out, legacy = [], activity_complete is None
+    quiet = [p for p in projects if not _direct_activity(p, facts.get(p["chat_id"]) or {})]
+    if bound is None:
+        bound, complete = store_bindings.display_activity(drive_root, {p["id"] for p in quiet}) if quiet else (frozenset(), True)
+        activity_complete = activity_complete if complete else False
+    # Untimed progress and a read marker both leave a room row. Recheck missing rooms
+    # only when proving coverage here: an import may have committed since the first read.
+    unchecked = {p["chat_id"] for p in quiet if p["id"] not in bound
+                 and (activity_complete is None or facts.get(p["chat_id"]))}
+    active_chats, activity_complete = room_messages.project_activity(
+        drive_root, unchecked, complete=activity_complete, addressed=addressed)
     accounts, main = {}, main_route or (following_route("main") if projects else None)
+    out = []
     for project in projects:
         room = facts.get(project["chat_id"]) or {}
-        active = _direct_activity(project, room)
-        if not active and bound is None:
-            bound = _display_bound_ids(drive_root)
-        active = active or project["id"] in bound
-        if not active and room:
-            # Untimed progress counts. A read marker alone also creates an empty room.
-            active = ds.has_probe_rows(drive_root, "progress", [("chat_id", project["chat_id"])], lower=0, before=None)
-        if not active and activity_complete is None:
-            try:
-                for stream in ds.STREAMS:
-                    ds.require_imported(drive_root, stream)
-                    if ds.range_coverage(drive_root, stream)["gaps"]:
-                        raise ds.StoreError("dialogue history has gaps; room activity is unknown")
-                activity_complete = True
-            except ds.StoreError:
-                if addressed:
-                    raise
-                activity_complete = False  # the old sidebar shows false until activity is known
+        active = _direct_activity(project, room) or project["id"] in bound or project["chat_id"] in active_chats
         out.append({
-            "id": project.get("id"),
-            "name": project.get("name"),
-            "name_is_fallback": has_project_name_fallback(project),
-            "pinned": project.get("pinned") is True,
-            "chat_id": project.get("chat_id"),
-            "working_dir": project.get("working_dir") or "",
+            "id": project.get("id"), "name": project.get("name"),
+            "name_is_fallback": has_project_name_fallback(project), "pinned": project.get("pinned") is True,
+            "chat_id": project.get("chat_id"), "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),
             "model_choice": project_model_choice(project), **project_processing_fields(project, main=main, accounts=accounts),
             **({"processing_main_route": {"model": main[0], "use_local": main[1]}} if addressed else {}),
@@ -1535,7 +1520,7 @@ def _summary_rows(drive_root, projects, facts, cognition, *, bound=None, address
             "routing_generation": int(project.get("routing_generation") or 0),
             "visible_revision": int(project.get("visible_revision") or 0),
             "delete_error": project.get("delete_error") or "",
-            **({"has_thread_activity": active} if active or legacy or activity_complete else {}),
+            **({"has_thread_activity": active} if active or activity_complete else {}),
         })
     return out
 

@@ -12,7 +12,8 @@ import sqlite3
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.project_facts import sanitize_project_id
+from ouroboros import store_binding_index as _index
+from ouroboros.binding_keys import binding_address as binding_address, room_address as room_address
 from ouroboros.utils import machine_json
 
 TABLE, TEXTS = "task_bindings", "binding_texts"
@@ -57,40 +58,32 @@ def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
     return machine_json(value), None, None
 
 
-def room_address(value: Any) -> int:
-    """A room address as a binding names it: an exact positive integer SQLite holds losslessly, else 0 (never
-    coerced: a JSON ``true`` is no chat 1, a value beyond signed 64 bits no room)."""
-    return value if type(value) is int and 0 < value < 2 ** 63 else 0
-
-
-def binding_address(row: Any) -> tuple[str, int]:
-    """The exact Project id and its chat. An id can prove a move even when the address is damaged (0)."""
-    pid = row.get("project_id") if isinstance(row, dict) else None
-    if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
-        return "", 0
-    return pid, room_address(row.get("project_chat_id"))
-
-
 def _columns(value: Any, digest: Optional[str]) -> Tuple[Any, ...]:
     """The projections: the room only when it is a room address (any other legacy value stays in ``facts`` alone,
     never failing the write), and the copy's digest."""
     return (room_address(value.get("project_chat_id") if isinstance(value, dict) else None) or None, digest)
 
 
-def _put(txn: Any, tid: str, value: Any, seq: int, found: bool) -> int:
+def _put(txn: Any, tid: str, value: Any, seq: int, found: bool, *, facts_only: bool = False) -> int:
     """Write one row at ``seq``: its copy once by digest, then in place (the insertion ordinal stays) or new.
+    ``facts_only`` leaves a held row's projections as stored, even when its copy cannot be read.
     Returns the number of copies inserted (0 or 1)."""
     facts, text, digest = _split(value)
+    indexed = _index.prepare_write(txn)
     added = 0
-    if text is not None:
+    if text is not None and not facts_only:
         added = txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)",
                                  (digest, _stored(text))).rowcount
-    if found:
+    if found and facts_only:
+        txn.conn.execute(f"UPDATE {TABLE} SET seq=?, facts=? WHERE task_id=?", (seq, facts, tid))
+    elif found:
         txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
                          "WHERE task_id=?", (seq, *_columns(value, digest), facts, tid))
     else:
         txn.conn.execute(f"INSERT INTO {TABLE} (task_id, first_seq, seq, {', '.join(_COLUMNS)}, facts) "
                          f"VALUES ({', '.join('?' * (4 + len(_COLUMNS)))})", (tid, seq, seq, *_columns(value, digest), facts))
+    if indexed:
+        _index.wrote(txn, tid, facts)
     return added
 
 
@@ -149,7 +142,7 @@ class _Rows:
         """``(task id, row, intact)`` in insertion order; a row whose copy is missing or damaged is not intact."""
         out = []
         for record in self.tuples():
-            task_id, value, digest = str(record[0]), json.loads(record[3]), record[4]
+            task_id, value, digest = str(record[0]), _index.decode_facts(record[3]), record[4]
             try:
                 text = _decoded(record[5], record[6]) if digest and record[5] in ("text", "blob") else None
             except ValueError:  # bytes no surrogatepass decoding gives back: this row's copy, not the read, is damaged

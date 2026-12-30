@@ -211,6 +211,35 @@ def project_snapshot(root: Any, chat_ids: Iterable[int]) -> Tuple[Optional[Dict[
     return _dates_by_chat(dates, revision, wanted), facts
 
 
+def project_activity(root, unchecked: set[int], *, complete: Optional[bool], addressed: bool) -> tuple[set[int], bool]:
+    """Probe quiet Projects together. Only an imported, gap-free snapshot proves inactivity.
+    Pages already checked coverage before reading their facts. Other lists recheck missing rooms
+    alongside coverage: an archive import can commit while the caller reads bindings."""
+    from ouroboros import dialogue_store as ds
+
+    active_chats = set()
+    if unchecked:
+        sql = ("SELECT rooms.chat_id FROM json_each(?) AS q CROSS JOIN rooms ON rooms.chat_id=q.value "
+               "WHERE rooms.revision OR rooms.last_seq IS NOT NULL OR rooms.activity_at<>'' OR EXISTS("
+               "SELECT 1 FROM dialogue INDEXED BY dialogue_room WHERE stream='progress' "
+               "AND dialogue.chat_id=rooms.chat_id AND seq>=0 AND seq<?)")
+        encoded, upper = json.dumps(sorted(unchecked)), ds._bound(None)
+        try:
+            with ds.transaction(root, write=False) as conn:
+                active_chats.update(int(r[0]) for r in conn.execute(sql, (encoded, upper)))
+                if complete is None and not unchecked.issubset(active_chats):
+                    for stream in ds.STREAMS:
+                        ds._raise_unimported(ds._unimported(conn, root, stream, 0, upper))
+                        if ds._gaps(conn, stream, 0, upper):
+                            raise ds.StoreError("dialogue history has gaps; room activity is unknown")
+                    complete = True
+        except ds.StoreError:
+            if addressed:
+                raise
+            complete = False
+    return active_chats, bool(complete)
+
+
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
     """A Project's list time and what it is: ``(its newest message's time, "message")``, or ``(its creation,
     "created")`` while it has none. One pair, so a first message stamped in its room's creation second still moves it."""

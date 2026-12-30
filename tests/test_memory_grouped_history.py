@@ -356,6 +356,18 @@ def test_a_moved_row_stays_in_one_room_when_only_an_address_read_succeeded(root,
     assert facts.rooms("reader01") == facts.bindings.get("reader01", 0) == 0
     assert inventory.membership_facts(root).rooms("reader01") == chat
 
+    _put(root, _row(2, "Direct Main"))
+    create_project(root, "other")
+    bind_task_to_project(root, "unrelated", "other", origin={"absent": "system"})
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bindings SET facts='{' WHERE task_id='unrelated'")
+    store_bindings.forget(root)
+    for scope in (nullcontext(), store_bindings.read_before(root)):
+        with scope:
+            gaps = set()
+            visible = [entry.row["text"] for entry in chat_chain.room_rows(root, 1, gaps=gaps)]
+            assert (visible, gaps) == (["Direct Main"], {"rooms_unreadable_lineage"})
+
 
 def test_a_stale_map_names_the_gap_even_when_the_destination_lost_every_row(root, monkeypatch):
     from ouroboros import owner_words, store, store_bindings

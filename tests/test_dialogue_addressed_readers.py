@@ -870,11 +870,106 @@ def test_the_sidebar_keeps_every_project_while_the_archive_imports(tmp_path):
                                                              "chat_id": 1, "text": "old"}]})
     di.cutover(tmp_path)  # the archive segment is planned, not imported yet
     listed = projects_summary(tmp_path)
-    assert [row["id"] for row in listed] == [quiet["id"]] and listed[0]["has_thread_activity"] is False
+    assert [row["id"] for row in listed] == [quiet["id"]] and "has_thread_activity" not in listed[0]
     with pytest.raises(ds.StoreMigrating):  # the addressed room still answers its typed outcome
         projects_summary(tmp_path, chat_id=quiet["chat_id"])
     di.run_dialogue_import(tmp_path)
     assert projects_summary(tmp_path, chat_id=quiet["chat_id"])[0]["has_thread_activity"] is False
+
+
+def test_project_openings_read_only_the_requested_lens_in_binding_order(tmp_path, monkeypatch):
+    from ouroboros import store, store_binding_index, store_bindings
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.project_dialogue import source_refs_for_project
+
+    def opening(name):
+        row = owner(name, text=f"Opening words of {name}")
+        ds.append(tmp_path, "chat", row)
+        return owner_row_source(row)[0]
+
+    def bound(chat, ref=None, **facts):
+        return {"project_id": "alpha", "project_chat_id": chat, **({"source_ref": ref} if ref else {}), **facts}
+
+    exact, spelled, late, other, older = map(opening, ("exact", "spelled", "late", "other", "older"))
+    older.pop("row_sha256")  # a partial address must still resolve to one original
+    save_bindings(tmp_path, {"bindings": {
+        "late": bound(101),
+        "other": bound(202, other),
+        "spelled": bound("101", spelled),
+        "older": bound(101, older),
+        "lost": bound(101, {**older, "client_message_id": "nobody"}),
+        "hidden": bound(101, exact, source_projectable=False),
+        "damaged": bound(101, {**exact, "row_sha256": "damaged"}),
+        "unplaced": bound([101], exact),
+        "roomless": bound(None, exact),
+        "null": None,
+        "exact": bound(101, exact),
+    }})
+    store_bindings.bind(tmp_path, {"task_id": "late", **bound(101)}, {"source_ref": late})
+    expected = {101: [late, spelled, older, exact], 202: [other], 0: [exact]}
+    decode = store_binding_index.decode_facts
+
+    def decode_own(raw):
+        row = decode(raw)
+        assert row["project_chat_id"] in (101, "101")  # even a cold lookup leaves other rooms unread
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_binding_index, "decode_facts", decode_own)
+        assert source_refs_for_project(tmp_path, 101) == expected[101]
+    assert source_refs_for_project(tmp_path, "101") == expected[101]
+    assert source_refs_for_project(tmp_path, "no room") == []
+    whole = store_bindings.projection(tmp_path)
+    for chat, refs in expected.items():
+        assert source_refs_for_project(tmp_path, chat) == refs
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "open_store", lambda *a, **kw: pytest.fail("the caller holds its map"))
+            assert source_refs_for_project(tmp_path, chat, bindings=whole) == refs
+            assert source_refs_for_project(tmp_path, chat, bindings={}) == []
+
+
+def test_project_openings_keep_the_operations_map_or_its_read_error(tmp_path, monkeypatch):
+    from ouroboros import store, store_bindings
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.project_dialogue import source_refs_for_project
+    from tests._bindings import break_bindings
+
+    ref, _ = owner_row_source(owner())
+    save_bindings(tmp_path, {"bindings": {"task": {"project_chat_id": 101, "source_ref": ref}}})
+
+    def locked(*args, **kwargs):
+        pytest.fail("a read under the lock must use the preloaded bindings")
+
+    with store_bindings.read_before(tmp_path), monkeypatch.context() as patch:
+        patch.setattr(store, "open_store", locked)
+        held = store_bindings.projection(tmp_path)
+        assert source_refs_for_project(tmp_path, 101) == [ref]
+    with store_bindings.one_read():
+        assert source_refs_for_project(tmp_path, 101) == [ref]
+        save_bindings(tmp_path, {"bindings": {}})  # another writer's commit
+        assert source_refs_for_project(tmp_path, 101) == [ref]
+    assert source_refs_for_project(tmp_path, 101) == []
+    break_bindings(tmp_path)
+    with pytest.raises(store.StoreMigrating):
+        source_refs_for_project(tmp_path, 101)
+    with store_bindings.read_before(tmp_path), monkeypatch.context() as patch:
+        patch.setattr(store, "open_store", locked)
+        with pytest.raises(store.StoreMigrating):
+            source_refs_for_project(tmp_path, 101)
+        assert source_refs_for_project(tmp_path, 101, bindings=held) == [ref]
+
+
+def test_a_damaged_digest_leaves_no_older_identity_to_match():
+    from ouroboros.project_dialogue import _source_ref_identity, owner_message_ref_is_valid
+
+    ref = {"chat_id": 1, "client_message_id": "one", "ts": "then", "text_sha256": "a" * 64}
+    older = (1, "one", "then", "a" * 64)
+    assert _source_ref_identity(ref) == older
+    assert _source_ref_identity({**ref, "row_sha256": "b" * 64}) == (*older, "b" * 64)
+    for damaged in ("damaged", "B" * 64, "", None):
+        broken = {**ref, "row_sha256": damaged}
+        assert _source_ref_identity(broken) is None
+        assert not owner_message_ref_is_valid(broken)
 
 
 def test_a_pre_identity_project_opening_resolves_to_its_one_original_and_refuses_a_rival(tmp_path, monkeypatch):
