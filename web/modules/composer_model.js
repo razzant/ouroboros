@@ -43,7 +43,10 @@ import { RULES_MARK } from './model_list.js';
 import { askForRules, routingOf, rulesFacts, rulesNote, rulesState, waits } from './model_routing.js';
 import { openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
-import { confirmChatUltrafast, resolvedTier, routeTiers, tierExplanation, tierNamed, tierWord } from './processing_choice.js';
+import {
+    acceleratedTier, confirmChatUltrafast, heldTierWords, processingTarget, resolvedTier, routeTiers,
+    tierExplanation, tierNamed, tierOnRoute, tierWord,
+} from './processing_choice.js';
 import { modalNotice } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -110,8 +113,8 @@ export function createModelControl({
     // `main` is what Main the role is now (the state body's `main_route`), `choice` the room's own model for new work
     // (`projects[].model_choice`; the Main chat's is `main_chat.model_choice`) and `tier` its own processing tier
     // (`processing_choice`, '' = Default).
-    // `withheld`: the Main chat's saved Ultrafast names another model or account than its new work runs on now
-    // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
+    // `withheld`: a saved tier the server could not apply here. `target` witnesses the displayed ordinary destination
+    // for a new choice, never the origin of the saved tier. `keepsChat`: whether the running server keeps the Main chat's own model
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
     // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
     // `recipients`: the state body's `media_recipients`, an opaque word per shown route naming where its original goes;
@@ -121,7 +124,7 @@ export function createModelControl({
     // then say it).
     // `routing`: the model rules as the state body says them (model_routing.js `routingOf`), null for a server without
     // them; `name` is this room's in its owner's words.
-    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: false, keepsChat: null,
+    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: '', target: undefined, keepsChat: null,
         computers: null, recipients: {}, ownRecipients: {}, mainAccount: null, routing: null, name: '', saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
@@ -182,13 +185,54 @@ export function createModelControl({
     // A confirmed pick of Rules is a distinct way to start, even if the last state read knew only its fallback.
     const sameStart = (choice, before) => (choice.kind === 'rules' ? sameChoice(choice, before) : sameModel(choice, before));
     const tiers = () => store.tiers?.() || null;
+    // Rules keep an ordinary model beside them. Fast can be chosen for its connection before a rule picks a lead.
+    const ordinaryChoice = () => state.choice.fallback || state.choice;
+    const beside = () => routeOf(ordinaryChoice());
+    const snapshot = () => JSON.stringify([state.choice, routeKey(beside()), state.target, state.tier, state.withheld, state.tierCopied]);
+    const changed = 'This chat changed. Check the model and processing tier before sending.';
+    const matches = (reply) => state.target === processingTarget(reply) && state.tier === reply.processing_choice
+        && state.withheld === (reply.processing_withheld || '') && state.tierCopied === Boolean(reply.processing_choice_copied);
+    function readTier(room, before = beside(), projectedMain = null) {
+        const target = processingTarget(room);
+        if (state.target !== undefined && target === undefined) {
+            invalidateTarget();
+            return;
+        }
+        // An addressed read can verify the displayed Main, never replace it. Without that
+        // evidence keep only the same token on the same route: Rules can switch from a named
+        // fallback to Main without changing the token, while the displayed Main is still older.
+        const unpaired = target !== undefined && ordinaryChoice().kind === 'main' && (projectedMain
+            ? !sameRoute(projectedMain, state.main)
+            : target !== state.target || !sameRoute(before, beside()));
+        state.target = target;
+        state.tier = state.choice.kind === 'rules' && room.processing_choice === 'ultrafast' ? '' : String(room.processing_choice || '');
+        state.withheld = !state.tier && acceleratedTier(room.processing_withheld) ? room.processing_withheld : '';
+        state.tierCopied = Boolean(room.processing_choice_copied);
+        if (unpaired || target === '') holdAcceleration();
+    }
+    function holdAcceleration() {
+        state.target = '';
+        if (acceleratedTier(state.tier)) {
+            state.withheld = state.tier;
+            state.tier = '';
+        }
+    }
+    // A partial read or an older model receipt can move the route without its tier projection. Wait for the pair.
+    function invalidateTarget() {
+        if (state.target !== undefined) state.target = '';
+        if (state.tierCopied || acceleratedTier(state.tier)) state.tier = '';
+        state.tierCopied = false;
+        state.withheld = '';
+    }
     // The tier this room's new work takes: its own, else Main's for what follows Main, else the default one.
     const resolved = () => resolvedTier({ choice: state.tier, follows: follows(), tiers: tiers() });
     // The tier a pick would run on here, for the catalog's price beside it (a catalog price is Standard's). The row
     // current now changes nothing when pressed, so it keeps the tier work here runs on: Main's where that follows.
     // A copied room tier (`state.tierCopied`) drops on picking another model or Main, so other rows price without it.
     const tierOf = (route, { main = false, current = false } = {}) => (current ? resolved()
-        : (!state.tierCopied && state.tier) || resolvedTier({ follows: main, tiers: tiers() }));
+        // A held acceleration could resume on a different row. Suppress the catalog's Standard price until read.
+        : (!state.tierCopied && (state.withheld || tierOnRoute(state.tier, beside(), route)))
+            || resolvedTier({ follows: main, tiers: tiers() }));
     const describe = (route) => (route ? describeRoute(store.index(), route, { tier: resolved() }) : null);
     // A server engine's computer by its saved name: as the state body names it now (a rename reaches it first), else as
     // the window's catalog read named it (the list's words), else by its id; '' for a route on no server engine.
@@ -202,7 +246,7 @@ export function createModelControl({
         detail: store.detail?.(route) || null, sourceLabel: describe(route)?.sourceLabel });
     // The open sheet asks once for its route's own endpoints, and again when the route under it changes.
     function syncDetail() {
-        const route = shown();
+        const route = beside();
         // Asked again when the held answers were dropped (a connection changed under the same routed value).
         const asking = `${route?.model}|${store.detailEpoch?.() ?? ''}`;
         if (!sheet || !route || asking === detailAsked) return;
@@ -254,7 +298,7 @@ export function createModelControl({
         const model = ruled() ? tr('model.row.rules', 'By my rules') : said ? said.short : '—';
         if (value.textContent !== model) value.textContent = model;
         // A tier other than Standard is said beside the model, closed too (owner 12.11: the word only when not Standard).
-        const tier = resolved();
+        const tier = ruled() && acceleratedTier(resolved()) ? '' : resolved();
         const tierText = tierNamed(tier) ? tierWord(tier) : '';
         if (tierWordEl.textContent !== tierText) {
             tierWordEl.textContent = tierText;
@@ -317,22 +361,26 @@ export function createModelControl({
         return account ? fmt('Follows Settings › Models · {model} · account {account}', { model, account })
             : fmt('Follows Settings › Models · {model}', { model });
     }
-    function scopeWords() {
+    function scopeWords(view) {
         const tier = resolved();
         const state_ = state.tier || !tier ? tierWord(tier)
             : fmt(follows() ? 'Default · {tier} as Main' : 'Default · {tier}', { tier: tierWord(tier) });
-        // The tier a work runs on, its own or Default's (Main's included), reaches its new subagents without one
-        // (owner 13.11).
-        const scope = !isMain ? tr('processing.scope.room_helpers', 'for new work here and its new subagents without a tier of their own; running work keeps its own')
-            // The Main chat's Ultrafast stands on the one route it was asked for, and no room copies it. On a
-            // work carries it from the first call; API work must still use the same connection.
-            : state.withheld ? tr('processing.scope.chat_ultrafast_withheld', 'The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.')
+        const scope = state.withheld ? heldTierWords(state.withheld, view)
+            : isMain && tier === 'fast'
+                ? tr('processing.scope.chat_fast', 'for new work here and its new subagents without their own tier, only on this connection. A new room copies it. Running work keeps its tier.')
+            : acceleratedTier(tier) && !(isMain && state.tier === 'ultrafast')
+                ? tr('processing.scope.chat_connection', 'for new work here and its new subagents without their own tier, only on this connection. Running work keeps its tier.')
+            : !isMain ? tr('processing.scope.room_helpers', 'for new work here and its new subagents without a tier of their own; running work keeps its own')
             : state.tier === 'ultrafast' && profiled() ? tr('processing.scope.chat_ultrafast_profile', 'for new work here, on its own calls to this model and profile from the first one; no new room copies it, running work keeps its own')
             : state.tier === 'ultrafast' ? tr('processing.scope.chat_ultrafast', 'for new work here, on calls to this model through the confirmed destination; no new room copies it, running work keeps its own')
             // A new room copies the Main chat's visible ordinary tier once (never Ultrafast; `new_room_choice`).
             : !state.tier && !(follows() && tier && tier !== 'ultrafast') ? tr('processing.scope.chat_default', 'for new work here and its new subagents without a tier of their own; a new room starts on Default for its own model, running work keeps its own')
                 : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
-        return `${state_} · ${scope}`;
+        const fallback = ruled() && describe(beside());
+        const rule = fallback && view.target !== '' ? fmt('Rules can use Fast on models on the fallback’s connection: {source}.',
+            { source: fallback.sourceLabel }) : '';
+        const caption = [state_, scope].filter(Boolean).join(' · ');
+        return rule ? `${caption}${/[.!?]$/.test(caption) ? ' ' : '. '}${rule}` : caption;
     }
     // Whether a route's accounts are a subscription's own, this computer's or a server engine's (a pin names one of them).
     const subscribed = (route) => /^(subscription|remote):/.test(routeSource(route));
@@ -343,11 +391,13 @@ export function createModelControl({
     const mediaRoute = () => (state.choice.kind === 'model' && ownRemote() ? shown() : null);
     // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
     const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
-    // Under the rules a tier is asked of whichever allowed model leads, so each tier says what all of them say; Ultrafast
-    // is confirmed for one destination, which the rules do not name, so it is not offered.
+    // Rules may choose any allowed model. Fast is set on the ordinary fallback, even if no rule names it.
     function rulesTiers() {
+        const route = beside();
+        const fallback = tiersOf(route, ordinaryChoice().kind === 'main' ? mainAccount(route) : '');
         const each = (state.routing?.policy?.options || []).map((option) => tiersOf(normalizeRoute(option), ''));
         const supportOf = (tier) => {
+            if (tier === 'fast') return fallback.supportOf(tier);
             const said = new Set(each.map((one) => one.supportOf(tier)));
             return said.size === 1 ? [...said][0] : said.has('listed') || said.has('some') ? 'some' : 'unknown';
         };
@@ -355,15 +405,16 @@ export function createModelControl({
         return { supportOf, carries: () => false, priceOf: () => '', accountLabel: '', unsent: () => false,
             ordinaryDefault: each.length > 0 && each.every((one) => one.ordinaryDefault),
             explain: (tier) => [tierExplanation(tier, { support: 'listed' }),
-                tier && tier !== 'standard' && supportOf(tier) !== 'listed' ? partly : ''].filter(Boolean).join(' ') };
+                tier && tier !== 'standard' && (tier === 'fast' || supportOf(tier) !== 'listed') ? partly : ''].filter(Boolean).join(' ') };
     }
     const tierView = () => {
         const view = ruled() ? rulesTiers() : tiersOf(shown());
-        return { choice: state.tier, copied: state.tierCopied, resolved: resolved(), busy: Boolean(state.tierSaving),
-            scope: scopeWords(), ...view, ...(state.choice.kind === 'rules' && {
+        const strip = { choice: state.tier, copied: state.tierCopied, withheld: state.withheld, target: beside() ? state.target : '',
+            resolved: resolved(), busy: Boolean(state.tierSaving || state.saving), ...view, ...(state.choice.kind === 'rules' && {
                 supportOf: (tier) => tier === 'ultrafast' ? 'unlisted' : view.supportOf(tier),
                 carries: (tier) => tier !== 'ultrafast' && view.carries(tier),
             }) };
+        return { ...strip, scope: scopeWords(strip) };
     };
     // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
     // that route says of it and what it is listed at where that is told. The answer is what was asked about, by
@@ -425,6 +476,10 @@ export function createModelControl({
         el.dataset.disabled = 'true';
         state.saving = (async () => {
             try {
+                // A tier tap followed by a model pick (including Rules) is two writes in that order.
+                if (state.tierSaving) await state.tierSaving;
+                if (state.destroyed) return false;
+                const seen = snapshot();
                 // A model on a server engine: the server names what goes there and the owner answers on this same write
                 // (recipient_disclosure.js), for this room or this chat alone; Cancel saves and arms nothing.
                 const sent = scoped(choice);
@@ -436,19 +491,16 @@ export function createModelControl({
                 const said = choice.kind === 'rules' || saved?.kind === 'rules' ? saved?.kind === choice.kind : saved?.kind === 'main' || normalizeRoute(saved);
                 const token = String(reply?.choice_token || '');
                 if (reply?.ok !== true || !said || (choice.kind === 'rules' && !token)) throw new Error('The server did not confirm the model.');
+                if (state.target !== undefined && seen !== snapshot()
+                    && !(sameChoice(state.choice, normalizeChoice(saved)) && matches(reply))) throw new Error(changed);
                 // Settings can confirm this revision while the composer is suspended and takes no state snapshots.
                 // The room's positive reply binds it to this pick; keep a more recent observation if one did arrive.
                 if (rulesFromSettings && state.routing === routingBeforePost) state.routing = rulesFromSettings;
+                const previousRoute = beside();
                 state.choice = normalizeChoice(saved);
                 state.ownRecipients = { ...reply.media_recipients };
-                if (Object.hasOwn(reply, 'processing_choice')) {
-                    state.tier = String(reply.processing_choice || '');
-                    state.tierCopied = Boolean(reply.processing_choice_copied);
-                }
-                if (state.choice.kind === 'rules') {
-                    if (state.tier === 'ultrafast') state.tier = '';
-                    state.withheld = false;
-                }
+                if (Object.hasOwn(reply, 'processing_choice')) readTier(reply, previousRoute);
+                else invalidateTarget();
                 state.lastOk = true;
                 if (mediaScope) showMediaSharingSaved(el, showToast);  // no pick: what the next message is sent as stands
                 else {
@@ -521,9 +573,11 @@ export function createModelControl({
     /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
     function chooseTier(tier) {
         if (state.tierSaving || state.destroyed) return state.tierSaving;
-        if (tier === 'ultrafast' && state.choice.kind === 'rules') return Promise.resolve(false);
+        if (state.saving || (tier === 'ultrafast' && state.choice.kind === 'rules')) return Promise.resolve(false);
         const say = modalNotice(sheet?.el, showToast);  // named at the press: the sheet it was pressed in, never a later one
         if (serverOlder(say)) return Promise.resolve(false);
+        const target = state.target, seen = snapshot();
+        if (acceleratedTier(tier) && (!beside() || target === '')) return Promise.resolve(false);
         let settle = () => {};
         state.tierSaving = new Promise((resolve) => { settle = resolve; });
         sheet?.paint();  // the strip shows the save in flight before it is sent
@@ -533,15 +587,39 @@ export function createModelControl({
             try {
                 const asked = isMain && tier === 'ultrafast' ? await confirmUltrafast(say) : null;
                 if (isMain && tier === 'ultrafast' && !asked) return;
-                const reply = await saveTier(scoped({ processing: tier, ...(asked ? { confirmed: asked } : {}) }));
+                if (seen !== snapshot()) throw new Error(changed);
+                const guarded = acceleratedTier(tier) && Boolean(target);
+                const reply = await saveTier(scoped({ processing: tier, ...(guarded ? { if_target: target } : {}),
+                    ...(asked ? { confirmed: asked } : {}) }));
                 if (state.destroyed) return;
-                if ((reply?.project_id || '') !== projectId || reply?.ok !== true) throw new Error('The server did not confirm the tier.');
-                state.tier = String(reply.processing_choice || '');
-                state.tierCopied = false;
-                state.withheld = false;  // the answer of a save is what stands now
+                if ((reply?.project_id || '') !== projectId || reply?.ok !== true) {
+                    throw new Error('The server did not confirm the tier.');
+                }
+                // A concurrent state read may already show this write, or another window's later choice.
+                if (seen !== snapshot() && !matches(reply)) throw new Error(changed);
+                // Default and portable tiers can be saved while the route is unconfirmed. Their
+                // receipt settles the choice, but cannot re-enable acceleration on the old model.
+                const saved = state.target === '' ? { ...reply, processing_target: '' } : reply;
+                if (typeof saved.processing_choice !== 'string' || (target !== undefined && processingTarget(saved) === undefined)) {
+                    invalidateTarget();
+                    throw new Error('The server did not confirm the tier.');
+                }
+                const landedTarget = processingTarget(saved);
+                if (landedTarget !== undefined && landedTarget !== state.target) {
+                    // A guarded save named the displayed target. Publishing that same payer may
+                    // change its token (e.g. the first durable API revision), not the model.
+                    if (!guarded || !landedTarget || saved.processing_choice !== tier || seen !== snapshot()) {
+                        invalidateTarget();
+                        throw new Error(changed);
+                    }
+                    state.target = landedTarget;
+                }
+                readTier(saved);
+                if (target !== undefined && state.tier !== tier) throw new Error(changed);
                 haptic('tick');
                 ok = true;
             } catch (error) {
+                if (error?.status === 409 && target && seen === snapshot()) holdAcceleration();
                 if (!state.destroyed) say(error?.message || 'Could not change the processing tier.', 'error', { translate: error?.status === undefined || 'server' });
             } finally {
                 state.tierSaving = null;
@@ -698,13 +776,15 @@ export function createModelControl({
             return !effort ? '' : effort.fixed ? tx('Kimi: fixed effort.') : level ? fmt('Kimi: {level}.', { level: effortLabel(level) }) : '';
         },
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
-         *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a
-         *  field keeps what was last read. */
+         *  server engines (`computers`). A partial body keeps the last known model until the room is read. */
         syncState(data) {
             if (state.destroyed || !data) return;
             if (data.computers !== undefined) state.computers = computersOf(data);
             if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
             const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
+            // An unlisted Project still awaits its own read. Main chat can prove the server
+            // supports targets, but its token never belongs to this Project.
+            if (state.target === undefined && processingTarget(data.main_chat) !== undefined) state.target = '';
             if (data.main_route && data.media_recipients) {
                 state.recipients = { ...data.media_recipients };
                 state.mainAccount = typeof data.main_account === 'string' ? data.main_account : null;
@@ -719,28 +799,27 @@ export function createModelControl({
             }
             // Main moves on its own: a save in flight answers for this room's choice alone, and its answer is judged
             // against Main as it is by then (`saveChoice`), so Main's route is read whatever is saving.
-            const main = normalizeRoute(data.main_route);
+            const before = beside(), main = normalizeRoute(data.main_route);
             if (main) state.main = main;
-            if (!state.saving) {
-                if (room) state.choice = normalizeChoice(room.model_choice);
-                if (typeof room?.name === 'string') state.name = room.name;
-                if (room && !state.tierSaving) {
-                    state.tier = String(room.processing_choice || '');
-                    if (state.choice.kind === 'rules' && state.tier === 'ultrafast') state.tier = '';
-                    state.tierCopied = Boolean(room.processing_choice_copied);
-                    state.withheld = !projectId && state.choice.kind !== 'rules' && room.processing_withheld === 'ultrafast';
-                }
+            if (room && (!state.saving || processingTarget(room) !== undefined)) {
+                state.choice = normalizeChoice(room.model_choice);
+                if (typeof room.name === 'string') state.name = room.name;
+                readTier(room, before, room.processing_main_route || main);
+            } else if (before && !sameRoute(before, beside())) {
+                if (state.target === undefined) invalidateTarget();
+                else holdAcceleration();
             }
             render();
             onNewWork();  // another window's change of this room's model voids a pick made here (`newWork.armed`)
         },
         hasPendingSave: () => Boolean(state.saving || state.tierSaving),
-        /** Resolves once the saves settled: true unless a model save in flight was refused (a refused tier keeps the
-         *  old one and says so; an earlier refusal already said its own). */
+        /** Send owns every write it waits through. A refusal leaves the draft for a later explicit Send. */
         pendingSave: async () => {
-            const model = state.saving;
-            await state.tierSaving;
-            return model ? model : true;
+            let ok = true;
+            while (state.saving || state.tierSaving) {
+                if ((await Promise.all([state.saving, state.tierSaving])).includes(false)) ok = false;
+            }
+            return ok;
         },
         /** The capsule's one save path: a route, null to follow Main, or the rules. */
         pick, pickRules,

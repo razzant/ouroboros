@@ -135,6 +135,15 @@ test('the facts beside the two levels name what really checks and who re-checks'
     assert.equal(agentRowHandle('packet_checker', settings), 'gpt-5.6');
     assert.equal(secondCheckWords(recheck, settings), 'gpt-5.6 (from Agents)');
     assert.equal(safetyFacts(settings).secondCheck, 'gpt-5.6 (from Agents)');
+    const fastLegacy = (fastState) => ({
+        ...settings,
+        OUROBOROS_SUBAGENTS: { ...settings.OUROBOROS_SUBAGENTS, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => (
+            item.subagent_id === 'packet_checker' ? { ...item, processing_preference: 'fast' } : item)) },
+        _meta: { ...settings._meta, available_subagents: { fast: { packet_checker: fastState } } },
+    });
+    assert.equal(safetyFacts(fastLegacy('active')).secondCheck, 'gpt-5.6 · Fast (from Agents)');
+    assert.equal(safetyFacts(fastLegacy('held')).secondCheck, 'gpt-5.6 · Fast · inactive (from Agents)');
+    assert.equal(safetyFacts(fastLegacy('unbound')).secondCheck, 'gpt-5.6 · Fast · inactive (from Agents)');
     assert.equal(safetyFacts({ ...settings, OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic::claude-opus-5.5', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard' }).secondCheck,
         'claude-opus-5.5 · standard');
     const unmarked = { enabled: true, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };

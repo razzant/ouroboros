@@ -653,6 +653,15 @@ def colab_update_bootstrap(ready: threading.Event, done: threading.Event, error:
             log.warning("Colab bootstrap could not smoke the providerless checkout", exc_info=True)
 
 
+def begin_settings_tier_boot(root: pathlib.Path, body_stop: threading.Event) -> None:
+    """Sample the update marker once, before boot or Settings writes any settings bytes."""
+    from ouroboros.server_process import server_source_baseline
+    from ouroboros.settings_tier_boot import begin, read_marker
+
+    status, transaction = read_marker()
+    begin(root, body_stop, status, transaction, server_source_baseline())
+
+
 def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Optional[tuple]:
     """Use only this lifespan's init outcome and store handoff. Colab also requires its entry source witness;
     providerless smoke can qualify Update, never adoption. Missing evidence spends no update attempt."""
@@ -691,6 +700,10 @@ def finalize_boot_update(server, finalize, *, colab, body_stop, stopping) -> Opt
         return result
 
     result = observe_boot(finish, ready=ready, bootstrap_ok=bootstrap_ok, body_stop=body_stop, halted=stopping)
+    if not stopping():
+        from ouroboros.settings_tier_boot import confirm
+
+        confirm(body_stop, result or {})
     return None if stopping() else (result, handoff, ready, bootstrap_ok, adopted)
 
 

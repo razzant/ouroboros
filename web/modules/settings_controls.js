@@ -1,6 +1,7 @@
 import { APP_SETTINGS_ORIGIN, apiClient, withinRequestLifetime } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './consciousness_api.js';
+import { withRecovery } from './processing_recovery.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { isDoorId, leadsToRoom, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
@@ -115,7 +116,7 @@ export function onSettingsRead(listener, failed) {
 
 // A settled Models row is metadata. Only an unresolved job needs the write proof and a live editor's callback.
 const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: row.keys, receiptKeys: row.receiptKeys,
-    codec: row.codec, roleOptions: row.roleOptions } : row;
+    codec: row.codec, roleOptions: row.roleOptions } : row.processingRecovery ? { ...row, processingRecovery: {} } : row;
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
@@ -348,6 +349,35 @@ function effectOf(row) {
     return EFFECT_ORDER[ranks.length ? Math.max(...ranks) : 3];
 }
 
+const CONNECTION_REV_RE = /^[0-9a-f]{24}$/;
+
+/** Advance displayed connection revisions only from this writer's committed Fast receipt verified against `proof`. */
+export function receiptConnectionRevisions(connections, receipt, { proof = null, tierKey = '', beforeToken = '' } = {}) {
+    if (!Array.isArray(connections) || !receipt || typeof receipt !== 'object' || receipt.observed
+        || receipt.saved === false || receipt.saved === null || receipt.no_changes === true
+        || receipt.state === 'unchanged' || receipt.code === 'no_changes') return connections;
+    const transitions = receipt.connectionRevisions ?? receipt.connection_revisions, changes = receipt.changes;
+    const tierToken = tierKey ? changes?.[tierKey]?.token : '';
+    if (!transitions || typeof transitions !== 'object' || Array.isArray(transitions)
+        || !changes || typeof changes !== 'object' || Array.isArray(changes)
+        || !tierKey || typeof tierToken !== 'string' || !tierToken
+        || (beforeToken && tierToken === beforeToken)
+        || proof?._meta?.tokens?.[tierKey] !== tierToken) return connections;
+    let moved = false;
+    const next = [];
+    for (const row of connections) {
+        const id = String(row?.id || ''), current = String(row?.revision || '');
+        const step = id && Object.hasOwn(transitions, id) ? transitions[id] : undefined;
+        if (step === undefined) { next.push(row); continue; }
+        const replacement = typeof step?.new === 'string' ? step.new : '';
+        if (!current || step?.old !== current || replacement === current || !replacement.startsWith(`${id}#`)
+            || !CONNECTION_REV_RE.test(replacement.slice(id.length + 1))) return connections;
+        moved = true;
+        next.push({ ...row, revision: replacement });
+    }
+    return moved ? next : connections;
+}
+
 /** The server's answer to a write that landed, as an Outcome. `changes` is the receipt (old, new, token per key);
  *  without it (an older server, `receipt: 'unavailable'`) the outcome carries no old value and no token. */
 function savedOutcome(row, value, data = {}) {
@@ -369,6 +399,9 @@ function savedOutcome(row, value, data = {}) {
         withheld: entries.find((entry) => entry?.withheld)?.withheld || '' };
     if (row.codec === 'modelKeys') outcome.changes = changes;
     if (typeof data.connection_edit === 'string') outcome.connectionEdit = data.connection_edit;
+    if (data?.connection_revisions && typeof data.connection_revisions === 'object' && !Array.isArray(data.connection_revisions)) {
+        outcome.connectionRevisions = data.connection_revisions;
+    }
     if (receipt && !outcome.withheld) {
         // A key the receipt does not name did not change: it was what the last read showed, and nothing of it landed.
         const now = currentValue(row);
@@ -403,7 +436,7 @@ function failureOutcome(row, value, error) {
     const details = bare(words.details) && bare(words.details) !== bare(words.text) ? words.details : '';
     const base = { effect: effectOf(row), withheld: '', message: said, details, code };
     if (error?.status === 409 && code === 'settings_changed_elsewhere') return { ...base, state: 'changed_elsewhere',
-        code: body.reason_code || code, refusedBeforeWrite: body.saved === false };
+        code: body.reason_code || code, refusedBeforeWrite: body.saved === false && !error.riskAsked };
     if (settingsWriteFailure(error).unknown) return { ...base, state: 'unknown' };
     if (body.saved !== true) return { ...base, state: 'refused' };
     const failed = body.post_commit_failed ? fmt('The {step} step failed afterwards.', { step: body.post_commit_failed }) : said;
@@ -416,18 +449,26 @@ function failureOutcome(row, value, error) {
 const refusal = (row, message, code = 'invalid_value') => ({ state: 'refused', effect: effectOf(row), withheld: '', message, code });
 const unchanged = (row) => ({ state: 'unchanged', effect: effectOf(row), withheld: '', message: '', code: '' });
 // A declined confirmation cannot retire the fields of an explicit form.
-const declined = (row) => row.codec === 'modelKeys' || row.keepDraftOnDecline
+const declined = (row, error) => row.codec === 'modelKeys' || row.keepDraftOnDecline || error?.keepDraft
     ? refusal(row, tx('Confirmation was cancelled.'), 'confirmation_declined') : unchanged(row);
 
 async function attempt(row, value, call) {
     try { return savedOutcome(row, value, await call()); } catch (error) {
-        return error?.declined ? declined(row) : failureOutcome(row, value, error);
+        return error?.declined ? declined(row, error) : failureOutcome(row, value, error);
     }
 }
 // A save the server answers with what it sends to a server engine asks with its preview, then goes again with the
 // owner's answer (recipient_disclosure.js); `ask` is the shared confirm dialog.
 const answered = (send, ask) => withRecipients(send, { ask: (preview) => confirmRecipients({ preview, dialog: ask }) });
 const saveAsApp = (body) => apiClient.saveSettings(body, { headers: APP_SETTINGS_ORIGIN });
+
+// Only a model connection's save asks about an unfinished update (processing_recovery.js): a row that says so, and every
+// Models row. What was pressed stands while the row has no newer press and its own form has neither moved nor left.
+function recoveryOf(row, press, ask) {
+    const own = row.processingRecovery || (row.codec === 'modelKeys' ? {} : null);
+    return own && { ask, signal: own.signal || row.observer?.signal, current: () => rowState(row).press === press
+        && !row.observer?.disposed && own.current?.() !== false };
+}
 
 // An owner endpoint (or the desktop's bridge) answers `ok: true` once it wrote; any other answer wrote nothing.
 function ownerResult(result, fallback) {
@@ -456,7 +497,7 @@ const preconditionOf = (row, token) => (!token ? null : typeof token === 'string
 
 /** Every way a row is written. Each answers an Outcome and never throws. */
 export const WRITERS = {
-    generic(row, value, { ifUnchanged = '', unset = [], only = null, undo = null, ask = openConfirmDialog } = {}) {
+    generic(row, value, { ifUnchanged = '', unset = [], only = null, undo = null, ask = openConfirmDialog, press } = {}) {
         const precondition = preconditionOf(row, ifUnchanged);
         const body = { ...bodyOf(row, value, only), ...(precondition ? { if_unchanged: precondition } : {}) };
         if (row.roleOptions) body.role_options = row.roleOptions;
@@ -466,7 +507,9 @@ export const WRITERS = {
         }
         const proofs = Object.entries(undo || {}).filter(([key]) => Object.hasOwn(body, key));
         if (proofs.length) body.undo = Object.fromEntries(proofs);
-        return attempt(row, value, () => answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask));
+        const recovery = recoveryOf(row, press, ask);  // a model connection asks both of its questions there
+        return attempt(row, value, () => (recovery ? withRecovery(saveAsApp, body, recovery)
+            : answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask)));
     },
     // Raised, lowered or lifted, a sum goes over the one its field showed at the press, never over another window's newer one.
     shownSum: (row, value, options) => WRITERS.generic(row, value, { ...options, ifUnchanged: options.ifUnchanged || options.shown }),
@@ -475,7 +518,7 @@ export const WRITERS = {
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
         const send = (allowEmptyReviewPool) => attempt(row, value, () => answered((answer) => saveCheckerSettings(
             bodyOf(row, value, only), { allowEmptyReviewPool, ifUnchanged: preconditionOf(row, ifUnchanged),
-                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer, roleOptions: row.roleOptions }), ask));
+                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer, roleOptions: row.roleOptions, roleFast: row.roleFast }), ask));
         const outcome = await send(false);
         if (outcome.code !== 'empty_review_pool') return outcome;
         return (await CONFIRMS.emptyReviewPool(row, outcome, null, ask)) ? send(true) : declined(row);
@@ -889,6 +932,7 @@ export const inTurn = async (id, send) => { while (ROW_STATES.get(id)?.busy) awa
 export async function commitSetting(row, value, { confirmed = false, ifUnchanged = '', unset = [], only = null, undo = null,
     ask = openConfirmDialog, coalesce = true, over, carriedBy } = {}) {
     if (!lastSettings) await ensureRead();  // effects, tokens and a contract field's bounds
+    const state = rowState(row), press = state.press = (state.press || 0) + 1;  // this press; a newer one outdates it
     const question = confirmed ? null : CONFIRMS[row.confirm];
     let answer = question?.(row, value, currentValue(row), ask);
     if (question) {
@@ -897,7 +941,7 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
         answer = await answer;
         if (!answer) { repaintRow(row.id); return unchanged(row); }
     }
-    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer, shown: rowState(row).over } });
+    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer, press, shown: state.over } });
     return coalesce ? submit() : fifo(row.id, submit);
 }
 

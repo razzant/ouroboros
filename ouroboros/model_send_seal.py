@@ -29,11 +29,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import heapq
 import json
 import logging
 import pathlib
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+from ouroboros import call_cards
 
 log = logging.getLogger(__name__)
 
@@ -694,8 +698,9 @@ def verify_sealed_candidate(
         divergence_class = ""
         first_offset: Optional[int] = None
         try:
-            manifest_path = pathlib.Path(str((manifest_ref or {}).get("path") or ""))
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads(call_cards.read(str((manifest_ref or {}).get("path") or "")))
+        except EvidenceUnavailable:
+            raise
         except Exception:
             manifest = None
         seal = manifest.get("model_send_seal") if isinstance(manifest, dict) else None
@@ -767,20 +772,19 @@ def verify_sealed_candidate(
 def _seal_manifest_paths(drive_root: pathlib.Path, limit: int) -> List[pathlib.Path]:
     from ouroboros.observability import _observability_root
 
-    def _mtime(path: pathlib.Path) -> float:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return 0.0
-
     # Read-only glob below the existing calls plane (no new path construction:
     # the persistence inventory pins the writer-path population).
-    paths = [
-        path for path in _observability_root(drive_root).glob("calls/*/*.json")
-        if not path.name.endswith(".model_send_violation.json")
-    ]
-    paths.sort(key=_mtime, reverse=True)
-    return paths[: max(0, int(limit))]
+    found: List[Tuple[int, pathlib.Path]] = []
+    for folder in _observability_root(drive_root).glob("calls/*/"):
+        try:
+            with call_cards.CallFolder(folder) as cards:
+                found += [(at, folder / name) for name, at in cards.names().items()
+                          if not name.endswith(".model_send_violation.json")]
+        except NotADirectoryError:
+            continue  # Python 3.10 names files too
+        except (OSError, ValueError):  # cannot be listed now: as a manifest that does not read it makes the pass unknown
+            found.append((sys.maxsize, folder))
+    return [path for _, path in heapq.nlargest(max(0, int(limit)), found)]
 
 
 def reconcile_model_send_seals(
@@ -860,7 +864,7 @@ def _reconcile_seal_directions(
     for manifest_path in manifest_paths:
         report["manifests_checked"] = report.get("manifests_checked", 0) + 1
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads(call_cards.read(manifest_path))
         except Exception:
             report["status"] = "unknown"
             continue

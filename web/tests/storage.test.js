@@ -471,6 +471,13 @@ test('each place says who removes it and how its last pass or change ended, unkn
         'Compression: 3 files compressed', 'an unreported saving is left out, never zero');
     assert.equal(removerLine([{ id: 'record_compression', state: 'pending', at, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
         'Compression: 1,204 files compressed, 2.1 GB saved, in progress', 'an unfinished pass is said as such');
+    // Finished tasks' call records: before the version that starts it, while it runs, and what it left as it was.
+    assert.equal(removerLine([{ id: 'call_records', state: 'never', at }], NOW), 'Compression: not run yet');
+    assert.equal(removerLine([{ id: 'call_records', state: 'pending', at, holds: [], held: 0, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
+        'Compression: 1,204 finished tasks compressed, 2.1 GB saved, in progress');
+    assert.equal(removerLine([{ id: 'call_records', state: 'done', at, compressed: 1, saved_bytes: 2.1e9, held: 1, held_since: at,
+        holds: [{ class: 'record_unreadable', count: 1, since: at }] }], NOW),
+    `Compression: 1 finished task compressed, 2.1 GB saved · holding 1 since ${whenLabel(at, NOW)}: 1 the record could not be read`);
     // A job's shared words: an error is what its line says, never done; an unreadable record is unknown, never zero.
     assert.equal(removerLine([{ id: 'runtime_retirement', state: 'never', at: null }], NOW), 'Retirement: not run yet');
     assert.equal(removerLine([{ id: 'runtime_retirement', state: 'done', at, last_error: { class: 'OSError', at } }], NOW),

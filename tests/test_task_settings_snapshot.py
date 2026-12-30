@@ -13,7 +13,7 @@ import pytest
 from ouroboros import config, model_wait, subagent_runtime
 from ouroboros.settings_integrity import task_settings_snapshot
 from tests._safety_fixtures import supervisor as supervisor
-from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- fixture
+from tests._task_settings_helpers import isolated_runtime, save_owner, save_role_choices  # noqa: F401 -- fixture
 
 
 
@@ -358,6 +358,79 @@ def test_a_task_keeps_the_coverage_it_started_with_whatever_the_file_does_meanwh
     assert get_safety_mode() == "light"
 
 
+RECHECK_TIER = "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"
+CONFIRMED = {"safety_recheck": ("openai::second", False)}
+
+
+def work_with_a_fast_second_check(confirmed):
+    config.SETTINGS_PATH.write_text(json.dumps({"OPENAI_API_KEY": "first", RECHECK_TIER: "fast",
+                                                "OUROBOROS_MODEL_SAFETY_RECHECK": "openai::second"}), encoding="utf-8")
+    save_role_choices(confirmed)
+    return subagent_runtime.apply_task_start_settings()
+
+
+def second_check_tier(work):
+    from ouroboros.safety_evidence import resolve_safety_second_check
+
+    with config.task_settings_scope(work):
+        check = resolve_safety_second_check()
+    assert check["active"] and ("processing_connection" in check) is (check["processing"] == "fast")
+    return check["processing"]
+
+
+@pytest.mark.parametrize(("started", "saved", "confirmed", "running", "following"), [
+    ({}, {}, CONFIRMED, "", "fast"),
+    ({}, {"OPENAI_API_KEY": "another"}, CONFIRMED, "", "fast"),
+    (CONFIRMED, {"OPENAI_API_KEY": "another"}, CONFIRMED, "", "fast"),
+    (CONFIRMED, {"TOTAL_BUDGET": 5}, CONFIRMED, "fast", "fast"),
+    (CONFIRMED, {RECHECK_TIER: "standard"}, {}, "fast", "standard"),
+], ids=["confirmed_since", "confirmed_since_on_another_key", "key_replaced_and_confirmed", "confirmed_again", "another_tier"])
+def test_a_work_keeps_the_second_checks_fast_it_started_with_and_takes_none_confirmed_since(
+        started, saved, confirmed, running, following):
+    """The second checker waits for the next task whole: its tier together with the payer my human confirmed for it."""
+    work = work_with_a_fast_second_check(started)
+    save_role_choices(confirmed, **saved)
+    assert second_check_tier(work) == running
+    assert second_check_tier(subagent_runtime.apply_task_start_settings()) == following
+
+
+def test_a_start_that_could_not_read_the_document_has_no_payer_for_the_second_checks_fast():
+    work_with_a_fast_second_check(CONFIRMED)  # leaves its word in this process's environment
+    document_bytes = config.SETTINGS_PATH.read_bytes()
+    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    work = subagent_runtime.apply_task_start_settings_or_disclose("broken", lambda *a, **kw: None)
+    config.SETTINGS_PATH.write_bytes(document_bytes)
+    save_role_choices(CONFIRMED)
+    assert work.settings[RECHECK_TIER] == "fast" and second_check_tier(work) == ""
+
+
+@pytest.mark.parametrize("behind_the_read", [False, True], ids=["same_document", "confirmed_behind_the_read"])
+def test_a_start_without_the_lock_takes_only_a_payer_of_the_document_it_read(monkeypatch, behind_the_read):
+    """The strict read succeeds without the lock too, so a writer can confirm another key before the start keeps its payer."""
+    from ouroboros import settings_integrity
+
+    work_with_a_fast_second_check({} if behind_the_read else CONFIRMED)
+    read = settings_integrity.read_settings_json_strict
+
+    def read_then_confirmed(*args, **options):
+        settings = read(*args, **options)
+        if behind_the_read and options.get("snapshot_out") is not None:
+            # Interleave once at the task's stamped read. The writer and the environment projection also read here.
+            start.setattr(settings_integrity, "read_settings_json_strict", read)
+            contextvars.Context().run(save_role_choices, CONFIRMED, OPENAI_API_KEY="another")
+        return settings
+
+    with monkeypatch.context() as start:
+        start.setattr(config, "_acquire_settings_lock", lambda timeout=2.0: None)
+        start.setattr(settings_integrity, "read_settings_json_strict", read_then_confirmed)
+        work = subagent_runtime.apply_task_start_settings()
+    assert (work.settings["OPENAI_API_KEY"], work.settings[RECHECK_TIER]) == ("first", "fast")
+    assert second_check_tier(work) == ("" if behind_the_read else "fast")
+    following = subagent_runtime.apply_task_start_settings()
+    assert following.settings["OPENAI_API_KEY"] == ("another" if behind_the_read else "first")
+    assert second_check_tier(following) == "fast"
+
+
 def test_carried_presence_turn_decides_on_saved_settings_not_its_birth_environment(monkeypatch):
     # A Presence turn's gate and allowance decide in its carrier before its agent's own task start; a fresh carrier's
     # environment is its birth's (a forkserver child keeps the server's from the forkserver's start).
@@ -609,23 +682,59 @@ def test_a_skill_its_script_and_its_companion_are_handed_provider_keys_clean(tmp
 
 def test_vision_child_gets_the_current_key_without_snapshot_in_ipc(monkeypatch):
     import pathlib
+    from ouroboros.provider_connections import live_connection_account
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, skill_environ
     from ouroboros.tools import shell, vision_process
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-operator")
     save_owner(document("old"))
     snapshot = subagent_runtime.apply_task_start_settings()
     save_owner(document("new"))
     subagent_runtime.apply_task_start_settings()
+    revision = live_connection_account("openai::old")
+    assert revision.startswith("api:openai#")
+
     class ReachedSpawn(Exception):
         pass
+
     def spawn(argv, **kwargs):
-        assert kwargs["env"]["OPENAI_API_KEY"] == "test-key-new"  # a model call in a child uses the current key
-        assert kwargs["env"]["OUROBOROS_EFFORT_TASK"] == "high"  # and the task's own snapshot otherwise
+        env = kwargs["env"]
+        assert env["OPENAI_API_KEY"] == "test-key-new"  # a model call in a child uses the current key
+        assert env["OUROBOROS_EFFORT_TASK"] == "high"  # and the task's own snapshot otherwise
+        assert "test-key" not in env[PROJECTED_SETTINGS_ENV]
+        with config.task_settings_scope(task_settings_snapshot({}, env)):
+            assert live_connection_account("openai::old") == revision
+            launch = skill_environ()
+            assert launch["ANTHROPIC_API_KEY"] == "test-key-operator" and "OPENAI_API_KEY" not in launch
         payload = pathlib.Path(argv[-1]).read_text()
         assert "test-key" not in payload and "test-custom" not in payload
         raise ReachedSpawn
     monkeypatch.setattr(shell, "_tracked_subprocess_run", spawn)
     with config.task_settings_scope(snapshot), pytest.raises(ReachedSpawn):
         vision_process.run_vision_child(child_timeout=2, subscription=False, prompt="test", model="openai::old")
+
+
+def test_a_child_cannot_reuse_fast_or_revive_a_cleared_key_after_rotation():
+    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.provider_connections import live_processing_revision
+
+    model = "openai::vision"
+    config.SETTINGS_PATH.write_text(json.dumps({
+        "OPENAI_API_KEY": "old", "OUROBOROS_MODEL_VISION": model,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"vision": "fast"}}))
+    old = save_role_choices({"vision": (model, False)})["vision"][-1]
+    task = subagent_runtime.apply_task_start_settings()
+    save_role_choices({}, OPENAI_API_KEY="new", OPENAI_API_SURFACE="chat_completions")
+    with config.task_settings_scope(task):
+        current = live_processing_revision(model)
+        assert current.startswith("api:openai#") and current != old
+        child = config.runtime_environ()
+    with config.task_settings_scope(task_settings_snapshot({}, child)):
+        assert live_processing_revision(model) == current
+        assert json.loads(config.runtime_setting("OUROBOROS_MODEL_PROCESSING_PREFERENCES"))["vision"] == "fast"
+        assert not resolve_processing_preference("vision", model=model, use_local=False, options={})
+        save_role_choices({}, OPENAI_API_KEY="")
+        assert config.runtime_setting("OPENAI_API_KEY") is None
 
 
 def test_bundled_node_child_reads_projected_task_env():

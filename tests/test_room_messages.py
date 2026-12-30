@@ -48,11 +48,36 @@ def forget_dating(root):
         conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (room_messages.GENERATION_KEY, room_messages.REVISION_KEY))
 
 
+def test_dating_and_evidence_select_a_retained_opening_by_the_projects_reservation(bus):
+    from ouroboros import chat_references, dialogue_evidence, owner_words
+    from ouroboros.chat_chain import format_address
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._bindings import save_bindings
+
+    root = bus.root
+    room = registry.create_project(root, "garden")["chat_id"]
+    stale = registry.create_project(root, "shed")["chat_id"]
+    ref, text = owner_row_source({"chat_id": 1, "ts": PAST("08:00"), "direction": "in",
+                                  "client_message_id": "opening", "text": "Retained request"})
+    save_bindings(root, {"bindings": {"first": {"project_id": "garden", "project_chat_id": stale,
+                                               "source_ref": ref, "source_text": text, "source_projectable": True}}})
+    reply = {"address": format_address(ref)}
+    for chat, expected in ((stale, False), (room, True)):
+        assert room_messages.newest(root, chat) == (ref["ts"] if expected else "")
+        assert (text in dialogue_evidence.read_room_source(root, chat)["text"]) is expected
+        ctx = ToolContext(repo_dir=root, drive_root=root, task_id="reader", current_chat_id=chat, task_metadata={})
+        captured = dialogue_evidence.WorkRoom(chat, chat)
+        assert (text in owner_words.owner_words_text(ctx, room=captured)) is expected
+        assert bool(chat_references.visible_source_reply(root, ref, chat, reply=reply, visibility={})) is expected
+
+
 def room_facts(root, room):
     return {key: value for key, value in (ds.room(root, room) or {}).items()}
 
 
-def test_correction_uses_the_rooms_in_history_without_validating_unrelated_routing(bus):
+@pytest.mark.parametrize("stale", [False, True])
+def test_correction_uses_the_rooms_in_history_without_validating_unrelated_routing(bus, stale):
     from ouroboros import chat_chain
     from ouroboros.owner_relay import owner_row_source
     from tests._bindings import save_bindings
@@ -66,8 +91,11 @@ def test_correction_uses_the_rooms_in_history_without_validating_unrelated_routi
                              "task_id": "work", "ts": PAST("07:00")})
     ref, _ = owner_row_source(opening)
     # A numeric string admits the physical opening but does not move the work's speech.
+    held = str(other if stale else room)
     save_bindings(root, {"bindings": {"work": {"task_id": "work", "project_id": "alpha",
-                                               "project_chat_id": str(room), "source_ref": ref}}})
+                                               "project_chat_id": held, "source_ref": ref}}})
+    with pytest.raises(ValueError):
+        registry.RoomResolver(root, current=True)("work")
     expected = {room: PAST("06:00"), other: PAST("07:00")}
     for chat, stamp in expected.items():
         assert [entry.row["ts"] for entry in chat_chain.room_rows(root, chat)] == [stamp]

@@ -134,6 +134,48 @@ def test_explicit_standard_does_not_inherit_global_fast(transport, monkeypatch):
     assert [item.get("service_tier") for item in sent] == ["priority", "default", None]
 
 
+@pytest.mark.parametrize("model,credential,overridden", [
+    ("openai::same-model", "direct-key", False),
+    ("openrouter@work::vendor/model", "work-key", False),
+    ("openrouter@default::vendor/model", "test-key", True),
+    ("vendor/model", "test-key", True),
+])
+def test_client_key_only_displaces_builtin_openrouter_at_dispatch(transport, monkeypatch, model, credential, overridden):
+    root, client, sent = transport  # a client constructed with api_key="test-key"
+    monkeypatch.setenv("OPENAI_API_KEY", "direct-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "built-in-key")
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+        {"kind": "openrouter", "name": "work", "api_key": "work-key"}]))
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", '{"main":"fast"}')
+    target = client.resolve_remote_target(model)
+    assert target["api_key"] == credential
+    assert bool(target.get("_explicit_settings")) is overridden
+    client.chat([{"role": "user", "content": "same"}], model, model_role="main")
+    [candidate], [row] = sent, ledger_rows(root)
+    assert candidate.get("service_tier") == (None if overridden else "priority")
+    assert row.get("processing_preference", "") == ("" if overridden else "fast")
+
+
+def test_explicit_settings_still_own_the_target_even_with_a_client_key(transport):
+    _, client, _ = transport
+    target = client.resolve_remote_target("openrouter::vendor/model", {"OPENROUTER_API_KEY": "draft-key"})
+    assert target["api_key"] == "draft-key" and target["_explicit_settings"]
+    assert "dispatch_account" not in target and "connection_document" not in target
+
+
+def test_ignored_client_key_keeps_the_connection_guard(transport):
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import expect_connection
+
+    _, client, sent = transport
+    model = "openai::same-model"
+    with expect_connection(model, ("openai", "", "https://earlier.invalid/v1", "")):
+        with pytest.raises(ConnectionUnavailable) as refused:
+            client.resolve_remote_target(model)
+    assert refused.value.reason == "changed" and not sent
+
+
 @pytest.mark.parametrize(("preference", "suffix", "reported"), [
     ("standard", "", None), ("ultrafast", "", 0.0), ("", ":variant", 1.25),
     ("standard", ":variant", None),
@@ -381,7 +423,7 @@ def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monke
             assert model_wait.current_model_wait() is owner
             return values
         monkeypatch.setattr(owner, "wait", wait)
-        result = wrapped(object(), model="claudexor::codex/model", model_role="light")
+        result = wrapped(object(), model="claudexor::codex=model", model_role="light")
     assert seen == ["fast", "fast"]
     assert result[1]["ledger_attempt_ids"] == ["attempt-one"]
 

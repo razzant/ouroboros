@@ -153,8 +153,7 @@ policy file (below) can cap the Access level and raise the minimum coverage.
 ## Unknown model role at startup
 
 **Main Ultrafast.** Confirm a move in Settings → Models. For one waiting task, leave “Also save this role” off.
-Before rollback save Standard or Default. Older readers reject the whole settings file with `"main":"ultrafast"` in `OUROBOROS_MODEL_PROCESSING_PREFERENCES`.
-After an unexpected rollback, back up, restore a compatible reader and change the tier.
+This writer stores Main Ultrafast behind a null marker: an older reader sees Default. Older readers can still reject a legacy literal `"main":"ultrafast"` in `OUROBOROS_MODEL_PROCESSING_PREFERENCES`; change it to Standard or Default with a compatible reader before rolling back such a document.
 
 `OUROBOROS_MODEL_CONTEXT_WINDOWS: unknown model role(s)` identifies an unfamiliar
 role by name without logging its value. Older packages say `OUROBOROS_MODEL_CONTEXT_WINDOWS

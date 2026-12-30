@@ -10,9 +10,360 @@ import ouroboros.agent_task_pipeline as pipeline
 from tests._workspace_git import git_repository
 
 
+def _finish_project_phase(root, tid, **fields):
+    row = pipeline.load_task_result(root, tid, strict=True)
+    return pipeline.write_task_result(root, tid, row["status"], **fields,
+        root_phase_checkpoint={**row["root_phase_checkpoint"], "post_task_synthesis": "completed"})
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("work_ref,outcome", [("", "silent"), ("child", "deferred")])
+def test_caught_presence_exception_keeps_the_delivery_decision_on_attempt_zero(tmp_path, monkeypatch, work_ref, outcome, skip):
+    from ouroboros import obligations
+    from ouroboros.agent import _task_exception_terminal
+    from ouroboros.presence_runner import presence_result_from_stored
+    from ouroboros.task_finalization import UNREGISTERED_FINAL_DELIVERY, unregistered_exception_answer
+
+    root, env = _synthesis_root(tmp_path)
+    tid = "presence-early-end"
+    task = {"id": tid, "chat_id": 7, "type": "presence", "_is_direct_chat": True, "_presence_turn": True,
+            "_execution_owner": {"task_id": tid, "task_attempt": 0}, "metadata": {"presence_event_identity": "event"}}
+    if skip:
+        task["_skip_post_task_synthesis"] = True
+    pipeline.write_task_result(root, tid, "running", chat_id=7, task_attempt=0, metadata=task["metadata"])
+    answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs",
+        answer_delivery=unregistered_exception_answer(task, None, will_enqueue=True))
+    early = pipeline.load_task_result(root, tid, strict=True)
+    assert early[UNREGISTERED_FINAL_DELIVERY] == {"delivery_id": None, "task_attempt": 0}
+    assert "presence_outcome" not in early["metadata"]
+    # The same attempt, exception and timestamp on disk do not give another catch the right to finish it.
+    duplicate = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+    pipeline._store_task_result(env, task, *duplicate)
+    assert pipeline.load_task_result(root, tid, strict=True) == early
+    dispatch, events = [], []
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: dispatch.append(tid))
+    ctx = SimpleNamespace(_swarm_handoff_attempt={"status": "scheduled", "task_id": work_ref} if work_ref else None)
+    pipeline.emit_task_results(env, None, None, events, task, *answer, 0.0, root / "logs", ctx=ctx)
+    stored = pipeline.load_task_result(root, tid, strict=True)
+    assert stored["status"] == "failed" and stored["reason_code"] == "task_exception"
+    assert stored["terminal_time"] == early["terminal_time"] and stored["task_attempt"] == 0
+    assert stored["metadata"]["presence_event_identity"] == "event" and not stored.get(UNREGISTERED_FINAL_DELIVERY)
+    assert (stored["metadata"]["presence_outcome"], stored["metadata"]["presence_result_text"]) == (outcome, "")
+    replay = presence_result_from_stored(stored, tid, root)
+    assert (replay.outcome, replay.text, replay.work_ref) == (outcome, "", work_ref)
+    assert not any(event["type"] == "send_message" for event in events)
+    for private in ("_exception_end", "_defer_post_task"):
+        assert private not in json.dumps([early, stored, events])
+    # The post-task worker has not claimed its phase yet. A second final has no dispatch right.
+    pipeline.emit_task_results(env, None, None, [], task, *answer, 0.0, root / "logs")
+    assert dispatch == ([] if skip else [tid]) and pipeline.load_task_result(root, tid, strict=True) == stored
+    if skip:
+        assert "root_phase_checkpoint" not in early and "root_phase_checkpoint" not in stored
+        assert not obligations.members(root, "project_letters")
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_caught_project_exception_owes_one_journal_entry_from_the_first_write(tmp_path, monkeypatch, split):
+    from ouroboros import config, headless, obligations, projects_registry as projects, terminal_projection
+    from ouroboros.agent import OuroborosAgent, _task_exception_terminal
+    from ouroboros.project_facts import project_journal_path
+    from supervisor import terminal_delivery
+
+    root, env = _synthesis_root(tmp_path)
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    project = projects.create_project(root, "garden")
+    tid, stages = "garden-exception", []
+    _stubbed_stages(monkeypatch, stages)
+    task = {"id": tid, "type": "task", "_attempt": 1, "chat_id": project["chat_id"], "project_id": "garden"}
+    if split:
+        env.drive_root = headless.prepare_task_drive(root, tid, "empty")
+        task.update(drive_root=str(env.drive_root), budget_drive_root=str(root))
+    drive = env.drive_root
+    assert OuroborosAgent._persist_running_record(SimpleNamespace(env=env, _task_started_ts=1700000000), task)
+    answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), drive / "logs")
+    early = pipeline.load_task_result(drive, tid, strict=True)
+    assert early["root_phase_checkpoint"] == {"project_result": None, "post_task_synthesis": "pending_once"}
+    if split:
+        assert not obligations.members(drive, "project_letters")
+    else:
+        assert obligations.members(root, "project_letters")[tid]["ts"] == early["ts"]
+    events = []
+    pipeline.emit_task_results(env, None, None, events, task, *answer, 0.0, drive / "logs")
+    final, = [event for event in events if event["type"] == "send_message"]
+    terminal_delivery.register_delivery(root, final["delivery_id"], emitted=final)
+    if split:
+        headless.copy_child_task_result(root, task)
+    terminal_projection.settle_terminal_projection(root, tid, task=task)
+    row = pipeline.load_task_result(root, tid, strict=True)
+    assert row["status"] == "failed" and row["terminal_time"] == early["terminal_time"]
+    assert row["ts"] == early["ts"] and "completion_observations" in row
+    assert row["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
+    assert row["root_phase_checkpoint"]["project_result"]["project_id"] == "garden"
+    assert projects.get_project(root, "garden")["last_task_result_id"] == tid
+    assert not obligations.members(root, "project_letters")
+    _task_exception_terminal(env, {**task, "project_id": "other"}, RuntimeError("late"), drive / "logs")
+    pipeline._store_task_result(env, {**task, "project_id": "other"}, *answer)
+    terminal_projection.settle_terminal_projection(root, tid, task=task)
+    assert stages.count("memory_fallback_draft") == 1
+    assert pipeline.load_task_result(drive, tid, strict=True)["result"] == answer[0]
+    assert pipeline.load_task_result(root, tid, strict=True)["root_phase_checkpoint"] == row["root_phase_checkpoint"]
+    assert not obligations.members(root, "project_letters")
+    rows = [json.loads(line) for line in project_journal_path("garden").read_bytes().splitlines()]
+    assert [(r["task_id"], r["kind"]) for r in rows] == [(tid, "blocked")]
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("status,fields", [
+    ("running", {"task_attempt": 1}),
+    ("running", {"task_attempt": 0, "budget_pause": {"state": "paused", "task_attempt": 0}}),
+    ("failed", {"task_attempt": 0, "reason_code": "task_exception"}),
+    ("failed", {"root_phase_checkpoint": {"post_task_synthesis": "paused"}}),
+    ("completed", {"task_attempt": 0}),
+    ("cancelled", {"task_attempt": 0}),
+])
+def test_late_exception_cannot_claim_another_ending_or_pause(tmp_path, status, fields, skip):
+    from ouroboros import obligations
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    task = {"id": "late", "type": "task", "_attempt": 0, "chat_id": 1, "project_id": "garden"}
+    if skip:
+        task["_skip_post_task_synthesis"] = True
+    pipeline.write_task_result(root, "late", status, result="Earlier", project_id="other", metadata={"held": True}, **fields)
+    before = pipeline.load_task_result(root, "late", strict=True)
+    answer = _task_exception_terminal(env, task, RuntimeError("late"), root / "logs")
+    assert answer[1]["_exception_end"] is False and pipeline.load_task_result(root, "late", strict=True) == before
+    pipeline._store_task_result(env, task, *answer)
+    assert pipeline.load_task_result(root, "late", strict=True) == before
+    assert not obligations.members(root, "project_letters")
+
+
+@pytest.mark.parametrize("skip,key", [(False, "task_attempt"), (True, "attempt")])
+def test_an_unidentified_exception_cannot_borrow_a_metadata_attempt(tmp_path, skip, key):
+    from ouroboros import obligations
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    task = {"id": "metadata-only", "chat_id": 1, "_skip_post_task_synthesis": skip}
+    pipeline.write_task_result(root, task["id"], "running", metadata={key: 0})
+    before = pipeline.load_task_result(root, task["id"], strict=True)
+    answer = _task_exception_terminal(env, task, RuntimeError("late"), root / "logs")
+    assert answer[1]["_exception_end"] is False
+    pipeline._store_task_result(env, task, *answer)
+    assert pipeline.load_task_result(root, task["id"], strict=True) == before
+    assert not obligations.members(root, "project_letters")
+
+
+@pytest.mark.parametrize("winner", ["same", "later"])
+def test_skipped_exception_rechecks_attempt_after_the_first_write_failed(tmp_path, monkeypatch, winner):
+    from ouroboros import obligations, task_results
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    task = {"id": "skipped", "chat_id": 7, "_attempt": 0, "_skip_post_task_synthesis": True,
+            "type": "presence", "_presence_turn": True, "_is_direct_chat": True}
+    pipeline.write_task_result(root, task["id"], "running", task_attempt=0)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("first write unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(task_results, "write_task_result", unavailable)
+        answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+    assert answer[1]["_exception_end"] is None
+    if winner == "later":
+        pipeline.write_task_result(root, task["id"], "running", task_attempt=1, result="New attempt")
+    before = pipeline.load_task_result(root, task["id"], strict=True)
+    events = []
+    pipeline.emit_task_results(env, None, None, events, task, *answer, 0.0, root / "logs")
+    row = pipeline.load_task_result(root, task["id"], strict=True)
+    assert [e["status"] for e in events if e["type"] == "task_done"] == ([] if winner == "later" else ["failed"])
+    if winner == "later":
+        assert row == before
+    else:
+        assert (row["status"], row["task_attempt"], row["result"]) == ("failed", 0, answer[0])
+    assert "root_phase_checkpoint" not in row and not obligations.members(root, "project_letters")
+
+
+@pytest.mark.parametrize("phase", ["running", "paused", "completed", "degraded"])
+def test_an_exception_handoff_cannot_reopen_a_phase_that_advanced(tmp_path, phase):
+    from ouroboros import obligations
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    task = {"id": "advanced", "type": "task", "_attempt": 1, "chat_id": 1}
+    answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+    checkpoint = {"post_task_synthesis": phase, "project_result": None}
+    if phase == "paused":
+        checkpoint["post_task_pause"] = {"pause_id": "held"}
+    pipeline.write_task_result(root, task["id"], "failed", root_phase_checkpoint=checkpoint)
+    before = pipeline.load_task_result(root, task["id"], strict=True)
+    letters = obligations.members(root, "project_letters")
+    pipeline._store_task_result(env, task, *answer)
+    assert pipeline.load_task_result(root, task["id"], strict=True) == before
+    assert letters and obligations.members(root, "project_letters") == letters
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("winner", ["own", "foreign"])
+def test_presence_claim_after_lost_first_write_precedes_delivery(tmp_path, monkeypatch, skip, winner):
+    from ouroboros import task_results
+    from ouroboros.agent import _task_exception_terminal
+    from ouroboros.presence_runner import presence_result_from_stored
+
+    root, env = _synthesis_root(tmp_path)
+    tid = "presence-lost-first-write"
+    task = {"id": tid, "type": "presence", "chat_id": 7, "_presence_turn": True, "_is_direct_chat": True,
+            "_execution_owner": {"task_id": tid, "task_attempt": 0}, "_skip_post_task_synthesis": skip,
+            "metadata": {"presence_event_identity": "event"}}
+    pipeline.write_task_result(root, tid, "running", task_attempt=0, metadata=task["metadata"])
+
+    def unavailable(*args, **kwargs):
+        raise OSError("first write unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(task_results, "write_task_result", unavailable)
+        answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+    assert answer[1]["_exception_end"] is None
+    events, dispatch = [], []
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: dispatch.append(tid))
+    if winner == "foreign":
+        pipeline.write_task_result(root, tid, "running", task_attempt=1, result="Another attempt")
+        before = pipeline.load_task_result(root, tid, strict=True)
+        monkeypatch.setattr(pipeline, "build_presence_result_event", lambda *a, **kw: pytest.fail("late delivery"))
+    ctx = SimpleNamespace(_swarm_handoff_attempt={"status": "scheduled", "task_id": "child"})
+    pipeline.emit_task_results(env, None, None, events, task, *answer, 0.0, root / "logs", ctx=ctx)
+    row = pipeline.load_task_result(root, tid, strict=True)
+    if winner == "foreign":
+        assert row == before and not events and not dispatch
+        return
+    assert row["status"] == "failed" and row["task_attempt"] == 0 and "completion_observations" in row
+    assert [e["status"] for e in events if e["type"] == "task_done"] == ["failed"]
+    replay = presence_result_from_stored(row, tid, root)
+    assert (replay.outcome, replay.text, replay.work_ref) == ("deferred", "", "child")
+    assert dispatch == ([] if skip else [tid])
+
+
+@pytest.mark.parametrize("case", ["old_result", "changed_text", "changed_phase"])
+def test_known_ending_precedes_outbox_and_artifacts(tmp_path, monkeypatch, case):
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    tid, events = "already-ended", []
+    task = {"id": tid, "type": "task", "chat_id": 1, "_attempt": 0}
+    if case == "old_result":
+        pipeline.write_task_result(root, tid, "failed", task_attempt=0, result="Earlier")
+        answer = "Later", {"rounds": 1}, {"tool_calls": []}
+    else:
+        text, usage, trace = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+        if case == "changed_phase":
+            pipeline.write_task_result(root, tid, "failed", root_phase_checkpoint={"post_task_synthesis": "running"})
+        answer = ("Later" if case == "changed_text" else text), usage, trace
+    before = pipeline.load_task_result(root, tid, strict=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A retained end cannot publish a new answer or prepare new evidence")
+
+    monkeypatch.setattr(pipeline, "register_final_answer_owed", forbidden)
+    monkeypatch.setattr(pipeline, "_collect_review_evidence_bundle", forbidden)
+    monkeypatch.setattr("ouroboros.task_finalization.build_completion_observations", forbidden)
+    pipeline.emit_task_results(env, None, None, events, task, *answer, 0.0, root / "logs")
+    assert [(event["type"], event["status"]) for event in events] == [("task_done", "failed")]
+    assert pipeline._store_task_result(env, task, *answer) == before
+    assert pipeline.load_task_result(root, tid, strict=True) == before
+
+
+def test_exception_still_checks_the_phase_inside_the_final_write(tmp_path, monkeypatch):
+    from ouroboros.agent import _task_exception_terminal
+
+    root, env = _synthesis_root(tmp_path)
+    task = {"id": "phase-race", "type": "task", "chat_id": 1, "_attempt": 0}
+    answer = _task_exception_terminal(env, task, RuntimeError("loop failed"), root / "logs")
+    write = pipeline.write_task_result
+
+    def advance_then_write(*args, **kwargs):
+        write(root, task["id"], "failed", root_phase_checkpoint={"post_task_synthesis": "running"})
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "write_task_result", advance_then_write)
+    row = pipeline._store_task_result(env, task, *answer)
+    assert row["root_phase_checkpoint"]["post_task_synthesis"] == "running"
+    assert "completion_observations" not in row
+
+
+@pytest.mark.parametrize("producer,stored,status", [
+    ({"_attempt": 0}, {"task_attempt": 1}, "failed"),
+    ({"_attempt": 0}, {"metadata": {"attempt": 1}}, "running"),
+    ({"metadata": {"attempt": 0}}, {"task_attempt": 1}, "running"),
+    ({"metadata": {"task_attempt": 1}}, {"metadata": {"attempt": 0}}, "running"),
+    ({}, {"metadata": {"task_attempt": 0}}, "running"),
+    ({}, {"task_attempt": 0}, "failed"),
+])
+def test_ordinary_stop_cannot_publish_over_another_attempt(tmp_path, monkeypatch, producer, stored, status):
+    root, env = _synthesis_root(tmp_path)
+    tid, events = "late-stop", []
+    task = {"id": tid, "type": "task", "chat_id": 1, "_is_direct_chat": True, **producer}
+    usage = {"execution_status": "failed", "reason_code": pipeline.REASON_OWNER_REQUESTED_FINALIZATION}
+    pipeline.write_task_result(root, tid, status, result="Other attempt", **stored)
+    before = pipeline.load_task_result(root, tid, strict=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A stopped root must still check its attempt before any publication")
+
+    monkeypatch.setattr(pipeline, "register_final_answer_owed", forbidden)
+    monkeypatch.setattr(pipeline, "_collect_review_evidence_bundle", forbidden)
+    monkeypatch.setattr("ouroboros.task_finalization.build_completion_observations", forbidden)
+    monkeypatch.setattr(pipeline, "_build_swarm_efficiency", forbidden)
+    pipeline.emit_task_results(env, None, None, events, task, "Stopped", usage, {}, 0.0, root / "logs",
+                               ctx=SimpleNamespace(_skip_post_task_synthesis=True))
+    assert task["_skip_post_task_synthesis"] and not events
+    assert pipeline._store_task_result(env, task, "Stopped", usage, {}) == before
+    assert pipeline.load_task_result(root, tid, strict=True) == before
+
+
+def test_skipped_root_rechecks_ordinary_stop_in_the_write(tmp_path, monkeypatch):
+    root, env = _synthesis_root(tmp_path)
+    tid = "stop-race"
+    task = {"id": tid, "type": "task", "_attempt": 0, "chat_id": 1, "_skip_post_task_synthesis": True}
+    usage = {"execution_status": "failed", "reason_code": pipeline.REASON_OWNER_REQUESTED_FINALIZATION}
+    write = pipeline.write_task_result
+    write(root, tid, "running", task_attempt=0)
+
+    def change_attempt_then_write(*args, **kwargs):
+        write(root, tid, "failed", task_attempt=1, result="Other attempt")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "write_task_result", change_attempt_then_write)
+    row = pipeline._store_task_result(env, task, "Stopped", usage, {"tool_calls": []})
+    assert (row["task_attempt"], row["result"]) == (1, "Other attempt")
+    assert "completion_observations" not in row and "root_phase_checkpoint" not in row
+
+
+@pytest.mark.parametrize("reason", [pipeline.REASON_OWNER_REQUESTED_FINALIZATION, "context_capacity"])
+def test_skipped_root_still_delivers_its_own_stop_or_start_refusal(tmp_path, monkeypatch, reason):
+    root, env = _synthesis_root(tmp_path)
+    tid, events = "own-turn", []
+    task = {"id": tid, "type": "task", "_is_direct_chat": True, "chat_id": 1,
+            "_execution_owner": {"task_id": tid, "task_attempt": 0}}
+    if reason == "context_capacity":
+        task["_skip_post_task_synthesis"] = True
+    else:
+        pipeline.write_task_result(root, tid, "running", task_attempt=0)
+    usage = {"reason_code": reason, "execution_status": "infra_failed", "terminal_origin": "host_notice"}
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: pytest.fail("unexpected synthesis"))
+    pipeline.emit_task_results(env, None, None, events, task, "Stopped", usage, {"tool_calls": []}, 0.0,
+                               root / "logs", ctx=SimpleNamespace(_skip_post_task_synthesis=True))
+    row = pipeline.load_task_result(root, tid, strict=True)
+    assert (row["status"], row["task_attempt"], row["reason_code"]) == ("failed", 0, reason)
+    assert "completion_observations" in row and "root_phase_checkpoint" not in row
+    assert [e["type"] for e in events] == ["send_message", "task_metrics", "task_done"]
+
+
 def test_direct_project_completion_writes_the_real_last_result_pointer(tmp_path, monkeypatch):
     from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.terminal_projection import settle_terminal_projection
 
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
     project = create_project(tmp_path, "room-proof", name="Room proof")
     task = {"id": "native-room-result", "type": "task", "chat_id": project["chat_id"],
             "project_id": project["id"], "text": "Inspect the room", "_is_direct_chat": True}
@@ -23,9 +374,422 @@ def test_direct_project_completion_writes_the_real_last_result_pointer(tmp_path,
         pending, task, "Room evidence retained.", {"rounds": 1},
         {"tool_calls": [], "reasoning_notes": []}, 0.0, tmp_path / "logs",
     )
+    assert not get_project(tmp_path, project["id"]).get("last_task_result_id")
+    _finish_project_phase(tmp_path, task["id"])
+    settle_terminal_projection(tmp_path, task["id"])
     assert get_project(tmp_path, project["id"])["last_task_result_id"] == task["id"]
     assert pipeline.load_task_result(tmp_path, task["id"])["result"] == "Room evidence retained."
     assert not any(event["type"] == "project_digest" for event in pending)
+
+
+@pytest.mark.parametrize("split,direct,admitted", [
+    (False, False, "plot"), (False, True, ""), (True, False, "plot"),
+])
+def test_completion_uses_the_move_even_after_the_roster_evicted_it(tmp_path, monkeypatch, split, direct, admitted):
+    from ouroboros import config, headless, peer_roster, projects_registry as registry, store, store_bindings
+    from ouroboros.project_facts import project_journal_path
+    from ouroboros.server_routing_context import _latest_project_task_result, _recent_root_results
+    from ouroboros.utils import utc_now_iso
+    from tests._bindings import save_bindings
+    from tests._shared import write_queue_document
+
+    root, tid = tmp_path, "moved-root"
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    for pid in ("plot", "garden"):
+        registry.create_project(root, pid)
+        pipeline.write_task_result(root, pid, "completed", project_id=pid, result="Earlier", ts="2020-01-01")
+        registry.update_project(root, pid, last_task_result_id=pid)
+    chat = registry.get_project(root, "garden")["chat_id"]
+    peers = [f"peer-{n}" for n in range(257)]
+    store_bindings.projection(root)
+    with monkeypatch.context() as writer:
+        writer.setattr(store_bindings, "_HELD", {})
+        save_bindings(root, {"bindings": {key: {"task_id": key, "project_id": "garden", "project_chat_id": chat}
+                                          for key in [tid, *peers]}})
+    write_queue_document(root / "state/queue_snapshot.json", {"ts": utc_now_iso(),
+        "pending": [{"id": key, "task": {"id": key, "chat_id": 1}} for key in [tid, *peers]]})
+    roster = peer_roster.independent_roots(root)["roots"]
+    assert len(roster) == 258 and roster[0]["chat_id"] == chat and tid not in store_bindings.last_known(root)
+    drive = headless.prepare_task_drive(root, tid, "empty") if split else root
+    task = {"id": tid, "type": "task", "text": "Transplant", "chat_id": 1, "project_id": admitted,
+            "_is_direct_chat": direct, **({"workspace_root": str(root / "bed")} if admitted else {}),
+            **({"drive_root": str(drive), "budget_drive_root": str(root)} if split else {})}
+    events, stages = [], []
+    _stubbed_stages(monkeypatch, stages)
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    from ouroboros import obligations, terminal_projection
+    from supervisor import terminal_delivery
+    from supervisor.event_observation import ObservedEventQueue
+
+    mirrors, bus = [], ObservedEventQueue()
+
+    def acknowledge(root, event, **kw):
+        mirrors.append(event)
+        terminal_delivery.register_delivery(root, event["delivery_id"], emitted=event)
+        return True
+
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery", acknowledge)
+
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("display unavailable", reason="contention")
+
+    lookups, read = [], store_bindings.result_project
+
+    def measure(txn, key):
+        lookups.append((pathlib.Path(txn.root), key))
+        return read(txn, key)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "result_project", busy)
+        fault.setattr(store_bindings, "_read", busy)
+        fault.setattr(store_bindings, "_current", lambda *_: pytest.fail("read every binding"))
+        assert tid not in store_bindings.slim_rows(root, [tid], strict=False)
+        pipeline.emit_task_results(SimpleNamespace(drive_root=drive, repo_dir=root), None, None, events,
+            task, "Transplanted.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []}, 0.0, drive / "logs")
+        if split:
+            headless.copy_child_task_result(root, task)
+        if task.get("workspace_root"):
+            pipeline.write_task_result(root, tid, "completed", artifact_status=headless.ARTIFACT_STATUS_READY_NO_CHANGES)
+        assert terminal_projection.settle_terminal_projection(root, tid, task=task) == "deferred"
+        saved = pipeline.load_task_result(root, tid, strict=True)
+        assert saved["project_id"] == admitted and saved["root_phase_checkpoint"]["project_result"] is None
+        token = saved["canonical_terminal_projection_ready"]["token"]
+        assert not mirrors and not project_journal_path("garden").exists()
+        assert set(obligations.members(root, "project_letters")) == {tid}
+    final = next(e for e in events if e["type"] == "send_message" and e["task_id"] == tid)
+    terminal_delivery.register_delivery(root, final["delivery_id"], emitted=final)
+    with monkeypatch.context() as recovery:
+        recovery.setattr(store_bindings, "result_project", measure)
+        recovery.setattr(store_bindings, "_current", lambda *_: pytest.fail("read every binding"))
+        terminal_projection.settle_terminal_projection(root, tid, task=task, event_queue=bus)
+        terminal_projection.settle_terminal_projection(root, tid, task=task, event_queue=bus)
+    result = pipeline.load_task_result(root, tid, strict=True)
+    assert result["canonical_terminal_projection"]["token"] == token
+    assert [(e["progress_meta"]["project_id"], e["terminal_projection_token"]) for e in mirrors] == (
+        [] if direct else [("garden", token)])
+    assert not obligations.members(root, "project_letters")
+    assert lookups == [(root, tid)]
+    assert task["project_id"] == admitted and result["result"] == "Transplanted."
+    assert result["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
+    assert [e["status"] for e in events if e["type"] == "task_done"] == ["completed"]
+    pointers = {pid: registry.get_project(root, pid)["last_task_result_id"] for pid in ("plot", "garden")}
+    digest = [e["project_id"] for e in events if e["type"] == "project_digest"]
+    print("Roster size, result, pointers, digest:", len(roster), result["project_id"], pointers, digest)
+    assert result["project_id"] == "garden" and pointers == {"plot": "plot", "garden": tid}
+    assert not project_journal_path("plot").exists()
+    assert not digest  # recency and the pointer now share the registry write
+    assert project_journal_path("garden").exists() is not direct
+    ctx = SimpleNamespace(DRIVE_ROOT=root)
+    for pid, latest in pointers.items():
+        assert _latest_project_task_result(ctx, pid)["task_id"] == latest
+        assert _recent_root_results(ctx, pid)[0][0]["task_id"] == latest
+
+
+@pytest.mark.parametrize("split,admission", [(False, "legacy"), (True, "legacy"), (False, "folder"), (False, "none")])
+def test_a_move_beats_an_older_event_snapshot_without_a_folder_census(tmp_path, monkeypatch, split, admission):
+    import contextvars
+    from ouroboros import config, headless, projects_registry as registry, store_bindings
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    workspace, tid = tmp_path / "plot", "moved"
+    workspace.mkdir()
+    registry.create_project(tmp_path, "garden")
+    task = {"id": tid, "type": "task", "chat_id": 1, "workspace_root": str(workspace)}
+    if admission == "folder":
+        basis = registry.project_scope_admission(tmp_path, workspace_root=str(workspace))
+        task.update(project_id=basis["project_id"], _project_admission=basis)
+    elif admission == "none":
+        task["_project_scope_none"] = True
+    drive = headless.prepare_task_drive(tmp_path, tid, "empty") if split else tmp_path
+    if split:
+        task.update(drive_root=str(drive), budget_drive_root=str(tmp_path))
+    scans, reads = [], []
+    lookup, projects = store_bindings.result_project, registry.list_projects
+    with store_bindings.one_read():
+        assert not registry.project_id_for_task(tmp_path, tid, strict=True)
+        from ouroboros import obligations, terminal_projection
+
+        row = pipeline._store_task_result(SimpleNamespace(drive_root=drive, repo_dir=tmp_path),
+            task, "Transplanted.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []})
+        assert row["root_phase_checkpoint"]["project_result"] is None
+        if split:
+            assert not obligations.members(drive, "project_letters")
+            assert not obligations.members(tmp_path, "project_letters")
+            headless.copy_child_task_result(tmp_path, task)
+        # A different writer binds after the result was accepted, before publication.
+        contextvars.Context().run(registry.bind_task_to_project, tmp_path, tid, "garden", origin={"absent": "system"})
+        assert not registry.project_id_for_task(tmp_path, tid, strict=True)
+        monkeypatch.setattr(registry, "list_projects", lambda *a, **k: scans.append(1) or projects(*a, **k))
+        monkeypatch.setattr("ouroboros.project_admission.project_scope_admission",
+                            lambda *a, **k: pytest.fail("looked up the worker's folder after a move"))
+        monkeypatch.setattr(store_bindings, "result_project",
+                            lambda tx, key: reads.append((pathlib.Path(tx.root), key, tx.conn.in_transaction)) or lookup(tx, key))
+        _finish_project_phase(tmp_path, tid, artifact_status=headless.ARTIFACT_STATUS_READY_NO_CHANGES)
+        terminal_projection.settle_terminal_projection(tmp_path, tid, task=task)
+    row = pipeline.load_task_result(tmp_path, tid, strict=True)
+    assert row["project_id"] == "garden" and not scans and reads == [(tmp_path, tid, True)]
+    assert not obligations.members(tmp_path, "project_letters")
+
+
+def test_raw_placement_read_error_leaves_a_writable_result_transaction(tmp_path, monkeypatch):
+    from ouroboros import store_bindings
+
+    def unreadable(txn, tid):
+        txn.conn.execute("SELECT missing_column FROM task_bindings WHERE task_id=?", (tid,))
+
+    from ouroboros import obligations, terminal_projection
+
+    task = {"id": "strawberry", "type": "task", "project_id": "plot"}
+    pipeline._store_task_result(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path),
+        task, "Picked.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []})
+    _finish_project_phase(tmp_path, task["id"])
+    with monkeypatch.context() as broken:
+        broken.setattr(store_bindings, "result_project", unreadable)
+        assert terminal_projection.settle_terminal_projection(tmp_path, task["id"]) == "deferred"
+    row = pipeline.load_task_result(tmp_path, task["id"], strict=True)
+    assert row["result"] == "Picked." and row["project_id"] == "plot"
+    assert row["root_phase_checkpoint"]["project_result"] is None
+    assert obligations.members(tmp_path, "project_letters")[task["id"]]["admitted"] == "plot"
+    assert row["canonical_terminal_projection_ready"] and not row.get("canonical_terminal_projection")
+
+
+@pytest.mark.parametrize("restart,admitted,moved", [
+    (False, "plot", False), (False, "", True), (True, "", True), (True, "", False),
+])
+def test_pending_placement_never_invites_a_project_to_ordinary_promotion(
+        tmp_path, monkeypatch, restart, admitted, moved):
+    from ouroboros import config, post_task_evolution as promotion, projects_registry as registry, store, store_bindings
+
+    tid, stages, decisions = "late", [], []
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    if admitted:
+        registry.create_project(tmp_path, admitted)
+    if moved:
+        registry.create_project(tmp_path, "garden")
+        registry.bind_task_to_project(tmp_path, tid, "garden", origin={"absent": "system"})
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    monkeypatch.setattr(config, "get_post_task_evolution_enabled", lambda: True)
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "pro")
+    monkeypatch.setattr(config, "get_post_task_evolution_cadence", lambda: "llm")
+    monkeypatch.setattr(promotion, "_decide_promotion", lambda env, task, *args: decisions.append(task["id"]))
+    monkeypatch.setattr("ouroboros.llm.LLMClient", lambda: object())
+    monkeypatch.setattr(pipeline, "_record_task_facts", lambda *a: stages.append("facts"))
+    monkeypatch.setattr(pipeline, "_run_memory_fallback_draft", lambda *a: stages.append("draft"))
+    task = {"id": tid, "type": "task", "text": "Inspect", "chat_id": 1, "project_id": admitted}
+    dispatch = pipeline._run_post_task_processing_async
+
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("synthetic contention", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_require_readable", busy)
+        if restart:
+            fault.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: None)
+        pipeline.emit_task_results(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), None, None, [], task,
+            "Finished.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []}, 0.0, tmp_path / "logs")
+    row = pipeline.load_task_result(tmp_path, tid)
+    assert row["project_id"] == admitted and row["root_phase_checkpoint"]["project_result"] is None
+    if restart:
+        # Run the existing pending_once recovery synchronously in this test's process.
+        monkeypatch.setattr(pipeline, "_run_post_task_processing_async",
+                            lambda *a, **kw: dispatch(*a, **{**kw, "blocking": True}))
+    assert pipeline.recover_pending_root_post_task_synthesis(tmp_path) == int(restart)
+    assert pipeline.recover_pending_root_post_task_synthesis(tmp_path) == 0
+    assert stages == ["facts", "draft"] and decisions == ([] if moved or admitted else [tid])
+    row = pipeline.load_task_result(tmp_path, tid)
+    assert row["project_id"] == ("garden" if moved else admitted)
+    assert row["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
+
+
+@pytest.mark.parametrize("split,moved,direct,interrupted", [
+    (False, True, False, False), (True, False, False, False),
+    (True, True, False, True), (False, True, True, False),
+])
+def test_owed_project_completion_survives_the_card_and_a_later_finish(
+        tmp_path, monkeypatch, split, moved, direct, interrupted):
+    from ouroboros import config, headless, obligations, projects_registry as registry, store, store_bindings
+    from ouroboros.owner_continue import continuation_room
+    from ouroboros.server_routing_context import _latest_project_task_result, _recent_root_results
+    from ouroboros.tools import project_journal as journal
+    from ouroboros import terminal_projection
+    from supervisor import terminal_delivery
+    from tests._bindings import save_bindings
+
+    root, tid = tmp_path.resolve(), "late"
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    destination = "garden" if moved else "plot"
+    host = SimpleNamespace(DRIVE_ROOT=root)
+    pointers = {"plot": "plot-old", "garden": "garden-old"}
+    for pid, old in pointers.items():
+        registry.create_project(root, pid)
+        pipeline.write_task_result(root, old, "completed", result="Earlier", project_id=pid, ts="2020-01-01",
+                                   canonical_terminal_projection={"summary_id": "task-terminal:" + old})
+        registry.update_project(root, pid, last_task_result_id=old)
+    drive = headless.prepare_task_drive(root, tid, "empty") if split else root
+    task = {"id": tid, "chat_id": 1, "type": "task", "title": "Transplant", "project_id": "plot",
+            "workspace_root": str(root / "bed"), "_is_direct_chat": direct,
+            **({"drive_root": str(drive), "budget_drive_root": str(root)} if split else {})}
+    pipeline.write_task_result(root, tid, "running", project_id="plot", **{
+        key: task[key] for key in ("drive_root", "budget_drive_root") if split})
+    if interrupted:
+        from ouroboros.task_custody import copied_child_drive
+
+        pipeline.write_task_result(drive, tid, "running", project_id="plot", result="Task is running.")
+        live = headless.copy_child_task_result(root, task)
+        assert live["status"] == "running" and copied_child_drive(live) == drive
+    if moved:
+        registry.bind_task_to_project(root, tid, destination, origin={"absent": "system"})
+
+    def check_rooms():
+        for pid, expected in pointers.items():
+            assert registry.get_project(root, pid)["last_task_result_id"] == expected
+            assert _latest_project_task_result(host, pid)["task_id"] == expected
+            assert _recent_root_results(host, pid)[0][0]["task_id"] == expected
+
+    sends, buffered, post, lookups = [], [], [], []
+    _stubbed_stages(monkeypatch, post)
+    bus = SimpleNamespace(put=sends.append)
+    read = store_bindings.result_project
+
+    def lookup(txn, key):
+        lookups.append((pathlib.Path(txn.root), key))
+        return read(txn, key)
+
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("synthetic contention", reason="contention")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_require_readable", busy)
+        pipeline.emit_task_results(SimpleNamespace(drive_root=drive, repo_dir=root), None, None, buffered, task,
+            "Transplanted.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []}, 0.0, drive / "logs", event_queue=bus)
+        if split:
+            assert not obligations.members(drive, "project_letters") and not obligations.members(root, "project_letters")
+            headless.copy_child_task_result(root, task)
+        pipeline.write_task_result(root, tid, "completed", artifact_status=headless.ARTIFACT_STATUS_READY_NO_CHANGES)
+        assert terminal_projection.settle_terminal_projection(root, tid, task=task) == "deferred"
+        saved = pipeline.load_task_result(root, tid, strict=True)
+        assert saved["result"] == "Transplanted." and saved["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
+        token = saved["canonical_terminal_projection_ready"]["token"]
+        assert saved["project_id"] == "plot" and saved["root_phase_checkpoint"]["project_result"] is None
+        assert not saved.get("canonical_terminal_projection")
+        assert [e["type"] for e in sends] == ["send_message"]
+        assert [e["type"] for e in buffered if e["type"] in ("task_done", "project_digest")] == ["task_done"]
+        paid = list(post)
+        for _ in range(3):
+            assert pipeline.recover_pending_root_post_task_synthesis(root, event_queue=bus) == 0
+            assert set(obligations.members(root, "project_letters")) == {tid}
+        check_rooms()
+        assert tid in [row["task_id"] for row in _recent_root_results(host)[0]]
+        assert not any(journal.project_journal_path(pid).exists() for pid in pointers)
+
+    chat = registry.get_project(root, destination)["chat_id"]
+    keys = ([tid] if moved else []) + [f"neighbor-{n}" for n in range(1024)]
+    save_bindings(root, {"bindings": {key: {"task_id": key, "project_id": destination, "project_chat_id": chat}
+                                      for key in keys}})
+    with store.open_store(root, write=True) as txn:
+        txn.set_meta(store_bindings.EPOCH, "another-generation")
+    assert continuation_room(root, tid, saved)["project_id"] == destination
+    monkeypatch.setattr(store_bindings, "result_project", lookup)
+    monkeypatch.setattr(store_bindings, "_current", lambda *_: pytest.fail("read every binding"))
+    assert pipeline.recover_pending_root_post_task_synthesis(root, stop_requested=lambda: True) == 0
+    assert tid in obligations.members(root, "project_letters") and not lookups
+    terminal_delivery.register_delivery(root, sends[0]["delivery_id"], emitted=sends[0])
+    if interrupted:
+        append = journal.append_jsonl
+
+        def cut_after_append(*args, **kwargs):
+            assert append(*args, **kwargs)
+            raise OSError("lost confirmation")
+
+        with monkeypatch.context() as cut:
+            cut.setattr(journal, "append_jsonl", cut_after_append)
+            assert pipeline.recover_pending_root_post_task_synthesis(root, event_queue=bus) == 0
+            assert "journal" in obligations.members(root, "project_letters")[tid]
+        headless.copy_child_task_result(root, task)
+        assert journal.append_journal_milestone(destination, "done", "Next", task_id="newer")
+        pipeline.write_task_result(root, "newer", "running", project_id=destination, ts="2020-02-01")
+        registry.update_project(root, destination, last_task_result_id="newer")
+        assert pipeline.recover_pending_root_post_task_synthesis(root, event_queue=bus) == 0
+        assert registry.get_project(root, destination)["last_task_result_id"] == "newer"
+        pipeline.write_task_result(root, "newer", "completed", result="Next", project_id=destination,
+            ts="2099-01-01", canonical_terminal_projection={"summary_id": "task-terminal:newer"})
+    assert pipeline.recover_pending_root_post_task_synthesis(root, event_queue=bus) == 0
+    if split:
+        headless.copy_child_task_result(root, task)
+    assert pipeline.recover_pending_root_post_task_synthesis(root, event_queue=bus) == 0
+    assert not obligations.members(root, "project_letters") and lookups == [(root, tid)]
+    row = pipeline.load_task_result(root, tid, strict=True)
+    assert row["project_id"] == destination and row["root_phase_checkpoint"]["project_result"]["project_id"] == destination
+    assert row["result"] == saved["result"] and row["canonical_terminal_projection"]["token"] == token
+    assert post == paid and [e["type"] for e in sends] == ["send_message"]
+    pointers[destination] = "newer" if interrupted else tid
+    check_rooms()
+    path = journal.project_journal_path(destination)
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    assert [r["kind"] for r in rows if r["task_id"] == tid] == ([] if direct else ["done", "note"])
+    assert not journal.project_journal_path("plot" if moved else "garden").exists()
+    print("After three failed passes and 1024 neighbors:", split, direct, row["project_id"], pointers, len(lookups))
+
+
+def test_a_malformed_move_and_a_failed_import_never_prove_an_unbound_workspace(tmp_path, monkeypatch):
+    from ouroboros import config, obligations, projects_registry as registry
+    from ouroboros.project_facts import project_journal_path
+    from tests._bindings import break_bindings, heal_bindings, save_bindings
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    registry.create_project(tmp_path, "plot")
+    env = SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path)
+    task = {"id": "prune", "type": "task", "chat_id": 1, "text": "Prune", "project_id": "plot",
+            "workspace_root": str(tmp_path / "beds")}
+    save_bindings(tmp_path, {"bindings": {"prune": None}})
+    calls = []
+    _stubbed_stages(monkeypatch, calls)
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    pipeline.emit_task_results(env, None, None, [], task, "Pruned.", {"rounds": 1},
+                               {"tool_calls": [], "reasoning_notes": []}, 0.0, tmp_path / "logs")
+    from ouroboros import headless, terminal_projection
+    saved = pipeline.write_task_result(tmp_path, "prune", "completed", artifact_status=headless.ARTIFACT_STATUS_READY_NO_CHANGES)
+    assert saved["project_id"] == "plot" and terminal_projection.settle_terminal_projection(tmp_path, "prune") == "deferred"
+    assert "prune" in obligations.members(tmp_path, "project_letters")
+    save_bindings(tmp_path, {"bindings": {}})
+    break_bindings(tmp_path)
+    assert pipeline.recover_pending_root_post_task_synthesis(tmp_path) == 0
+    assert not project_journal_path("plot").exists()
+    assert not registry.get_project(tmp_path, "plot").get("last_task_result_id")
+    heal_bindings(tmp_path)
+    assert pipeline.recover_pending_root_post_task_synthesis(tmp_path) == 0
+    assert not obligations.members(tmp_path, "project_letters")
+    assert registry.get_project(tmp_path, "plot")["last_task_result_id"] == "prune"
+
+
+def test_project_recovery_during_card_publication_keeps_one_receipt(tmp_path, monkeypatch):
+    from ouroboros import config, obligations, project_dialogue, projects_registry as registry, terminal_projection
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    registry.create_project(tmp_path, "garden")
+    registry.bind_task_to_project(tmp_path, "late", "garden", origin={"absent": "system"})
+    pipeline._store_task_result(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path),
+        {"id": "late", "type": "task", "_is_direct_chat": True, "chat_id": 1},
+        "Done.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []})
+    _finish_project_phase(tmp_path, "late")
+    append = project_dialogue.append_canonical_task_summary
+    calls = []
+
+    def while_publishing(root, row):
+        assert append(root, row)
+        calls.append(row["terminal_projection_token"])
+        assert terminal_projection.settle_terminal_projection(root, "late") == "deferred"
+        return True
+
+    monkeypatch.setattr(project_dialogue, "append_canonical_task_summary", while_publishing)
+    terminal_projection.settle_terminal_projection(tmp_path, "late")
+    terminal_projection.reconcile_terminal_projections(tmp_path)
+    row = pipeline.load_task_result(tmp_path, "late", strict=True)
+    assert calls == [row["canonical_terminal_projection"]["token"]]
+    assert not obligations.members(tmp_path, "synthesis") and row["project_id"] == "garden"
+    assert not obligations.members(tmp_path, "project_letters")
+    assert registry.get_project(tmp_path, "garden")["last_task_result_id"] == "late"
 
 
 def test_quiet_salvage_keeps_the_original_record_separate_from_its_notice(tmp_path, monkeypatch):

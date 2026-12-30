@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import restore_prepared_stop, spend_queue_return, unread_work_words
+from supervisor.restart_returns import pending_boot_stop, restore_prepared_stop, spend_queue_return, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -590,7 +590,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                     "The return receipt was unreadable at restore; recovery is checked when it is readable.")}
             saved_or_accepted = (never_started(task) or isinstance(task.get("_working_recovery"), dict)
                                  or isinstance(task.get(SEED_RETURN), dict) or returned and not project_hold)
-            kept = retained_pending(task, sleep_hold_reason=sleep_hold_reason)
+            kept = pending_boot_stop(task) or retained_pending(task, sleep_hold_reason=sleep_hold_reason)
             saved_refusal = ""
             if panicked and not current_stop(task) or not certified and writer_wait(task):
                 # This also covers a planned delegate return under Project custody:
@@ -1488,7 +1488,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                                 "result authority is unreadable", task.get("id"), exc_info=True)
                 if conserve_unreadable_pending(task, orphaned=bool(str(task.get("parent_task_id") or "")) and _descends_from(
                         task, interrupted | lineage_unknown, pending_by_id)):
-                    # A pause, Project custody or owed digest with intact lineage outlives the failed read.
+                    # A pause, Project custody, unissued Continue or owed digest with intact lineage outlives the gap.
+                    restore_prepared_stop(task, prior.get(task_id), None, _queue().BUDGET_ROOT_FENCES, read_error=exc)
                     _append_held_pending_row(task)
                     restored += 1
                     continue
@@ -1503,7 +1504,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 skipped_terminal += 1
                 log.debug("Snapshot restore result-authority check failed for %s", task.get("id"), exc_info=True)
                 continue
-            restore_prepared_stop(task, prior.get(task_id), existing)
+            restore_prepared_stop(task, prior.get(task_id), existing, _queue().BUDGET_ROOT_FENCES)
             if task.get("suggested_name") and (existing or {}).get("suggested_name"):  # #2107: a lost frame left
                 task["suggested_name"] = existing["suggested_name"]  # the saved copy older than its result's name
             if task.get("admission_author") and _exact_pause_row(task) and existing:

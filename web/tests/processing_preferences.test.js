@@ -67,7 +67,7 @@ test('actor overrides are optional, canonical and preserved on the existing rout
         assert.deepEqual(saved.route, actor.route);
         assert.equal(saved.effort, actor.effort);
         assert.equal(saved.processing_preference, preference || undefined);
-        const markup = availableSubagentRowMarkup(saved, { processingPreference: 'fast' });
+        const markup = availableSubagentRowMarkup(saved, { loadedItems: [saved], fastRead: { statuses: { worker: 'active' } } });
         assert.match(markup, /data-subagent-field="processing_preference"/);
         assert.match(markup, /An explicit native service choice takes precedence/);
     }
@@ -100,7 +100,7 @@ test('only existing execution receipts disclose applied modes; unsupported speed
     assert.doesNotMatch(processingSelectHtml('', 'fast'), /disabled/);
 });
 
-test('onboarding preview and Finish carry per-role processing values without emitting retired global key', () => {
+test('the onboarding draft retains existing role tiers without the retired global key', () => {
     const baseline = onboardingSettingsDraft({ state: {} });
     assert.ok(!(PROCESSING_PREFERENCE_KEY in baseline));
     const state = { processingPreference: 'fast', modelProcessingPreferences: { main: 'standard', fallback: ['', 'economy'] } };

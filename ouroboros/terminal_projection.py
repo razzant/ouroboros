@@ -72,11 +72,22 @@ def _files_ready(root: Any, tid: str, stored: dict, *, task: dict | None = None)
 
 
 def _open(row: dict) -> bool:
-    checkpoint = row.get("root_phase_checkpoint")
-    if not isinstance(checkpoint, dict) or not checkpoint.get("post_task_synthesis"):
-        return False
     from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-    return post_task_synthesis_is_open(checkpoint.get("post_task_synthesis"))
+    phase = row.get("root_phase_checkpoint")
+    return isinstance(phase, dict) and post_task_synthesis_is_open(phase.get("post_task_synthesis"))
+
+
+def _place_root(root, tid, task, stored):
+    from ouroboros.obligations import settle_project_letters
+    publication = stored.get("canonical_terminal_projection_ready") or stored.get("canonical_terminal_projection")
+    if publication and _settled(stored) and not _open(stored) and _files_ready(root, tid, stored, task=task):
+        return settle_project_letters(root, stored)
+    return stored
+
+
+def _placement(row):
+    phase = row.get("root_phase_checkpoint")
+    return phase.get("project_result") if isinstance(phase, dict) else None
 
 
 @contextmanager
@@ -179,7 +190,7 @@ def bind_recovered_answer_delivery(root: Any, row: dict, *, registry_root: Any =
     return stored
 
 
-def _refresh_card(root: Any, row: dict, attempt: Any) -> None:
+def _refresh_card(root: Any, row: dict, attempt: Any, *, rooms=None) -> None:
     """Repaint the task's card with its stored revision (``task_outcome_updated``), even if a delivery debt has delayed
     its history row: a recovered answer bound to its send, or an author's finish whose sending its card states
     (#3418). Addressed to the card's own room (its marker for this attempt), never the send's destination."""
@@ -189,18 +200,16 @@ def _refresh_card(root: Any, row: dict, attempt: Any) -> None:
 
     try:
         if (bridge := try_get_bridge()) is not None:
-            audience = row.get("chat_id")
-            for key in ("canonical_terminal_projection", "canonical_terminal_projection_ready"):
-                card = row.get(key)
-                if isinstance(card, dict) and same_attempt_witness(_attempt(row), card.get("attempt")):
-                    audience = card.get("chat_id")
-                    break
-            # Same Project-binding precedence as task_done; the receipt's destination is not a card address.
-            event = address_handler_push(root, {"type": "task_outcome_updated", "ts": utc_now_iso(),
-                     "chat_id": audience, "task_id": row["task_id"], "task_attempt": attempt,
+            cards = (row.get("canonical_terminal_projection"), row.get("canonical_terminal_projection_ready"))
+            audience = next((card.get("chat_id") for card in cards if isinstance(card, dict)
+                             and same_attempt_witness(_attempt(row), card.get("attempt"))), row.get("chat_id"))
+            # Keep the verified room. A live display lookup could replace it with the binding's old number.
+            bound = (_placement(row) or {}).get("bound_chat")
+            event = address_handler_push(root if bound is None else None, {"type": "task_outcome_updated", "ts": utc_now_iso(),
+                     "chat_id": audience if bound is None else bound, "task_id": row["task_id"], "task_attempt": attempt,
                      **{key: row[key] for key in ("root_task_id", "parent_task_id") if row.get(key)}})
             if type(chat := event.get("chat_id")) is int and chat > 0:
-                bridge.push_log({**event, "current_outcome": current_card_outcome(root, row)})
+                bridge.push_log({**event, "current_outcome": current_card_outcome(root, row, rooms=rooms)})
     except Exception:
         log.debug("Live delivery repaint unavailable; history reads the committed revision", exc_info=True)
 
@@ -463,6 +472,8 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
 
     tid = str(row.get("task_id") or "")
     reads = rooms.reads if isinstance(rooms, PageRooms) else None
+    if destination_chat_id is None and (placed := _placement(row)) and placed.get("bound_chat") is not None:
+        destination_chat_id = rooms(tid) if rooms is not None else placed["bound_chat"]
     recovery = row.get("finalization_recovery")
     recovery_binding = (bind_result and row.get("reason_code") == "finalization_incomplete"
                         and isinstance(recovery, dict) and "delivery_bound" in recovery)
@@ -571,11 +582,8 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
 
 
 def _prepare(root: Any, tid: str, task: dict, event: dict) -> tuple[dict, bool]:
-    """Durably record readiness from canonical terminal authority, before IO.
-
-    Returns ``(stored, minted)``. Only this call's new token skips the duplicate scan: no row can carry it yet.
-    A recovery's real task_done may show Finalizing; its readiness then owns a repaint on closure without an ACK.
-    """
+    """Record readiness before IO. A newly minted token alone needs no duplicate check.
+    A live recovery may still show Finalizing, so its readiness owes a repaint without an ACK."""
     from ouroboros.install_identity import require_owned_root, require_task_roots
     require_owned_root(root)
     minted = False
@@ -656,31 +664,31 @@ def provider_completion_fields(record: dict) -> dict:
     return {}
 
 
-def _live_finish_delivery(root: Any, view: dict, row: dict) -> dict:
-    """The sending an author's finish's card states (#3418), read from the stored revision of exactly this attempt,
-    status and answer that this task_done's settlement just wrote, as its repaint and a reload read it
-    (``late_review_marks.current_card_outcome``): an exhausted or unknown delivery of that answer speaks with its
-    saved-copy pointer, a confirmed send outranks it, and the frame or a chat summary says none of it. A card not
-    published yet states no sending here; its later marker write repaints the card."""
+def _live_finish_delivery(root: Any, view: dict, row: dict, bound_project: str) -> dict:
+    """task_done precedes placement. Read this attempt's room and unsigned finish from the same
+    revision as its repaint (#3418). A later marker repaints a card not yet published."""
     from ouroboros.late_review_marks import current_card_outcome
     from ouroboros.project_completion_facts import finished_unsigned, recorded_attempt
 
     tid, attempt = row.get("task_id") or view.get("task_id"), recorded_attempt(row)
-    if (not tid or attempt is None or recorded_attempt(view) not in (None, attempt) or not finished_unsigned(row)
-            or row.get("terminal_origin") != "model_final" or row.get("wake_silent") is True
-            or not isinstance(view.get("outcome_axes"), dict)):
+    unsigned = (attempt is not None and finished_unsigned(row) and row.get("terminal_origin") == "model_final"
+                and row.get("wake_silent") is not True and isinstance(view.get("outcome_axes"), dict))
+    if not tid or recorded_attempt(view) not in (None, attempt) or not (
+            unsigned or bound_project and "project_result" in (row.get("root_phase_checkpoint") or {})):
         return view
     try:
         latest = load_task_result(root, tid, strict=True) or {}
     except (OSError, StoreError):
         log.debug("Stored finish revision unavailable at live push", exc_info=True)
         return view
-    if (recorded_attempt(latest) != attempt or latest.get("status") != row.get("status")
-            or latest.get("result") != row.get("result") or not finished_unsigned(latest)):
+    if recorded_attempt(latest) != attempt or any(latest.get(k) != row.get(k) for k in ("status", "result")):
+        return view
+    if (bound := (_placement(latest) or {}).get("bound_chat")) is not None:
+        view = {**view, "chat_id": bound}
+    if not unsigned or not finished_unsigned(latest):
         return view
     current = current_card_outcome(root, {**latest, "task_id": tid, "outcome_axes": view["outcome_axes"]})
-    delivery = current.get("terminal_delivery")
-    if not delivery and current["outcome_axes"] == view["outcome_axes"]:
+    if not (delivery := current.get("terminal_delivery")) and current["outcome_axes"] == view["outcome_axes"]:
         return view
     return {**view, "outcome_axes": current["outcome_axes"], **({"terminal_delivery": delivery} if delivery else {}),
             "task_attempt": attempt, "revision": latest.get("updated_at") or ""}
@@ -690,11 +698,12 @@ def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     """Refresh a recovered ending, or an author's finish's stated sending, at the original push; compare stored
     revisions on the client."""
     from ouroboros.project_completion_facts import _card_role_facts, live_answer_held_ending, recorded_attempt
-    from ouroboros.project_facts import resolve_project_id
+    from ouroboros.project_facts import _bound_project_id, unbound_project_id
     from ouroboros.project_placement import card_role_meta
 
     merged = {**event, **row}
-    if resolve_project_id(row) or event.get("project_id"):
+    bound = _bound_project_id(str(row.get("id") or row.get("task_id") or "").strip())
+    if bound or unbound_project_id(row) or event.get("project_id"):
         role_meta = card_role_meta(merged, bound=True, main_room=False, drive_root=root)
     else:
         role_meta = _card_role_facts(merged, None, root)
@@ -704,7 +713,7 @@ def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
         return live_answer_held_ending(root, view, row)
     recovery = row.get("finalization_recovery")
     if not isinstance(recovery, dict) or row.get("reason_code") != "finalization_incomplete":
-        return _live_finish_delivery(root, view, row)
+        return _live_finish_delivery(root, view, row, bound)
     attempt, seen = recorded_attempt(row), recorded_attempt(view)
     if attempt is None or recovery.get("attempt") != attempt or seen not in (None, attempt):
         return view
@@ -772,7 +781,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     is_root = lineage["is_root_task"]
     role = str(row.get("role") or ("root" if is_root else "child"))
     parent = str(lineage["parent_task_id"] or "")
-    chat_id = int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0)
+    placement = _placement(row)
+    chat_id = (placement["bound_chat"] if is_root and placement and placement["bound_chat"] is not None
+               else int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0))
     from ouroboros.presence_recovery import call_start_failure, retained_turn_facts
 
     if failure := call_start_failure(row):
@@ -820,7 +831,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     from ouroboros.project_placement import had_main_delivery
     from ouroboros.subagent_messages import initiator_meta
 
-    pid = resolve_project_id(row)
+    pid = placement["project_id"] if isinstance(placement, dict) else resolve_project_id(row)
     result = {
         "ts": utc_now_iso(),
         "terminal_time": ready.get("terminal_time") or terminal_time_fact(row),
@@ -906,6 +917,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
 
     if stored is None:
         stored, minted_now = _prepare(root, tid, task, event)
+        stored = _place_root(root, tid, task, stored)
     if not stored or not _settled(stored):
         return False
     effective = {**task, **stored, "task_id": tid}
@@ -915,6 +927,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
     if isinstance(marker, dict) and (not ready or marker.get("token") == ready.get("token")):
         return False
     delivery = event.get("terminal_delivery") or {}
+    placement = _placement(stored)
     if is_root:
         if not ready:
             return False
@@ -924,8 +937,10 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
             cause, receipts = _publication_inputs(root, tid, task, stored, receipts=receipts)
             if cause:
                 return False
-        delivery = current_answer_delivery(root, stored, receipts=receipts)
-    sent_to = sent_room(root, {**stored, "task_id": tid}, receipts) if is_root else None
+        chat = placement and (placement["bound_chat"] or placement["chat_id"])
+        delivery = current_answer_delivery(root, stored, receipts=receipts, destination_chat_id=chat)
+    rooms = (lambda *_: placement["bound_chat"]) if placement else None
+    sent_to = sent_room(root, {**stored, "task_id": tid}, receipts, rooms=rooms) if is_root else None
     clock = ready.get("terminal_time") or terminal_time_fact(stored)
     row = _project_row(tid, effective, {key: event[key] for key in ("ts", "chat_id") if key in event},
                        {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to)
@@ -965,7 +980,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
             and (written.get("canonical_terminal_projection") or {}).get("summary_id") == row["summary_id"]
             and (not isinstance(recovery := written.get("finalization_recovery"), dict) or (
                 ready.get("live_recovery") and recovery.get("delivery_bound") is not True and not event.get("_live_task_done")))):
-        _refresh_card(root, {**written, "task_id": tid}, recorded_attempt(written))
+        _refresh_card(root, {**written, "task_id": tid}, recorded_attempt(written), rooms=rooms)
     return not existing_row
 
 
@@ -1334,17 +1349,10 @@ def _main_mirror_already_delivered(stored: dict, done: dict, *, delivery: dict |
 def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | None = None,
                                event: dict | None = None, event_queue: Any = None,
                                prepare: bool = True, waits: dict | None = None) -> str:
-    """Run both halves of a root's owed terminal projection once its conditions hold.
-
-    ``prepare=False`` is the delivery lanes' word (a delivery acknowledged or given
-    up on): readiness is task_done's to mint, so the settle only proceeds when an
-    earlier terminal transition already recorded it. ``waits`` receives ``on``:
-    result and registry dependencies can rest (``rest_deferral``), but a live answer can leave without a write.
-    A recovered answer or a card's late confirmation binds from its own outbox snapshot (``_bound_from_snapshot``).
-    An uninsured answer's publication check reads again after observing custody; it cannot publish from an old snapshot.
-    """
+    """Publish under one lock. Only task_done and recovery mint readiness, never a delivery ACK.
+    A late ACK binds from its own snapshot. Uninsured answers recheck after custody. Only durable
+    inputs may rest on the cause in waits, because live owners can disappear without a write."""
     from ouroboros import project_dialogue as dialogue
-
     from ouroboros.install_identity import StoreForeign, require_task_roots
 
     tid = str(task_id or "").strip()
@@ -1367,6 +1375,7 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
                 require_task_roots({**(task or {}), **stored})
             # Includes the receipt-only re-entry after the answer ack, when nothing is owed.
             stored, receipts = _bound_from_snapshot(drive_root, tid, stored)
+            stored = _place_root(drive_root, tid, task, stored)
             ready = stored.get("canonical_terminal_projection_ready")
             if not isinstance(ready, dict) or is_reconciled_presence_placeholder(stored):
                 waits["on"] = "nothing_owed"
@@ -1397,9 +1406,9 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
 
             already_quiet = bool(call_start_failure(stored)) or quiet_finish(stored)
             if not already_quiet:
-                source_delivery = current_answer_delivery(
-                    drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,
-                )
+                placement = _placement(stored)
+                source_delivery = current_answer_delivery(drive_root, stored, receipts=receipts,
+                    destination_chat_id=placement and (placement["bound_chat"] or placement["chat_id"]))
                 already_quiet = _main_mirror_already_delivered(stored, done, delivery=source_delivery)
             if already_quiet:
                 disposition = dialogue.MAIN_MIRROR_INELIGIBLE
@@ -1421,11 +1430,7 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
 
 
 def terminal_projection_owed(task_id: str, row: dict) -> bool:
-    """Select publication debt, including readiness already recorded before a crash.
-
-    Both recovery scans use this before entering the writer's mailbox capture.
-    Open synthesis still owns its continuation; this predicate never settles it.
-    """
+    """Both recovery passes check card debt before mailbox capture. Open synthesis owns its continuation."""
     return _card_owed(task_id, row) and not _open(row)
 
 
@@ -1446,13 +1451,8 @@ def _recorded_card_debt(row: dict) -> bool:
 
 
 def reconcile_terminal_projections(drive_root: Any) -> int:
-    """Discover the terminal-write/readiness-write crash gap on the existing pass.
-
-    Never re-enter synthesis or infer debt from historical terminal status. Read
-    each authority strictly: one bad sibling must not stall others or quarantine
-    unknown bytes via a tolerant scan. Durable deferrals rest (``rest_deferral``)
-    on their recorded inputs; memory-only custody is rechecked by the next pass.
-    """
+    """Retry addressed card and Project debts without synthesis. Strict reads isolate a damaged
+    sibling. Rest on durable inputs only, never a live owner that could vanish without a write."""
     from ouroboros.obligations import DutyRest, result_rows
     from ouroboros.install_identity import StoreForeign, rest_foreign_member
 
@@ -1462,7 +1462,7 @@ def reconcile_terminal_projections(drive_root: Any) -> int:
     for row in result_rows(drive_root, "terminal_projection", ids=rest.examine):
         waits = {"on": "nothing_owed"}
         try:
-            if terminal_projection_owed(row["task_id"], row):
+            if row["task_id"] in rest.letters or terminal_projection_owed(row["task_id"], row):
                 waits = {}
                 settled += settle_terminal_projection(drive_root, row["task_id"], waits=waits) == SETTLEMENT_SETTLED
         except StoreForeign as exc:

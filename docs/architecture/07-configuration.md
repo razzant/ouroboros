@@ -29,7 +29,7 @@ My reviewers are the rows of the catalog of helpers (`OUROBOROS_SUBAGENTS`) that
 - **Naming one:** I can name any row that is on, for example in `review_change(reviewers=[…])`. An unmarked one is heard but does not count, so outside Cyber Pro a review of a change, a result or a skill also needs one of the pool. A name that is off or unknown is refused.
 - **Saving:** Settings asks before a save leaves helpers but no reviewer.
 
-**An installation that never set up a pool** gets one from its access until a pool is saved: three shipped models on OpenRouter, three rows on MiniMax, elsewhere as a rule Main alone, because copies of one model cost more and give no second opinion. These rows have a fixed effort, as a rule `high`, which the range does not move. As a rule such an installation gets helpers too: a generalist on Main, a scout on Light and shipped models.
+**Until a pool is saved,** I get three shipped models on OpenRouter, three seats on MiniMax, usually Main alone elsewhere. Copies of one model cost more for one opinion. Effort is fixed, usually `high`. Helpers usually include a generalist on Main, a scout on Light and shipped models. Proposed rows copy only Standard or Economy from a role. Fast and Ultrafast stay with the role.
 
 Code: `reviewer_slot_config.py`, `subscription_install_presets.py` (the proposed rows), `subagent_runtime.py`.
 

@@ -8,9 +8,10 @@ import pytest
 from ouroboros import (dialogue_retry, dialogue_store, owned_shutdown, server_control, server_maintenance,
                       server_process, store, store_switch)
 from supervisor import events_chat_delivery, state_initialization, terminal_delivery, workers
+from tests._chat_delivery import host as host
 from tests._dialogue import chat_rows, progress_rows
 from tests.test_dialogue_retry import pinned
-from tests.test_progress_delivery import _answer, _step, host as host
+from tests.test_progress_delivery import _answer, _step
 
 
 @pytest.fixture

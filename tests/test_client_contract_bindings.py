@@ -106,6 +106,7 @@ def test_the_project_journey_answers_its_published_shapes(client):
     assert assert_bound("POST /api/projects", repeat) == "ProjectCreateResponse" and repeat.json()["project"]["created"] is False
     listed = client.get("/api/projects")
     assert assert_bound("GET /api/projects", listed) == "ProjectListResponse"
+    assert "processing_main_route" not in listed.json()["projects"][0]
     assert [row["id"] for row in listed.json()["projects"]] == [project["id"]]
     # The complete list and the exact id answer the same published rows.
     complete = client.get("/api/projects?all=1")
@@ -354,6 +355,57 @@ def test_folder_lookup_cannot_prove_absence_from_a_partial_or_lost_registry(fold
             body = _folder_reply(local, 503, json={"path": str(tmp_path)})
             assert body["reason_code"] == "projects_unreadable"
             assert not {"found", "closed_match", "complete"} & body.keys()
+
+
+@pytest.mark.parametrize("address, main", [
+    ("id", ("claudexor::codex=blue", False)),
+    ("chat_id", ("local-model", True)),
+])
+def test_addressed_project_pairs_its_processing_target_with_one_main_read(client, monkeypatch, address, main):
+    from unittest.mock import Mock
+
+    from ouroboros import projects_registry, room_choices, room_messages, route_choice
+    from ouroboros.composer_cognition import update_project_model_choice
+
+    root = client.app.state.drive_root
+    projects_registry.create_project(root, "neighbor", origin="owner_ui")
+    project = projects_registry.create_project(root, "garden", origin="owner_ui")
+    choice = {"kind": "main"}
+    update_project_model_choice(root, project["id"], choice)
+    if address == "chat_id":
+        update_project_model_choice(root, project["id"], {"kind": "rules"})
+        choice = {"kind": "rules", "fallback": choice}
+    expected = room_choices.processing_target(choice, main)
+    follow = route_choice.following_route
+    live_main = Mock(side_effect=[main, ("claudexor::claude=other", False)])
+
+    def following_route(role, *args, **kwargs):
+        # The factory resolves roles against its own document (read=settings.get).
+        if role == "main" and not args and not kwargs:
+            return live_main()
+        return follow(role, *args, **kwargs)
+
+    dates = Mock(wraps=room_messages.read)
+    fields = Mock(wraps=projects_registry.project_processing_fields)
+    with monkeypatch.context() as patch:
+        patch.setattr(route_choice, "following_route", following_route)
+        patch.setattr(room_messages, "read", dates)
+        patch.setattr(projects_registry, "project_processing_fields", fields)
+        response = client.get("/api/projects", params={address: project[address]})
+    assert assert_bound("GET /api/projects", response) == "ProjectListResponse"
+    live_main.assert_called_once_with()
+    dates.assert_called_once_with(root, chat_id=project["chat_id"])
+    fields.assert_called_once()
+    assert fields.call_args.args[0]["id"] == project["id"]
+    assert fields.call_args.kwargs["main"] == main
+    body = response.json()
+    assert "main_route" not in body and "processing_main_route" not in body
+    [row] = body["projects"]
+    assert set(row) <= _declared("ProjectEntry")
+    assert (row["id"], row["chat_id"], row["model_choice"]) == (project["id"], project["chat_id"], choice)
+    assert row["processing_main_route"] == {"model": main[0], "use_local": main[1]}
+    assert expected.route == list(main) and expected.token
+    assert row["processing_target"] == expected.token
 
 
 def test_settings_language_and_desktop_routes_answer_their_published_shapes(client, monkeypatch):

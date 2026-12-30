@@ -1670,7 +1670,10 @@ def test_legacy_light_presence_return_and_follow_main(host, monkeypatch):
 
 def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
     from ouroboros.presence_carrier import adopt_saved_records, saved_turn_record
+    from ouroboros.provider_connections import live_processing_revision
+    from ouroboros.room_choices import processing_target
 
+    save_owner({"OUROBOROS_MODEL": A, "OPENAI_API_KEY": "fixture-openai-only"})
     seed = {"id": "moved-1", "root_task_id": "moved-1", "_presence_turn": True, "chat_id": 7,
             "drive_root": str(host[0]),
             "metadata": {"source": "presence", "presence_event_identity": "ev-moved", "presence_request_waits": True}}
@@ -1681,8 +1684,9 @@ def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
                       metadata={"source": "presence", "presence_event_identity": "ev-moved",
                                 "model_role": "consciousness", "presence": {"observed_text": "hi"}})
     assert act(host, task_id="moved-1", model=B, request_id="m-set").status_code == 200
-    assert host[3].post("/api/tasks/moved-1/model",
-                        json={"request_id": "m-tier", "action": "processing", "processing": "fast"}).status_code == 200
+    target = processing_target({"kind": "model", "model": B, "use_local": False})
+    assert host[3].post("/api/tasks/moved-1/model", json={
+        "request_id": "m-tier", "action": "processing", "processing": "fast", "if_target": target.token}).status_code == 200
     parked = saved_turn_record(seed, host[0], carried={
         "id": "moved-1", "chat_id": 7, "task_contract": {"capability_ceiling": {}},
         "metadata": {"source": "presence", "presence_event_identity": "ev-moved", "model_role": "consciousness"}})
@@ -1690,7 +1694,9 @@ def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
     assert parked["owner_model"]["request_id"] == "m-set"
     assert parked["owner_processing"]["request_id"] == "m-tier"
     assert parked["metadata"]["lead"] == {"source": "owner", "model": B, "use_local": False}
-    assert parked["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
+    revision = live_processing_revision(B)
+    assert revision.startswith("api:") and parked["metadata"]["processing"] == {
+        "source": "owner", "bound_tier": "fast", "chosen_on": [B, False], "connection": revision}
     assert parked["metadata"]["model_role"] == "consciousness", "hot park preserves Place effort role after model act"
     # Even if a sparse seed omits model_role, preserve_carrier never deletes a built worker record's model_role.
     seed_no_role = copy.deepcopy(seed)
@@ -1920,6 +1926,23 @@ def _supervised(host, ctx):
 
     ctx.event_queue = SimpleNamespace(put_nowait=lambda event: handle_mind_task_control(
         event, SimpleNamespace(DRIVE_ROOT=host[0], bridge=SimpleNamespace(push_log=lambda row: None))))
+
+
+def test_update_pending_is_a_known_work_model_refusal(host, monkeypatch):
+    from ouroboros import settings_tier_boot as boot
+    from ouroboros.tools.control_models import request_work_model
+
+    task = running(host, metadata={"lead": {"source": "room", "model": "claudexor::codex=example", "use_local": False},
+                                   "processing": {"source": "room", "tier": "fast"}})
+    _, ctx = turn(host, monkeypatch, task["metadata"])
+    _supervised(host, ctx)
+    monkeypatch.setattr(boot, "preserving", lambda root: root == host[0])
+    before = copy.deepcopy(task)
+    result = request_work_model(ctx, {"model": B, "use_local": False, "source": "owner_words", "cited": "Switch."})
+    reply = json.loads(result.text)
+    assert result.state == "refused" and reply["error"] == boot.CODE and reply["saved"] is False
+    assert "Update" in reply["detail"]
+    assert task == before and load_task_result(host[0], "work")["metadata"] == before["metadata"]
 
 
 def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card_says_so(host, monkeypatch):

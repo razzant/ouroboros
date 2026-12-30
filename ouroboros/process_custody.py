@@ -318,7 +318,8 @@ def _fingerprint_matches(entry: Dict[str, Any], *, require_measured: bool = Fals
 
     Sparing a process and keeping its row may rest on "cannot tell". A signal never does: it asks ``require_measured``."""
     pid = int(entry.get("pid") or 0)
-    if pid <= 0 or pid_is_zombie(pid) or not pid_is_alive(pid) and (not IS_WINDOWS or pid_provably_gone(pid)):
+    # Absence comes first: asked whether a gone PID is a zombie, macOS has no kernel record and starts ``ps``.
+    if pid <= 0 or (not pid_is_alive(pid) and (not IS_WINDOWS or pid_provably_gone(pid))) or pid_is_zombie(pid):
         return False  # Windows: an open refused for a reason nobody knows is not an exit
     same = _recorded_identity(entry)[0]
     return same is True or (same is None and not require_measured)

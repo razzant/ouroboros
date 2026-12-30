@@ -96,7 +96,9 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     const saves = [];
     const history = [];  // the rows the room's next history read answers with
     const env = installDom(async (url, init = {}) => {
-        if (String(url) === '/api/owner/chat-model') return new Promise((resolve) => saves.push({ body: JSON.parse(init.body), resolve }));
+        if (['/api/owner/chat-model', '/api/owner/chat-processing'].includes(String(url))) {
+            return new Promise((resolve) => saves.push({ body: JSON.parse(init.body), resolve }));
+        }
         if (String(url).startsWith('/api/ui/preferences')) return { ok: true, json: async () => ({ model_recents: recents.map((model) => ({ model, use_local: false })) }) };
         return fetchStub(history)(url);
     });
@@ -114,10 +116,13 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     const capsule = node(instance, 'pchat-p7-model-mode');
     const input = node(instance, 'pchat-p7-input');
     const send = node(instance, 'pchat-p7-send');
-    const pick = async (model) => {
+    const openSheet = async () => {
         for (const fn of capsule.querySelector('.chat-model-head').listeners.get('click')) fn({ detail: 1 });
         await tick(); await tick();  // the sheet's own read of the recent models
-        const list = document.body.children.find((made) => made.classList.contains('model-sheet')).querySelector('.model-sheet-list');
+        return document.body.children.find((made) => made.classList.contains('model-sheet'));
+    };
+    const pick = async (model) => {
+        const list = (await openSheet()).querySelector('.model-sheet-list');
         const key = model === 'rules' ? 'rules' : model ? `route|${model}` : 'main';
         const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === key);
         assert.ok(row, `a row for ${model || 'Main'}`);
@@ -141,7 +146,7 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         ...(delivered ? { ingress_dispatched: true } : {}), ...(newWork ? { new_work: true } : {}) });
     const copy = (n) => instance.page.querySelectorAll('.chat-bubble.user').find((bubble) => bubble.dataset.clientMessageId === `cm-${n}`);
     const actions = (n) => (copy(n)?.querySelectorAll('.msg-pending') || []).flatMap((note) => note.children.filter((made) => made.tagName === 'BUTTON'));
-    return { env, instance, frames, saves, state, capsule, input, send, pick, press, type, reply, saved,
+    return { env, instance, frames, saves, state, capsule, input, send, openSheet, pick, press, type, reply, saved,
         /** A frame from the host, as the socket hands it to the room. */
         fire,
         /** That row as the host's live echo. */
@@ -159,6 +164,26 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         toasts: () => toastMessages(document.body),
         close() { instance.destroy(); restoreDom(env.prior); } };
 }
+
+test('a stale processing target stops the waiting Send and keeps the latest draft', async () => {
+    const r = modelRoom();
+    try {
+        const snapshot = r.state();
+        Object.assign(snapshot.projects[0], { processing_choice: '', processing_target: 'shown' });
+        r.instance.hydrateStateSnapshot(snapshot);
+        const strip = (await r.openSheet()).querySelector('.model-tier');
+        const fast = strip.querySelectorAll('.model-tier-seg').find((seg) => seg.dataset.tier === 'fast');
+        for (const fn of strip.listeners.get('click')) fn({ target: { closest: () => fast } });
+        assert.deepEqual(r.saves.map((save) => save.body), [{ project_id: 'p7', processing: 'fast', if_target: 'shown' }]);
+        r.press('send on Fast');
+        assert.equal(r.send.disabled, true);
+        r.type('still editing');
+        r.reply(0, { code: 'settings_changed_elsewhere', saved: false, error: 'Check the connection.' }, false, 409);
+        await tick(); await tick();
+        assert.deepEqual([r.frames.length, r.saves.length, r.input.value, r.send.disabled], [0, 1, 'still editing', false]);
+        assert.equal(node(r.instance, 'pchat-p7-send-failure').textContent, SETTINGS_NOT_SAVED);
+    } finally { r.close(); }
+});
 
 test('Send waits for the room\'s model to be saved, Panic never does; a refused save keeps the draft', async () => {
     const r = modelRoom();

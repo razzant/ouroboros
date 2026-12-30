@@ -542,11 +542,33 @@ def test_contract_modules_name_typed_dicts_only():
                 assert json_schema_for(obj)["type"] == "object", name
 
 
+def test_role_bind_id_is_optional_on_both_writers_and_addressed_on_read():
+    for request in (client_contracts.SettingsSaveRequest, client_contracts.OwnerSafetyModelRequest):
+        schema = json_schema_for(request)
+        for field in ("fast_bind_id", "role_fast", "agent_fast", "agent_processing"):
+            assert schema["properties"][field] == {"type": "string"}
+            assert field not in schema.get("required", ())
+    meta = json_schema_for(client_contracts.SettingsReadResponse)["properties"]["_meta"]
+    available = meta["properties"]["available_subagents"]
+    assert available["properties"]["processing_revisions"] == {"type": "object"}
+    assert "processing_revisions" not in available.get("required", ())
+    assert "fast_bind_ids" not in meta.get("required", ())
+    confirmations = meta["properties"]["fast_bind_ids"]
+    for family in ("roles", "agents"):
+        assert confirmations["properties"][family] == {"type": "object"}
+        assert family in confirmations["required"]
+
+
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     from ouroboros import setup_bootstrap as producer
+    from ouroboros.gateway.contracts import OnboardingCompleteRequest
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
     from ouroboros.settings_launch_inputs import role_map_layer_key
 
+    draft = typing.get_type_hints(OnboardingCompleteRequest)
+    assert not {"role_fast", "role_fast_if_unchanged", "agent_fast", "agent_fast_if_unchanged",
+                "agent_processing", "fast_bind_id"}.intersection(draft)
+    assert "agent_fast_status" not in typing.get_type_hints(client_contracts.OnboardingSubagentsPreviewResponse)
     bootstrap = producer.build_setup_bootstrap({}, "web", fresh_install=True)
     assert set(bootstrap) == set(typing.get_type_hints(client_contracts.SetupBootstrap))
     contract = bootstrap["contract"]
@@ -573,7 +595,6 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     assert bootstrap["localPresets"]["qwen36-35b-a3b"]["memoryGb"] is None  # not measured is said, never guessed
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    # A wizard built without a document has no read tokens.
     initial = set(bootstrap["initialState"])
     tokens = {"role_tiers_if_unchanged", "connections_if_unchanged"}
     assert initial == (fixed - {"retainedTier"} - tokens) | keyed

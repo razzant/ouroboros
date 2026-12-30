@@ -4144,6 +4144,25 @@ test('Remove on the built-in compatible key clears its address, key, loaded time
     }
 });
 
+test('leaving the Accounts list cancels a held key switch before its confirmation can be sent', async (t) => {
+    const world = server(t);
+    const page = await world.mount('accounts');
+    let reply;
+    world.ctx.ask = () => new Promise((resolve) => { reply = resolve; });
+    world.state.refuse = [{ saved: false, code: 'processing_recovery_confirmation_required',
+        message: 'A rollback could cost more.', processing_recovery_token: 'test-token' }, 409];
+    const toggle = world.find('[data-entry-id="openrouter@research-credits"]')?.querySelector('[data-entry-switch]');
+    toggle.checked = false;
+    void world.container.fire('change', { target: toggle });
+    await settle();
+    assert.equal(typeof reply, 'function', 'the named key switch opened the recovery question');
+    page.unmount();
+    reply(true);
+    await settle();
+    assert.equal(world.posts().length, 1, 'no late affirmative answer is submitted');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].enabled, undefined);
+});
+
 test('a key\'s switch whose outcome is unknown is not called saved until a read shows it', async (t) => {
     const world = server(t);
     world.state.refuse = TIMED_OUT;

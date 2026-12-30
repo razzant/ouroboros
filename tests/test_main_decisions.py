@@ -363,6 +363,48 @@ def test_corrupt_registry_and_unconfirmed_binding_are_not_complete_empty(tmp_pat
     assert snapshot["current_questions_complete"] is False and snapshot["main_attention_complete"] is False
 
 
+def test_a_corrupt_registry_keeps_an_unbound_main_question_and_leaves_rooms_that_need_it_a_gap(tmp_path):
+    """The registry holds back only what depends on it. An unbound Main author's question and a private one stay
+    Main's in a census that says it is incomplete. Work bound to a Project, work born in one, and a hidden author's
+    question published in Main, which a legacy Project can reserve, are gaps until the registry is readable."""
+    from ouroboros import projects_registry
+
+    project = create_project(tmp_path, "project", name="Current Project")
+    contact = {"task_id": "hidden", "binding_id": "place", "source_event_id": "event"}
+    for task_id, fields in (("plain", {"chat_id": 1}), ("moved", {"chat_id": 1}), ("hidden", {"chat_id": 0}),
+                            ("born", {"chat_id": project["chat_id"], "project_id": project["id"]})):
+        write_task_result(tmp_path, task_id, "running", **fields)
+        # The private question follows an ordinary one, whose unknown room must not take it along.
+        for quiz_id in ("q", "then-private") if task_id == "hidden" else ("q",):
+            record_asked(tmp_path, task_id, quiz_id=quiz_id, question="Which format?", options=["PDF", "HTML"],
+                         presence_contact=contact if quiz_id == "then-private" else None)
+            record_publication(tmp_path, task_id, quiz_id, fields["chat_id"] or 1)
+    projects_registry.bind_task_to_project(tmp_path, "moved", project["id"], origin={"absent": "system"})
+
+    def shown():
+        snapshot = main_decisions_snapshot(tmp_path, [], {})
+        return snapshot, {(row["task_id"], row["quiz_id"]): row.get("project_id", "")
+                          for row in snapshot["current_questions"]}
+
+    path = projects_registry._registry_path(tmp_path)
+    readable = path.read_text(encoding="utf-8")
+    path.write_text("unreadable", encoding="utf-8")
+    snapshot, rows = shown()
+    assert rows == {("plain", "q"): "", ("hidden", "then-private"): ""}
+    assert all(row["native"] and row["chat_id"] == 1 for row in snapshot["current_questions"])
+    assert snapshot["current_questions_complete"] is False
+    registry, *held = snapshot["current_questions_gaps"]
+    assert registry == {"reason": "project_registry_unavailable"}
+    assert sorted(held, key=lambda gap: gap["task_id"]) == [
+        {"reason": "question_source_unavailable", "task_id": task_id} for task_id in ("born", "hidden", "moved")]
+
+    path.write_text(readable, encoding="utf-8")
+    snapshot, rows = shown()
+    assert snapshot["current_questions_complete"] is True and snapshot["current_questions_gaps"] == []
+    assert rows == {("plain", "q"): "", ("hidden", "q"): "", ("hidden", "then-private"): "",
+                    ("moved", "q"): project["id"], ("born", "q"): project["id"]}
+
+
 @pytest.mark.parametrize("reason,automatic,source,expected", [
     ("auth", True, "codex", True), ("quota", True, "codex", False),
     ("auth_quota", True, "codex", False), ("unavailable", True, "codex", False),

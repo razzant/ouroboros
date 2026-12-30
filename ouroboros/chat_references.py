@@ -828,18 +828,20 @@ def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_ro
                         return {}
                     bindings = _origin_bindings(rooms.bindings, source.get("ts"),
                                                 str(source.get("client_message_id") or ""), written)
-                    refs = source_refs_for_project(root, room, bindings=bindings)
+                    selected = rooms.index.select(bindings, room, subset=True)
+                    refs = source_refs_for_project(root, room, bindings=selected)
                     if not room_membership(room, projects, refs, rooms)(written, source):
                         return {}
                 return reference_from_row(source, root)
             if isinstance(reply, dict) and destinations <= projects:
                 # A verified copy from another drive is visible only where its binding projects it.
                 candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
-                bindings = [b for b in candidates.values()
+                bindings = {tid: b for tid, b in candidates.items()
                             if owner_message_ref_is_valid(ref_row := b.get("source_ref")) and ref_row.get("row_sha256")
-                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")]
-                if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
-                    return dict(reply)
+                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")}
+                def origins(room):
+                    return project_origin_rows(root, room, snapshot=rooms.index.select(bindings, room, subset=True))
+                return dict(reply) if all(map(origins, destinations)) else {}
         except (OSError, ValueError, StoreError):
             pass  # an unknown room or source cannot attest its visibility
         return {}
@@ -1535,15 +1537,14 @@ def _strict_room(root, chat_id, cache, *, strict_transient=False):
     to the room rule and to the homes it checks; None while that authority cannot be read. The refs are the room
     rule's deferred read (``room_membership``): a Project's origins, only for an owner row nothing else places there."""
     if ("strict_room", chat_id) not in cache:
-        from ouroboros.project_admission import reserved_rooms
         from ouroboros.project_dialogue import source_refs_for_project
         from ouroboros.projects_registry import RoomResolver
 
         try:
-            rows = reserved_rooms(root)
-            rooms = RoomResolver(root, strict=True, reserved={row["id"]: row for row in rows})
-            refs = functools.cache(lambda: source_refs_for_project(root, chat_id, bindings=rooms.bindings))
-            cache[("strict_room", chat_id)] = {row["chat_id"] for row in rows}, refs, rooms
+            rooms = RoomResolver(root, strict=True, indexed=True)
+            refs = functools.cache(lambda: source_refs_for_project(
+                root, chat_id, bindings=rooms.index.select(rooms.bindings, chat_id)))
+            cache[("strict_room", chat_id)] = rooms.index.by_chat.keys(), refs, rooms
         except (OSError, ValueError, TypeError, KeyError, StoreError) as exc:
             if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
                 raise
@@ -1562,7 +1563,7 @@ def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> di
     title = next((" ".join(line.split()) for line in lines if line.strip()), "")
     if not title:
         return {}  # no words to show: no "Attachment" stands in for a question's title
-    project = next((row for row in facts[2].reserved.values() if row["chat_id"] == where["chat_id"]), {})
+    project = facts[2].index.room(where["chat_id"]) or {}
     if where["state"] == "found":
         room = {}
     elif where["chat_id"] == 1:

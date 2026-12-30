@@ -187,6 +187,10 @@ def test_pin_contract_is_optional_and_update_is_partial(pin_client):
         assert entry["properties"]["choice_generation"] == {"type": "integer"}
         assert entry["properties"]["processing_choice_cleared"] == {"type": "boolean"}
         assert entry["properties"]["processing_choice_copied"] == {"type": "boolean"}
+        assert entry["properties"]["processing_target"] == {"type": "string"}
+        assert set(entry["properties"]["processing_withheld"]["enum"]) == {"fast", "ultrafast"}
+        assert set(entry["properties"]["processing_main_route"]["required"]) == {"model", "use_local"}
+        assert {"processing_target", "processing_withheld", "processing_main_route"}.isdisjoint(entry.get("required", ()))
     assert len(answered) == 1
     update = schemas["ProjectUpdateRequest"]
     assert update["properties"] == {"name": {"type": "string"}, "pinned": {"type": "boolean"}, "closed": {"type": "boolean"}}
@@ -269,7 +273,8 @@ def test_complete_list_and_exact_id_reach_every_room_beyond_both_caps(pin_client
         exact = client.get(f"/api/projects?id={ids[role]}").json()["projects"]
         assert [(row["id"], row["chat_id"], row["lifecycle"]) for row in exact] == [
             (ids[role], listed[ids[role]]["chat_id"], "active")]
-        assert exact[0] == listed[ids[role]]  # the same compact row the list carries
+        assert set(exact[0].pop("processing_main_route")) == {"model", "use_local"}
+        assert exact[0] == listed[ids[role]]  # every other field matches the list
     assert [row["lifecycle"] for row in client.get(f"/api/projects?id={ids['deleting']}").json()["projects"]] == ["deleting"]
     for absent in (ids["tombstoned"], "never-created", "", "../state"):
         assert client.get("/api/projects", params={"id": absent}).json() == {"projects": []}, absent

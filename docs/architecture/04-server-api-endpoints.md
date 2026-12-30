@@ -96,7 +96,7 @@ Settings share one writer (§7.1). Stale conditions usually get 409. Without con
 | POST | `/api/owner/subagents-mode` | Helpers: `off`, `auto` or `swarm` |
 | POST | `/api/owner/chat-model` | Model for new work in a room |
 | POST | `/api/owner/chat-processing` | Its speed class |
-| POST | `/api/owner/chat-processing/batch` | Read, set or restore Project tiers (§7.1) |
+| POST | `/api/owner/chat-processing/batch` | Read, set, bind or restore Project tiers (§7.1) |
 | POST | `/api/owner/safety-mode` | Safety level, for my human's work or my own |
 | POST | `/api/owner/safety-model` | Its model |
 | POST | `/api/owner/safety-rules` | My human's rules for it |
@@ -268,7 +268,7 @@ Most presses have a retry id. Resume, file retention, new schedules and commands
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | One of its files |
 | POST | `/api/tasks/{task_id}/cancel` | Stops it, on 202 not yet; `cascade: true`: helpers too |
 | POST | `/api/tasks/{task_id}/hurry` | Asks it to finish soon |
-| POST | `/api/tasks/{task_id}/model` | Change model or tier. Conditions on fallback exits and restores in CLIENT_CONTRACT §5 |
+| POST | `/api/tasks/{task_id}/model` | Change model or tier. Fallback exits, binds and restores: CLIENT_CONTRACT §5 |
 | POST | `/api/tasks/{task_id}/pause` | Asks it and its helpers to pause |
 | POST | `/api/tasks/{task_id}/continue` | A successor to unfinished work |
 | POST | `/api/tasks/{task_id}/resume` | Lets a paused work go on |

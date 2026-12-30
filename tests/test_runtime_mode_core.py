@@ -346,7 +346,7 @@ def test_api_settings_post_clamps_unknown_runtime_mode(tmp_path, monkeypatch):
         return out
 
     def fake_save_settings(payload, *, allow_elevation: bool = False, allow_context_lowering: bool = False,
-                           authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
+                           authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=(), recovery=None):
         # Stands in for both save_settings (allow_elevation) and _owner_write_settings
         # (allow_context_lowering, added in v6.33.0 P4; authored_keys in v6.80.0 — the caller
         # names the disk-authored keys it really authors, see prepare_settings_for_persist;
@@ -396,7 +396,7 @@ def test_api_settings_post_silently_drops_runtime_mode_changes(monkeypatch):
         return out
 
     def fake_save_settings(payload, *, allow_elevation: bool = False, allow_context_lowering: bool = False,
-                           authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
+                           authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=(), recovery=None):
         # Stands in for both save_settings (allow_elevation) and _owner_write_settings
         # (allow_context_lowering, added in v6.33.0 P4; authored_keys in v6.80.0 — the caller
         # names the disk-authored keys it really authors, see prepare_settings_for_persist;

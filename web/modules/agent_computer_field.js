@@ -8,8 +8,13 @@
 import { APP_SETTINGS_ORIGIN } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
 import { saveCheckerSettings } from './consciousness_api.js';
-import { fmt } from './i18n.js';
-import { ROUTE_KIND_AGENT_SESSION, engineModelSources, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
+import { sourcePresentation } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
+import {
+    FAST_RESET_NOTE, ROUTE_KIND_AGENT_SESSION, apiProviderLabel, engineModelSources, processingDetailsHtml,
+    remoteCatalogItems, routeModelFields, routeSupportsAccount,
+    sameEngineAs, selectHtml, serializeRouteSpec, sourceCeiling, subagentEngineKey,
+} from './route_editor_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** The field's `computers` from the settings document Settings adopted (Setup passes none). */
@@ -84,12 +89,14 @@ export function withoutLegacyPin(row, copy) {
 
 /** A change drafts the choice on the row and hands it on (`changed`: the form marks itself dirty and draws Model and
  *  Account again for that engine). */
-export function bindComputerField(rowElement, row, changed) {
+export function bindComputerField(rowElement, row, changed, computers) {
     rowElement.querySelector('[data-subagent-field="computer"]')?.addEventListener('change', (event) => {
-        row._uiComputer = String(event.target.value || '');
+        const choice = String(event.target.value || '');
+        if (choice === saved(row, computers)) delete row._uiComputer;
+        else row._uiComputer = choice;
         // A PR-era pin is the account of the engine its row named (`route.engine`): it never follows the agent to
         // another engine, This Mac's included, so there the Account starts automatic (remote_placement.carry_legacy_computers).
-        if (row.route?.engine && row._uiComputer !== row.route.engine) delete row.route.credential_profile_id;
+        if (row.route?.engine && choice !== row.route.engine) delete row.route.credential_profile_id;
         changed();
     });
 }
@@ -160,23 +167,194 @@ export function awayModels(row, computers, remoteEngines, { session = false, sou
 
 /** A late engine read patches the Model field's note where the form already stands (its fields and caret stay). */
 export function patchModelNote(current, desired) {
-    const [now, next] = [current, desired].map((node) => node?.querySelector?.('[data-subagent-model-note]'));
-    if (now && next) { now.textContent = next.textContent; now.hidden = next.hasAttribute('hidden'); }
+    for (const selector of ['[data-subagent-model-note]', '[data-processing-summary]', '[data-agent-processing-note]']) {
+        const [now, next] = [current, desired].map((node) => node?.querySelector?.(selector));
+        if (!now || !next) continue;
+        if (now.textContent !== next.textContent) now.textContent = next.textContent;
+        now.hidden = next.hasAttribute('hidden');
+    }
+    // A fresh Settings read can change just the Fast status on an otherwise identical roster.
+    const field = '[data-subagent-field="processing_preference"]';
+    const select = current?.querySelector?.(field), next = desired?.querySelector?.(field);
+    if (select && next && select.value !== next.value) select.value = next.value;
 }
 
-/** Snapshot the Engine field at Save, then put just that choice into the same fresh document read as the roster. */
-export function draftedComputerSettings({ subagent_id: id, _uiComputer: choice }) {
-    if (choice === undefined) return null;
-    return (fresh) => ({ [AGENT_COMPUTERS_KEY]: withAgentComputer(fieldComputers(fresh).agents, id, choice) });
+// An agent chooses Fast on its own seat (remote_placement.agent_payment_route). A task's request or
+// Settings' default for new sessions can send it elsewhere. Neither moves that choice.
+function payer(row, computers) {
+    const fields = routeModelFields(row.route);
+    if (fields.local) return { source: 'local' };
+    const seat = reviewSeat(row, computers);
+    if (!seat) return { source: `api:${fields.provider}`, api: fields.provider };
+    const program = fields.source || fields.harness;
+    return { source: `subscription:${seat.engine}:${program}`, program, engine: seat.engine };
+}
+
+/** Only the read that drew the form can vouch for a pick. A fresh read can disprove it, never renew it. */
+export function agentFastRead({ _meta: meta } = {}) {
+    const revisions = new Map((Array.isArray(meta?.connections) ? meta.connections : [])
+        .filter((item) => typeof item?.revision === 'string' && item.revision).map(({ id, revision }) => [id, revision]));
+    return {
+        roster: meta?.tokens?.OUROBOROS_SUBAGENTS, computers: meta?.tokens?.[AGENT_COMPUTERS_KEY],
+        statuses: meta?.available_subagents?.fast || {}, revision: (api) => revisions.get(api),
+        versions: meta?.available_subagents?.processing_revisions, bindings: meta?.fast_bind_ids?.agents,
+    };
+}
+
+export function pickAgentProcessing(row, value, state) {
+    // A change back to the saved value is still a selection. Only the form's own Save consumes it.
+    const id = row.subagent_id, { roster, computers, revision, versions } = state.fastRead;
+    const pick = { id, roster, version: versions ? versions[id] : null };
+    if (value === 'fast') {
+        const { source, api } = payer(row, state.computers);
+        row._uiFastPick = { ...pick, source, api, computers, revision: api && revision(api),
+            previous: row._uiFastPick ? row._uiFastPick.previous : row.processing_preference };
+    } else {
+        row._uiOrdinaryPick = pick;
+        delete row._uiFastPick;
+    }
+    if (value) row.processing_preference = value;
+    else delete row.processing_preference;
+}
+
+/** Leaving an unsaved pick puts the earlier choice back. A saved Fast stays in the logical row even
+ *  while inactive, so returning to its original connection can reactivate it after a save too. */
+export function moveAgentProcessing(row, state) {
+    const pick = row._uiFastPick;
+    if (!pick) return;
+    const away = pick.source !== payer(row, state.computers).source;
+    const live = away && !row._uiOrdinaryPick && state.loadedItems.find(item => item.subagent_id === row.subagent_id);
+    const previous = live ? live.processing_preference : pick.previous;
+    row._uiFastPick = { ...pick, away };
+    if (away && !previous) delete row.processing_preference;
+    else row.processing_preference = away ? previous : 'fast';
+}
+
+function agentFastPick(row) {
+    const pick = row._uiFastPick;
+    return pick && !pick.away ? pick : null;
+}
+
+export function agentTierEdit(row) {
+    const fast = agentFastPick(row), ordinary = row._uiOrdinaryPick;
+    return { fast, ordinary: !fast && Boolean(ordinary), settle(held) {
+        if (fast && held?._uiFastPick === fast) delete held._uiFastPick;
+        if (ordinary && held?._uiOrdinaryPick === ordinary) delete held._uiOrdinaryPick;
+    } };
+}
+
+// Keep a drafted Engine for a return to the subscription, but never write it from a key's form.
+const computerEdit = (row) => agentShowsEngine(row.route) ? row._uiComputer : undefined;
+
+function matches(pick, read, row, computers) {
+    if (pick.id !== row.subagent_id) return false;
+    // Only Fast names a payer. For an ordinary choice other rows may change. An untouched
+    // legacy row has no revision yet, while an older server has no revision map at all.
+    if (!pick.source) return read.versions ? pick.version === read.versions[pick.id]
+        : pick.version === null && pick.roster && pick.roster === read.roster;
+    return !pick.stale && !pick.lost && pick.source === payer(row, computers).source
+        && pick.roster && pick.roster === read.roster
+        && (computerEdit(row) === undefined || (pick.computers && pick.computers === read.computers))
+        && (!pick.api || (pick.revision && pick.revision === read.revision(pick.api)));
+}
+
+// A different roster token alone could be another agent's edit. Confirm the current
+// selection, never authorship of a lost POST, and only once the temporary binding is gone.
+export function agentFastObserved(pick, savedRow, { fastRead: read, computers }) {
+    const { id, api, lost } = pick, version = read.versions?.[id], bindings = read.bindings;
+    return read.roster && read.roster !== pick.roster && pick.version !== null
+        && typeof version === 'string' && version && version !== pick.version
+        && read.statuses[id] === 'active' && bindings && typeof bindings === 'object' && !Array.isArray(bindings)
+        && !Object.hasOwn(bindings, id) && payer(savedRow, computers).source === pick.source
+        && (lost.computer === undefined || saved(savedRow, computers) === lost.computer)
+        && (!api || read.revision(api) === pick.revision);
+}
+
+export function agentFastStatus(row, state) {
+    if (row?.processing_preference !== 'fast' || !state.fastRead) return '';
+    const pick = agentFastPick(row);
+    if (pick?.lost) return 'unconfirmed';
+    if (pick) return matches(pick, state.fastRead, row, state.computers) ? 'pending' : 'stale';
+    const status = state.fastRead.statuses[row.subagent_id];
+    if (status !== 'active' && status !== 'held') return 'unbound';
+    const original = state.loadedItems.find(entry => entry.subagent_id === row.subagent_id);
+    if (!original || payer(original, state.computers).source === payer(row, state.computers).source) return status;
+    // The server discloses no earlier source for a held choice. It may be returning there.
+    return status === 'active' ? 'held' : 'saved';
+}
+
+/** Only a known inactive choice falls back. For a possible return ('saved') or a stale
+ *  draft, the ordinary catalog rate could also be wrong. Suppress it until the next read. */
+export function agentRateRow(row, state) {
+    return ['held', 'unbound'].includes(agentFastStatus(row, state)) ? { ...row, processing_preference: '' } : row;
+}
+
+function agentFastLabel(status) {
+    if (status === 'unconfirmed') return 'Fast · not confirmed';
+    if (status === 'pending') return 'Fast · on save';
+    if (status === 'saved') return 'Fast · saved';
+    return status && status !== 'active' ? 'Fast · inactive' : '';
+}
+
+function processingNote(row, state, source, status) {
+    const { api, program, engine } = payer(row, state.computers);
+    const target = api ? apiProviderLabel(api, state.providerProfiles, state.connections)
+        : program ? fmt('{program} on {computer}', { program: sourcePresentation(program, source ? [source] : []).label,
+            computer: computerLabel(engine, state.computers) }) : tx('the local model');
+    const note = (template) => fmt(template, { target });
+    if (status === 'unconfirmed') return note('Could not confirm Fast on {target}. Save checks again. To replace this choice, select another tier first.');
+    if (sourceCeiling(source)?.length === 0) return note('{target} offers Standard only.');
+    if (status === 'stale') {
+        if (!state.fastRead.roster) return tx('Reload the page before choosing Fast.');
+        if (api && !state.fastRead.revision(api)) return note('Reload Settings to check {target} before choosing Fast.');
+        return note('Settings changed. Check {target} and choose Fast again.');
+    }
+    if (status === 'pending') return note('Save to request Fast only on {target}.');
+    if (status === 'saved') return note('Fast stays on its original connection. Choose Fast again to use it on {target}.');
+    if (status === 'unbound') return note('Fast has no confirmed connection. Choose Fast again to use it on {target}.');
+    if (status === 'held') return note('Fast was saved for a different connection. Choose Fast again to use it on {target}.');
+    return !status && row._uiFastPick ? fmt('{reset} Choose Fast to use it on {target}.', { reset: { own: FAST_RESET_NOTE }, target })
+        : note('Fast applies only to {target}.');
+}
+
+/** Only Settings reads the payer and offers Processing. */
+export function agentProcessingHtml(row, state, ordinal, source) {
+    if (!state.fastRead) return '';
+    const id = 'actor-' + (row._uiKey || row.subagent_id);
+    const attrs = `data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`;
+    const status = agentFastStatus(row, state);
+    const display = {
+        summary: agentFastLabel(status), note: processingNote(row, state, source, status),
+        withheld: status === 'saved' ? 'saved' : ['held', 'unbound', 'stale'].includes(status),
+    };
+    const help = ` aria-describedby="${escapeHtml(id)}-meta ${escapeHtml(id)}-processing"`;
+    return processingDetailsHtml(attrs + help, row.processing_preference, state.processingPreference,
+        { helper: true, source, noteId: id + '-processing', ...display });
+}
+
+export const FAST_CHANGED = new Error('The agent or its connection has changed.');
+
+/** Snapshot the Engine and the pick at Save. Check them before writeEntry uses the fresh tokens. */
+export function draftedComputerSettings(row, fast = null) {
+    const { subagent_id: id, route } = row, choice = computerEdit(row), pick = fast || row._uiOrdinaryPick;
+    if (choice === undefined && !pick) return null;
+    const shown = { subagent_id: id, _uiComputer: choice, route: { ...route } };
+    return (fresh) => {
+        const computers = fieldComputers(fresh);
+        if (pick && !matches(pick, agentFastRead(fresh), shown, computers)) throw FAST_CHANGED;
+        return choice === undefined ? {} : { [AGENT_COMPUTERS_KEY]: withAgentComputer(computers.agents, id, choice) };
+    };
 }
 
 /** The roster editor's adapter to the owner's checker transaction, including both of the shared questions. An edit can
  *  depend on values it does not write: `dependencies` names them, and that same fresh read's tokens guard them. */
-export function saveAgentSettings({ body, answer, fresh }, dependencies = []) {
+export function saveAgentSettings({ body, answer, fresh, id, fast, ordinary }, dependencies = []) {
     const { if_unchanged: ifUnchanged, allow_empty_review_pool: allowEmpty, ...settings } = body;
     const tokens = fresh?._meta?.tokens || {};
     const guards = Object.fromEntries(dependencies.filter((name) => tokens[name]).map((name) => [name, tokens[name]]));
-    return saveCheckerSettings(settings, { allowEmptyReviewPool: allowEmpty === true,
+    if (fast?.revision) guards.connection = fast.revision;
+    return saveCheckerSettings(settings, { allowEmptyReviewPool: allowEmpty === true, agentFast: fast ? id : '',
+        agentProcessing: ordinary ? id : '',
         ifUnchanged: Object.keys(guards).length ? { ...ifUnchanged, ...guards } : ifUnchanged,
         headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer });
 }

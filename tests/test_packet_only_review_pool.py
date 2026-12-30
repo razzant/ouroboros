@@ -74,7 +74,7 @@ def _post(monkeypatch, body: dict, stored: dict | None = None, mode: str = "adva
         return {**SETTINGS_DEFAULTS, **saved}
 
     def _write(payload, *, allow_elevation=False, allow_context_lowering=False, authored_keys=(), boundary=None,
-               expected_digest="", if_unchanged=None, unset=()):
+               expected_digest="", if_unchanged=None, unset=(), recovery=None):
         from ouroboros.gateway.owner_settings import DecidedSettings
 
         if not isinstance(payload, DecidedSettings):

@@ -923,6 +923,32 @@ def test_the_operator_lane_keeps_its_panel_choice_without_exporting_it(tmp_path,
     assert factory and [row["slot_id"] for row in _resolved_review_config()["pool_slots"]] == factory
 
 
+def test_review_validates_the_catalog_from_the_admitted_read(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    import scripts.run_external_review as module
+    from ouroboros import config, settings_integrity
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(path))
+    monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    monkeypatch.delenv("OUROBOROS_SUBAGENTS", raising=False)
+    path.write_text(json.dumps({"OUROBOROS_SUBAGENTS": []}))  # only items: [] is an empty roster
+    with patch.object(settings_integrity, "_settings_bytes", wraps=settings_integrity._settings_bytes) as read:
+        view = module._review_view()
+    read.assert_called_once()
+    with pytest.raises(ValueError, match="OUROBOROS_SUBAGENTS"):
+        _resolved_review_config(view=view)
+
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", pool_roster(pool_seat("env", "vendor/env")))
+    assert [row["slot_id"] for row in _resolved_review_config()["pool_slots"]] == ["env"]
+    monkeypatch.setenv("OUROBOROS_SETTINGS_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="OUROBOROS_SUBAGENTS"):
+        _resolved_review_config(profile=module._CONTRIBUTOR_PROFILE, operator_env={})
+
+
 @pytest.mark.parametrize("contents", [b"{broken", b"null", b"[]", b"\xff", None])
 def test_wrapper_refuses_unknown_unpinned_settings_before_review(tmp_path, monkeypatch, capsys, contents):
     import scripts.run_external_review as module

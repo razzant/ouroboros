@@ -123,8 +123,8 @@ def test_the_projection_reads_the_registry_no_more_for_more_helpers(gateway, mon
 
     outer, nearer = _nested(gateway)
     counts = {"registry": 0, "bindings": 0, "resolver": 0}
-    # Every read of the bindings rows goes through one of the store module's readers.
-    bindings_readers = ("projection", "task_row", "room_rows", "with_texts", "revision", "rooms_since")
+    # Count at the transaction boundary. _read covers single, batched and content reads alike.
+    bindings_readers = ("_current", "_read", "revision", "rooms_since")
     for module, name, key in ((projects_registry, "list_reserved_projects", "registry"),
                               *((store_bindings, reader, "bindings") for reader in bindings_readers)):
         real = getattr(module, name)

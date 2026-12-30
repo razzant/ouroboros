@@ -15,7 +15,8 @@ from ouroboros.model_slots import (
     task_processing_preference,
 )
 from ouroboros.reviewer_slot_config import review_pool_rows
-from ouroboros.subagent_runtime import select_subagent_snapshot, validate_subagent_snapshot
+from ouroboros.route_choice import processing_carrier
+from ouroboros.subagent_runtime import run_processing, select_subagent_snapshot, validate_subagent_snapshot
 
 
 def actor_settings(preference=None, **row_fields):
@@ -55,30 +56,36 @@ def test_unconfigured_cross_model_fallback_keeps_the_acting_role_intent(monkeypa
 
 @pytest.mark.parametrize("wake,row_tier,own,expected", [
     (True, "", "", "standard"), (True, "economy", "", "economy"),
-    (True, "economy", "fast", "fast"), (False, "", "", "ultrafast"),
+    (True, "economy", "fast", "fast"), (False, "", "", "economy"),
 ])
 def test_fallback_and_new_helper_keep_the_works_own_primary_role(monkeypatch, wake, row_tier, own, expected):
     from types import SimpleNamespace
 
     from ouroboros.consciousness_wake import wake_task_metadata
     from ouroboros.lead_fact import processing_fields
-    from ouroboros.subagent_runtime import run_processing
-    from ouroboros.supervisor_route import work_tier
+    from ouroboros.provider_connections import processing_revision
+    from ouroboros.supervisor_route import with_work_tier
 
-    roles = json.dumps({"main": "ultrafast", "consciousness": "standard", "fallback": [row_tier]})
-    settings = {**actor_settings(), ROLES: roles, GLOBAL: "economy"}
-    monkeypatch.setenv(ROLES, roles)
-    monkeypatch.setenv(GLOBAL, "economy")
+    route = ("openai::same-model", False)
+    roles = json.dumps({"main": "economy", "consciousness": "standard", "fallback": [row_tier]})
+    settings = {**actor_settings(), ROLES: roles, GLOBAL: "", "OUROBOROS_MODEL": route[0]}
+    for key in (ROLES, GLOBAL, "OUROBOROS_MODEL"):
+        monkeypatch.setenv(key, settings[key])
     metadata = wake_task_metadata("observe", "clock") if wake else {"lead": {"source": "main"}}
     if own:
-        metadata["processing"] = {"source": "owner", "tier": own}
+        revision = "api:openai#" + "a" * 32
+        monkeypatch.setattr("ouroboros.provider_connections.live_connection_account", lambda _model: revision)
+        monkeypatch.setattr("ouroboros.route_health.live_connection_revision_key", lambda _model, **kw: revision)
+        metadata["processing"] = processing_carrier("owner", own, list(route), connection=processing_revision(revision))
     fallback = "fallback:0"
     for task in ({"task_metadata": metadata}, {"metadata": metadata, "model_role": fallback}):
         assert task_processing_preference(task, model_role=fallback) == expected
-    assert processing_fields({"metadata": metadata}, {"basis": "fallback", "role": fallback})["processing"]["resolved"] == expected
+        assert task_processing_preference(task, model_role=fallback, route=route) == expected
+    card = {"basis": "fallback", "role": fallback, "model": route[0], "use_local": False}
+    assert processing_fields({"metadata": metadata}, card)["processing"]["resolved"] == expected
     ctx = SimpleNamespace(task_metadata=metadata, context_fit_plan=SimpleNamespace(model_role=fallback))
-    snapshot, _ = select_subagent_snapshot(settings, subagent_id="critic", work_tier=work_tier(ctx, settings))
-    assert run_processing(snapshot) == expected
+    snapshot, _ = select_subagent_snapshot(settings, subagent_id="critic")
+    assert run_processing(with_work_tier(ctx, snapshot, settings)) == expected
 
 
 @pytest.mark.parametrize("value", [1, {}, "auto"])
@@ -89,16 +96,17 @@ def test_only_product_vocabulary_is_authored(value):
         normalize_model_role_options(ROLES, {"main": value})
 
 
-@pytest.mark.parametrize("authored,effective", [(None, "fast"), ("standard", "standard"), ("economy", "economy")])
-def test_actor_snapshot_and_reviewer_capture_the_same_preference(authored, effective, monkeypatch):
+@pytest.mark.parametrize("authored,applied", [(None, ""), ("fast", ""), ("standard", "standard"), ("economy", "economy")])
+def test_actor_snapshot_and_reviewer_apply_the_same_preference(authored, applied, monkeypatch):
     settings = actor_settings(authored)
     before = copy.deepcopy(settings)
     snapshot, _ = select_subagent_snapshot(settings, subagent_id="critic")
     # The catalog row IS the reviewer row: the pool reads the one authored choice.
     (row,) = review_pool_rows(settings)
-    assert snapshot["processing_preference"] == row.processing_preference == effective
+    assert snapshot["processing_preference"] == (authored or "fast")
+    assert run_processing(snapshot) == row.processing_preference == applied
     monkeypatch.setenv(GLOBAL, "economy")
-    assert validate_subagent_snapshot(snapshot)["processing_preference"] == effective
+    assert run_processing(validate_subagent_snapshot(snapshot)) == applied
     assert settings == before
     old_snapshot = dict(snapshot)
     old_snapshot.pop("processing_preference")
@@ -113,7 +121,7 @@ def test_inline_standard_overrides_global_fast_without_changing_model_or_effort(
     assert (row.target_id, row.effort, row.processing_preference) == (
         "openai::same-model", "high", "standard")
     (inherited,) = review_pool_rows(actor_settings())
-    assert inherited.processing_preference == "fast"
+    assert inherited.processing_preference == ""
     (under_economy,) = review_pool_rows({**actor_settings(), GLOBAL: "economy"})
     assert under_economy.processing_preference == "economy"
 

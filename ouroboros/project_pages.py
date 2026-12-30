@@ -17,9 +17,10 @@ from typing import Any, NamedTuple
 from ouroboros import dialogue_history_evidence
 from ouroboros import dialogue_store as ds
 from ouroboros import projects_registry as registry
-from ouroboros import room_messages, store, store_bindings
+from ouroboros import room_messages, store
+from ouroboros.store_bindings import display_activity as _binding_activity
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-from ouroboros.store_access import acquisition_budget, published_dialogue_reads, published_transactions
+from ouroboros.store_access import published_dialogue_reads
 
 
 class InvalidProjectPage(ValueError):
@@ -151,29 +152,6 @@ def _room_snapshot(root, chats, *, has_projects):
     if store.file_identity(ds.path(root)) != identity:
         raise ds.StoreLost("Dialogue history changed while reading Projects")
     return times, facts, gaps
-
-
-def _binding_activity(root, project_ids: set[str]) -> tuple[frozenset[str], bool]:
-    """Return the Projects with a binding and whether the others are known to have none.
-
-    A display's last-known map cannot establish absence. An unidentifiable legacy
-    row leaves negatives open but cannot undo a binding that names a selected Project.
-    """
-    try:
-        with acquisition_budget(0), published_transactions():
-            bindings = store_bindings.projection(root)
-    except store.StoreError:
-        return frozenset(), False
-    bound, complete = set(), True
-    for row in bindings.values():
-        try:
-            pid = registry._checked(row)["project_id"]
-        except ValueError:
-            complete = False
-            continue
-        if pid in project_ids:
-            bound.add(pid)
-    return frozenset(bound), complete
 
 
 def _read_page(root, mode, query, cursor, limit, keep):

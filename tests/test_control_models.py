@@ -76,7 +76,7 @@ def test_cited_model_only_command_does_not_transfer_main_ultrafast(model_start, 
     path.write_text(json.dumps({**initial, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main":"fast"}'}))
     assert '"ok": true' in command()
     assert len(recents) == 1
-    saved = json.loads(path.read_text())
+    saved = config.role_tier_document(json.loads(path.read_text()))
     assert saved["OUROBOROS_MODEL"] == "vendor/new" and json.loads(saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"])["main"] == "fast"
 
 
@@ -813,7 +813,7 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     monkeypatch.setattr("ouroboros.gateway.owner_effort.record_settings_change", lambda *a, **kw: None)
 
     def saved():
-        return json.loads(path.read_text(encoding="utf-8"))
+        return config.role_tier_document(json.loads(path.read_text(encoding="utf-8")))
 
     chosen = {"kind": "model", "model": "vendor/chosen", "use_local": False}
     text = cited_switch(ctx, model="vendor/chosen", owner_words="Please use the other one", scope="new",
@@ -830,7 +830,7 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     assert saved()["OUROBOROS_MAIN_CHAT_MODEL"] == "" and {key: saved()[key] for key in role} == role
     copied_model = {"model_choice": {"kind": "model", "model": "vendor/system", "use_local": False},
                     "model_choice_copied": True}
-    assert new_room_choice() == {**copied_model, "processing_choice": "fast", "processing_choice_copied": True}
+    assert new_room_choice() == copied_model  # no saved API connection to prove a Fast seed
     assert new_room_choice({**saved(), "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main":"ultrafast"}'}) == copied_model
 
 

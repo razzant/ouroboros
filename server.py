@@ -1081,10 +1081,12 @@ async def lifespan(app):
     display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
     _dialogue_bridge = None
     lifespan_drive_root = pathlib.Path(getattr(getattr(app, "state", None), "drive_root", DATA_DIR))
+    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     pytest_default_real_data_dir = unisolated_test_root(lifespan_drive_root)
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
+        server_boot.begin_settings_tier_boot(lifespan_drive_root, body_stop)
         server_boot.prepare_process_scope(lifespan_drive_root)
     _event_loop = asyncio.get_running_loop()
     ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
@@ -1118,7 +1120,6 @@ async def lifespan(app):
     if not _exit_signalled.is_set():
         _supervisor_stop.clear()  # symmetric with teardown
     from ouroboros.gateway.update_progress import finalizer_retired, finalizer_started
-    body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
     def stopping() -> bool:
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(

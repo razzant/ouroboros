@@ -26,7 +26,7 @@ import { KIMI_CODE } from './kimi_code_preset.js';
 import { createFlatKeyChoices } from './settings_provider_cards.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { checkerReads, checkerUses } from './settings_policy.js';
-import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
+import { withRecovery } from './processing_recovery.js';
 
 // One model of one source, however its route is spelled.
 const sameModel = (a, b) => { const [one, other] = [a, b].map(parseModelSource); return one.source === other.source && one.model === other.model; };
@@ -35,7 +35,7 @@ const sameModel = (a, b) => { const [one, other] = [a, b].map(parseModelSource);
 const BODIES = { signin: createSigninStep, skills: createStarterSkillsStep, limits: createLimitsStep, summary: createSummaryStep };
 
 /** Run setup in `root` from the served `bootstrap`; it ends by leaving the page. */
-export function startSetup({ bootstrap, root, bodies = BODIES }) {
+export function startSetup({ bootstrap, root, bodies = BODIES, ask }) {
     // The served document needs its own menu-key binding, and sign-in links must work inside the embedded WebView:
     // when framed, the pywebview bridge lives on the PARENT window; the installer finds it lazily.
     installAltMenuSuppression();
@@ -281,8 +281,15 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
 
     // ---- The preview: helpers, reviewers and roles for this draft, asked in the background -------------------------
-    const sentTiers = (draft) => startDraft(setupTiers(draft, SLOTS, localSlot,
-        { token: state.role_tiers_if_unchanged, base: tierBase, retained: state.retainedTier, chosen: state.tierChoices }), opened, starts, { fresh: FRESH });
+    function sentTiers(draft) {
+        const token = state.role_tiers_if_unchanged;
+        const tiers = setupTiers(draft, SLOTS, localSlot, { token, base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
+        const sent = startDraft(tiers, opened, starts, { fresh: FRESH });
+        // A key replacement or a switch to Local can end Fast without changing any model id.
+        if (typeof token === 'string' && ('OUROBOROS_CONNECTIONS' in sent || 'LOCAL_ROUTING_MODE' in sent
+            || PROVIDER_FIELDS.some(({ settingKey }) => settingKey in sent))) sent.role_tiers_if_unchanged = token;
+        return sent;
+    }
     const proposals = () => (proposing() ? { propose_models: SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey) } : {});
     function previewDraft() {
         const draft = draftSettings(), slots = SLOTS.filter(mayPropose), { skip, leftOut } = agents()?.without || WITH_HELPERS;
@@ -719,10 +726,19 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         starts.push(sent);
         const guard = 'OUROBOROS_SUBAGENTS' in sent ? agents()?.assignmentGuard : {};  // the read a sent list goes with
         const payload = { ...sent, ...guard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
+        const drafted = JSON.stringify(sent);
+        // After a question the same Start goes again only while setup still reads as it was sent: the draft and the
+        // read it goes with, by edit or by a late answer alike.
+        const reading = () => {
+            const now = completionPayload();
+            return JSON.stringify({ ...now, ...('OUROBOROS_SUBAGENTS' in now ? agents()?.assignmentGuard : {}) });
+        };
+        const submitted = reading();  // read as later ones are, with this Start already among those this page sent
+        const stands = () => !disposed && reading() === submitted;
         try {
-            await land(await complete(payload));
+            await land(await complete(payload, stands));
         } catch (error) {
-            await showCompletionFailure(error, { attempt, draft: JSON.stringify(sent) }, earlier);
+            await showCompletionFailure(error, { attempt, draft: drafted }, earlier);
         }
     }
 
@@ -731,11 +747,14 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     // a body that will not parse (unknown, never `{}`), none at all — node-tested in onboarding_agents_step.js.
     // A Main on a server engine: what goes there is confirmed in the shared dialog (recipient_disclosure.js reads
     // the refusal's own code and preview), and the same Start goes again with the answer; Cancel sends nothing.
-    const complete = (payload) => withRecipients(async (confirmation) => {
-        const answer = await postCompletion('/api/onboarding/complete', confirmation ? { ...payload, [CONFIRMATION_FIELD]: confirmation } : payload);
+    // A Start held back for an unfinished update asks its own question there too (processing_recovery.js), then goes
+    // again with the same attempt and whatever was already confirmed.
+    const post = async (sent) => {
+        const answer = await postCompletion('/api/onboarding/complete', sent);
         if (answer.failure) throw Object.assign(new Error(answer.failure.message), answer.failure);
         return answer.receipt;
-    });
+    };
+    const complete = (payload, current) => withRecovery(post, payload, { current, ask });
 
     const assignmentsMoved = () => state.assignmentsMoved || agents()?.previewFailure?.code === 'settings_changed_elsewhere';
     async function reloadSavedAgents() {  // Start then waits for the fresh read

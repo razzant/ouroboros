@@ -103,7 +103,7 @@ def _legacy_roles(rooms: Any, task_ids: Iterable[str]) -> Optional[Dict[str, Dic
                                ("task_id", "delegation_role"))
         records = captured.tuples()
     except StoreBusy as exc:
-        if rooms.strict and exc.reason == "contention":
+        if rooms.current and exc.reason == "contention":
             raise
         log.debug("legacy task role read failed", exc_info=True)
         return None
@@ -211,6 +211,35 @@ def project_snapshot(root: Any, chat_ids: Iterable[int]) -> Tuple[Optional[Dict[
     return _dates_by_chat(dates, revision, wanted), facts
 
 
+def project_activity(root, unchecked: set[int], *, complete: Optional[bool], addressed: bool) -> tuple[set[int], bool]:
+    """Probe quiet Projects together. Only an imported, gap-free snapshot proves inactivity.
+    Pages already checked coverage before reading their facts. Other lists recheck missing rooms
+    alongside coverage: an archive import can commit while the caller reads bindings."""
+    from ouroboros import dialogue_store as ds
+
+    active_chats = set()
+    if unchecked:
+        sql = ("SELECT rooms.chat_id FROM json_each(?) AS q CROSS JOIN rooms ON rooms.chat_id=q.value "
+               "WHERE rooms.revision OR rooms.last_seq IS NOT NULL OR rooms.activity_at<>'' OR EXISTS("
+               "SELECT 1 FROM dialogue INDEXED BY dialogue_room WHERE stream='progress' "
+               "AND dialogue.chat_id=rooms.chat_id AND seq>=0 AND seq<?)")
+        encoded, upper = json.dumps(sorted(unchecked)), ds._bound(None)
+        try:
+            with ds.transaction(root, write=False) as conn:
+                active_chats.update(int(r[0]) for r in conn.execute(sql, (encoded, upper)))
+                if complete is None and not unchecked.issubset(active_chats):
+                    for stream in ds.STREAMS:
+                        ds._raise_unimported(ds._unimported(conn, root, stream, 0, upper))
+                        if ds._gaps(conn, stream, 0, upper):
+                            raise ds.StoreError("dialogue history has gaps; room activity is unknown")
+                    complete = True
+        except ds.StoreError:
+            if addressed:
+                raise
+            complete = False
+    return active_chats, bool(complete)
+
+
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
     """A Project's list time and what it is: ``(its newest message's time, "message")``, or ``(its creation,
     "created")`` while it has none. One pair, so a first message stamped in its room's creation second still moves it."""
@@ -251,14 +280,14 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
     A maintenance read collects gaps alongside proven dates. A direct read propagates the failure."""
     from ouroboros import chat_chain, dialogue_store as ds, room_appearances
     from ouroboros.project_dialogue import project_origin_rows
-    from ouroboros.projects_registry import RoomResolver, _binding_chat, reserved_rooms
+    from ouroboros.projects_registry import RoomResolver, reserved_rooms
+    from ouroboros.room_membership import HistoryReservations, history_address
 
-    class HistoryRooms(RoomResolver):
-        def binding_chat(self, task_id):
-            # Read current facts strictly, but place old speech as history does, without rerouting it.
-            return _binding_chat(self.bindings.get(task_id))
-
-    rooms = HistoryRooms(root, strict=True, reserved={row["id"]: row for row in reserved_rooms(root)})
+    # Current store facts, historical placement. A new binding dates only its admitted delta.
+    index = HistoryReservations(reserved_rooms(root))
+    rooms = RoomResolver(root, current=True, indexed=True, reserved=index)
+    if binding is not None and history_address(binding, rooms.reserved) != chat:
+        return ""
     keys, identities, admits, upper = chat_chain.room_keys(
         root, chat, binding=binding, upper=upper, strict=True, resolver=rooms)
 
@@ -274,17 +303,21 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
                 errors.append(ds.HistoryGap(room_appearances.REPLY_TARGET_UNREADABLE))
         except ds.HistoryGap as gap:  # a target in a mismatched segment
             errors.append(gap)
-    origins = project_origin_rows(root, chat, bindings=[binding] if binding is not None else None,
-                                  on_unreadable=unreadable)
+    if binding is None:
+        origins = project_origin_rows(root, chat, snapshot=index.select(rooms.bindings, chat), on_unreadable=unreadable)
+    else:
+        origins = project_origin_rows(root, chat, bindings=[{**binding, "project_chat_id": chat}], on_unreadable=unreadable)
     retained = max((str(row["ref"].get("ts") or "") for row in origins), default="")
     with ds.transaction(root, write=False) as conn:
         times = _times(conn, keys, upper)
     times.update((seq, str(entry.row.get("ts") or "")) for seq, entry in identities.items())
     order = sorted((seq for seq in times if times[seq] > retained), key=lambda seq: (times[seq], seq), reverse=True)
     for start in range(0, len(order), _PAGE):
-        page = {**ds.rows_at(root, "chat", order[start:start + _PAGE]), **identities}
+        positions = order[start:start + _PAGE]
+        page = ds.rows_at(root, "chat", [seq for seq in positions if seq not in identities])
+        page.update((seq, identities[seq]) for seq in positions if seq in identities)
         counted = {id(row) for row in classified((entry.row for entry in page.values()), rooms)}
-        for seq in order[start:start + _PAGE]:
+        for seq in positions:
             entry = page.get(seq)
             if entry is None:
                 raise ds.StoreLost("Message disappeared during dating")

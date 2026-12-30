@@ -12,12 +12,11 @@ from dataclasses import replace
 import pytest
 
 from tests.test_plan_task_tool import CLEAN, _write, harness  # noqa: F401 — `harness` is the fixture
-from ouroboros.utils import append_jsonl
 
 
 @pytest.mark.parametrize('large', [False, True])
 def test_native_first_request_has_room_for_a_real_inspection(harness, monkeypatch, large):  # noqa: F811
-    from ouroboros import reviewer_window
+    from ouroboros import dialogue_store, reviewer_window
     from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
     from ouroboros.review_execution import ReviewAssignment
     from tests.test_native_tool_round_executor import _ScriptedLLM, _tool_call
@@ -27,8 +26,8 @@ def test_native_first_request_has_room_for_a_real_inspection(harness, monkeypatc
     harness.state['slots'] = [replace(harness.state['slots'][0], subagent_id='native-reader',
                                       native_retrieval_override=True)]
     monkeypatch.setattr(reviewer_window, 'reviewer_context_window', lambda *a, **kw: 200_000)
-    append_jsonl(harness.drive / 'logs/chat.jsonl', {'direction': 'out', 'chat_id': 1,
-                 'text': 'Discussion and tradeoffs. ' * (50000 if large else 10)})
+    dialogue_store.append(harness.drive, 'chat', {'direction': 'out', 'chat_id': 1,
+                                                  'text': 'Discussion and tradeoffs. ' * (50000 if large else 10)})
     substrate = harness.install({'s1': CLEAN})
     _write(ctx, ask='council')
     request, slot = substrate.calls[0]['request'], substrate.calls[0]['slots'][0]

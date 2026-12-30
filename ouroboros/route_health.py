@@ -280,10 +280,15 @@ def connection_revision_key(
     """
     if use_local:
         return ""
+    return connection_revision_for_id(api_connection_for_model(model, False),
+                                      dispatch_account=dispatch_account, connection_document=connection_document)
+
+
+def connection_revision_for_id(conn_id: str, *, dispatch_account: str, connection_document: str) -> str:
+    """Use the connection and document resolved for this send, even if the key has since changed."""
     account = str(dispatch_account or "").strip()
     if account:
         return account
-    conn_id = api_connection_for_model(str(model or ""), False)
     if not conn_id:
         return ""
     doc = str(connection_document or "").strip()
@@ -296,22 +301,14 @@ def live_connection_revision_key(model: str, *, use_local: bool = False) -> str:
     """Current non-secret revision identity for ``model`` from live settings/document state."""
     if use_local:
         return ""
-    account = ""
+    model = str(model or "")
     try:
-        account = live_connection_account(str(model or ""))
+        account = live_connection_account(model)
     except Exception:
         account = ""
-    doc = ""
-    if not account:
-        snap = settings_snapshot()
-        if snap:
-            doc = "document:" + ":".join(str(part) for part in snap[1:])
-    return connection_revision_key(
-        str(model or ""),
-        dispatch_account=account,
-        connection_document=doc,
-        use_local=False,
-    )
+    snap = None if account else settings_snapshot()
+    doc = "document:" + ":".join(map(str, snap[1:])) if snap else ""
+    return connection_revision_key(model, dispatch_account=account, connection_document=doc)
 
 
 def connection_display_for_route(
@@ -339,7 +336,7 @@ def connection_display_for_id(
     kind = str(provider or "").strip().lower()
     if kind not in PROVIDER_KINDS:
         return ""
-    conn = "" if str(connection or "").strip() in ("", "default") else str(connection).strip()
+    conn = _norm_connection(connection)
     try:
         if settings is not None:
             raw_rows = settings.get(CONNECTIONS_KEY)

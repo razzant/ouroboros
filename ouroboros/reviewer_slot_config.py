@@ -1,28 +1,12 @@
-"""The review pool: the marked rows of the subagent catalog, projected as reviewer rows.
+"""Every review surface builds its pool through ``review_pool_slots`` from the task's
+``OUROBOROS_SUBAGENTS``. Each enabled row marked ``review_eligible`` supplies its stored
+id, route, account, effort, processing and delivery. The list switch governs delegation
+alone. API seats retrieve with native tools unless ``delivery`` says ``packet``. Sessions
+always retrieve. A malformed route raises because guessing could spend API money or
+delegate without the owner's choice.
 
-PR-3 (one transition): a reviewer is a row of ``OUROBOROS_SUBAGENTS`` whose owner
-marked it ``review_eligible`` and left it enabled; the former
-``OUROBOROS_REVIEWER_SLOTS`` lanes are gone as a configuration surface, and every
-review surface (commit gate, plan review, skill review, the author's
-``review_change`` wave) reads ONE builder, ``review_pool_slots``. A seat's
-identity IS the row's stored id (``slot_id == subagent_id``); model, route, pin,
-effort, processing and delivery are the row's own facts, read at wave time.
-
-``delivery`` of an ``api_model`` row (``native``: bounded native tool rounds on the
-row's route; ``packet``: the assembled pack) is a catalog field, native by default;
-a session row always retrieves. ``ReviewSlot.native_retrieval`` derives from that
-field alone — never from the presence of a subagent id.
-
-The pool ignores the catalog's global switch (``payload.enabled`` governs
-delegation, not review) and reads the catalog WITHOUT the delegation resolver; a
-row with ``enabled: false`` is not in the pool. An empty pool is a configured fact
-(``review_pool_state`` → ``empty``) that every surface reviews on the Main model
-alone (``review_pool_slots``); a save that leaves rows but no marks is refused
-unless the owner says ``allow_empty_review_pool`` (``review_pool_save_error``).
-
-Malformed configuration RAISES: a typo mapped to ``api_chat`` would silently spend
-the API money the owner moved the row off of; mapped to ``agent_session`` it would
-silently delegate a row the owner never delegated.
+An empty pool (``review_pool_state``) leaves Main alone. Saving a roster with agents
+but no reviewer requires ``allow_empty_review_pool`` (``review_pool_save_error``).
 """
 
 from __future__ import annotations
@@ -34,13 +18,13 @@ from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalo
 from ouroboros.model_slots import resolve_processing_preference
 import pathlib
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import InitVar, dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, review_credit_observed
 
 if TYPE_CHECKING:  # annotation-only; review_records imports this module's leaves at call time
-    from ouroboros.review_records import ReviewSlot
+    from ouroboros.review_records import ReviewSlot, ReviewTier
 
 from ouroboros.route_spec import (
     ROUTE_KIND_AGENT_SESSION as SHARED_ROUTE_KIND_SESSION,
@@ -95,6 +79,11 @@ class ConfiguredReviewerSlot:
     # A session row's remote engine connection (``remote_engines``): its seat starts there through the same staged
     # transport as a delegated run; '' = the owned engine. Never run locally in its place.
     engine: str = ""
+    held_processing: InitVar[ReviewTier | None] = None
+
+    def __post_init__(self, held_processing):
+        if held_processing:
+            object.__setattr__(self, "held_processing", held_processing)
 
     @property
     def is_session(self) -> bool:
@@ -152,11 +141,18 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "", allow_env_fal
     Engine says (``remote_placement.seat_route``: off This Mac, that computer's Auto
     account). A session row also promises one concrete harness route, as a lane row did.
     """
-    from ouroboros.remote_placement import seat_route
+    from ouroboros.remote_placement import payment_route, seat_route
+    from ouroboros.review_records import ReviewTier
+    from ouroboros.route_spec import route_spec_dict
+    from ouroboros.supervisor_route import actor_processing, row_processing
+
     where = where or f"row {row.subagent_id!r}"
     route = seat_route(row.subagent_id, row.route, settings)
-    processing = resolve_processing_preference(
-        override=row.processing_preference or None, settings=dict(settings or {}), allow_env_fallback=allow_env_fallback)
+    # The raw catalog still distinguishes an explicitly empty field from one the old writer omitted.
+    intent = row_processing(row, settings, allow_env_fallback=allow_env_fallback)
+    target = payment_route(route_spec_dict(route, api_kind=SHARED_ROUTE_KIND_API, pin_key="credential_profile_id"))
+    options = {}
+    processing = actor_processing(intent, target, options=options, settings=settings)
     if route.is_session:
         _validate_concrete_session_target(route, where)
         return ConfiguredReviewerSlot(
@@ -164,10 +160,17 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "", allow_env_fal
             effort=row.effort, session_target=route.target_id, profile_id=route.credential_profile_id,
             subagent_id=row.subagent_id, processing_preference=processing, access=row.access, engine=route.engine,
         )
+    # Preserve the original choice for Switch back, even if this seat starts elsewhere.
+    # Rebinding at delivery could grant a replacement API key the previous key's Fast.
+    chosen = intent.get("processing_chosen_on")
+    held = None
+    if chosen and (processing or actor_processing(intent, chosen, options=options, settings=settings)):
+        revision, _ = options.get("processing_connection", ("", ""))
+        held = ReviewTier(intent["processing_preference"], tuple(chosen), revision)
     return ConfiguredReviewerSlot(
         slot_id=row.subagent_id, kind=ROUTE_KIND_API, target_id=route.target_id,
         effort=row.effort, profile_id=route.credential_profile_id, subagent_id=row.subagent_id,
-        processing_preference=processing, delivery=row.delivery or DELIVERY_NATIVE,
+        processing_preference=processing, held_processing=held, delivery=row.delivery or DELIVERY_NATIVE,
     )
 
 
@@ -243,32 +246,31 @@ def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
 
 
 def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
-    """The direct Main row — Main's whole binding under ``snapshot`` (as in
-    :func:`review_pool_slots`): ``OUROBOROS_MODEL``, its local flag, Main's pinned
-    account (``OUROBOROS_MODEL_ACCOUNTS["main"]``) and Main's processing. It is
-    ``/review``'s executor when the call names none (decision 3A), the deep
-    self-review default, and the one seat of an empty pool.
+    """Main under one snapshot for /review (3A), deep self-review and an empty pool.
 
-    The pin rides as the row's credential profile because the executor sends under
-    ``model_role=reviewer:main`` with ``model_account_override=<row profile>``, and an
-    EMPTY override is Auto, never a lookup of Main's own role: without it a pinned
-    Main would review on whatever account the engine picked. Processing is captured
-    here for the same reason. An unpinned Main stays Auto; an invalid pin document
-    raises here as it does for Main's own calls.
+    The executor sends as reviewer:main. Capture Main's model, local flag, processing
+    and pinned profile here because an empty account override selects Auto. Invalid
+    pins raise just as they do on Main's own calls.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.review_records import ReviewTier
     from ouroboros.route_choice import live_route_scope
-    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
     from ouroboros.subagents import _lane_model, _use_local_for_lane
 
     plane = None if snapshot is None else dict(snapshot)
-    entry = _contextlib.nullcontext() if plane is None else task_settings_scope(task_settings_snapshot(plane, plane))
-    with entry, live_route_scope(read_only_settings=plane):
+    # Project the chosen route without presenting its saved credentials as launch
+    # overrides. The payer check needs the same launch inputs as the actual send.
+    with live_route_scope(read_only_settings=plane):
         model = _lane_model("main")
+        local, options = _use_local_for_lane("main", model), {}
+        tier = resolve_processing_preference("main", model=model, use_local=local, options=options,
+                                             settings=plane, strict_retired=False)
+        revision = options["processing_connection"][0] if options else ""
+        profile = str(model_role_option(MODEL_ACCOUNTS_KEY, "main") or "")
+        held = ReviewTier(tier, (model, local), revision, profile) if options else None
         return ConfiguredReviewerSlot(slot_id="main", kind=ROUTE_KIND_API, target_id=model,
-                                      use_local=_use_local_for_lane("main", model),
-                                      profile_id=str(model_role_option(MODEL_ACCOUNTS_KEY, "main") or ""),
-                                      processing_preference=resolve_processing_preference("main"))
+                                      use_local=local, held_processing=held, profile_id=profile,
+                                      processing_preference=tier)
 
 
 def review_pool_state(raw: Any) -> Dict[str, str]:
@@ -514,9 +516,11 @@ def _delivery_slot(
     catalog binding, and — on an api row — the explicit native/packet fact."""
     from ouroboros.config import resolved_review_model_target
     from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.review_substrate import ReviewSlot
+    from ouroboros.review_records import ReviewSlot, review_processing
 
     # Only an API row can use the local lane of its resolved typed target.
+    local = not row.is_session and (row.use_local if row.use_local is not None else
+                                    resolved_review_model_target(row.target_id).provider_route == "local")
     return ReviewSlot(
         slot_id=row.slot_id,
         model=row.target_id,
@@ -524,8 +528,7 @@ def _delivery_slot(
         # "this row runs at the caller's order" (clamped into the range while it binds).
         declared_effort=default_effort if _order_applies(row, default_effort) else "",
         role_hint=role_hint,
-        use_local=not row.is_session and (row.use_local if row.use_local is not None else
-                                          resolved_review_model_target(row.target_id).provider_route == "local"),
+        use_local=local,
         route=(ReviewRouteKind.AGENT_SESSION if row.is_session
                else ReviewRouteKind.API_CHAT),
         session_target=row.session_target,
@@ -533,7 +536,7 @@ def _delivery_slot(
         session_access=row.access if row.is_session else "",
         engine=row.engine if row.is_session else "",  # where the seat runs travels with it (``remote_engines``)
         subagent_id=row.subagent_id,
-        processing_preference=row.processing_preference,
+        **review_processing(row, row.target_id, local),
         # The row's saved delivery is its own fact, stated explicitly in BOTH
         # directions on an api row (F8); a session row always retrieves (None).
         native_retrieval_override=None if row.is_session else bool(row.native_retrieval),
@@ -629,6 +632,7 @@ def commit_triad_delivery() -> Dict[str, Any]:
         "retrieves": [bool(slot.retrieves) for slot in slots],
         "use_local": [slot.use_local for slot in slots],
         "processing_preferences": [slot.processing_preference for slot in slots],
+        "held_processing": [slot.held_processing for slot in slots],
         # What each seat is ASKED: a composed seat's own parts (a ``coupling_only``
         # seat answers Part 2 alone), else derived from its delivery (``seat_parts``).
         "parts": [tuple(composed[i].parts) if i < len(composed) else tuple(seat_parts(slot))

@@ -415,7 +415,7 @@ def test_the_send_receipt_names_the_exact_sent_bytes_and_the_routed_room(tmp_pat
     owed = terminal_answer_receipts(tmp_path, TASK)
     assert owed["state"] == "owed" and owed["delivered"] == []
     # The task was bound to a project room after admission: the send goes there.
-    monkeypatch.setattr(chat, "_bound_project_chat_id", lambda *_args: 42)
+    monkeypatch.setattr(chat, "terminal_project_room", lambda *_args: (42, {}))
     sends = []
     chat._handle_send_message(dict(event), _send_ctx(tmp_path, sends))
     assert sends == [(42, sent)]

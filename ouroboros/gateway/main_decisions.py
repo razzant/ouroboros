@@ -34,61 +34,95 @@ _ATTENTION_ACTIVITY_KEYS = frozenset({
 })
 
 
-def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms=None, project_ids=None) -> dict:
-    """Shared detail/census proof; context and immutable delivery are not display authority.
+def _project_at(rooms, chat, project_ids=None):
+    """Check the routing of just this reserved chat, including a room the task was born in. A census's
+    ``project_ids`` (chat to Project id) only finds the prepared row at once; it proves no routing, nor, without
+    the reservations behind it, that nobody reserves the chat."""
+    from ouroboros.project_admission import routed_reservation
+
+    if type(chat) is not int or chat <= 0:
+        return None
+    if project_ids is None or rooms.reserved is None:
+        rows = rooms.home_reservations(chat)
+    else:
+        rows = [rooms.reserved[project_ids[chat]]] if chat in project_ids else []
+    return routed_reservation(rooms.root, chat, rows=rows)
+
+
+def _bound_project(rooms, task_id, *hints, project_ids=None):
+    chat = rooms(task_id, *hints)
+    if chat == 0:
+        return None
+    project = _project_at(rooms, chat, project_ids)
+    if project is None:
+        raise ValueError("Resolved room is missing from the prepared registry")
+    return project
+
+
+def _asked_in_main(task_id: str, quizzes: dict) -> bool:
+    """Whether an ordinary question here is proven published in chat 1, which a legacy Project can reserve."""
+    from ouroboros.owner_quiz import proven_publication
+    from ouroboros.presence_owner_contact import private_main_contact
+
+    return any(proven_publication(block) == 1 and not private_main_contact(block, task_id)
+               for block in quizzes.values())
+
+
+def _placed_questions(task_id: str, quizzes: dict, place: tuple | None, *, main_project: dict | None = None) -> dict:
+    """Each question's display room. ``place`` is its task's Project (None if unbound) and own facts
+    from the strict room rule. Without proof of either, context and delivery cannot put it in a room.
+    ``main_project`` is the legacy Project that reserves chat 1, if any: it holds a hidden author's
+    question published there, as history shows it (``_question_project_chat``).
 
     A private Presence question's room is Main, its address; the Project its work lives in shows the
     same row (``room_membership.row_rooms``) and is named in ``also_project_ids`` when the room rule
     proves it. Unreadable authority leaves that Project unproven, never Main."""
     from ouroboros.owner_quiz import proven_publication
-    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
     from ouroboros.presence_owner_contact import private_main_contact
+
+    project, own = place or (None, {})
+    placed = {}
+    for qid, block in quizzes.items():
+        placed[qid] = {"state": "unknown"}
+        if not isinstance(block, dict) or block.get("quiz_id") != qid:
+            continue
+        if private_main_contact(block, task_id):
+            placed[qid] = {"state": "known", "chat_id": 1, "project_id": "",
+                           **({"also_project_ids": [project["id"]]} if project else {})}
+            continue
+        if not own:
+            continue
+        home, display = project, project["chat_id"] if project else own.get("chat_id")
+        # Hidden authors have no display room until THIS quiz's recorded Main publication.
+        if display == 0:
+            home, display = main_project, 1 if proven_publication(block) == 1 else None
+        if type(display) is int:
+            placed[qid] = {"state": "known", "chat_id": display, "project_id": home["id"] if home else ""}
+    return placed
+
+
+def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms=None, project_ids=None) -> dict:
+    """Use the census's prepared room proof, or read only this detail's task and ancestors. Supplied
+    ``rooms`` bring the reservations they were prepared with: nothing is read again for them here, and
+    without any (never needed, or an unreadable registry) only a question whose room needs one is unknown."""
+    from ouroboros.project_admission import reserved_rooms
+    from ouroboros.projects_registry import RoomResolver
 
     if not isinstance(quizzes, dict) or not quizzes:
         return {}
-    private = {qid: {"state": "known", "chat_id": 1, "project_id": ""} for qid, block in quizzes.items()
-               if isinstance(block, dict) and block.get("quiz_id") == qid and private_main_contact(block, task_id)}
-    if private:
-        try:
-            rooms = rooms or RoomResolver(drive_root, strict=True)
-            if project_ids is None:
-                project_ids = {p["chat_id"]: p["id"] for p in list_reserved_projects(drive_root, strict=True)}
-            work = rooms(task_id)
-            if work in project_ids:
-                private = {qid: {**room, "also_project_ids": [project_ids[work]]} for qid, room in private.items()}
-        except Exception:
-            log.debug("private question Project unavailable for %s", task_id, exc_info=True)
-    if len(private) == len(quizzes):
-        return private
-    unknown = {qid: private.get(qid, {"state": "unknown"}) for qid in quizzes}
+    place = main_project = None
     try:
-        rooms = rooms or RoomResolver(drive_root, strict=True)
-        chat = rooms(task_id)
-        own = rooms.lineage(task_id)
-        if not own:
-            return unknown
-        if project_ids is None:
-            project_ids = {p["chat_id"]: p["id"] for p in list_reserved_projects(drive_root, strict=True)}
-        if chat and chat not in project_ids:
-            return unknown
-        result = {}
-        for qid, block in quizzes.items():
-            if not isinstance(block, dict) or block.get("quiz_id") != qid:
-                result[qid] = {"state": "unknown"}
-                continue
-            display = chat or own.get("chat_id")
-            if qid in private:
-                result[qid] = private[qid]
-                continue
-            # Hidden authors have no display room until THIS quiz's recorded Main publication.
-            if display == 0:
-                display = 1 if proven_publication(block) == 1 else None
-            result[qid] = ({"state": "known", "chat_id": display, "project_id": project_ids.get(display, "")}
-                           if type(display) is int else {"state": "unknown"})
-        return result
+        if rooms is None or (rooms.reserved is None and project_ids is None and rooms._selected is None):
+            # A hidden author's rooms alone need no registry; its question published in Main does.
+            reader = (lambda root: {p["id"]: p for p in reserved_rooms(root)}) if _asked_in_main(task_id, quizzes) else None
+            rooms = RoomResolver.for_tasks(drive_root, [task_id], read_reserved=reader)
+        project, own = _bound_project(rooms, task_id, project_ids=project_ids), rooms.lineage(task_id)
+        if project is None and own.get("chat_id") == 0 and _asked_in_main(task_id, quizzes):
+            main_project = _project_at(rooms, 1, project_ids)
+        place = project, own
     except Exception:
         log.debug("question display room unavailable for %s", task_id, exc_info=True)
-        return unknown
+    return _placed_questions(task_id, quizzes, place, main_project=main_project)
 
 
 def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dict:
@@ -106,6 +140,23 @@ def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dic
                                                  if quiz_needs_retention(b, (task_id, qid))})
     return {qid: {**room, "row_address": found[(task_id, qid)]} if (task_id, qid) in found else room
             for qid, room in rooms.items()}
+
+
+def effective_question_rooms(drive_root: Any, task_id: str, data: dict, quizzes: Any) -> dict:
+    """``addressed_question_rooms`` of the effective result ``data`` read for ``task_id``. After a retry its questions
+    are the physical retry's: that id names their room, private contact and card. A retry whose record does not state
+    the id it was read by places none."""
+    from ouroboros.task_results import validate_task_id
+
+    if hops := data.get("retry_lineage"):
+        try:
+            task_id = validate_task_id(data.get("task_id"))
+            if task_id != hops[-1]["retry_task_id"]:
+                raise ValueError("Retry record states another task id")
+        except (LookupError, TypeError, ValueError):
+            log.debug("question asker unproven after a retry of %s", task_id, exc_info=True)
+            return {qid: {"state": "unknown"} for qid in quizzes} if isinstance(quizzes, dict) else {}
+    return addressed_question_rooms(drive_root, task_id, quizzes)
 
 
 def _native_question(task_id: str, quiz_id: str, block: dict, owner_wait: Any) -> dict:
@@ -276,6 +327,7 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
                 raise ValueError("question room unavailable")
             proof = question_display_rooms(drive_root, task_id, quizzes, rooms=rooms,
                                            project_ids=project_ids)
+            unplaced = False  # one gap for this task; its private question still has its room in Main
             for quiz_id, block in quizzes.items():
                 if not quiz_needs_retention(block, (task_id, quiz_id)):
                     continue
@@ -287,7 +339,8 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
                 published_in[(task_id, str(quiz_id))] = published
                 room = proof.get(quiz_id) or {}
                 if room.get("state") != "known":
-                    raise ValueError("question room unavailable")
+                    unplaced = True
+                    continue
                 project = projects.get(room["project_id"])
                 if not project:
                     if room.get("chat_id") == WEB_UI_CHAT_ID and not room.get("project_id"):
@@ -302,6 +355,8 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
                 else:
                     questions_complete = False
                     gaps.append({"reason": "question_form_unavailable", "task_id": task_id, "quiz_id": quiz_id})
+            if unplaced:
+                raise ValueError("question room unavailable")
         except Exception:
             questions_complete = False
             gaps.append({"reason": "question_source_unavailable", "task_id": task_id})

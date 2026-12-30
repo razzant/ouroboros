@@ -422,7 +422,7 @@ def test_the_way_back_through_extensions_survives_a_layout_change(subscription_u
 @pytest.mark.parametrize("width,height", SIZES, ids=["desk", "phone"])
 @pytest.mark.parametrize("method", ["button", "escape", "browser-back"])
 def test_voice_skill_return_restores_the_pressed_door(subscription_ui, monkeypatch, width, height, method):
-    from tests import test_live_conversation_browser as calls
+    from tests import _call_ui_helper as calls
 
     page, _ = calls.open_call_ui(subscription_ui, monkeypatch, width=width, scheme="dark")
     voice = open_settings(page, "voice")

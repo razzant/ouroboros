@@ -228,15 +228,26 @@ def test_a_first_setup_over_a_document_with_a_key_sends_no_list_it_did_not_show(
     assert _programs(_rows(onboarding)) == {"claude"}
 
 
-def test_saved_helpers_are_no_question_when_main_changes_and_stay_byte_for_byte(onboarding):
+@pytest.mark.parametrize("old_fast", [False, True])
+def test_saved_helpers_are_no_question_when_main_changes_and_stay_byte_for_byte(onboarding, old_fast):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, resolve_processing_preference
+
     roster = json.dumps({"enabled": True, "items": [{"subagent_id": "own", "recommended_use": "Reviews.", "enabled": True, "review_eligible": True,
                                                      "route": {"kind": "agent_session", "target_id": "cursor=grok-4.7-high"}}]})
     seen = _walk(onboarding, """await start({ trouble: ['cursor'] }); await page.click('[data-turn="home"]'); await chatgpt();
         const asked = page.over(), row = page.row(); await page.press('next-btn'); return { asked, row };""",
-                 document={"OPENROUTER_API_KEY": KEY, MAIN: GLM, SUBAGENTS_SETTING: roster, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"})
+                 document={"OPENROUTER_API_KEY": KEY, MAIN: GLM, SUBAGENTS_SETTING: roster,
+                           **({"OUROBOROS_MODEL_LIGHT": GLM, tiers: {"main": "fast", "light": "fast"}} if old_fast else {}),
+                           ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"})
     assert (seen["asked"], seen["row"]) == ([], "ChatGPTbefore: OpenRouter · helpers: Cursor")
     saved = onboarding.saved()
     assert (saved[MAIN], saved[SUBAGENTS_SETTING]) == ("claudexor::codex=gpt-6.1-sol", roster)
+    # Main left the API key. Light stayed on it, but nobody has confirmed the old Fast in Settings.
+    if old_fast:
+        held = json.loads(saved[tiers])
+        assert not held.get("main") and held["light"] == "fast"
+        assert not resolve_processing_preference("main", model=saved[MAIN], use_local=False, options={})
+        assert not resolve_processing_preference("light", model=GLM, use_local=False, options={})
 
 
 def test_a_plan_that_was_only_tried_cancels_no_omission(onboarding):

@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from ouroboros import cli_rooms, dialogue_history_evidence, dialogue_store as ds, project_admission, project_pages
 from ouroboros import projects_registry as registry, room_messages, store, store_bindings, store_capture
 from ouroboros.gateway.router import collect_routes
-from tests._bindings import break_bindings
+from tests._bindings import break_bindings, save_bindings
 from tests._client_contract import BY_TOKEN, DOCUMENT, assert_bound, declared
 from tests._dialogue import import_all, seed
 
@@ -408,6 +408,72 @@ def test_torn_history_changes_activity_coverage_but_the_whole_registry_was_searc
     assert "has_thread_activity" not in miss["projects"][0]
 
 
+@contextmanager
+def _activity_probes():
+    transaction, probes = ds.transaction, []
+
+    @contextmanager
+    def traced(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+            probes.extend(sql for sql in statements if "FROM dialogue " in sql)
+
+    with patch.object(ds, "transaction", traced), \
+            patch.object(ds, "_unimported", side_effect=AssertionError("the page already checked coverage")):
+        yield probes
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_page_probes_only_unproved_room_rows_in_one_query(client, tmp_path, pending):
+    _write(tmp_path, _room(1, origin="reconcile", pinned=True), _room(2, origin="reconcile", name="Kept"),
+           _room(3, origin="reconcile"), _room(4), _room(5, origin="reconcile"),
+           _room(6, origin="reconcile", name="Outside"))
+    if pending:
+        seed(tmp_path, archives={"chat_20260101T000000.jsonl": [{"chat_id": 1, "text": "Old"}]})
+    save_bindings(tmp_path, {"bindings": {"task": {"project_id": "p-005"}}})
+    for chat in (1001, 1004, 1005, 1006):
+        ds.mark_room_read(tmp_path, chat, 0)
+    ds.append(tmp_path, "progress", {"chat_id": 1002, "text": "Working"})
+    with _activity_probes() as probes:
+        page = _page(client, mode="find", query="garden", keep=[1002])
+    [probe] = probes
+    assert {chat for chat in range(1001, 1007) if str(chat) in probe} == {1001, 1002}
+    rooms = {row["chat_id"]: row for row in page["projects"]}
+    for chat in (1002, 1004, 1005):  # untimed progress, owner, binding
+        assert rooms[chat]["has_thread_activity"] is True
+    for chat in (1001, 1003):  # read marker only, no room row
+        if pending:
+            assert "has_thread_activity" not in rooms[chat]
+        else:
+            assert rooms[chat]["has_thread_activity"] is False
+
+
+def test_page_of_quiet_projects_without_room_rows_needs_no_dialogue_transaction(client, tmp_path):
+    _write(tmp_path, _room(1, origin="reconcile"), _room(2, origin="reconcile"))
+    with patch.object(ds, "transaction", side_effect=AssertionError("no room rows to probe")):
+        page = _page(client)
+    assert [row["has_thread_activity"] for row in page["projects"]] == [False, False]
+
+
+def test_failed_progress_probe_keeps_proven_activity_on_a_complete_page(client, tmp_path):
+    _write(tmp_path, _room(1, origin="reconcile"), _room(2, origin="reconcile"), _room(3))
+    save_bindings(tmp_path, {"bindings": {"task": {"project_id": "p-002"}}})
+    ds.mark_room_read(tmp_path, 1001, 0)
+    snapshot = project_pages._room_snapshot(tmp_path, [1001, 1002, 1003], has_projects=True)
+    with patch.object(project_pages, "_room_snapshot", return_value=snapshot), \
+            patch.object(ds, "transaction", side_effect=ds.StoreError("progress unavailable")) as probe:
+        page = _page(client)
+        probe.assert_called_once()
+    rooms = {row["chat_id"]: row for row in page["projects"]}
+    assert page["complete"] and "has_thread_activity" not in rooms[1001]
+    assert rooms[1002]["has_thread_activity"] is rooms[1003]["has_thread_activity"] is True
+
+
 @pytest.mark.parametrize("bad", ["not a row", {"project_id": " p-001 "}], ids=["not-object", "padded-id"])
 def test_bad_imported_binding_beside_a_quiet_pin_keeps_the_older_search_target(client, tmp_path, bad):
     _write(tmp_path, _room(1, origin="reconcile", pinned=True),
@@ -421,9 +487,11 @@ def test_bad_imported_binding_beside_a_quiet_pin_keeps_the_older_search_target(c
     assert not legacy.exists()
     ds.mark_room_read(tmp_path, 1002, 0)
     with patch.object(project_pages, "_binding_activity", wraps=project_pages._binding_activity) as bindings, \
-            patch.object(ds, "has_probe_rows", side_effect=AssertionError("binding already proves activity")):
+            patch.object(store_bindings, "projection", side_effect=AssertionError("no whole binding map")), \
+            _activity_probes() as probes:
         match = _page(client, mode="find", query="older", keep=[1001, 1004])
         bindings.assert_called_once_with(tmp_path, {"p-001", "p-002"})
+        assert not probes  # only the bound room has a room row
     assert match["complete"] and match["total"] == 1 and _ids(match) == [2, 4, 1]
     bound, owner, pin = match["projects"]
     assert bound["has_thread_activity"] is owner["has_thread_activity"] is True
@@ -475,7 +543,9 @@ def test_a_kept_room_still_opens_by_exact_address_without_reading_the_whole_list
         for key in ("id=p-001", "chat_id=1001"):
             reply = client.get("/api/projects?" + key)
             assert assert_bound("GET /api/projects", reply) == "ProjectListResponse"
-            assert reply.json()["projects"] == [kept]
+            [addressed] = reply.json()["projects"]
+            assert set(addressed.pop("processing_main_route")) == {"model", "use_local"}
+            assert addressed == kept
             dates.assert_called_once_with(tmp_path, chat_id=1001)
             dates.reset_mock()
 

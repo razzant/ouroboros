@@ -966,10 +966,21 @@ def test_the_bus_owns_the_send_time_room_when_placement_changes_after_routing(qe
 
     host = SimpleNamespace(DRIVE_ROOT=qenv.drive, RUNNING={}, EVENT_Q=queue, send_with_budget=send, append_jsonl=append_jsonl)
     assert td.register_pending_delivery(qenv.drive, event)
+    if sender_receipt == "resolver-failed":
+        from tests._dialogue import chat_rows
+
+        # The last strict read, before history or transport, failed. The first send is still available.
+        before = td.pending_deliveries(qenv.drive)
+        assert not sender._handle_send_message(event, host)
+        assert not sent and not any(row.get("delivery_id") == event["delivery_id"] for row in chat_rows(qenv.drive))
+        assert td.pending_deliveries(qenv.drive) == before and not td.already_delivered(qenv.drive, event["delivery_id"])
+        assert td.replay_pending_deliveries(qenv.drive, event_queue=queue) == [event["delivery_id"]]
+        assert td.replay_pending_deliveries(qenv.drive, event_queue=queue) == [] and queue.empty()
+        assert [row["chat_id"] for row in chat_rows(qenv.drive) if row.get("delivery_id") == event["delivery_id"]] == [project["chat_id"]]
     assert sender._handle_send_message(event, host)
     (receipt,) = td.terminal_answer_receipts(qenv.drive, tid)["delivered"]
     proof = json.loads(read_actor_source_bytes(qenv.drive, tid, receipt["source_ref"]))
-    confirmed = sender_receipt == "native"
+    confirmed = sender_receipt in {"native", "resolver-failed"}
     for facts in (receipt, proof):
         if confirmed:
             assert facts["resolved_chat_id"] == facts["chat_id"] == project["chat_id"]
@@ -978,7 +989,7 @@ def test_the_bus_owns_the_send_time_room_when_placement_changes_after_routing(qe
         else:
             assert "resolved_chat_id" not in facts
     (answer,) = [frame for frame in sent if frame.get("type") == "chat" and frame.get("content") == event["text"]]
-    assert answer["chat_id"] == (1 if sender_receipt == "resolver-failed" else project["chat_id"])
+    assert answer["chat_id"] == project["chat_id"]
     assert not td.pending_deliveries(qenv.drive)  # lack of a witness does not trigger a resend
     stored = adopt_registered_answer(qenv.drive, _task(tid), tid, attempt=2, cause="app_stop")
     assert stored["finalization_recovery"]["delivery_bound"] is confirmed

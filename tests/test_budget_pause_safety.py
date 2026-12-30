@@ -722,7 +722,7 @@ def test_safety_pause_does_not_end_the_loop_or_replay_a_tool(tmp_path, monkeypat
                 {"source": "ddgs", "backend": "ddgs", "model": ""},
             ],
         })
-        monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+        monkeypatch.setattr(search, "_search_target", lambda *_: {"provider": "openrouter", "api_key": "synthetic-key"})
         monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("paid refusal entered fallback"))
         monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
             "generation": "repaired", "budget_root_fences": [], "members": {}})
@@ -908,7 +908,7 @@ def test_a_raw_authority_refusal_after_a_written_file_parks_the_whole_batch_and_
     monkeypatch.setattr(search, "resolve_web_search_route", lambda **_: {"source": "auto", "unavailable": [], "legs": [
         {"source": "openrouter", "backend": "openrouter_server_tool", "model": "test/search"},
         {"source": "ddgs", "backend": "ddgs", "model": ""}]})
-    monkeypatch.setattr(search, "_search_target", lambda *_: {"api_key": "synthetic-key"})
+    monkeypatch.setattr(search, "_search_target", lambda *_: {"provider": "openrouter", "api_key": "synthetic-key"})
     monkeypatch.setattr(search, "_web_search_ddgs", lambda *_: pytest.fail("a refused paid leg entered the fallback"))
     monkeypatch.setattr(queue_observation, "dispatch_probe", lambda *_: {
         "generation": "repaired", "budget_root_fences": [], "members": {}})

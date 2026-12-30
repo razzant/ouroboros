@@ -10,7 +10,7 @@ import pytest
 
 from ouroboros import lead_fact as leads, route_choice, route_rules
 from ouroboros.primary_route_observation import record_round_route_result, route_facts_text
-from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401
+from tests._task_settings_helpers import isolated_runtime, save_owner, save_role_choices  # noqa: F401
 from tests.test_place_focus import focus as focus
 
 A, B, C = "openai::a", "openai::b", "openai::c"
@@ -89,8 +89,9 @@ def test_legacy_light_presence_keeps_its_basis_without_a_place_carrier(focus, ob
     assert published == {"model": B, "use_local": False, "basis": "presence"}
     # A start-captured Light model is NOT a live follower: changing Light later must not synthesize a pending switch
     # or override the turn's actual binding role's tier.
-    save_owner({"OUROBOROS_MODEL_LIGHT": C,
+    save_owner({"OUROBOROS_MODEL": A, "OPENAI_API_KEY": "fixture-openai-only", "OUROBOROS_MODEL_LIGHT": C,
                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast", "light": "economy"}})
+    save_role_choices({"main": (A, False)})
     projected = leads.project_lead(published, task)
     assert "pending" not in projected
     assert leads.processing_fields(task, projected)["processing"]["resolved"] == "fast"
@@ -383,7 +384,7 @@ def test_fact_crosses_the_event_census_work_and_manifest_boundaries(tmp_path, mo
     [root] = addressable_roots(q).rows()
     assert activity["lead"] == work["lead"] == root["lead"] == expected
     if undecided:
-        expected_processing = {"choice": "economy", "source": "owner"}
+        expected_processing = {"choice": "economy", "source": "owner", "processing_target": ""}
         if not queued:  # the preparing worker has a physical attempt before its lead is known
             expected_processing["task_attempt"] = meta["attempt"]
         assert activity["processing"] == work["processing"] == expected_processing

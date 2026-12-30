@@ -46,6 +46,8 @@ const VALUES = {
 };
 // The local-only Fallback choice (model_role_values.LOCAL_FALLBACK_ONLY_KEY) has its word before any save writes it.
 const LOCAL_ONLY = '_local_fallback_only';
+const apiKey = (id, stamp = 'a') => ({ id, kind: id.split('@')[0], name: id.split('@')[1] || '',
+    configured: true, revision: id + '#' + stamp.repeat(24) });
 const EFFECT_OF = (key) => (key.startsWith('LOCAL_MODEL_') ? 'local_model' : key.startsWith('MCP_') ? 'now'
     : key === MODEL_CONTEXT_KEY ? 'next_task' : key === LOCAL_ONLY || /MODEL|USE_LOCAL|WEBSEARCH|PROCESSING/.test(key) ? 'next_call' : 'next_task');
 
@@ -63,7 +65,8 @@ function fakeServer(routes, values = {}) {
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
     const write = (settings, precondition = {}, role) => {
         // A connection's revision is compared with that connection as it is now (owner_settings.connection_revision).
-        const stale = Object.entries(precondition || {}).find(([key, held]) => key !== 'ultrafast' && held !== (key === 'connection' ? server.revision : token(key)));
+        const stale = Object.entries(precondition || {}).find(([key, held]) => key !== 'ultrafast' && (key === 'connection'
+            ? !server.document()._meta.connections?.some(row => row.revision === held) : held !== token(key)));
         if (stale) return response({ saved: false, code: 'settings_changed_elsewhere', error: `${stale[0]} changed` }, 409);
         const changes = {};
         for (const [key, value] of Object.entries(settings)) {
@@ -84,7 +87,7 @@ function fakeServer(routes, values = {}) {
         if (init.method !== 'POST') { server.reads += 1; return response(server.document()); }
         const body = JSON.parse(init.body);
         server.wire.push(body);
-        const { if_unchanged: precondition, role_options: role, websearch_confirmation_token: confirmation, ...settings } = body;
+        const { if_unchanged: precondition, role_options: role, role_fast: _fast, fallback_from: _from, websearch_confirmation_token: confirmation, processing_recovery_token: _recovery, ...settings } = body;
         server.posts.push({ settings, precondition, ...(confirmation ? { confirmation } : {}) });
         const answer = server.answers.shift();
         return answer ? answer(settings) : write(settings, precondition, role);
@@ -940,6 +943,26 @@ const routed = (server) => ({ checker: server.checker.flatMap((post) => Object.k
     generic: server.posts.flatMap((post) => Object.keys(post.settings)).sort() });
 const slotOf = (name) => contract.modelSlots.find((slot) => slot.slot === name);
 const entryOf = (slot, changes = {}) => ({ slot: slotOf(slot), value: `openai::new-${slot}`, account: 'acct-new', context: 32000, processing: 'fast', local: true, ...changes });
+
+test('a Models save held back for an unfinished update asks only while its own press stands', async (t) => {
+    const env = setup(t);
+    const server = fakeServer(env.routes);
+    const held = () => response({ saved: false, code: 'processing_recovery_confirmation_required', error: 'x', message: 'x',
+        processing_recovery_token: 'token-1' }, 409);
+    for (const stands of [false, true]) {
+        forgetSettingRows();
+        server.wire.length = 0;
+        server.answers.push(held);
+        const fresh = await readSettings();
+        const body = roleBody(fresh, entryOf('fallback'), 0, fallbackState(fresh));
+        let questions = 0;
+        const outcome = await writeModelKeys('models:fallback', body, fresh,
+            { current: () => stands, ask: async () => { questions += 1; return true; } });
+        assert.deepEqual([questions, server.wire.length], stands ? [1, 2] : [0, 1]);
+        assert.equal(outcome.state, stands ? 'saved' : 'refused');
+        if (stands) assert.deepEqual(server.wire[1], { ...server.wire[0], processing_recovery_token: 'token-1' });
+    }
+});
 
 test('a role\'s Save sends one guarded request through its owner or generic writer', async (t) => {
     const options = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];
@@ -1886,6 +1909,32 @@ test('reordering different fallback sources sends their equal pins and windows d
         [pins]: { fallback: ['fixture', 'fixture'] }, [windows]: { fallback: [64000, 64000] } });
 });
 
+test('moving two Fast fallbacks across keys sends the same tiers alongside the new order', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const tiers = { fallback: ['fast', 'fast'] };
+    const connections = [apiKey('openai@one'), apiKey('openai@two')];
+    const page = await open(t, 'models', { meta: { connections }, values: { [chain]: 'openai@one::a, openai@two::b',
+        [key]: { main: 'standard', ...tiers }, [MODEL_CONTEXT_KEY]: {} } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai@two::b, openai@one::a', [key]: tiers }]);
+    assert.equal(page.server.wire[0].role_options, 'fallback');
+    assert.deepEqual(page.server.posts[0].precondition, { connection: connections[1].revision,
+        ...Object.fromEntries(FALLBACK_KEYS.map(name => [name, `${name}@0`])) });
+    assert.equal(page.server.values[key].main, 'standard');
+});
+
+test('moving Fast fallbacks checks the other API key too, even with identical tiers and setting tokens', async (t) => {
+    const one = apiKey('openai@one'), two = apiKey('openai@two'), missing = { ...one, revision: '' };
+    for (const [shown, fresh] of [[one, apiKey(one.id, 'b')], [missing, missing]]) {
+        const meta = { connections: [shown, two] };
+        const page = await open(t, 'models', { meta, values: { OUROBOROS_MODEL_FALLBACKS: 'openai@one::a, openai@two::b',
+            [MODEL_PROCESSING_PREFERENCES_KEY]: { fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} } });
+        meta.connections = [fresh, two];
+        await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+        assert.deepEqual(page.server.wire, []);
+    }
+});
+
 test('a lone fallback keeps its chevron and Remove; the order arrows come with a second and go with it', async (t) => {
     const page = await open(t, 'models', { values: { OUROBOROS_MODEL_FALLBACKS: 'anthropic::claude-a, moonshotai/kimi' } });
     const moves = (id) => head(page.container, id).querySelectorAll('[data-fallback-move]');
@@ -2694,10 +2743,11 @@ test('empty roles follow Main for ordinary tier and manual window (never Ultrafa
 
 /* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile.
    `meta`: more of `_meta` as the server words it now (`server.meta`). */
-async function mainPage(t, values = {}, { revision = '', path = 'models/role/main', meta = null } = {}) {
+async function mainPage(t, values = {}, { revision = '', path = 'models/role/main', meta = null, routes = [] } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
+    for (const [url, route] of routes) env.routes.set(url, route);
     server.revision = revision;  // the named key's revision, as the server words it now
     server.meta = meta;
     const read = server.document;
@@ -3033,6 +3083,214 @@ const pickTier = async (page, tier) => {
     await settle();
 };
 const lightPost = (page) => [...page.server.checker, ...page.server.posts].find((post) => 'OUROBOROS_MODEL_LIGHT' in post.settings);
+
+test('Light keeps Fast across models on one key and clears only its own on another', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
+    const connections = [apiKey('openai@one'), apiKey('openai@two')];
+    for (const connection of ['one', 'two']) {
+        const page = await mainPage(t, { [light]: 'openai@one::vendor::a', [MODEL_CONTEXT_KEY]: {},
+            [key]: { main: 'fast', light: 'fast' } }, { path: 'models/role/light', meta: { connections } });
+        const next = `openai@${connection}::vendor::b`, moved = connection === 'two';
+        await page.type(moved ? next : 'vendor::b');
+        await page.save();
+        assert.deepEqual(lightPost(page).settings, { [light]: next, ...(moved && { [key]: { light: '' } }) });
+        assert.equal(lightPost(page).precondition.connection, moved ? undefined : connections[0].revision);
+        assert.deepEqual(page.server.values[key], { main: 'fast', light: moved ? '' : 'fast' });
+    }
+});
+
+test('a refresh or a guarded retry cannot replace the API revision shown for Main with Fast', async (t) => {
+    const original = apiKey('openai@one');
+    for (const refresh of [false, true]) {
+        const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {},
+            [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } }, { meta: { connections: [original] } });
+        await page.type('b');
+        page.server.meta.connections = [apiKey(original.id, 'b')];
+        if (refresh) await readSettings();
+        await page.save();
+        assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), refresh ? [] : [original.revision]);
+        assert.match(page.result(), /API key changed/);
+        assert.ok(page.handle.unsaved());
+        assert.equal(page.server.values.OUROBOROS_MODEL, 'openai@one::a');
+    }
+});
+
+test('Fast on blank Safety uses the displayed Light key and refuses an incomplete connection list', async (t) => {
+    const key = apiKey('openai');
+    for (const [shown, fresh, saved] of [[[key], [key], true], [[], [key], false], [[key], [{ ...key, revision: undefined }], false],
+        [undefined, [key], false], [[key], undefined, false], [undefined, undefined, false]]) {
+        const page = await mainPage(t, {}, { path: 'models/role/safety', meta: { connections: shown, role_fast_withheld: [] } });
+        await pickTier(page, 'fast');
+        page.server.meta.connections = fresh;
+        await page.save();
+        assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), saved ? [shown?.[0].revision] : []);
+        if (saved) assert.equal(page.server.wire[0].role_fast, 'safety');
+        assert.equal(page.handle.unsaved(), !saved);
+    }
+});
+
+test('a replacement fallback drops Fast unless picked again, even when the final array compares equal', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const connections = [apiKey('openai@one'), apiKey('openai@two'), apiKey('openai@three')];
+    for (const again of [false, true]) {
+        const page = await mainPage(t, { [chain]: 'openai@one::a, openai@two::b',
+            [key]: { main: 'economy', fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} },
+            { path: 'models/role/fallback/1', meta: { connections, role_fast_withheld: [] } });
+        await page.type('openai@three::a');
+        assert.equal(shownTier(page)[0], '');
+        if (again) await pickTier(page, 'fast');
+        await page.save();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai@three::a, openai@two::b',
+            [key]: { fallback: [again ? 'fast' : '', 'fast'] } }]);
+        assert.equal(page.server.wire[0].role_options, 'fallback');
+        assert.deepEqual(page.server.wire[0].fallback_from, [0, 1]);
+        assert.equal(page.server.wire[0].role_fast, again ? 'fallback:0' : undefined);
+        assert.equal(page.server.posts[0].precondition.connection, connections[again ? 2 : 1].revision);
+        assert.equal(page.server.values[key].main, 'economy');
+    }
+});
+
+test('replacing one fallback with its neighbour on the same key preserves both positions', async t => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [chain]: 'openai::a, openai::b', [key]: { fallback: ['fast', 'fast'] }, [MODEL_CONTEXT_KEY]: {} },
+        { path: 'models/role/fallback/1', meta: { connections: [apiKey('openai')], role_fast_withheld: ['fallback:0'] } });
+    await page.type('b');
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [chain]: 'openai::b, openai::b' }]);
+    assert.deepEqual(page.server.wire[0].fallback_from, [0, 1]);
+    assert.equal(page.server.wire[0].role_fast, undefined);
+    assert.equal(page.handle.unsaved(), false, page.result());
+});
+
+test('Fast picked on a new key during an earlier Fast Save is a new scoped choice', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const connections = [apiKey('openai@one'), apiKey('openai@two'), apiKey('openai@three')];
+    for (const slot of ['main', 'fallback']) {
+        const chain = slot === 'fallback', route = chain ? 'OUROBOROS_MODEL_FALLBACKS' : 'OUROBOROS_MODEL';
+        const page = await mainPage(t, { [route]: chain ? 'openai@one::a, openai@three::c' : 'openai@one::a',
+            [key]: { light: 'fast', ...(chain && { fallback: ['', 'fast'] }) }, [MODEL_ACCOUNTS_KEY]: {}, [MODEL_CONTEXT_KEY]: {} },
+            { path: chain ? 'models/role/fallback/1' : 'models/role/main', meta: { connections, role_fast_withheld: [] } });
+        const reply = holdNext(page, 'POST', chain ? '/api/settings' : '/api/owner/safety-model');
+        t.after(reply.resolve);
+        await pickTier(page, 'fast');
+        await page.save();
+        await page.type('openai@two::a');
+        assert.equal(shownTier(page)[0], '');
+        await pickTier(page, 'fast');
+        reply.resolve();
+        await settle();
+        assert.ok(page.handle.unsaved());
+        await page.save();
+        const sent = chain ? page.server.posts : page.server.checker;
+        assert.deepEqual(sent.map(post => post.precondition.connection), connections.slice(0, 2).map(row => row.revision));
+        assert.equal(page.server.wire[1].role_options, slot);
+        assert.deepEqual(sent[1].settings, { [route]: chain ? 'openai@two::a, openai@three::c' : 'openai@two::a',
+            [key]: { [slot]: chain ? ['fast', 'fast'] : 'fast' } });
+        assert.equal(page.server.values[key].light, 'fast');
+        assert.equal(sent[1].precondition[key], `${key}@1`);
+    }
+});
+
+test('a retained fallback draft keeps its original destination revision after the first Save lands', async (t) => {
+    const one = apiKey('openai@one'), two = apiKey('openai@two');
+    const page = await mainPage(t, { OUROBOROS_MODEL_FALLBACKS: 'openai@one::a', [MODEL_CONTEXT_KEY]: {} },
+        { path: 'models/role/fallback/1', meta: { connections: [one, two], role_fast_withheld: [] } });
+    const reply = holdNext(page, 'POST');
+    t.after(reply.resolve);
+    await pickTier(page, 'fast');
+    await page.save();
+    await page.type('openai@two::b');
+    await pickTier(page, 'fast');
+    page.server.meta.connections = [one, apiKey(two.id, 'b')];
+    reply.resolve();
+    await settle();
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire.map(post => post.if_unchanged.connection), [one.revision]);
+    assert.match(page.result(), /API key changed/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a fallback Local change resets Fast across the chain while preserving Flex', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { fallback: ['fast', 'economy', 'fast'] } }, { path: 'models/role/fallback/2' });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    assert.equal(page.container.querySelector('[data-fast-reset]').hidden, false);
+    await readSettings();
+    assert.match(page.container.querySelector('[data-fast-reset]').textContent, /Fast.*other models/);
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ USE_LOCAL_FALLBACK: true,
+        [key]: { fallback: ['', 'economy', ''] } }]);
+    assert.deepEqual(page.server.posts[0].precondition, Object.fromEntries(FALLBACK_KEYS.map(name => [name, `${name}@0`])));
+});
+
+test('an old fallback Local switch cannot clear a newer Fast on a different row', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { fallback: ['fast', ''] } }, { path: 'models/role/fallback/1' });
+    const local = page.container.querySelector('[data-model-local]');
+    local.checked = true;
+    await local.fire('change', { target: local });
+    page.elsewhere(key, { fallback: ['fast', 'fast'] });
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /fallbacks changed/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a stale Fast pick on a blank role cannot follow a new payer, even through Light', async (t) => {
+    const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '' }, { path: 'models/role/safety' });
+    await pickTier(page, 'fast');
+    page.elsewhere('OUROBOROS_MODEL', 'openai::changed');
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /another source/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('a stale Main change cannot erase Fast just chosen for an empty follower', async (t) => {
+    const page = await mainPage(t);
+    await page.type('openai::next');
+    page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { vision: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /Fast.*reset/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('an older reset cannot clear Fast chosen in another window on the same new route', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {}, [key]: { main: 'fast' } });
+    await page.type('openai@two::b');
+    page.elsewhere('OUROBOROS_MODEL', 'openai@two::b');
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.match(page.result(), /another source/);
+    assert.ok(page.handle.unsaved());
+});
+
+test('typing past a Main save cannot clear Fast picked again for Vision after that save reset it', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL: 'openai@one::a', [MODEL_ACCOUNTS_KEY]: {}, [key]: { vision: 'fast' } });
+    const reply = holdNext(page, 'POST', '/api/owner/safety-model');
+    t.after(reply.resolve);
+    await page.type('openai@two::b');
+    await page.save();
+    await page.type('openai@three::c');
+    reply.resolve();
+    await settle();
+    assert.equal(page.server.values.OUROBOROS_MODEL, 'openai@two::b');
+    assert.equal(page.server.checker[0].precondition.OUROBOROS_MODEL_VISION, 'OUROBOROS_MODEL_VISION@0');
+    // Model the writer's implicit reset and the other window choosing Fast again before this window saves.
+    page.elsewhere(key, {});
+    page.elsewhere(key, { vision: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.equal(page.server.wire.length, 1);
+    assert.match(page.result(), /Fast.*reset/);
+});
 
 test('typing during Light Save follows the retained-tier write receipt, never another tab’s GET (#3345)', async (t) => {
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
@@ -3434,6 +3692,133 @@ test('a kept old tier: a cleared Safety that showed Standard through Light is no
             ...(pickedDefault ? { [key]: { safety: '' } } : {}) }]);
         assert.ok(key in other.server.checker[0].precondition, 'standing on the tiers it showed');
     }
+});
+
+const remoteMainModel = 'claudexor@orchard::nimbus=nimbus-large';
+const remoteMainValues = (pin) => ({ OUROBOROS_MODEL: remoteMainModel, OUROBOROS_MODEL_LIGHT: '',
+    [MODEL_ACCOUNTS_KEY]: { main: pin }, [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } });
+const heldMain = (t, pin = '', meta = {}) => mainPage(t, remoteMainValues(pin), {
+    meta: { role_fast_withheld: [], main_ultrafast_withheld: true, ...meta },
+    routes: [
+        ['/api/engine-connections', async () => response({ connections: [{ name: 'orchard', label: 'Garden',
+            observation: { state: 'connected' }, trusted: true, trusted_store: 'store' }] })],
+        ['/api/engine-connections/orchard/catalog', async () => response({ store_id: 'store', sources: [{
+            id: 'nimbus', label: 'Nimbus', credentialHarness: 'nimbus', processingPreferences: ['standard', 'fast', 'ultrafast'],
+            account_tiers: [{ profile_id: 'chosen', fingerprint: 'profile', modes: { 'nimbus-large': ['ultrafast'] } }],
+        }] })],
+    ],
+});
+
+test('remote Main Ultrafast stays off in Models and inherited Safety until confirmed', async t => {
+    const meta = { role_fast_withheld: [], main_ultrafast_withheld: true };
+    const page = await open(t, 'models', { values: remoteMainValues('chosen'), meta });
+    const safety = () => inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent;
+    assert.match(page.container.querySelector('.models-main-meta').textContent, /Route default · Ultrafast needs confirmation/);
+    assert.doesNotMatch(safety(), /Ultrafast/);
+    meta.main_ultrafast_withheld = false;
+    await readSettings();
+    assert.match(safety(), /Ultrafast/);
+});
+
+for (const pin of ['', 'chosen']) test(`remote Main Ultrafast can be confirmed in place for ${pin || 'Auto'}`, async t => {
+    const page = await heldMain(t, pin), key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const note = page.container.querySelector('[data-fast-reset]');
+    assert.deepEqual(shownTier(page), ['withheld', 'Ultrafast · inactive']);
+    assert.match(note.textContent, /Ultrafast needs confirmation.*choose Ultrafast again.*Route default/);
+    page.ctx.ask = async () => false;
+    await pickTier(page, 'ultrafast');
+    await page.save();
+    assert.deepEqual(shownTier(page), ['withheld', 'Ultrafast · inactive']);
+    assert.deepEqual(page.server.wire, []);
+    page.ctx.ask = async question => { page.asked.push(question); return true; };
+    await pickTier(page, 'ultrafast');
+    const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+    page.routes.set(endpoint, async (url, init) => {
+        const result = await write(url, init);
+        page.server.meta.main_ultrafast_withheld = false;
+        return result;
+    });
+    await page.save();
+    assert.deepEqual(page.asked.map(q => q.title), ['Ultrafast for Main']);
+    assert.equal(page.server.wire.length, 1, page.result());
+    const { role_options, role_fast, settings, if_unchanged: conditions } = page.server.wire[0];
+    assert.deepEqual([role_options, role_fast, settings], ['main', undefined, { [key]: { main: 'ultrafast' } }]);
+    assert.deepEqual(JSON.parse(conditions.ultrafast), [remoteMainModel, false, pin, ...(pin ? ['store', 'profile', 'listed'] : ['', ''])]);
+    for (const field of ['OUROBOROS_MODEL', 'USE_LOCAL_MAIN', MODEL_ACCOUNTS_KEY, key]) assert.equal(conditions[field], field + '@0');
+    assert.equal(page.handle.unsaved(), false, page.result());
+    assert.equal(note.hidden, true);
+    assert.equal(shownTier(page)[0], 'ultrafast');
+});
+
+test('a retained Main tier, a window edit and a reset never confirm the old remote choice', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await heldMain(t, '', { retained_tier: { tier: 'standard', launch: { main: 'ultrafast' }, chosen: ['main'] } });
+    await typeWindow(page, '64000');
+    await page.save();
+    assert.deepEqual(page.server.wire[0].settings, { [MODEL_CONTEXT_KEY]: { main: 64000 } });
+    assert.equal(shownTier(page)[0], 'withheld');
+    await pickTier(page, '');
+    await page.save();
+    assert.deepEqual(page.asked, []);
+    assert.equal(page.server.wire[1].settings[key].main, '');
+    for (const sent of page.server.wire) assert.equal(sent.if_unchanged.ultrafast, undefined);
+});
+
+test('a stale recipient or a lost reply cannot confirm an unchanged remote Main declaration', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const stale = await heldMain(t);
+    await pickTier(stale, 'ultrafast');
+    stale.elsewhere(key, { main: 'ultrafast' });  // the tier token covers a change behind the same engine name
+    await stale.save();
+    assert.deepEqual(stale.server.wire, []);
+    assert.equal(stale.handle.unsaved(), true);
+    const lost = await heldMain(t);
+    await pickTier(lost, 'ultrafast');
+    lost.routes.set('/api/owner/safety-model', async () => response({ error: 'reply lost' }, 502));
+    await lost.save();
+    assert.match(lost.result(), /^Save not confirmed/);
+    lost.elsewhere(key, { main: 'ultrafast' });
+    await readSettings();
+    assert.equal(modelWritePending('models/role/main'), true);
+    assert.equal(lost.handle.unsaved(), true);
+});
+
+for (const late of [false, true]) test(`remote Main Ultrafast confirmed elsewhere after a lost reply (${late ? 'late' : 'immediate'} GET)`, async t => {
+    const page = await heldMain(t);
+    const confirmElsewhere = () => {
+        page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { main: 'ultrafast' });
+        page.server.meta.main_ultrafast_withheld = false;
+    };
+    await pickTier(page, 'ultrafast');
+    page.routes.set('/api/owner/safety-model', async () => {
+        if (!late) confirmElsewhere();
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.save();
+    if (late) {
+        assert.match(page.result(), /^Save not confirmed/);
+        confirmElsewhere();
+        await readSettings();
+    }
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.equal(modelWritePending('models/role/main'), false);
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('a remote Main receipt cannot confirm Ultrafast if the following read still withholds it', async t => {
+    const page = await heldMain(t);
+    await pickTier(page, 'ultrafast');
+    await page.save();  // the map token advanced, but its proof did not land
+    assert.match(page.result(), /Ultrafast was not confirmed/);
+    assert.equal(page.handle.unsaved(), true);
+    await page.press(page.container.querySelector('[data-editor-discard]'));
+    assert.equal(shownTier(page)[0], 'withheld');
+    await pickTier(page, 'fast');
+    await page.save();
+    const sent = page.server.wire[1];
+    assert.equal(sent.if_unchanged.ultrafast, undefined);
+    assert.equal(sent.role_fast, 'main');
+    assert.equal(sent.settings[MODEL_PROCESSING_PREFERENCES_KEY].main, 'fast');
 });
 
 test('carrying stored Ultrafast to an unlisted model asks before the write', async (t) => {
@@ -4737,7 +5122,8 @@ test('a compound model and window receipt draws on Models before reread; reversi
 
 test('a Vision option applies on a compatible comparison model without projecting it onto the old model', async t => {
     const role = 'OUROBOROS_MODEL_VISION', tiers = MODEL_PROCESSING_PREFERENCES_KEY, path = 'models/role/vision';
-    const page = await mainPage(t, { [role]: 'openai::vision-before', [tiers]: { vision: 'standard' } }, { path });
+    const page = await mainPage(t, { [role]: 'openai::vision-before', [tiers]: { vision: 'standard' } },
+        { path, meta: { connections: [apiKey('openai')], role_fast_withheld: [] } });
     await pickTier(page, 'fast');
     page.elsewhere(role, 'openai::vision-after');  // the comparison GET is the first to see it
     const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
@@ -8033,5 +8419,299 @@ test('a key, an account and a model on the Models list and in the search preview
     for (const key of ['{key} is turned off in Accounts; nothing is sent through it.', 'account {name}', 'as Main, via Light',
         'Uses OpenAI, then DeepSeek. No built-in search serves the saved model {saved}; Auto uses the recommended models.', 'OpenAI · {model1}; DeepSeek · connection {key2}. Uses saved account credentials.']) {
         assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+});
+
+
+test('a withheld Light tier needs its own pick even when the model stays on the same key', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai');
+    const light = () => mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+        meta: { connections: [connection], role_fast_withheld: ['light'] } });
+    const ordinary = await light();
+    assert.equal(shownTier(ordinary)[0], 'withheld');
+    await ordinary.type('gpt-next');
+    await ordinary.save();
+    assert.equal(ordinary.server.wire[0].role_fast, undefined);
+    assert.deepEqual(lightPost(ordinary).settings, { OUROBOROS_MODEL_LIGHT: 'openai::gpt-next' });
+    const explicit = await light();
+    await pickTier(explicit, 'fast');
+    await explicit.save();
+    const sent = explicit.server.wire[0];
+    assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['light', 'light', connection.revision]);
+    assert.deepEqual(sent.settings[key], { light: 'fast' });
+    assert.ok(explicit.handle.unsaved(), 'the read still withholds Light, so an equal map proves nothing');
+    assert.match(explicit.result(), /Settings saved.*Fast could not be confirmed/);
+    const conflict = await light();
+    await conflict.type('gpt-next');
+    conflict.server.meta.role_fast_withheld = [];
+    await readSettings();
+    await conflict.save();
+    assert.deepEqual(conflict.server.wire, []);
+    assert.equal(conflict.handle.unsaved(), true);
+    assert.equal(conflict.container.querySelector('[data-model-role-model]').value, 'gpt-next');
+});
+
+for (const failed of [false, true]) for (const proven of [false, true]) {
+    test(`Light after ${failed ? 'saved:true and HTTP 500' : 'no_changes'} verifies Fast on GET, confirmed: ${proven}`, async t => {
+        const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai');
+        const page = await mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+            meta: { connections: [connection], role_fast_withheld: ['light'] } });
+        await pickTier(page, 'fast');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        let beforeProof;
+        page.routes.set(endpoint, async (url, init) => {
+            const receipt = await write(url, init);
+            if (!receipt.ok) return receipt;
+            beforeProof = page.server.reads;
+            if (proven) page.server.meta.role_fast_withheld = [];
+            else page.server.tokens[key] = 0; // Only the binding would advance this unchanged map's token.
+            return failed ? response({ saved: true, status: 'saved_with_post_commit_error', error: 'Follow-up failed', post_commit_failed: 'Fast confirmation' }, 500)
+                : response({ ok: true, status: 'saved', no_changes: true, changes: {} });
+        });
+        await page.save();
+        assert.equal(page.server.wire.length, 1, page.result());
+        const sent = page.server.wire[0];
+        assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['light', 'light', connection.revision]);
+        assert.equal(sent.if_unchanged[key], key + '@0');
+        assert.ok(page.server.reads > beforeProof, 'a GET follows the POST');
+        assert.equal(page.handle.unsaved(), !proven, page.result());
+        if (proven) assert.match(page.result(), failed ? /Saved.*step failed/ : /^Saved/);
+        else {
+            assert.match(page.result(), failed ? /Settings saved.*Fast could not be confirmed/ : /Could not confirm Fast/);
+            assert.equal(shownTier(page)[0], 'fast');
+        }
+    });
+}
+
+test('a new proof for identical Fast blocks an earlier reset or fallback move but leaves window edits alone', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, meta = { connections: [apiKey('openai')], role_fast_withheld: [] };
+    const values = { OUROBOROS_MODEL_FALLBACKS: 'openai::a, openai::b', [key]: { light: 'fast', fallback: ['fast', 'fast'] } };
+    for (const path of ['models/role/light', 'models/role/fallback/1']) {
+        const page = await mainPage(t, values, { path, meta });
+        await pickTier(page, '');
+        page.elsewhere(key, values[key]);
+        await page.save();
+        assert.deepEqual(page.server.wire, []);
+        assert.ok(page.handle.unsaved(), path);
+        assert.match(page.result(), /another device/);
+    }
+    const main = await mainPage(t, { [key]: { vision: 'fast' } }, { meta });
+    await main.type('openai::next');
+    main.elsewhere(key, { vision: 'fast' });
+    await readSettings();
+    await main.save();
+    assert.deepEqual(main.server.wire, []);
+    assert.ok(main.handle.unsaved());
+    for (const changed of [key, 'OUROBOROS_MODEL_FALLBACKS']) {
+        const list = await open(t, 'models', { values, meta });
+        list.server.tokens[changed] = 1;
+        await list.press(inside(head(list.container, 'fallback/2'), '[data-fallback-move]'));
+        assert.deepEqual(list.server.wire, [], changed);
+    }
+    const page = await mainPage(t, values, { path: 'models/role/light', meta });
+    await typeWindow(page, '96000');
+    page.elsewhere(key, values[key]);
+    await page.save();
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].light, 96000);
+    assert.equal(page.handle.unsaved(), false, page.result());
+});
+
+test('a lost manual Fast reselection needs a new proof and retirement of the temporary binding', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { [key]: { light: 'fast' } }, { path: 'models/role/light',
+        meta: { connections: [apiKey('openai')], role_fast_withheld: [], fast_bind_ids: { roles: { light: 'a'.repeat(32) } } } });
+    await pickTier(page, '');
+    await pickTier(page, 'fast');
+    let writes = 0;
+    page.routes.set('/api/owner/safety-model', async () => { ++writes; return response({ error: 'reply lost' }, 502); });
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    page.server.tokens[key] = 1;
+    await readSettings();
+    assert.ok(page.handle.unsaved(), 'a sibling could have moved the token');
+    delete page.server.meta.fast_bind_ids;
+    await readSettings();
+    assert.ok(page.handle.unsaved(), 'missing binding facts cannot retire a temporary assignment');
+    page.server.meta.fast_bind_ids = { roles: {} };
+    await readSettings();
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(writes, 1);
+});
+
+test('equal fallback routes and tiers still send the old positions and all three arrays', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await open(t, 'models', { meta: { connections: [apiKey('openai')], role_fast_withheld: ['fallback:1'] },
+        values: { OUROBOROS_MODEL_FALLBACKS: 'openai::a, openai::a', [key]: { fallback: ['fast', 'fast'] },
+            [MODEL_CONTEXT_KEY]: {}, [MODEL_ACCOUNTS_KEY]: {} } });
+    await page.press(inside(head(page.container, 'fallback/2'), '[data-fallback-move]'));
+    const sent = page.server.wire[0];
+    assert.deepEqual(sent.fallback_from, [1, 0]);
+    assert.equal(sent.role_options, 'fallback');
+    assert.equal(sent.role_fast, undefined);
+    assert.deepEqual(sent[key], { fallback: ['fast', 'fast'] });
+    assert.ok(sent[MODEL_CONTEXT_KEY] && sent[MODEL_ACCOUNTS_KEY]);
+});
+
+test('Auto Search offers Processing only on the available primary, including when its alternate is missing', async t => {
+    const first = { source: 'openai', model: 'search', model_source: 'selection' };
+    const alternate = { source: 'openrouter', model: 'openai/search', model_source: 'selection' };
+    for (const [preview, visible] of [
+        [{ primary: 'openai::search', legs: [first], unavailable: [alternate] }, true],
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, false],
+        [{ primary: 'openai@work::search', legs: [first], unavailable: [] }, false],
+        [{ legs: [first], unavailable: [] }, true],
+        [{ legs: [alternate], unavailable: [first] }, false],
+        [{ legs: [alternate], unavailable: [{ source: 'openai' }] }, false],
+        [{ legs: [alternate] }, false],
+    ]) {
+        const page = await open(t, 'models/role/websearch', { meta: { connections: [apiKey('openai'), apiKey('openrouter')], role_fast_withheld: [] },
+            values: { OUROBOROS_WEBSEARCH_MODEL: 'openai::search' }, routes: [[previewUrl(), async () => response(preview)]] });
+        assert.equal(page.container.querySelector('#s-websearch-processing').closest('label').hidden, !visible);
+        if (visible) assert.equal(page.container.querySelector('[data-search-connection]').textContent, 'Applies to OpenAI.');
+    }
+});
+
+test('Search reconfirms only the previewed connection and writes just the tier', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, connection = apiKey('openai@one');
+    const page = await open(t, 'models/role/websearch', { meta: { connections: [{ ...connection, display: 'Team key' }], role_fast_withheld: ['websearch'] },
+        values: { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'openai@one::search', [key]: { websearch: 'fast' } },
+        routes: [[previewUrl(), async () => response({ primary: 'openai@one::search',
+            legs: [{ source: 'openai', connection: 'one', model: 'search', model_source: 'selection' }] })]] });
+    const tier = page.container.querySelector('#s-websearch-processing');
+    const says = () => page.container.querySelector('[data-search-connection]').textContent;
+    assert.equal(says(), 'Choose Fast again to use it on Team key.');
+    assert.equal(tier.value, 'withheld');
+    tier.value = 'fast';
+    await tier.fire('change', { target: tier });
+    assert.equal(says(), 'Applies to Team key.');
+    await page.press(page.container.querySelector('[data-editor-save]'));
+    const sent = page.server.wire[0];
+    assert.deepEqual(page.server.posts[0].settings, { [key]: { websearch: 'fast' } });
+    assert.deepEqual([sent.role_options, sent.role_fast, sent.if_unchanged.connection], ['websearch', 'websearch', connection.revision]);
+    for (const field of [key, 'OUROBOROS_WEBSEARCH_MODEL', 'OUROBOROS_WEBSEARCH_BACKEND']) assert.ok(sent.if_unchanged[field]);
+});
+
+test('a Search Fast whose primary is unavailable can only be cleared, whether or not it is withheld', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const first = { source: 'openai', model: 'search', model_source: 'selection' };
+    const alternate = { source: 'openrouter', model: 'openai/search', model_source: 'selection' };
+    const named = 'OpenAI is unavailable, so Fast is not used now. Choose Route default to clear it.';
+    for (const [preview, withheld, line] of [
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, ['websearch'], named],
+        [{ primary: 'openai::search', legs: [alternate], unavailable: [first] }, [], named],
+        [{ primary: '', legs: [{ source: 'ddgs', model: '' }], unavailable: [first] }, ['websearch'],
+            'Fast is not used now. Choose Route default to clear it.'],
+    ]) {
+        const page = await open(t, 'models/role/websearch', { meta: { connections: [apiKey('openai'), apiKey('openrouter')], role_fast_withheld: withheld },
+            values: { OUROBOROS_WEBSEARCH_MODEL: 'openai::search', [key]: { websearch: 'fast' } }, routes: [[previewUrl(), async () => response(preview)]] });
+        const tier = page.container.querySelector('#s-websearch-processing');
+        const says = () => page.container.querySelector('[data-search-connection]').textContent;
+        assert.equal(tier.closest('label').hidden, false);
+        assert.deepEqual(tier.querySelectorAll('option').map(option => option.getAttribute('value')), ['', 'withheld'], 'the alternate is offered no tier');
+        assert.deepEqual([tier.value, says()], ['withheld', line]);
+        tier.value = '';
+        await tier.fire('change', { target: tier });
+        assert.equal(says(), 'Fast will be cleared when you save.', 'an unavailable source is not said to be in use');
+        await page.press(page.container.querySelector('[data-editor-save]'));
+        assert.equal(page.server.wire[0]?.role_fast, undefined);
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: { websearch: '' } }], page.container.querySelector('[data-editor-result]').textContent);
+    }
+});
+
+
+test('a same-source Light edit cannot accept Fast chosen in another window', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, {}, { path: 'models/role/light',
+        meta: { connections: [apiKey('openai')], role_fast_withheld: [] } });
+    await page.type('gpt-next');
+    page.elsewhere(key, { light: 'fast' });
+    await readSettings();
+    await page.save();
+    assert.deepEqual(page.server.wire, []);
+    assert.equal(page.handle.unsaved(), true);
+});
+
+test('Settings role and Fallback Fast saves accept a minted connection revision only from a verified writer receipt', async t => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const oldOpenai = apiKey('openai', 'a'), newOpenai = apiKey('openai', 'b'), otherOpenai = apiKey('openai', 'c');
+    const oldRouter = apiKey('openrouter', 'd'), newRouter = apiKey('openrouter', 'e');
+
+    for (const slot of ['main', 'light', 'fallback']) {
+        for (const mode of ['unknown', 'noop', 'concurrent_destination', 'mismatched_tier_token', 'verified']) {
+            const isFallback = slot === 'fallback';
+            const path = isFallback ? 'models/role/fallback/1' : `models/role/${slot}`;
+            const endpoint = isFallback ? '/api/settings' : '/api/owner/safety-model';
+            const roleName = isFallback ? 'fallback:0' : slot;
+            const connections = [structuredClone(oldOpenai), structuredClone(oldRouter)];
+            const page = await mainPage(t, {
+                OUROBOROS_MODEL: 'openai::gpt-main',
+                OUROBOROS_MODEL_LIGHT: 'openai::gpt-light',
+                OUROBOROS_MODEL_FALLBACKS: 'openrouter::vendor/a, openai::gpt-b',
+                [MODEL_ACCOUNTS_KEY]: {},
+                [MODEL_CONTEXT_KEY]: {},
+                [key]: isFallback ? { fallback: ['fast', 'fast'] } : { [slot]: 'fast' },
+            }, { path, meta: { connections, role_fast_withheld: [roleName] } });
+
+            const write = page.routes.get(endpoint);
+            let minted = false;
+            page.routes.set(endpoint, async (url, init) => {
+                if (init.method !== 'POST' || minted) return write(url, init);
+                minted = true;
+                if (mode === 'unknown') {
+                    connections.splice(0, 2, structuredClone(newOpenai), structuredClone(newRouter));
+                    page.server.meta.role_fast_withheld = [];
+                    page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                    return response({ error: 'reply lost' }, 502);
+                }
+                if (mode === 'noop') {
+                    connections.splice(0, 2, structuredClone(newOpenai), structuredClone(newRouter));
+                    page.server.meta.role_fast_withheld = [];
+                    page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                    return response({
+                        ok: true,
+                        status: 'saved',
+                        no_changes: true,
+                        changes: {},
+                        connection_revisions: {
+                            openai: { old: oldOpenai.revision, new: newOpenai.revision },
+                            openrouter: { old: oldRouter.revision, new: newRouter.revision },
+                        },
+                    });
+                }
+                const receipt = await write(url, init);
+                if (!receipt.ok) return receipt;
+                const body = await receipt.json();
+                page.server.meta.role_fast_withheld = [];
+                if (isFallback) page.server.tokens.OUROBOROS_MODEL_FALLBACKS = (page.server.tokens.OUROBOROS_MODEL_FALLBACKS || 0) + 1;
+                if (mode === 'mismatched_tier_token') page.server.tokens[key] = (page.server.tokens[key] || 0) + 1;
+                connections.splice(0, 2,
+                    structuredClone(mode === 'concurrent_destination' ? otherOpenai : newOpenai),
+                    structuredClone(newRouter));
+                body.connection_revisions = {
+                    openai: { old: oldOpenai.revision, new: newOpenai.revision },
+                    openrouter: { old: oldRouter.revision, new: newRouter.revision },
+                };
+                return response(body);
+            });
+
+            await pickTier(page, 'fast');
+            await page.save();
+            const label = `${slot}:${mode}`;
+            if (mode === 'verified') {
+                assert.equal(page.handle.unsaved(), false, `${label} -> ${page.result()}`);
+                assert.match(page.result(), /^Saved/, label);
+                if (isFallback) {
+                    const win = page.container.querySelector('[data-model-role-context]');
+                    win.value = '64000';
+                    await win.fire('input', { target: win });
+                    await page.save();
+                    assert.equal(page.handle.unsaved(), false, `${label} follow-up -> ${page.result()}`);
+                    assert.equal(page.server.values[MODEL_CONTEXT_KEY].fallback[0], 64000);
+                }
+            } else {
+                assert.equal(page.handle.unsaved(), true, label);
+                assert.match(page.result(), mode === 'unknown' ? /^Save not confirmed/ : /confirm Fast|Fast could not be confirmed/, label);
+            }
+        }
     }
 });

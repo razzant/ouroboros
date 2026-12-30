@@ -847,12 +847,12 @@ def test_scoped_words_distinguish_readable_matches_and_an_unknown_absence(tmp_pa
     if damage == "lineage":
         real = projects_registry._read_lineage
 
-        def busy(root, ids, *, strict=False):
+        def busy(root, ids, *, strict=False, local=None):
             if "other-child" in ids:
                 if strict:
                     raise StoreBusy("Synthetic task-lineage read timed out")
                 return None
-            return real(root, ids, strict=strict)
+            return real(root, ids, strict=strict, local=local)
 
         monkeypatch.setattr(projects_registry, "_read_lineage", busy)
         hidden_words, partial_count = "heirloom", 2

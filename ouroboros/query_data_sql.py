@@ -54,7 +54,7 @@ class QueryDeadline(RuntimeError):
 
 
 class BindingsUnavailable(store.StoreMigrating):
-    """A statement read the task bindings while their import is failed or owed: unavailable, never empty rows."""
+    """A statement read the task bindings while their import receipt withholds them: unavailable, never empty rows."""
 
 
 class _Budget:
@@ -62,7 +62,7 @@ class _Budget:
         self.seconds, self.started = seconds, time.monotonic()
         self.expires = self.end = self.started + seconds
         self.phase = "acquire"
-        self.unready = ""  # the bindings import's failed/owed state, read with the publication
+        self.unready = ""  # why their import withholds the task bindings, read with the publication
 
     def remaining(self):
         remaining = self.end - time.monotonic()
@@ -109,8 +109,7 @@ def _source(root, db, budget):
         with store.open_store(root, write=False, wait_sec=budget.remaining()) as txn:
             if txn.phase() != store.PUBLISHED:
                 raise store.StoreRetired("current store is not published")
-            receipt = txn.meta(store_bindings.IMPORT)
-            budget.unready = receipt["state"] if isinstance(receipt, dict) and receipt.get("state") in ("failed", "owed") else ""
+            budget.unready = store_bindings.import_refusal(txn)
             budget.remaining()
             yield store.probe(root)[1]  # the owner's header protocol; metadata also carries mount identity
     elif db == "money":
@@ -184,7 +183,7 @@ def _authorizer(db, unready=None):
         if action == sqlite3.SQLITE_READ:
             allowed = db != "current" or first in CURRENT_TABLES or str(first).lower() in _PRAGMA_TABLES
             if allowed and unready is not None and unready["state"] and first in (store_bindings.TABLE, store_bindings.TEXTS):
-                allowed, unready["read"] = False, True  # never rows of an import that failed or is owed
+                allowed, unready["read"] = False, True  # never rows their import withholds
         elif action == sqlite3.SQLITE_FUNCTION:
             allowed = str(second).lower() != "load_extension"
         elif action == sqlite3.SQLITE_PRAGMA:
@@ -382,7 +381,7 @@ def _result(request):
                 "message": str(exc), "phase": getattr(exc, "phase", "acquire")}
     except MemoryError as exc:
         return {"status": "error", "code": "memory_limit", "exception_class": "MemoryError", "phase": getattr(exc, "phase", "acquire")}
-    except BindingsUnavailable as exc:  # their import failed or is owed: never empty rows
+    except BindingsUnavailable as exc:  # their import withholds them: never empty rows
         return {"status": "unavailable", "code": "bindings_unavailable", "message": str(exc), "phase": getattr(exc, "phase", "sql")}
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         return {"status": "error", "code": "query_failed", "exception_class": type(exc).__name__,

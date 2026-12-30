@@ -27,7 +27,9 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.work_stop import current_stop, hold_fact, writer_wait
 from supervisor.events_budget import HOLD_CONTINUATION_WRITER, hold_result_fields
 from supervisor.queue_publication import CONTINUE_PUBLICATIONS as _PUBLISHING, mark_dirty_locked
-from supervisor.restart_returns import prepared_stop_policy
+from supervisor.restart_returns import (
+    pending_stop_projection, prepared_pause, prepared_stop_matches, projected_stop, retry_prepared_stop,
+)
 from supervisor.tree_census import (  # noqa: F401 -- the census's public names, read through this module too
     CONTINUE_PURPOSE, conflicting_writers, model_handoffs, only_running_writers,
     trees_model_handoffs, writer_facts, writers_unsettled_refusal,
@@ -94,10 +96,8 @@ def stopped_seed(row, hold):
             "_admission_owner_token": row.get("_admission_owner_token"), "admitted_dispatch": row["admitted_dispatch"]}
 
 
-def _hint(row, binding, *, seed=False):
-    """The queue and each first card independently prove the same unissued first attempt."""
-    from supervisor.restart_retention import never_started
-
+def _linked_hint(row, binding, *, seed=False):
+    """A published work can recover a missing receipt from this link even after dispatch."""
     metadata = row.get("metadata")
     link = metadata.get("continuation") if isinstance(metadata, dict) else None
     # Resume and the writer census address the outer link.
@@ -108,21 +108,41 @@ def _hint(row, binding, *, seed=False):
     hint = _verified_receipt(link.get("prepared_stop" if stopped else "admission"), binding)
     if stopped:
         stop = row.get("resource_limit")  # card_stop checks the whole record
-        if ("admission" in link or not isinstance(stop, dict)
+        if ("admission" in link or "continuation_admission" in row or not isinstance(stop, dict)
                 or any(not hint.get(k) or hint[k] != stop.get(k) for k in PREPARED_STOP_FIELDS)):
             raise ContinueRefusal("continuation_identity_conflict")
+    return hint
+
+
+def unissued_hint(row, binding=None, *, seed=False, receipted=False):
+    """The queue and each first card independently prove the same unissued first attempt."""
+    from ouroboros.owner_continue import VERB, successor_id, valid_nonce
+    from supervisor.restart_retention import never_started
+
+    if binding is None:  # Only the queue is available. Verify its own address without reading the claim.
+        binding = row["metadata"]["continuation"]["admission"]["binding"]
+        nonce = valid_nonce(binding["action_nonce"])
+        if binding["verb"] != VERB or successor_id(binding["predecessor_task_id"], nonce) != row["id"]:
+            raise ContinueRefusal("continuation_identity_conflict")
+    hint = _linked_hint(row, binding, seed=seed)
     marker = row.get("_continuation_prepared")
-    if not marker and not seed:
-        return hint  # an already admitted work recovering its missing receipt
     task_id = row.get("task_id" if seed else "id")
     attempt = row.get("task_attempt" if seed else "_attempt")
     digest = marker.get("binding_sha256") if isinstance(marker, dict) else marker
-    fresh = row.get("status") == "scheduled" if seed else never_started(row) and digest == hint["binding_sha256"]
+    fresh = row.get("status") == "scheduled" if seed else (
+        never_started(row) and (marker is None or digest == hint["binding_sha256"]))
     if (task_id != binding["successor_task_id"] or row.get("root_task_id") != task_id or row.get("parent_task_id")
-            or type(attempt) is not int or attempt != 1 or row.keys() & _DISPATCH_EVIDENCE
-            or not binding.get("admission_token") or row.get("_admission_owner_token") != binding["admission_token"]
-            or not fresh or row.get("admitted_dispatch") != "none"
-            or row.keys() & {"continuation_admission", "continued_by"}):
+            or row.get("original_task_id") or row.get("timeout_retry_from")
+            or not fresh or row.keys() & _DISPATCH_EVIDENCE or "continued_by" in row or not binding.get("admission_token")
+            or ("continuation_admission" in row) != receipted):
+        raise ContinueRefusal("continuation_identity_conflict")
+    if receipted:
+        _verified_receipt(row["continuation_admission"], binding)
+        # Only a control or stop seed has physical stamps before first dispatch.
+        if not row.keys() & {"task_attempt", "_attempt", "admitted_dispatch", "_admission_owner_token"}:
+            return hint
+    if (type(attempt) is not int or attempt != 1 or row.get("admitted_dispatch") != "none"
+            or row.get("_admission_owner_token") != binding["admission_token"]):
         raise ContinueRefusal("continuation_identity_conflict")
     return hint
 
@@ -130,48 +150,29 @@ def _hint(row, binding, *, seed=False):
 def card_stop(child, successor, *, prepared=None):
     """Before moving a stop between the card and queue, verify both copies of the unissued attempt."""
     if prepared is not None:
-        hint = _hint(prepared, prepared["metadata"]["continuation"]["admission"]["binding"])
-        _hint(child, hint["binding"], seed=True)
-    hold = child.get("resource_limit")
-    policy = prepared_stop_policy(hold, successor, projected=True)
-    if (not policy or child.get("reason_code") != policy["ui_code"] or child.get("task_id") != successor
-            or child.get("status") != "scheduled" or hold.get("status") != "budget_hold"
-            or hold.get("auto_resume") is not False or hold.get("exact_continuation") is not False
-            or hold.get("resume_policy") != "explicit_selection_same_seam"):
-        raise ContinueRefusal("continuation_identity_conflict")
-    return {k: v for k, v in hold.items() if k not in {"status", "auto_resume", "exact_continuation", "resume_policy"}}
+        hint = unissued_hint(prepared)
+        unissued_hint(child, hint["binding"], seed=True, receipted="continuation_admission" in child)
+    return projected_stop(child, successor)
 
 
-def _prepared_card(child, binding, snapshot=None, latch=None) -> bool:
-    """Only a verified first card from a control or stop can stand alone and returns True."""
-    from ouroboros.owner_pause import fence_closed
+def _prepared_card(child, binding, snapshot=None, latch=None, *, receipted=False) -> bool:
+    """Verify a first card against its preparation. Only a seed can stand alone before admission."""
     from ouroboros.task_results import _INITIAL_CARD_FIELDS
 
+    successor = binding["successor_task_id"]
+    paused = prepared_pause(child, successor, latch)
     if not child:
         return False
-    successor = binding["successor_task_id"]
     # Opening and dispatch require their own proof. Notices and refused Resumes carry no such identity.
     seed = bool((child.keys() - {"metadata"}) & {
         *_INITIAL_CARD_FIELDS, *_DISPATCH_EVIDENCE, "root_task_id", "description", "task_attempt", "_attempt",
         "admitted_dispatch", "_admission_owner_token", *_OTHER_ADMISSION, "continuation_admission", "continued_by"})
     if seed:
-        _hint(child, binding, seed=True)
+        unissued_hint(child, binding, seed=True, receipted=receipted)
     _check_choices(child, successor, seed)
-    owner = child.get("owner_pause")
-    if "owner_pause" in child and (not isinstance(owner, dict) or not fence_closed(owner)
-                                  or owner.get("root_task_id") != successor or not owner.get("fence_id")):
-        raise ContinueRefusal("continuation_identity_conflict")
-    if owner and latch and (latch.get("cause") != "owner_pause" or latch.get("status") != "paused"
-                            or latch.get("root_task_id") != successor or latch.get("fence_id") != owner["fence_id"]):
-        raise ContinueRefusal("continuation_identity_conflict")
     stop = card_stop(child, successor) if not seed or "resource_limit" in child else None
-    if stop and snapshot is not None:
-        # Pause can replace an ordinary hold. A verified queue Panic can outlive a failed card write.
-        held = snapshot.get("_budget_pause_hold")
-        replaced = stop["release"] == "resume" and (
-            (owner and latch and not held) or (seed and prepared_stop_policy(held, successor).get("cause") == "panic"))
-        if not snapshot.get("_continuation_prepared") or not (held == stop or replaced):
-            raise ContinueRefusal("continuation_identity_conflict")
+    if stop and snapshot is not None and not prepared_stop_matches(snapshot, stop, paused=paused, seed=seed):
+        raise ContinueRefusal("continuation_identity_conflict")
     return seed
 
 
@@ -260,8 +261,8 @@ def _inherited_tier(prior):
 
 
 def _inherit_processing(q, prior, admission, row, snapshot):
-    """Last word at the successor's first write, including over a control's older pre-start seed."""
-    choice = _inherited_tier(prior)
+    """Inherit only at first admission. A later projection changes just the verified stop."""
+    choice = _inherited_tier(prior) if prior is not None else None
 
     def apply(txn, current, document):
         # preserve_carrier can keep a different primary, even when the caller supplied the right one.
@@ -273,18 +274,17 @@ def _inherit_processing(q, prior, admission, row, snapshot):
             try:
                 if (not any(item is row for item in q.PENDING)
                         or row.get("_continuation_prepared") != snapshot.get("_continuation_prepared")
-                        or (held := hold_fact(row)) != hold_fact(snapshot)):
+                        or row.get("_budget_pause_hold") != snapshot.get("_budget_pause_hold")):
                     raise ContinueRefusal("continuation_unconfirmed")
                 live = dict(row)
                 latch = q.BUDGET_ROOT_FENCES.get(row["id"])
             finally:
                 q._queue_lock.release()
             if live.get("_continuation_prepared"):
-                _hint(live, admission["binding"])
-            _prepared_card(current, admission["binding"], live, latch)
-            if live.get("_continuation_prepared") and (policy := prepared_stop_policy(held, live["id"])):
-                document.update(hold_result_fields(held, policy["ui_code"]))
-        if "owner_processing" not in current and document["status"] == "scheduled":
+                unissued_hint(live, admission["binding"])
+            _prepared_card(current, admission["binding"], live, latch, receipted=choice is None)
+            document.update(pending_stop_projection(live, document))
+        if choice is not None and "owner_processing" not in current and document["status"] == "scheduled":
             document["metadata"] = {**document["metadata"], "processing": choice}
         return document
     return apply
@@ -292,13 +292,16 @@ def _inherit_processing(q, prior, admission, row, snapshot):
 
 def _stage_release(row, stored):
     """Under Q, all captures now show the release. Live readers keep the marker until publication succeeds."""
+    from ouroboros.owner_model import _mirror_route_metadata
+
     # A crash can leave an older snapshot. A successor control may have committed since the off-Q receipt.
-    live, saved = row.get("owner_processing") or {}, stored.get("owner_processing") or {}
-    if len(live.get("receipts") or {}) <= len(saved.get("receipts") or {}):
-        if saved:
-            row["owner_processing"] = saved
-        if "processing" in (stored.get("metadata") or {}):
-            row["metadata"] = {**row["metadata"], "processing": stored["metadata"]["processing"]}
+    for key in ("owner_processing", "owner_model"):
+        live, saved = row.get(key) or {}, stored.get(key) or {}
+        if len(live.get("receipts") or {}) <= len(saved.get("receipts") or {}):
+            if saved:
+                row[key] = saved
+            if saved or key == "owner_processing":
+                _mirror_route_metadata(row, stored, tier=key == "owner_processing")
     _PUBLISHING[row["id"]] = row
 
 
@@ -355,7 +358,6 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=No
     Recovery requires an owned queue. The claim lock orders corrections against the receipt.
     Q guards only the row and marker."""
     from ouroboros.owner_continue import carried_execution_fields, mark_claim_admitted
-    from ouroboros.owner_pause import fence_closed
     from ouroboros.task_results import write_task_result
     from supervisor.owner_pause_control import complete_owner_pause_latch
     from supervisor.queue_snapshot import saved_queue_undecided, saved_queue_unowned
@@ -378,7 +380,7 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=No
                 return _unconfirmed(successor, "continuation_custody_busy")
             binding = _claimed_binding(prior, predecessor, nonce, successor)
             admission = _durable_admission(prior, _checked_root(stored, successor), predecessor)
-            hint = _hint(snapshot, binding) if marker else None
+            hint = unissued_hint(snapshot, binding) if marker else None
             recovered = admission is None
             bound = prior["continued_by"]["state"] == "bound"
             awaiting_release = bound and stored.get("status") == "scheduled"
@@ -392,14 +394,14 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=No
             if marker and admission and (stored.get("status") != "scheduled" or stored.keys() & _DISPATCH_EVIDENCE
                                          or stored.get("admitted_dispatch", "none") != "none"):
                 return _unconfirmed(successor)  # a stale preparation cannot authorize a second dispatch
+            if marker and enqueued is None:
+                with retry_prepared_stop(q, row, snapshot, stored, latch):
+                    _prepared_card(stored, binding, snapshot, latch, receipted=not recovered)
+                if recovered and not _publish(q, "owner_continue_admitted"):
+                    return _unconfirmed(successor, "queue_snapshot_persist_failed")
+            receipt = {}
             if recovered:
-                admission = _admission_with_closure(hint or _hint(snapshot or stored, binding), marker)
-                # Pause can own the row even if neither its snapshot nor our first barrier landed.
-                # A retry must first secure the prepared row before writing a receipt for it.
-                if marker and enqueued is None:
-                    _prepared_card(stored, binding, snapshot, latch)
-                    if not _publish(q, "owner_continue_admitted"):
-                        return _unconfirmed(successor, "queue_snapshot_persist_failed")
+                admission = _admission_with_closure(hint or _linked_hint(snapshot or stored, binding), marker)
                 fields = {k: v for k, v in snapshot.items() if k in _SUCCESSOR_ROW_KEYS and v}
                 if marker:
                     fields.update({k: snapshot[k] for k in ("title", "suggested_name") if k in snapshot and k not in stored})
@@ -413,6 +415,9 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=No
                                metadata=(snapshot or stored).get("metadata"),
                                root_task_id=successor, chat_id=binding.get("chat_id"),
                                project_id=binding.get("project_id") or "", **fields, **carried_execution_fields(binding))
+            elif marker and pending_stop_projection(snapshot, stored):
+                receipt = dict(_last_word=_inherit_processing(q, None, admission, row, snapshot))
+            if receipt:
                 try:
                     stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled", **receipt)
                 except _ReceiptQueueBusy:
@@ -422,19 +427,20 @@ def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=No
                         if _live_row(q, successor) is not row:
                             return _unconfirmed(successor)
                     stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled", **receipt)
-                if stored.get("continuation_admission") != admission:
+                if (stored.get("continuation_admission") != admission
+                        or marker and (stored.get("status") != "scheduled" or pending_stop_projection(snapshot, stored))):
                     return _unconfirmed(successor)
             releasing = row is not None and (bool(marker) or awaiting_release)
             if releasing:
                 with q._queue_lock:
-                    if _live_row(q, successor) is not row or row.get("_continuation_prepared") is not marker:
+                    if (_live_row(q, successor) is not row or row.get("_continuation_prepared") is not marker
+                            or marker and row.get("_budget_pause_hold") != snapshot.get("_budget_pause_hold")):
                         return _unconfirmed(successor)
-                    # Only the card may have survived. Resume needs its exact Pause in the queue too.
-                    if marker and fence_closed(owner := stored.get("owner_pause")):
-                        if owner.get("root_task_id") != successor or not owner.get("fence_id"):
-                            return _unconfirmed(successor)
-                        complete_owner_pause_latch(successor, owner)
                     if marker:
+                        # Resume needs the card's exact Pause even if only the card survived.
+                        prepared_pause(stored, successor, q.BUDGET_ROOT_FENCES.get(successor))
+                        if owner := stored.get("owner_pause"):
+                            complete_owner_pause_latch(successor, owner)
                         _stage_release(row, stored)
         reason = "owner_continue_committed" if enqueued is not None else "owner_continue_binding_recovered"
         if releasing and not _publish_prepared(q, row, marker, stored, admission, reason=reason):
@@ -1476,7 +1482,7 @@ def _admit(q, predecessor, nonce, successor, declared_by):
             from ouroboros.owner_model import preserve_carrier
 
             try:
-                _hint(seed, binding, seed=True)
+                unissued_hint(seed, binding, seed=True)
                 if "resource_limit" in seed:
                     task["_budget_pause_hold"] = card_stop(seed, successor)
             except ContinueRefusal:
@@ -1531,20 +1537,14 @@ def _admit(q, predecessor, nonce, successor, declared_by):
 
 
 def release_settled_continuations(tree_root: str) -> List[str]:
-    """On member exit and periodic checks, select only a Continue still in its own writer wait.
-
-    Ordinary selection rechecks writers and respects newer stops. Publish changed blockers for
-    the card. Once they settle, a refusal becomes its dated Resume answer until a later release,
-    with the wait and rechecks still in force. Even during a predecessor's Resume, host_control
-    keeps that other task's requester, allowance lift and accepted unknowns out of this selection.
-    """
+    """Recheck writer waits and newer stops on member exit and periodic sweeps. Once writers settle,
+    record any refusal as a dated Resume answer and keep checking. host_control excludes the
+    predecessor's Resume requester, allowance lift and accepted unknowns."""
     from ouroboros.control_actor import host_control
     from ouroboros.work_stop import resume_asked, resume_outcome
-    from supervisor.events_budget import (
-        BUDGET_HOLD_KEY, budget_hold_fact, observe_held_budget_selection, select_held_budget_row,
-    )
-
     from supervisor import queue as q
+    from supervisor.events_budget import BUDGET_HOLD_KEY, observe_held_budget_selection, select_held_budget_row
+
     released: List[str] = []
     with q._queue_lock:
         task_ids = [str(task.get("id") or "") for task in q.PENDING
@@ -1556,10 +1556,9 @@ def release_settled_continuations(tree_root: str) -> List[str]:
             answered = resume_asked(q, task_id, selected_by="reconciliation") if settled else None
             with q._queue_lock:
                 task = next((row for row in q.PENDING if str(row.get("id") or "") == task_id), None)
-                hold = budget_hold_fact(task)
-                if (task is None or not hold or not writer_wait(task)
-                        or held_continuation_predecessors([task]) != [tree_root]):
+                if held_continuation_predecessors([task]) != [tree_root]:
                     continue
+                hold = task[BUDGET_HOLD_KEY]
                 outcome = select_held_budget_row(q, task, hold, selected_by="reconciliation", observation=observation)
                 blockers = outcome.get("blockers")
                 # Only this refusal follows selection's successful same-row, same-hold and control checks.

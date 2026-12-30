@@ -887,9 +887,9 @@ def _attempt_request(
         note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
-    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.provider_connections import PROVIDER_KINDS, connection_id, processing_account
     from ouroboros.density_identity import target_scope
-    from ouroboros.route_health import connection_revision_key
+    from ouroboros.route_health import connection_revision_for_id
 
     measured = _exact_local_measurement(target, payload)
     reply_cap = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or payload.get("max_output_tokens") or 0)
@@ -898,13 +898,15 @@ def _attempt_request(
     raw_conn = str(target.get("connection") or "").strip()
     attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
     skip_health_rev = (
-        target.get("settings_test")
+        provider not in PROVIDER_KINDS
+        or target.get("settings_test")
         or str(request_source or "") == "provider_test"
         or (target.get("_explicit_settings") and not target.get("dispatch_account"))
     )
-    conn_rev = ("" if skip_health_rev else connection_revision_key(
-        usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
-        connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
+    # A billing label such as openai/vision also names a model on OpenRouter.
+    conn_rev = "" if skip_health_rev else connection_revision_for_id(
+        connection_id(provider, raw_conn), dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""))
     priced, catalog, reseal = target.pop("_openrouter_priced_candidate", (None, None, False))
     return AttemptRequest(
         model=usage_model,
@@ -930,7 +932,7 @@ def _attempt_request(
         physical_context=with_media_departure(with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
             or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
-            recipient_scope(target)),
+            recipient_scope(target), processing_account(target)),
             _sent_start(payload, layout.get("system_parts"))), target.get(DEPARTED_TARGET_KEY)),  # noted at dispatch
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         density_scope=target_scope(target, model=payload.get("model") or ""),

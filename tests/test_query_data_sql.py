@@ -95,6 +95,53 @@ def test_a_statement_on_the_bindings_answers_unavailable_while_their_import_fail
     assert run(ctx, "SELECT task_id FROM task_bindings", snapshot=snapshot)["data"]["rows"] == [["t1"]]
 
 
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_sql_reads_the_bindings_exactly_when_their_store_does(ctx, monkeypatch, snapshot):
+    """A malformed import receipt withholds the two bindings tables as a failed import does, and no other table. A
+    store without a receipt (older than the tables, or before its import) still reads."""
+    import tempfile
+    from contextlib import closing, nullcontext
+
+    from ouroboros import store_bindings as sb
+    from tests._bindings import save_bindings
+
+    # The child's own answer in this process: a plain connection never sets SQLite's global heap limit in pytest.
+    monkeypatch.setattr(sql, "_connection", lambda path, tier, budget: closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)))
+
+    def answer(query):
+        with tempfile.TemporaryDirectory(dir=ctx.drive_root) as scratch:
+            return sql._result(dict(root=str(ctx.drive_root), db="current", query=query, snapshot=snapshot,
+                                    timeout_sec=5, scratch=scratch, max_rows=10, max_bytes=65536))
+
+    row = {"task_id": "t1", "project_id": "alpha", "project_chat_id": 7, "source_text": "Do it"}
+    save_bindings(ctx.drive_root, {"bindings": {"t1": row}})
+    readable = (None, "{}")  # None: no receipt row. meta.value is NOT NULL, so a null is stored as JSON
+    for raw in (*readable, "[]", '["bad"]', '{"unexpected": true}', '{"state": "strange"}', "null", "{"):
+        with store.open_store(ctx.drive_root, write=True) as txn:
+            txn.conn.execute("DELETE FROM meta WHERE key=?", (sb.IMPORT,))
+            if raw is not None:
+                txn.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (sb.IMPORT, raw))
+        with nullcontext() if raw in readable else pytest.raises(store.StoreMigrating):
+            assert sb.task_row(ctx.drive_root, "t1") == (True, row)
+        for query, held in (("SELECT task_id FROM task_bindings", "t1"), ("SELECT text FROM binding_texts", "Do it")):
+            got = answer(query)
+            if raw in readable:
+                assert got["status"] == "ok" and got["data"]["rows"] == [[held]], (raw, got)
+            else:
+                assert (got["status"], got["code"]) == ("unavailable", "bindings_unavailable"), (raw, got)
+        others = answer("SELECT task_id FROM tasks")
+        assert others["status"] == "ok" and others["data"]["rows"] == [["caller"]], (raw, others)
+
+
+def test_a_current_query_reads_the_publication_and_the_import_receipt_once_each(ctx, monkeypatch):
+    from tests._bindings import _traced
+
+    statements = _traced(monkeypatch)
+    with sql._source(ctx.drive_root, "current", sql._Budget(5)):
+        assert len(statements) == 2, statements
+
+
 @pytest.mark.parametrize(("query", "message", "snapshot", "db"), [
     ("DELETE FROM meta", "not authorized", False, "current"),
     ("SELECT )", 'near ")": syntax error', True, "money"),

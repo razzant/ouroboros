@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from tests import test_live_conversation_browser as calls
+from tests import _call_ui_helper as calls
 from tests import test_subscription_setup_browser as setup_browser
 from tests import settings_browser_helpers as helpers
 from tests.settings_browser_helpers import commit_row, go_back, open_settings, setting_row, settings_page

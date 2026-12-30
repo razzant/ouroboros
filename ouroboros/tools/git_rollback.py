@@ -8,7 +8,8 @@ interrupted at once and the facts the store holds are exported before an older t
 «requested». The preview names the full commit and asks for the confirmation with ``target=<that commit>``, so a ref
 that moves between the two calls cannot change what is executed; a direct confirmed call stays authorized. The
 preview and the answer say what Restore's dialog says: the effect on this computer's own engine (or that it could not
-be checked) and on connected computers; the owner chose warning, never refusal (07.12.2026).
+be checked), on the saved calls that version cannot read and on connected computers; the owner chose warning, never
+refusal (07.12.2026).
 """
 
 from __future__ import annotations
@@ -43,6 +44,16 @@ def _engine_impact(repo_dir: pathlib.Path, resolved: str) -> str:
         return ""
 
 
+def _records_impact(repo_dir: pathlib.Path, resolved: str) -> str:
+    """The saved calls the target cannot read (``update_impact.records_impact``); "" when it reads them all."""
+    try:
+        from ouroboros.update_impact import records_impact
+
+        return "".join(f"  {line}\n" for line in records_impact(repo_dir, resolved)["lines"])
+    except Exception:
+        return ""
+
+
 def _remote_impact(repo_dir: pathlib.Path, resolved: str) -> str:
     """The same report every code-changing door says in Main (``remote_engines.downgrade_report``), when the target
     does not know connected computers; "" otherwise or when it cannot be read."""
@@ -67,6 +78,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
     if rc != 0:
         return f"⚠️ ROLLBACK_ERROR: Cannot resolve '{target}' — not a valid tag or SHA."
     engine, remote = _engine_impact(repo_dir, resolved), _remote_impact(repo_dir, resolved)
+    records = _records_impact(repo_dir, resolved)
     if not confirm:
         try:
             msg = _git(repo_dir, "log", "-1", "--format=%s", resolved)[1]
@@ -78,6 +90,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
             f"  Target commit: {msg}\n"
             f"  Current HEAD:  {head_sha[:8]}\n\n"
             + (f"Claudexor on this computer after this change:\n{engine}\n" if engine else "")
+            + (f"Saved model calls after this change:\n{records}\n" if records else "")
             + (f"Connected computers after this change:\n{remote}\n" if remote else "")
             + "A rescue snapshot of any uncommitted changes will be created first; every running task is "
             "interrupted and the server restarts.\n"
@@ -96,6 +109,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
             "(this one included), restores the checkout — or records the authority switch an older tree needs "
             "and performs it at the restart exit — and restarts the server."
             + (f"\nClaudexor on this computer after this change:\n{engine}" if engine else "")
+            + (f"\nSaved model calls after this change:\n{records}" if records else "")
             + (f"\nConnected computers after this change (also said in Main before the code changes):\n{remote}"
                if remote else ""))
 

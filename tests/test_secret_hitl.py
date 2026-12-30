@@ -569,6 +569,29 @@ def test_a_finished_asker_before_its_terminal_reconcile_is_settled_then_saved_la
     _assert_absent(env, CANARY)
 
 
+def test_update_pending_secret_refusal_releases_claim_without_writing(env, monkeypatch):
+    from ouroboros import config, settings_tier_boot as boot
+
+    quiz_id = _ask(env)
+    _put_settings(env, OPENAI_API_KEY="fixture-before")
+    before = config.SETTINGS_PATH.read_bytes()
+
+    def pending(*args, **kwargs):
+        raise boot.ProcessingUpdatePending()
+
+    # Inject the writer's refusal. A skill may ask only for a custom key.
+    with monkeypatch.context() as fault:
+        fault.setattr(config, "serialize_settings", pending)
+        refused = _save(env, quiz_id, {"botToken": CANARY})
+    reply = refused.json()
+    assert (refused.status_code, reply["reason_code"], reply["saved"]) == (409, boot.CODE, False)
+    assert "after Update" in reply["error"] and reply["state"] == "open"
+    assert config.SETTINGS_PATH.read_bytes() == before and not _mail(env)
+    assert "secret_save" not in _block(env, quiz_id)
+    _assert_absent(env, CANARY, texts=[refused.text])
+    assert _save(env, quiz_id, {"botToken": CANARY}).json()["saved"] is True
+
+
 def test_a_refused_settings_write_saves_nothing_and_stays_retryable(env, monkeypatch):
     from ouroboros.gateway import owner_settings
 

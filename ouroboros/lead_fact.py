@@ -12,8 +12,8 @@ import copy
 import logging
 from typing import Any, Mapping
 
-from ouroboros import route_choice, route_rules
-from ouroboros.model_slots import MODEL_ROLE_SETTINGS, kept_route_binding, task_model_role
+from ouroboros import room_choices, route_choice, route_rules
+from ouroboros.model_slots import ACCELERATED_TIERS, MODEL_ROLE_SETTINGS, kept_route_binding, task_model_role
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -97,8 +97,9 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
                 if bound is not None:
                     account = bound.strip()
                 if account is not None and role not in (overrides or {}) and not role.startswith("fallback:"):
-                    followed = route_choice.follows(getattr(tool_ctx, "route_choice", None))
-                    if not followed:
+                    rc = getattr(tool_ctx, "route_choice", None)
+                    followed = route_choice.follows(rc)
+                    if not followed and isinstance(rc, Mapping) and rc.get("kind") == "explicit" and rc.get("source") in ("fallback", "switch_model", "wait_card"):
                         open_role = route_choice.follows(route_choice.opening_choice(tool_ctx))
                         prim_role = str((getattr(tool_ctx, "primary_route", None) or {}).get("role") or "")
                         if open_role and role in {open_role, prim_role, followed_billing_role(tool_ctx, open_role)}:
@@ -121,10 +122,14 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
 
 
 def _configured_following_primary(open_role: str) -> tuple[str, bool] | None:
-    """Live route for a Settings-following primary role when Settings explicitly configures it."""
+    """Live route for a Settings-following primary role when Settings exists or env explicitly configures it."""
     from ouroboros.config import runtime_setting
 
-    if open_role != "main" or str(runtime_setting("OUROBOROS_MODEL", "") or "").strip() or route_choice.box_checked(runtime_setting("USE_LOCAL_MAIN", ""), typed=True):
+    if route_choice.route_settings_view() is not route_choice._ABSENT:
+        return route_choice.following_route(open_role)
+    if open_role != "main" and route_choice.model_role_slot_override({"model_role": open_role}) is not None:
+        return route_choice.following_route(open_role)
+    if str(runtime_setting("OUROBOROS_MODEL", "") or "").strip() or route_choice.box_checked(runtime_setting("USE_LOCAL_MAIN", ""), typed=True):
         return route_choice.following_route(open_role)
     return None
 
@@ -137,7 +142,8 @@ def live_primary_candidate(tool_ctx: Any, primary: dict, overrides: dict | None 
     if prim_role not in (overrides or {}):
         if (kept_p := carried_fallback_route(tool_ctx, prim_role)) is not None:
             return kept_p[0], prim_role, kept_p[1], True
-        if (not route_choice.follows(getattr(tool_ctx, "route_choice", None))
+        rc = getattr(tool_ctx, "route_choice", None)
+        if (isinstance(rc, Mapping) and rc.get("kind") == "explicit" and rc.get("source") in ("fallback", "switch_model", "wait_card")
                 and (open_role := route_choice.follows(route_choice.opening_choice(tool_ctx)))
                 and not route_choice_excluded(tool_ctx, open_role)):
             with route_choice.live_route_scope():
@@ -666,20 +672,47 @@ def lead_fields(fact: Any = None, task: Mapping | None = None, *, queued: bool =
     return {"lead": lead} if lead else {}
 
 
+def running_route_inputs(meta: Mapping) -> dict:
+    """Copy the worker's route facts under Q. Project them against live settings only after releasing it."""
+    return {"lead": copy.deepcopy(meta.get("lead")), "_lead_request_id": meta.get("_lead_request_id"),
+            "processing_last": receipt_fact(meta.get("processing_last"))}
+
+
+def work_processing_target(lead: Mapping) -> room_choices.ProcessingTarget | None:
+    """The exact destination shown by the card, or the explicit primary from a conditional request."""
+    from ouroboros.provider_connections import settings_snapshot
+
+    shown = lead.get("pending") or lead
+    model, local = shown.get("model"), shown.get("use_local", False)
+    if not model:
+        return None
+    target = room_choices.processing_target({"kind": "model", "model": model, "use_local": local})
+    if not target.token or (target.fast_connection or target.recipient) and route_choice.witnessed_settings_snapshot() != settings_snapshot():
+        return None
+    return target
+
+
+def current_processing_target(row: Mapping, meta: Mapping, queued: bool, primary: Mapping | None) -> str:
+    """Recheck the displayed lead or the batch primary against live settings outside the queue lock."""
+    with route_choice.live_route_scope():
+        view = {**row, "_lead_request_id": meta.get("_lead_request_id")}
+        target = work_processing_target(primary or project_lead(meta.get("lead"), view, queued=queued))
+        return target.token if target else ""
+
+
 def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
-    """The work's own tier as its card says it: the choice and who made it (``""``: the default resolution),
-    and the newest receipt of its own calls when this host saw one, so a choice never reads as what ran.
-    A tier confirmed for one destination is the work's own only for calls bound to it (``route``, as
-    ``route_choice.task_processing`` reads it), and the fact says so (``bound``): its helpers and its calls elsewhere
-    take the default. While its calls go to another model or profile, or the confirmation a destination without a
-    named profile needs no longer stands, the card says no choice and names the tier as ``withheld``, so its words
-    can say why those calls take the default. Its attempt and Standard retry are the census's, read from the work's
-    stored row (``gateway.state``)."""
-    carrier = route_choice.processing_snapshot(metadata.get(route_choice.PROCESSING_KEY)) if isinstance(metadata, Mapping) else None
-    fact: dict = {"choice": carrier["tier"], "source": carrier["source"]} if carrier and carrier.get("tier") else {"choice": ""}
-    if carrier and "route" in carrier:
-        fact = ({**fact, "bound": True} if route_choice.task_processing(metadata, route)
-                else {"choice": "", "withheld": carrier["tier"]})
+    """Project only the choice that answers on this route. A separate receipt says what actually ran.
+    Only Main chat's exact-destination confirmation has the narrower, root-only meaning of bound."""
+    value = metadata.get(route_choice.PROCESSING_KEY) if isinstance(metadata, Mapping) else None
+    carrier = route_choice.logical_processing(value)
+    fact: dict = {"choice": ""}
+    if tier := (carrier or {}).get("tier"):
+        if route_choice.task_processing(metadata, route if route is not None else ()):
+            fact.update(choice=tier, source=carrier["source"])
+            if "route" in value:
+                fact["bound"] = True
+        else:
+            fact["withheld"] = tier
     if receipt := receipt_fact(last):
         fact["last"] = receipt
     return fact
@@ -739,15 +772,13 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
     if lead.get("basis") == route_rules.SOURCE and lead.get("model") == "":
         # Preserve an independent tier choice and any receipt; no destination to resolve a tier against yet.
         fact = processing_fact(task.get("metadata"), task.get("processing_last"))
-        fact.pop("withheld", None)
         return {"processing": fact}
     control = task.get("owner_model") or {}
     changing = bool(control.get("request_id") and control["request_id"] != task.get("_lead_request_id"))
     if changing and isinstance(lead, Mapping) and lead.get("model") and not isinstance(lead.get("pending"), Mapping):
         lead = project_lead(dict(lead), task) or lead
-    # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
-    # act hands over to at the next step. Read only for a tier confirmed for one destination.
-    shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
+    # A handover can come from a card act or from a role the work still follows.
+    shown = lead.get("pending") or lead
     primary_role = _lead_primary_role(shown, task)
     if changing and control.get("action") in {"return", "wait"}:
         # The retry belongs to the current primary, even when it has the name of the departed one.
@@ -761,7 +792,9 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
         role = primary_role
 
     def acting():
-        return kept_route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_role(task))
+        if not shown.get("model"):
+            return ()
+        return kept_route_binding(str(shown["model"]), bool(shown.get("use_local")), role or task_model_role(task))
 
     fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
     fact["resolved"] = task_processing_preference(task, model_role=role, route=acting, primary_role=primary_role)
@@ -771,8 +804,38 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
 def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, queued: bool = False) -> dict:
     """A census row's lead and, beside it, its tier: the card names a tier only beside its model, as ``works[]``
     publishes it; a row without a lead carries neither."""
-    lead = lead_fields(fact, task, queued=queued)
-    return {**lead, **processing_fields(task, lead["lead"])} if lead else {}
+    with route_choice.live_route_scope():
+        lead = project_lead(fact, task, queued=queued)
+        if not lead:
+            return {}
+        fields = processing_fields(task, lead)
+        target = work_processing_target(lead)
+        fields["processing"]["processing_target"] = target.token if target else ""
+        return {"lead": lead, **fields}
+
+
+# The tiers in the words the owner chose them by (the UI's Flex is the stored ``economy``).
+PROCESSING_WORDS = {"standard": "Standard", "fast": "Fast", "economy": "Flex (economy)", "ultrafast": "Ultrafast",
+                    "": "the default"}
+
+
+def processing_fact_words(carrier: Mapping | None) -> str:
+    """Tell the worker what was chosen, preserving any narrower Main chat authorization."""
+    tier = (route_choice.logical_processing(carrier) or {}).get("tier", "")
+    if tier in ACCELERATED_TIERS:
+        place = carrier.get("chosen_on")
+        scope = f"for {place[0]}'s connection" if place else "withheld until a connection is chosen"
+        if "route" in carrier:
+            scope = "only for its confirmed model and account"
+        choice = f"This work keeps {PROCESSING_WORDS[tier]} {scope}"
+    elif tier and carrier["source"] == "room":
+        choice = f"This work returns to its room's processing tier of {PROCESSING_WORDS[tier]}"
+    elif tier:
+        choice = f"My human set this work's processing tier to {PROCESSING_WORDS[tier]}"
+    else:
+        choice = "My human returned this work's processing tier to the default"
+    suffix = "." if tier in ACCELERATED_TIERS else " from its next call; the route and model are unchanged."
+    return f"[ROUTE FACTS] {choice}{suffix}"
 
 
 #: Acts that put a request on a route of its own; the primary's citation and marks never describe them.

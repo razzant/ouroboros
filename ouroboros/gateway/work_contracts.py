@@ -6,7 +6,7 @@ Descriptive, not runtime validation. The frozen census
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 try:  # Python 3.11+
     from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
@@ -188,10 +188,11 @@ class WorkProcessing(TypedDict):
     last: NotRequired[ProcessingReceipt]
     # A tier the work carries for one confirmed destination (the Main chat's Ultrafast). ``bound``: its calls go
     # there, so ``choice`` is that tier for them alone (its helpers and calls elsewhere take the default resolution).
-    # ``withheld``: its calls go to another model or profile, or (Auto, an API connection) that confirmation no
-    # longer stands in the chat: ``choice`` is '' and they take the default resolution.
+    # ``withheld``: the saved tier lacks matching payment or destination evidence on this route.
+    # Its ``choice`` is '' and calls take the default resolution.
     bound: NotRequired[Literal[True]]
     withheld: NotRequired[ProcessingTier]
+    processing_target: NotRequired[str]  # opaque token for a new card act on the shown route
     # ``task_attempt``: the physical attempt these facts are of, whenever the host knows it (``captured_task_attempt``:
     # a first direct turn's 0, never its queue's 1), as its ending names it; ``standard_retry``: that attempt's provider
     # answered the host's Standard resend (``terminal_projection.mark_standard_retry``).
@@ -212,6 +213,7 @@ class TaskModelCondition(ChatModelRoute):
     processing_request_id: Optional[str]
     source: Literal["default", "room", "owner"]
     tier: ProcessingTier
+    chosen_on: NotRequired[Optional[List[Union[str, bool]]]]  # null if absent, [] if explicitly unknown
 
 
 class TaskFallbackCondition(ChatModelRoute):
@@ -233,6 +235,8 @@ class TaskModelRequest(TypedDict):
     recipient_confirmation: NotRequired[RecipientConfirmation]  # set or keep on a server engine
     if_fallback: NotRequired[TaskFallbackCondition]  # keep, return or wait, unchanged on confirmation and retry
     if_current: NotRequired[TaskModelCondition]  # bulk set, follow or processing, on active work
+    if_target: NotRequired[str]  # processing_target of the displayed lead, or of the primary with if_current
+    bind_existing: NotRequired[Literal[True]]  # conditional proof of a previous local subscription Fast
     restore_source: NotRequired[Literal["default", "room", "owner"]]  # conditional processing only, also at rest
 
 
@@ -279,9 +283,9 @@ class MainChatChoice(TypedDict):
 
     model_choice: ChatModelChoice
     processing_choice: ProcessingTier
-    # A saved Ultrafast that is not in force: new work here now runs on another model or profile than the one it was
-    # confirmed for (a change no settings write made). New work takes Default until Ultrafast is chosen again.
-    processing_withheld: NotRequired[Literal["ultrafast"]]
+    # A saved acceleration without matching proof on the current destination. New work takes Default.
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
 
 
 class MainBindingConditions(TypedDict):
@@ -418,6 +422,8 @@ class OwnerChatModelResponse(TypedDict):
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
     processing_choice: NotRequired[ProcessingTier]
     processing_choice_copied: NotRequired[bool]
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
     media_recipients: NotRequired[Dict[str, str]]  # the saved own model's word, as ``GET /api/state`` spells it
 
 
@@ -443,6 +449,7 @@ class OwnerChatProcessingRequest(TypedDict):
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own tier; never beside project_id
     confirmed: NotRequired[ConfirmedChatUltrafast]
+    if_target: NotRequired[str]
 
 
 class OwnerChatProcessingResponse(TypedDict):
@@ -450,6 +457,8 @@ class OwnerChatProcessingResponse(TypedDict):
     project_id: str  # '' for the Main chat.
     processing_choice: ProcessingTier
     previous_processing_choice: ProcessingTier
+    processing_withheld: NotRequired[Literal["fast", "ultrafast"]]
+    processing_target: NotRequired[str]
 
 
 class WorkReason(TypedDict):

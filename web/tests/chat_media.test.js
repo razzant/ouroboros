@@ -940,7 +940,8 @@ function composerTargetStub() {
 }
 
 test('bindComposerFileTargets stages pasted images and offers the room to the window\'s file drags', () => {
-    const win = composerTargetStub(), inputArea = composerTargetStub(), input = composerTargetStub();
+    const win = composerTargetStub(), inputArea = composerTargetStub();
+    const input = Object.assign(composerTargetStub(), { ownerDocument: { addEventListener() {} } });
     // The page is also the element the drag is over: the window's drag puts its own leave listener on it.
     const leaves = new Set();
     const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page,
@@ -987,6 +988,7 @@ test('bindComposerFileTargets stages pasted images and offers the room to the wi
         for (const type of ['dragenter', 'dragover', 'drop', 'pointerdown', 'pointermove', 'keydown', 'blur']) {
             assert.throws(() => win.fire(type, fileDrag(type)), /no .* listener bound/);
         }
+        assert.throws(() => input.fire('paste', pasteEvent([])), /no paste listener bound/);
         assert.equal(leaves.size, 0);
         assert.ok(!inputArea.classes.has('drag-active'));
     } finally { [globalThis.window, globalThis.document] = prior; }

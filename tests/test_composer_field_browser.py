@@ -5,15 +5,20 @@ with the words, so a one-line field is a capsule and a paragraph a card with the
 words' last line, never their middle; the text row inside the field has no surface of its own; a staged reply is the
 field's first line, a concentric panel inside it. An accepted Send lifts a copy of the new bubble from the draft to its
 place in the feed and leaves the bubble shown, landing on the bubble even when a phone's tap on Send takes the keyboard
-down under the flight; asked for reduced motion, nothing flies. Uses the static-server/API fixture.
+down under the flight; asked for reduced motion, nothing flies. A screenshot pasted in Linux WebKitGTK passes through
+a hidden target inside the field (web/modules/composer_paste.js). Uses the static-server/API fixture.
 """
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._call_ui_helper import open_call_ui
+from tests._phone_room_shared import shot
+from tests._shell_navigation import rest
 from tests.test_design_system_gate_browser import seed_page, settle
 from tests.test_shell_interactions_browser import boot, evidence, shell_ui
 
@@ -237,3 +242,269 @@ def test_a_tap_on_send_with_the_keyboard_up_lands_on_the_bubble(shell_ui, tmp_pa
     assert min(samples[0]['copy'], last['aim']) - 3 <= last['copy'] <= max(samples[0]['copy'], last['aim']) + 3, (
         'and its last frame is on its way there from the draft', samples)
     assert facts['after'] == {'copies': 0, 'opacity': '1'}, ('no copy left; the bubble shows', facts)
+
+
+# The paste of a Linux WebKitGTK window, played in the engines at hand. A page cannot make a trusted event and a real one
+# would use the machine's clipboard, so the field's own paste listener is called with the event that engine gives for a
+# screenshot; the engine's own edit then puts the image, and any keys as fast, into whatever has the focus. The page's
+# read of that image waits for `__readPasted()`.
+PASTE_HOOKS = r"""(() => {
+    const listen = EventTarget.prototype.addEventListener, read = window.fetch;
+    EventTarget.prototype.addEventListener = function (type, fn, options) {
+        if (type === 'paste' && this.id === 'chat-input') window.__onPaste = fn;
+        return listen.call(this, type, fn, options);
+    };
+    window.fetch = (url, init) => (!String(url).startsWith('blob:') ? read(url, init) : new Promise((resolve) => {
+        window.__readPasted = () => { window.__readPasted = null; resolve(read(url, init)); };
+    }));
+})();"""
+GTK_WINDOW = "() => { window.pywebview = { platform: 'gtkwebkit2' }; dispatchEvent(new Event('pywebviewready')); }"
+PASTE = r"""({ image = '', listed = '', keys = [] }) => {
+    const field = document.querySelector('#page-chat .chat-field'), input = field.querySelector('#chat-input');
+    const height = field.getBoundingClientRect().height, png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCA'
+        + 'QAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='), (char) => char.charCodeAt(0));
+    let cancelled = false;
+    window.__onPaste({ isTrusted: true, preventDefault() { cancelled = true; }, clipboardData: { types: ['Files'],
+        items: listed ? [{ kind: 'file', type: listed, getAsFile: () => new File([png], 'x', { type: listed }) }] : [],
+        getData: () => '' } });
+    const target = document.activeElement, look = getComputedStyle(target);
+    if (target === input) return { led: false, cancelled };
+    if (image) document.execCommand('insertImage', false, URL.createObjectURL(new Blob([png], { type: image })));
+    keys.forEach((line, n) => {
+        if (n) document.execCommand('insertParagraph');
+        document.execCommand('insertText', false, line);
+    });
+    return { led: true, cancelled, seen: [target.parentElement === field, field.matches(':focus-within'), look.position,
+        look.opacity, look.pointerEvents, target.offsetWidth, target.offsetHeight, field.getBoundingClientRect().height - height] };
+}"""
+DRAFT = """() => { const page = document.querySelector('#page-chat'), input = page.querySelector('#chat-input');
+    const send = page.querySelector('#chat-send'), box = send.getBoundingClientRect();
+    return { word: send.innerText.trim(), disabled: send.disabled, focused: document.activeElement === input,
+        // Whether a press on the button's padding meets it.
+        pressable: send.contains(document.elementFromPoint(box.right - 4, box.top + box.height / 2)),
+        targets: document.querySelectorAll('.composer-native-paste').length, value: input.value,
+        place: [input.selectionStart, input.selectionEnd, input.selectionDirection, input.scrollTop],
+        failure: page.querySelector('#chat-send-failure').textContent,
+        boxes: ['#chat-send', '#chat-input', '#chat-plus'].map((at) => {
+            const r = page.querySelector(at).getBoundingClientRect(); return [r.left, r.width, r.top, r.height]; }),
+        badges: [...page.querySelectorAll('.attach-badge')].map((badge) => badge.innerText.trim()) }; }"""
+# How Send and its group are painted.
+LOOK = """() => ['#chat-send', '.chat-send-group'].map((at) => { const css = getComputedStyle(document.querySelector(at));
+    return [css.paddingLeft, css.backgroundColor, css.color, css.opacity]; })"""
+# The contrast of Send's word as painted: every fill and group opacity from the page up to the button.
+CONTRAST = r"""() => {
+    const rgba = (value) => { const [r, g, b, a = 1] = value.match(/[\d.]+/g).map(Number); return [r, g, b, a]; };
+    const over = (top, under, alpha) => under.map((c, i) => top[i] * alpha + c * (1 - alpha));
+    const chain = [];
+    for (let el = document.querySelector('#chat-send'); el; el = el.parentElement) chain.unshift(getComputedStyle(el));
+    const paint = (under, [css, ...inner], word) => {
+        const fill = rgba(css.backgroundColor), ink = rgba(css.color);
+        let drawn = over(fill, under, fill[3]);
+        if (inner.length) drawn = paint(drawn, inner, word);
+        else if (word) drawn = over(ink, drawn, ink[3]);
+        return over(drawn, under, Number(css.opacity));
+    };
+    const light = (word) => 0.05 + paint([255, 255, 255], chain, word).map((c) => c / 255)
+        .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+    const pair = [light(true), light(false)];
+    return Math.max(...pair) / Math.min(...pair);
+}"""
+
+
+def _open_gtk_paste(ui, monkeypatch, **options):
+    ui['page'].add_init_script(PASTE_HOOKS)
+    page, posts = open_call_ui(ui, monkeypatch, **options)
+    # WebKit shows the fixture's network fence the page's own blob reads too, and the fence would end them.
+    page.route(re.compile('^blob:'), lambda route: route.continue_())
+    return page, posts
+
+
+def test_a_screenshot_pasted_in_linux_webkitgtk_is_staged_and_holds_talk_until_then(shell_ui, monkeypatch, tmp_path):
+    page, posts = _open_gtk_paste(shell_ui, monkeypatch, width=1280, scheme='light')
+    page.evaluate(GTK_WINDOW)
+    talk, field = page.locator("#page-chat [data-call-entry='talk']"), page.locator('#chat-input')
+    badges, sent = page.locator('#page-chat .attach-badge'), page.locator('#chat-messages .chat-bubble.user')
+    talk.wait_for()
+    kept, facts, uploads = sent.count(), {'engine': shell_ui['engine']}, []
+
+    def refuse(route):
+        uploads.append(route.request.url)
+        route.fulfill(json={'ok': False, 'error': 'fixture'})  # a send begun by mistake ends by itself
+    page.route('**/api/chat/upload', refuse)
+
+    def started():
+        return {'calls': len(posts), 'microphones': page.evaluate('window.__callFixture.microphones'),
+                'uploads': len(uploads), 'sent': sent.count() - kept}
+
+    def paste(name, **event):
+        """One paste into the field; with an image, also the composer while that image is read."""
+        field.focus()
+        facts[name] = page.evaluate(PASTE, event)
+        if event.get('image'):
+            page.wait_for_function('() => window.__readPasted')
+            facts[f'{name}_held'] = page.evaluate(DRAFT)
+
+    def staged(name, count):
+        page.evaluate('() => window.__readPasted()')
+        page.wait_for_function("n => document.querySelectorAll('#page-chat .attach-badge').length === n", arg=count)
+        settle(page)
+        facts[f'{name}_after'] = page.evaluate(DRAFT)
+        while badges.count():
+            badges.first.locator('button').click()
+
+    try:
+        box = talk.bounding_box()
+        paste('nothing')
+        talk.wait_for()
+        facts['nothing_after'] = page.evaluate(DRAFT)
+        paste('unreadable', image='text/plain')
+        page.evaluate('() => window.__readPasted()')
+        talk.wait_for()
+        facts['unreadable_after'] = page.evaluate(DRAFT)
+        # Until the screenshot is read, presses where Talk stood start no call and select no word, and Enter sends
+        # nothing; an image the event does list waits its turn behind it.
+        paste('image', image='image/png')
+        page.mouse.dblclick(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        facts['selected'] = page.evaluate('String(getSelection())')
+        field.press('Enter')
+        settle(page)
+        facts['done'] = started()
+        paste('listed', listed='image/gif')
+        facts['listed_held'] = page.evaluate(DRAFT)
+        staged('image', 2)
+        talk.wait_for()
+        # A middle click pastes the selection into the focused field wherever it lands, while the event shows the clipboard.
+        page.locator('#chat-plus').click(button='middle')
+        paste('selection')
+        page.keyboard.press('Control')
+        field.fill('до  после')
+        field.evaluate('(input) => input.setSelectionRange(3, 3)')
+        paste('keys', image='image/png', keys=['раз', 'два'])
+        staged('keys', 1)
+        # A long draft read back to its middle, with words selected out of sight: neither moves.
+        field.fill('\n'.join(f'строка {n}' for n in range(80)))
+        field.evaluate("""(input) => { input.setSelectionRange(20, 26, 'backward');
+            input.scrollTop = Math.round(input.scrollHeight / 2); }""")
+        settle(page)
+        facts['draft'] = page.evaluate(DRAFT)
+        paste('into_draft', image='image/png')
+        staged('into_draft', 1)
+        # A press begun on the held button and let go once the read is over is no press on the Send or Talk it became; the
+        # next whole press is. On its padding: the word under any other point is replaced meanwhile.
+        field.fill('')
+        talk.wait_for()
+        box = talk.bounding_box()
+        edge = box['x'] + box['width'] - 4, box['y'] + box['height'] / 2
+        for entry, image in (('send', 'image/png'), ('talk', 'text/plain')):
+            paste(f'{entry}_pressed', image=image)
+            page.mouse.move(*edge)
+            page.mouse.down()
+            page.evaluate('() => window.__readPasted()')
+            page.locator(f'#chat-send[data-call-entry={entry}]:enabled').wait_for()
+            page.mouse.up()
+            settle(page)
+            facts[f'{entry}_let_go'] = {**page.evaluate(DRAFT), 'started': started()}
+            while badges.count():
+                badges.first.locator('button').click()
+        page.mouse.click(*edge)
+        page.wait_for_function('() => window.__callFixture.sockets.length')
+        facts['pressed_again'] = started()
+    finally:
+        evidence(tmp_path, f'composer-gtk-paste-{shell_ui["engine"]}', facts)
+        page.close()
+    for name in ('nothing', 'unreadable', 'image', 'keys', 'into_draft'):
+        assert facts[name] == {'led': True, 'cancelled': False, 'seen': [True, True, 'fixed', '0', 'none', 1, 1, 0]}, (
+            'the native edit goes on, into a target inside the field that nobody sees and that takes no room', name, facts)
+    assert facts['selection'] == {'led': False, 'cancelled': False}, ('the selection stays the field\'s own paste', facts)
+    assert facts['listed'] == {'led': False, 'cancelled': True}, facts
+    for name in ('unreadable_held', 'image_held', 'listed_held', 'keys_held', 'into_draft_held', 'send_pressed_held',
+                 'talk_pressed_held'):
+        held = facts[name]
+        assert (held['word'], held['disabled'], held['targets'], held['badges']) == ('Pasting', True, 0, []), (name, facts)
+        assert held['focused'], ('the field has its focus back', name, facts)
+    nothing = {'calls': 0, 'microphones': 0, 'uploads': 0, 'sent': 0}
+    assert (facts['done'], facts['selected']) == (nothing, ''), facts
+    for name, word, files in (('send_let_go', 'Send', 1), ('talk_let_go', 'Talk', 0)):
+        free = facts[name]
+        assert (free['word'], free['disabled'], free['pressable'], len(free['badges'])) == (word, False, True, files), (name, facts)
+        assert free['started'] == nothing, ('a press begun while the button was held starts nothing', name, facts)
+    assert not any(state['pressable'] for name, state in facts.items() if name.endswith('_held')), (
+        'whatever click an engine makes of such a press, the held button never had it', facts)
+    assert facts['pressed_again'] == {**nothing, 'calls': 1, 'microphones': 1}, ('the next press is Talk\'s own', facts)
+    assert (facts['nothing_after']['word'], facts['nothing_after']['failure']) == ('Talk', ''), facts
+    assert facts['unreadable_after']['word'] == 'Talk' and facts['unreadable_after']['failure'], ('said by the field', facts)
+    after = facts['image_after']
+    assert (after['word'], after['disabled'], after['failure']) == ('Send', False, ''), facts
+    assert [re.sub(r'\d+', '', name) for name in after['badges']] == ['clipboard-.png', 'clipboard-.gif'], facts
+    assert facts['keys_after']['value'] == 'до раз\nдва после', ('keys as fast as the paste land at the caret', facts)
+    before = facts['draft']
+    assert before['place'][:2] == [20, 26] and before['place'][3] > 100, ('setup: scrolled past the selection', facts)
+    for name in ('into_draft_held', 'into_draft_after'):
+        assert (facts[name]['place'], facts[name]['value']) == (before['place'], before['value']), (name, facts)
+
+
+@pytest.mark.parametrize('width,scheme,calls', [(1280, 'light', True), (390, 'dark', False)])
+def test_send_held_for_a_paste_moves_nothing_and_reads_in_any_language(
+        shell_ui, monkeypatch, tmp_path, width, scheme, calls):
+    page, _posts = _open_gtk_paste(shell_ui, monkeypatch, width=width, scheme=scheme, enabled=calls)
+    page.route('**/api/ui/i18n/missing', lambda route: route.fulfill(json={'ok': True}))
+    name, word = f'composer-gtk-held-{width}-{scheme}-{shell_ui["engine"]}', 'Изображение вставляется из буфера обмена'
+    facts = {'engine': shell_ui['engine']}
+
+    def paste():
+        page.locator('#chat-input').focus()
+        page.evaluate(PASTE, {'image': 'image/png'})
+        page.wait_for_function('() => window.__readPasted')
+
+    def sending(step, said):
+        page.locator('#chat-send', has_text=said).wait_for()
+        rest(page)
+        facts[step] = {**page.evaluate(DRAFT), 'look': page.evaluate(LOOK)}
+
+    try:
+        page.evaluate("async value => (await import('/static/modules/i18n.js')).setLanguage(value.language, value)",
+                      {'language': 'ru', 'english': False, 'revision': 1, 'entries': {'Pasting': {'text': word}}})
+        page.locator(f"#chat-send{'[data-call-entry=talk]' if calls else ''}").wait_for()
+        rest(page)
+        facts['browser'] = page.evaluate(DRAFT)
+        page.evaluate(GTK_WINDOW)
+        # Every size the button takes from here on.
+        page.evaluate("""() => { window.__sizes = []; new ResizeObserver(([entry]) => __sizes.push(
+            entry.borderBoxSize[0].inlineSize)).observe(document.querySelector('#chat-send'), { box: 'border-box' }); }""")
+        rest(page)
+        facts['window'] = page.evaluate(DRAFT)
+        paste()
+        rest(page)
+        facts['held'] = {**page.evaluate(DRAFT), 'contrast': page.evaluate(CONTRAST)}
+        shot(page, name)
+        page.evaluate('() => window.__readPasted()')
+        page.wait_for_selector('#page-chat .attach-badge')
+        rest(page)
+        facts['after'] = {**page.evaluate(DRAFT), 'sizes': page.evaluate('() => __sizes')}
+        # The send waits for the room's settings, then uploads; an image pasted meanwhile is still being read all along.
+        saves = []
+        page.route('**/api/owner/effort-range', lambda route: saves.append(route))
+        page.route('**/api/chat/upload', lambda _route: None)
+        with page.expect_request('**/api/owner/effort-range'):
+            page.locator('#page-chat .chat-effort-rec').dispatch_event('keydown', {'key': 'ArrowRight'})
+        page.locator('#chat-send').click()
+        sending('saving', 'Saving')
+        paste()
+        sending('saving_pasted', 'Saving')
+        saves[0].fulfill(json={'ok': True})
+        sending('uploading_pasted', 'Uploading')
+        shot(page, f'{name}-uploading')
+    finally:
+        evidence(tmp_path, name, facts)
+        page.close()
+    assert facts['window']['boxes'] == facts['browser']['boxes'], ('a GTK window at rest is laid out as any other', facts)
+    assert (facts['held']['word'], facts['held']['disabled']) == (word, True), facts
+    assert facts['held']['boxes'] == facts['window']['boxes'], ('nothing moves for the word', facts)
+    assert facts['held']['contrast'] >= 4.5, facts
+    assert facts['after']['word'] == 'Send' and len(facts['after']['sizes']) == 1, ('one size all along', facts)
+    assert facts['saving_pasted']['boxes'] == facts['saving']['boxes'], facts
+    for step, said in (('saving', 'Saving'), ('saving_pasted', 'Saving'), ('uploading_pasted', 'Uploading')):
+        state = facts[step]
+        assert (state['word'], state['look']) == (said, facts['saving']['look']), ('a send keeps its own look', step, facts)
+        assert (state['disabled'], state['pressable']) == (True, False), (step, facts)

@@ -343,10 +343,10 @@ test('a catalog page may forget only the exact saved addresses it checked under 
         { id: 'absent', lifecycle: 'active', chat_id: 16 },
     ] };
     for (const fields of [{ complete: false }, { profile_scope: '' }, { profile_scope: OTHER_PROFILE }]) {
-        check.confirm({ ...data, ...fields }, () => false);
+        check.applyCatalogProof({ ...data, ...fields }, () => false);
         assert.deepEqual(f.family(), before);
     }
-    check.confirm(data, id => id === 'confirmed');
+    check.applyCatalogProof(data, id => id === 'confirmed');
     assert.deepEqual(before.filter(key => !f.family().includes(key)), [1, 2].map(index => previewEntryKey(PREVIEW_SCOPE, rooms[index])));
 });
 
