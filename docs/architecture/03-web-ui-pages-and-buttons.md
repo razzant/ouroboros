@@ -18,7 +18,7 @@ Replies, search and actions on a message
   routing_receipt.js, text_fit.js — where a message went; fitting text
 Writing
   composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js — the input and its choices
-  swarm_presentation.js, window_file_drop.js — the label Swarm; dropped files
+  swarm_presentation.js, window_file_drop.js, composer_paste.js — the label Swarm; dropped and pasted files
   contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — what skills add; modules held after a crash
 Voice
   media_capture.js — microphone, camera, shared screen
