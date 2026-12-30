@@ -452,6 +452,17 @@ def validate_project_admission(view: Any) -> dict:
     return view
 
 
+def child_project_lineage(task_id: str, metadata: dict, *, row: Optional[dict] = None) -> list[str]:
+    """Use the same host IDs at preparation and admission, in nearest-first order.
+
+    The worker already has the row's nonempty parent and root overlaid on metadata.
+    An old root retry's root names the prior attempt. Client retry labels name no room.
+    """
+    row = row or {}
+    ids = [task_id, *(row.get(key) or metadata.get(key) for key in ("parent_task_id", "root_task_id"))]
+    return list(dict.fromkeys(str(value) for value in ids if value))
+
+
 def lineage_project(drive_root: Any, identities: Any, *, bindings_snapshot: Optional[dict] = None) -> str:
     """The room the nearest bound identity of a lineage names now, else ``""``.
 
