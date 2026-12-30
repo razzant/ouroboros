@@ -250,24 +250,28 @@ def test_the_first_look_says_that_all_of_it_is_new():
     assert "(2026-12-25T15:30)" in later
 
 
-def test_the_work_reads_what_my_marks_take_of_the_room_and_nothing_when_i_keep_none(tmp_path):
-    """Marks stand whole in every view until I release them, so the work that tidies my memory reads their weight, by the
-    price the start's facts row gives, and the act; the host shortens and releases none. Late reviews are no marks of mine."""
+def test_the_work_reads_what_my_marks_took_of_the_room_and_nothing_when_i_kept_none(tmp_path):
+    """Marks stand whole in every view until I release them, so the work that tidies my memory reads what they weighed at
+    the start that opened it, by the price of that start's facts row, whatever I marked since; late reviews are no marks of
+    mine. It also reads that my human's standing words stay: a mark on their row brings it to my helpers and reviewers."""
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.context_view_facts import resident_marks
     from tests import _memory_inventory_shared as shared
 
     _install(tmp_path)
-    ChronicleStore(tmp_path).mark({"kind": "task", "task_id": "x"}, "Ship on Friday, not before.", shared.MIND, room_id="1")
+    store, by = ChronicleStore(tmp_path), {"kind": "task", "task_id": "x"}
+    store.mark(by, "Ship on Friday, not before.", shared.MIND, room_id="1")
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     start = _start(tmp_path, snapshot, _facts(1))
+    then = resident_marks(tmp_path, start.context_fit_plan)
+    store.mark(by, "Marked after that start.", shared.MIND, room_id="1")
+    assert resident_marks(tmp_path, start.context_fit_plan)["marks"] == 2
     count, weight = occasion.outgrown(start)["marks"]
-    told = resident_marks(tmp_path, start.context_fit_plan)
-    assert (count, weight) == (told["marks"], told["tokens"]) and count == 1 and weight > 0
+    assert (count, weight) == (then["marks"], then["tokens"]) and count == 1 and weight > 0
     late = replace(snapshot, marks=[{**mark, "late_review": True} for mark in snapshot.marks])
     assert occasion.outgrown(_start(tmp_path, late, _facts(1)))["marks"] == [0, 0]
     kept = occasion.opening({**LOOK, "marks": [311, 81_325]}, "t1")
-    assert "311 of them took 81,325 of that room" in kept and "(memory_mark)" in kept
+    assert all(said in kept for said in ("311", "81,325", "memory_mark", "standing rules, permissions and limits stay"))
     for look in (LOOK, {**LOOK, "marks": [0, 0]}):  # a trace an earlier body wrote; a start that kept none
         assert "mark" not in occasion.opening(look, "t1")
 
@@ -304,7 +308,7 @@ def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkey
                                          "marks": [0, 0]} if outgrew else None)
 
 
-@pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: LOOK}, 0, "line_written"),
+@pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: {**LOOK, "marks": [2, 90]}}, 0, "line_written"),
                                                    ({occasion.LOOK: {**LOOK, "since": 7}}, 1, "looked_since"), ({}, 1, None)])
 def test_after_a_work_the_line_stands_in_place_of_lights_draft(body, monkeypatch, trace, drafted, outcome):
     from ouroboros import memory_fallback, post_task_synthesis
@@ -320,3 +324,5 @@ def test_after_a_work_the_line_stands_in_place_of_lights_draft(body, monkeypatch
               if row["type"] == "memory_look"] if (logs / "events.jsonl").exists() else []
     assert (len(drafts), len(body.rows())) == (drafted, 1 - drafted)
     assert [row["outcome"] for row in events] == ([outcome] if outcome else [])
+    if outcome == "line_written":  # what my marks took rides from the start to the event and to the work's first words
+        assert events[0]["marks"] == [2, 90] and "2 of them took 90 of that room" in next(iter(body.rows().values()))["task"]["text"]
