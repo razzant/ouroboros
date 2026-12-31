@@ -797,7 +797,7 @@ def release_refusal(stop: dict | None, actor: dict | None) -> dict | None:
 
 
 def provisional_warm_hold(task: dict | None) -> bool:
-    """Only the stop recovered from a handoff while the grant of this warm sleep was unreadable."""
+    """The current stop of a warm sleep whose withdrawn grant still needs verification."""
     pause = (task or {}).get("_budget_pause")
     return bool(isinstance(pause, dict) and (identity := pause.get("provisional_hold_id"))
                 and saved_warm_sleep(pause) and (hold := hold_fact(task))
@@ -888,7 +888,7 @@ def refuse_continuation(task: dict, record: dict) -> dict:
     return refusal
 
 
-def declare_stop(task: dict, record: dict, *, provisional: bool = False) -> dict:
+def declare_stop(task: dict, record: dict, *, provisional: bool | None = None) -> dict:
     """Write a decision or a point refusal; only the door matrix replaces a stop.
 
     Explicit Pause releases its authorized prior decision under the queue lock.
@@ -911,6 +911,10 @@ def declare_stop(task: dict, record: dict, *, provisional: bool = False) -> dict
                 **selection, "source_task_id": recovery["source_task_id"], "from_attempt": recovery.get("from_attempt")}}
     elif isinstance(recovery, dict) and INTERRUPTED_SELECTION in recovery:
         task["_working_recovery"] = {key: value for key, value in recovery.items() if key != INTERRUPTED_SELECTION}
+    # Only a rollback knows whether it read the grant. Another app stop changes the hold but proves nothing
+    # about the same pause. A fresh Panic always takes precedence under its own identity.
+    if provisional is None:
+        provisional = policy["cause"] == "app_stop" and provisional_warm_hold(task)
     task["_budget_pause_hold"] = record
     if provisional:
         task["_budget_pause"]["provisional_hold_id"] = _stop_identity(task, record, None)

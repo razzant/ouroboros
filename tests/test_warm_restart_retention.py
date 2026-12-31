@@ -229,6 +229,7 @@ def test_failed_warm_revocation_keeps_the_stop_beside_the_refusal_after_boot(tmp
 
 @pytest.mark.parametrize(("first_stop", "failed_read"), [
     ("saved_sleep_recovery", "none"), ("saved_sleep_recovery", "before_revocation"),
+    ("saved_sleep_recovery", "another_boot"), ("saved_sleep_recovery", "new_panic"),
     ("saved_sleep_recovery", "after_revocation"), ("owner_restart_hold", "before_revocation"),
     ("owner_restart_hold", "after_revocation"), ("owner_restart_hold", "another_boot"),
     ("owner_restart_hold", "new_panic"), ("panic_hold", "before_revocation"),
@@ -296,6 +297,9 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
         assert panic_hold_id(restored) == press
     stale = {first_press} - {""}
     if failed_read in {"another_boot", "new_panic"}:
+        if first_stop == "saved_sleep_recovery":
+            assert restart_retention.retained_pending(restored, sleep_hold_reason="owner_restart_hold")
+            assert budget_hold_fact(restored)["reason"] == "owner_restart_hold"
         if failed_read == "new_panic":
             from tests._work_stop_helpers import live_panic
 
