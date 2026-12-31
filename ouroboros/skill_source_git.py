@@ -15,17 +15,21 @@ changed (``last_changed``); a skill unchanged within them has no date. Probes an
 Git never prompts here (``GIT_TERMINAL_PROMPT=0``, batch SSH): an unreachable or private repository is
 an error message on its source row, never a hidden dialog. No credential is written into a URL, an
 argument or a log line. Every git process runs through the shared bounded runner, which kills the whole
-process tree on timeout.
+process tree on timeout. A preparation interrupted by a process death records its writer before it
+touches the index, so a retry can reclaim an index lock only against that recorded writer proven gone
+(#6779); a lock of unknown ownership is left for Git's own refusal (#6771: its age proves nothing).
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import logging
 import os
 import pathlib
 import threading
+import time
 import urllib.parse
 import uuid
 from typing import Any, Dict, Optional
@@ -41,6 +45,8 @@ STATE_DIRNAME = "skill_sources"
 FETCH_TIMEOUT_SEC = 180
 HISTORY_DEPTH = 100
 _LOCK_STALE_SEC = 3 * FETCH_TIMEOUT_SEC
+_INDEX_WRITER_STAMP_NAME = "ouroboros-index-writer"  # the cache's recorded index writer, inside its .git
+_INDEX_LOCK_GRACE_SEC = 5.0  # an orphaned child of a proven-dead writer still finishes its own index write within this
 _THREADS: Dict[str, threading.Thread] = {}
 _THREADS_LOCK = threading.Lock()
 
@@ -133,6 +139,95 @@ def _origin_text(url: str) -> str:
     return url if "://" in url or "@" in url else pathlib.Path(url).as_uri()
 
 
+def _index_paths(target: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """This cache's Git index lock and the stamp of the preparation that last wrote its index."""
+    git_dir = target / ".git"  # every cache owns a standalone Git directory (``_cache_checkout``)
+    return git_dir / "index.lock", git_dir / _INDEX_WRITER_STAMP_NAME
+
+
+def _writer_gone(pid: int, born: str) -> bool:
+    """Whether a recorded writer is proven dead: only confirmed death or a different measured birth
+    disproves a stamped owner (#6771's distinction); an unrecorded or unknown birth never does."""
+    from ouroboros.platform_layer import pid_provably_gone
+    from ouroboros.process_identity import different_birth, own_kernel_birth, process_kernel_birth
+
+    if pid_provably_gone(pid):
+        return True
+    if not born:
+        return False
+    live = own_kernel_birth() if pid == os.getpid() else process_kernel_birth(pid) or ""
+    return different_birth(live, born)
+
+
+def _read_index_writer_stamp(stamp_path: pathlib.Path) -> Optional[tuple[int, str]]:
+    """The ``(pid, birth)`` of the preparation that last recorded this cache's index writer, or None."""
+    from ouroboros import platform_lock_stamp
+
+    try:
+        with open(stamp_path, "rb", buffering=0) as stream:
+            pid, born, _completed = platform_lock_stamp.read(stream.read(512), windows=os.name == "nt")
+    except OSError:
+        return None
+    return (pid, born) if pid > 0 else None
+
+
+def _recover_abandoned_index_lock(target: pathlib.Path) -> None:
+    """Reclaim the index lock an interrupted preparation of THIS cache abandoned (#6779).
+
+    The preparation recorded its writer before touching the index; only a recorded writer proven
+    dead (#6771: the lock's age and emptiness prove nothing) is reclaimed, after a short grace for
+    an orphaned child of the dead parent to finish its own fast index write and release the lock.
+    The abandoned lock is moved aside, never removed, so its bytes stay inspectable. A lock with no
+    record, or a record of a possibly live owner, is left untouched for Git's own refusal: such
+    ownership cannot be told from a live writer safely.
+    """
+    lock_path, stamp_path = _index_paths(target)
+    try:
+        lock_path.lstat()
+    except FileNotFoundError:
+        return
+    recorded = _read_index_writer_stamp(stamp_path)
+    if recorded is None or not _writer_gone(*recorded):
+        return  # no recorded writer, or the recorded one may still hold the lock
+    pid = recorded[0]
+    deadline = time.monotonic() + _INDEX_LOCK_GRACE_SEC
+    while time.monotonic() < deadline:
+        try:
+            lock_path.lstat()
+        except FileNotFoundError:
+            return  # the orphaned writer finished its own write and released the lock
+        time.sleep(0.05)
+    abandoned = lock_path.with_name(f"{lock_path.name}.abandoned-{pid}-{uuid.uuid4().hex[:8]}")
+    try:
+        lock_path.rename(abandoned)
+    except OSError as exc:
+        log.warning("Could not move the abandoned index lock %s aside: %s", lock_path, exc)
+        return
+    log.info("Moved the index lock abandoned by the proven-dead writer %s of %s aside to %s",
+             pid, target, abandoned)
+
+
+def _write_index_writer_stamp(target: pathlib.Path) -> pathlib.Path:
+    """Record this process as the writer of the cache's index for the duration of its preparation.
+
+    The stamp survives a process death that skips the phase's cleanup, so a later attempt can tell
+    an abandoned lock from one a live Git process holds. It is removed when the phase ends.
+    """
+    from ouroboros.process_identity import own_kernel_birth
+
+    _lock_path, stamp_path = _index_paths(target)
+    stamp_path.parent.mkdir(parents=True, exist_ok=True)
+    birth = own_kernel_birth()
+    stamp = f"pid={os.getpid()}" + (f" birth={birth}" if birth else "") + f" ts={time.time()}\n"
+    stamp_path.write_bytes(stamp.encode("utf-8"))
+    return stamp_path
+
+
+def _remove_index_writer_stamp(stamp_path: pathlib.Path) -> None:
+    with contextlib.suppress(OSError):
+        stamp_path.unlink()
+
+
 def _checkout_source(target: pathlib.Path, revision: str) -> None:
     """Materialize a disposable source cache without host-default newline conversion.
 
@@ -142,6 +237,8 @@ def _checkout_source(target: pathlib.Path, revision: str) -> None:
     CRLF files: config plus a forced checkout alone can leave them untouched. Payload
     files stay in place until checkout; a partially completed checkout is not rolled back.
     Repository-authored attributes still apply; release hashes remain authoritative.
+    An index lock an interrupted preparation of this cache abandoned is reclaimed only against
+    its recorded writer proven dead (#6779); every other lock stays for Git to refuse.
     Callers hold the source lock (or own a fresh private probe directory).
     """
     policy = _git(["config", "--local", "--default", "", "--get",
@@ -150,18 +247,23 @@ def _checkout_source(target: pathlib.Path, revision: str) -> None:
         _git(["config", "--local", "ouroboros.sourceCheckoutPolicy", "pending"], cwd=target)
         _git(["config", "--local", "core.autocrlf", "false"], cwd=target)
         _git(["config", "--local", "core.eol", "lf"], cwd=target)
-    if policy == "pending":
-        try:
-            head = _git(["rev-parse", "--verify", "HEAD"], cwd=target).strip()
-        except SkillSourceFetchError:  # A fresh cache may have failed before its first checkout.
-            head = ""
-        if head:
-            _git(["read-tree", head], cwd=target)
-    _git(["checkout", "--quiet", "--force", "--detach", revision], cwd=target)
-    if policy != "1":
-        _git(["read-tree", "--empty"], cwd=target)
+    _recover_abandoned_index_lock(target)
+    stamp = _write_index_writer_stamp(target)
+    try:
+        if policy == "pending":
+            try:
+                head = _git(["rev-parse", "--verify", "HEAD"], cwd=target).strip()
+            except SkillSourceFetchError:  # A fresh cache may have failed before its first checkout.
+                head = ""
+            if head:
+                _git(["read-tree", head], cwd=target)
         _git(["checkout", "--quiet", "--force", "--detach", revision], cwd=target)
-        _git(["config", "--local", "ouroboros.sourceCheckoutPolicy", "1"], cwd=target)
+        if policy != "1":
+            _git(["read-tree", "--empty"], cwd=target)
+            _git(["checkout", "--quiet", "--force", "--detach", revision], cwd=target)
+            _git(["config", "--local", "ouroboros.sourceCheckoutPolicy", "1"], cwd=target)
+    finally:
+        _remove_index_writer_stamp(stamp)
 
 
 def _cache_checkout(target: pathlib.Path) -> bool:
