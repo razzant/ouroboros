@@ -118,7 +118,10 @@ def _title(text: Any) -> str:
 
 
 def _reader(first: ds.Row, last: ds.Row) -> str:
-    return (f"memory_read(room_id='{_chat(last.row)}', rows=true, from='{format_address(row_address(first.row))}', "
+    # Main holds the bridge's incoming word even when a Project reserves its physical number.
+    bridge = last.row.get("direction") == "in" and RoomLabelResolver.is_telegram_chat(last.row)
+    room = 1 if bridge else _chat(last.row)
+    return (f"memory_read(room_id='{room}', rows=true, from='{format_address(row_address(first.row))}', "
             f"to='{format_address(row_address(last.row))}')")
 
 

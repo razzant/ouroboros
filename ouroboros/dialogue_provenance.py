@@ -1392,20 +1392,11 @@ def warm_lineage(lineage: Mapping[str, Any], entries: Iterable[Tuple[Mapping[str
 
 
 class RoomLabelResolver:
-    """Resolve source-room labels from one immutable registry snapshot.
+    """One snapshot per view. Moves preserve physical addresses, including Telegram at a Project's number.
+    Resolve each place once from its own facts (``warm`` reads the unnamed rooms together)."""
 
-    ``chat_id`` is the room authority.  Lineage fields such as ``project_id``
-    are deliberately ignored here: a row can retain its original room while
-    its work is later bound to a Project.  The snapshots (projects and places)
-    are read once by the caller for a render/consolidation window, so formatting
-    a line never scans a registry; a place room's label is resolved once per
-    resolver from its own facts (``warm`` reads at once the rooms none in hand names).
-    """
-
-    def __init__(self, drive_root: Any = None, *, projects: Any = None, places: Any = None) -> None:
-        self._by_chat: dict[int, str] = {}
-        self._ambiguous: set[int] = set()
-        # A place room's label once named from its own facts, and each room's latest inbound transport facts read.
+    def __init__(self, drive_root: Any = None, *, projects: Any = None, places: Any = None, ambiguous=()) -> None:
+        self._by_chat: dict[int, str | None] = dict.fromkeys(ambiguous)
         self._root, self._named, self._inbound = drive_root, {}, {}
         if places is None and drive_root is not None:
             try:
@@ -1415,36 +1406,46 @@ class RoomLabelResolver:
             except Exception:  # an unreadable registry names no place: rooms keep their transport names
                 places = {}
         self._places = list((places or {}).values())
+
+        def name(row):
+            return display_text(" ".join(str(row.get("name") or "").split()))
+
         if projects is None and drive_root is not None:
             try:
-                from ouroboros.projects_registry import list_reserved_projects
+                from ouroboros.project_admission import _registry_snapshot
+                from ouroboros.room_membership import HistoryReservations
 
-                projects = list_reserved_projects(drive_root)
+                rooms = HistoryReservations.display(
+                    {k: row[k] for k in ("id", "chat_id", "name") if k in row}
+                    for row in _registry_snapshot(drive_root, allow_missing=True)[0]["projects"] if isinstance(row, dict))
             except Exception:
-                projects = []
-        for project in projects or []:
-            chat_id = self._chat_id(project)[0] if isinstance(project, Mapping) else None
-            if chat_id is None or chat_id in {HIDDEN_CHAT_ID, WEB_UI_CHAT_ID}:
-                continue
-            if chat_id in self._by_chat:
-                self._ambiguous.add(chat_id)
+                pass
             else:
-                self._by_chat[chat_id] = display_text(" ".join(str(project.get("name") or "").split()))
-        for chat_id in self._ambiguous:
-            self._by_chat.pop(chat_id, None)
+                for chat, row in rooms.by_chat.items():
+                    self._by_chat.setdefault(chat, name(row) if row and rooms.by_id[row["id"]] is row else None)
+        by_id = {}  # First claim only during this pass. Anonymous rows reserve just their number.
+        for project in projects or ():
+            chat_id = self._chat_id(project)[0] if isinstance(project, Mapping) else None
+            if chat_id in (None, HIDDEN_CHAT_ID):
+                continue
+            pid = project.get("id")
+            first = by_id.setdefault(pid, chat_id) if isinstance(pid, str) and pid else chat_id
+            if first != chat_id or chat_id in self._by_chat:
+                self._by_chat[first] = self._by_chat[chat_id] = None
+            else:
+                self._by_chat[chat_id] = name(project)
+        self._by_chat.pop(WEB_UI_CHAT_ID, None)  # A legacy claim can duplicate an id elsewhere but never reserve Main.
 
     @property
     def project_chat_ids(self) -> frozenset[int]:
-        # Membership controls the existing focused view, independently of
-        # whether a display name can be resolved without ambiguity.
-        return frozenset(self._by_chat) | self._ambiguous
+        # Ambiguous rooms stay reserved for focused views.
+        return frozenset(self._by_chat)
 
     @staticmethod
     def _chat_id(entry: Mapping[str, Any]) -> tuple[int | None, str]:
         """``(integral chat id, "")`` or ``(None, unresolved spelling)``; never a guess."""
-        if "chat_id" not in entry or entry.get("chat_id") is None:
+        if (raw_chat_id := entry.get("chat_id")) is None:
             return None, "missing"
-        raw_chat_id = entry.get("chat_id")
         if isinstance(raw_chat_id, (bool, float)):
             return None, str(raw_chat_id)
         try:
@@ -1453,28 +1454,31 @@ class RoomLabelResolver:
             return None, str(raw_chat_id)
 
     def room_id(self, entry: Mapping[str, Any]) -> str:
-        """Stable host-set grouping key: the chat id itself, or the unresolved spelling.
-
-        Consolidation partitions and era compression regroup by this key, so a
-        renamed project keeps one room while a missing or malformed id can never
-        merge into Main or into another room.
-        """
+        """Group by chat through renames and consolidation. An unresolved spelling never joins a numbered room."""
         chat_id, unresolved = self._chat_id(entry)
         return str(chat_id) if chat_id is not None else f"unresolved:{unresolved}"
 
-    def label(self, entry: Mapping[str, Any]) -> str:
-        """Return an honest display label; no missing value defaults to Main."""
+    @staticmethod
+    def is_telegram_chat(entry: Mapping[str, Any]) -> bool:
+        from ouroboros.chat_references import telegram_chat_row
+        return telegram_chat_row(entry.get("source"), entry.get("chat_id"), entry.get("client_message_id"))
+
+    def label(self, entry: Mapping[str, Any], *, showing: bool = False) -> str:
+        """Name the physical chat by default. A Project showing a Reply can share its Telegram number."""
         chat_id, unresolved = self._chat_id(entry)
         if chat_id is None:
             return f"Unresolved room [chat_id={display_text(unresolved)}]"
+        if (entry.get("client_message_id") and (not showing or chat_id not in self._by_chat)
+                and self.is_telegram_chat(entry)):
+            return f"Telegram [chat_id={chat_id}]"
         if chat_id == WEB_UI_CHAT_ID:
             return "Main"
         if chat_id == HIDDEN_CHAT_ID:
             return "Hidden [chat_id=0]"
-        if chat_id in self._ambiguous:
-            return f"Ambiguous room [chat_id={chat_id}]"
-        name = self._by_chat.get(chat_id)
-        if name is not None:
+        if chat_id in self._by_chat:
+            name = self._by_chat[chat_id]
+            if name is None:
+                return f"Ambiguous room [chat_id={chat_id}]"
             if name:
                 return f"Project {name} [chat_id={chat_id}]"
             return f"Project name unavailable [chat_id={chat_id}]"
@@ -1498,14 +1502,13 @@ class RoomLabelResolver:
         return self._named[chat_id]
 
     def warm(self, chat_ids: Iterable[Any]) -> None:
-        """Read at once the transport of the latest inbound row of each room not yet named, never the row itself
-        (``dialogue_store.latest_inbound_transport``): what names a room whose rows in hand carry no conversation
-        scalars, or that has no row in hand at all."""
+        """Where no row in hand names the room, batch its latest inbound transport facts with the others.
+        ``dialogue_store.latest_inbound_transport`` reads no row bodies."""
         wanted = set()
         for value in chat_ids:
             chat_id, _unresolved = self._chat_id({"chat_id": value})
             if (chat_id not in (None, HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self._named
-                    and chat_id not in self._inbound and chat_id not in self._by_chat and chat_id not in self._ambiguous):
+                    and chat_id not in self._inbound and chat_id not in self._by_chat):
                 wanted.add(chat_id)
         if not wanted or self._root is None:
             return

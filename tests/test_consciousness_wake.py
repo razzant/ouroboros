@@ -14,7 +14,7 @@ from ouroboros import consciousness_wake as wake, dialogue_store as ds
 from tests._bindings import load_bindings, save_bindings
 from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
 from tests._consciousness_wake_shared import T0, _iso, _promoted_turn, _write
-from tests._dialogue import import_all
+from tests._dialogue import confirm_first_use, import_all
 from tests._store_shared import read_result, seed_result
 from tests._wake_summary_shared import UNPRICED, seed_wake
 from tests import test_consciousness as clock_tests
@@ -425,6 +425,7 @@ def test_a_wake_reads_both_sides_of_a_broken_knowledge_row_and_names_it_once(tmp
     from ouroboros.tools.registry import ToolContext
     from tests._knowledge_history_shared import printed_call
 
+    confirm_first_use(tmp_path)  # a named shelf beside a missing registry would be a second, independent gap
     target = knowledge.resolve_knowledge_address(tmp_path, "recovery", scope)
     a = knowledge.write_knowledge_note(target, "# A\n").current
     accepted, _task = _bind(tmp_path, _observe(tmp_path), "wake-before-damage")
@@ -471,6 +472,7 @@ def test_a_lost_knowledge_journal_is_named_once_and_later_writes_are_seen(tmp_pa
     import shutil
     from ouroboros import knowledge, knowledge_versions
 
+    confirm_first_use(tmp_path)
     scope = "project:fixture-returning"
     target = knowledge.resolve_knowledge_address(tmp_path, "returning", scope)
     a = knowledge.write_knowledge_note(target, "# Before\n").current
@@ -508,6 +510,7 @@ def test_a_lost_knowledge_journal_is_named_once_and_later_writes_are_seen(tmp_pa
 def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines(tmp_path, monkeypatch):
     from ouroboros import knowledge, knowledge_versions
 
+    confirm_first_use(tmp_path)
     scopes = ("global", "project:fixture-idle", "project:fixture-working")
     targets = [knowledge.resolve_knowledge_address(tmp_path, "baseline", scope) for scope in scopes]
     notes = [knowledge.write_knowledge_note(target, f"# Before: {scope}\n").current
@@ -541,6 +544,7 @@ def test_old_writes_before_a_torn_row_are_not_news_at_the_next_wake(tmp_path, mo
     next wake reports what was written after it, never the history before it."""
     from ouroboros import knowledge, knowledge_versions
 
+    confirm_first_use(tmp_path)
     if block:
         monkeypatch.setattr(knowledge_versions, "_TAIL_BLOCK", block)
     scope = "project:fixture-torn"
@@ -1464,6 +1468,35 @@ def test_a_main_turns_unreadable_opening_row_is_asked_again_by_the_next_wake(tmp
     assert "Interrupted Main turn" not in _wake(tmp_path, accepted, T0 + 120).full_text()
 
 
+@pytest.mark.parametrize("reply", [{"target_home": "work", "task_id": "target"}, {"address": "task:target"}])
+def test_only_the_reply_targets_bad_binding_defers_a_main_opening_until_repair(tmp_path, reply):
+    confirm_first_use(tmp_path)
+    (tmp_path / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "desk", "chat_id": 777, "closed": {}, "working_dir": []}]}), encoding="utf-8")
+    address = _main_turn(tmp_path, "reply", cmid="reply", reply_to=reply)
+    neighbour = _main_turn(tmp_path, "other", cmid="other")
+    binding = {"project_id": "desk", "project_chat_id": 777}
+    save_bindings(tmp_path, {"bindings": {"target": {**binding, "task_id": "wrong"}}})
+    first = _wake(tmp_path, None, T0)
+    [line] = _main_lines(first)
+    assert neighbour in line and address not in line
+    accepted, _ = _bind(tmp_path, first, "wake-a")
+    second = _wake(tmp_path, accepted, T0 + 60)
+    assert not _main_lines(second) and first.boundary["upper"] == second.boundary["upper"]
+    for seen in (first, second):
+        assert any(gap.startswith("opening row of reply unreadable (InvalidBinding)") for gap in seen.gaps)
+        state = seen.boundary["transitions"]
+        assert state["inventory"]["reply"] == [] and "reply" not in state["signatures"]
+        assert state["inventory"]["other"] and "other" in state["signatures"]
+    retry, _ = _bind(tmp_path, second, "wake-b")
+    assert retry["transition_chain"] == accepted["transition_chain"]
+    save_bindings(tmp_path, {"bindings": {"target": binding}})
+    repaired = _wake(tmp_path, retry, T0 + 120)
+    [(kind, offset, line)] = repaired.events
+    assert (kind, offset) == ("interrupted_main_turn", None) and address in line and not repaired.gaps
+    assert not _wake(tmp_path, repaired.boundary, T0 + 180).events
+
+
 @pytest.mark.parametrize("case", ["telegram-bridge", "other-transport", "late-answer-copy", "card-press-copy",
                                   "project-chat-number", "telegram-at-a-project-number",
                                   "telegram-reply-given-that-project", "telegram-reply-kept-in-its-conversation"])
@@ -1481,7 +1514,6 @@ def test_a_turn_outside_mains_own_chat_is_named_as_its_opening_row_reads_in_main
     from ouroboros.projects_registry import create_project
     from ouroboros.tools.chronicle import _memory_read
     from ouroboros.tools.registry import ToolContext
-    from tests._dialogue import confirm_first_use
 
     confirm_first_use(tmp_path)
     tid, chat, words = "fixturetg001", 424242, "Please finish the synthetic report from my phone."
@@ -1517,23 +1549,20 @@ def test_a_turn_outside_mains_own_chat_is_named_as_its_opening_row_reads_in_main
 
 
 def test_one_wake_reads_the_room_rule_once_whatever_the_number_of_opening_rows_it_judges(tmp_path, monkeypatch):
-    """Review round 3 (N2): a wake judging one, two or three Telegram turns outside Main's own chat reads the
-    reservations the room rule decides by (``project_admission.reserved_rooms``) the same number of times: once, at its
-    first such row (``RoomRuleRead``), never once per row. Each turn is still named."""
+    """One strict check of all reservations at the first opening that needs it, even for three Telegram turns."""
     from ouroboros import project_admission
-    from tests._dialogue import confirm_first_use
 
     confirm_first_use(tmp_path)
-    reads, real = [], project_admission.reserved_rooms
-    monkeypatch.setattr(project_admission, "reserved_rooms", lambda *a, **k: reads.append(1) or real(*a, **k))
+    reads, real = [], project_admission.validated_registry
+    monkeypatch.setattr(project_admission, "validated_registry", lambda *a, **k: reads.append(k["identity_only"]) or real(*a, **k))
     counts = []
     for n in range(3):
         _main_turn(tmp_path, f"fixturetg00{n}", f"Please finish synthetic report {n}.", cmid=f"tg:424242:{70 + n}",
                    chat=424242, source="skill:telegram", metadata={"work_kind": "owner"})
         reads.clear()
         assert len(_main_lines(_wake(tmp_path, None, T0))) == n + 1
-        counts.append(len(reads))
-    assert counts[0] == counts[1] == counts[2], counts
+        counts.append(list(reads))
+    assert counts == [[True]] * 3
 
 
 def _admitted_turn(root, task_id, words, *, when):
@@ -1559,6 +1588,22 @@ def _admitted_task(task_id, words, ref):
                          "origin_message_text": words},
             "_execution_owner": {"kind": "direct", "task_id": task_id, "task_attempt": 1, "lane": "conversation",
                                  "executor": "worker"}}
+
+
+def test_interruption_before_the_origin_stub_keeps_the_admitted_chat_in_safety(tmp_path):
+    from ouroboros.task_carrier import admitted_opening
+
+    confirm_first_use(tmp_path)
+    task, address = _admitted_turn(tmp_path, "early", "Check the report.", when=T0 - 300)
+    _write(tmp_path, "early", status="failed", reason_code="task_exception", updated_at=_iso(T0 - 30),
+           **admitted_opening(task, {}, {}))
+    _chat(tmp_path, _summary("early", T0 - 10, status="failed", chat_id=777))
+    seen = wake.observe_wake(tmp_path, boundary=None, since=T0 - 60, now=T0, safety_mask=str)
+    [line] = _main_lines(seen)
+    assert address in line
+    [report] = [data for kind, data in seen.safety_rows if kind == "interrupted_main_turn"]
+    assert report["origin"]["room"] == 1 and report["origin"]["interruption"]["cause"] == "task_exception"
+    assert "chat_id" not in read_result(tmp_path, "early")
 
 
 @pytest.mark.parametrize(("case", "kept", "cause"), [
@@ -2154,14 +2199,14 @@ def test_a_registry_lost_beside_its_witness_leaves_a_reserved_chats_opening_row_
         tmp_path, damage):
     """A physical chat bearing a Project's number keeps the Telegram bridge's owner row in Main and a typed row in
     that Project. While the registry is missing or unreadable beside its surviving commit witness, the room rule's one
-    strict reservations read (``project_admission.reserved_rooms``) proves neither: no turn there becomes Main or
+    strict reservations read proves neither: no turn there becomes Main or
     absent, each is a gap the next wake asks again. The registry back, the bridge's turn is named with its row, which
     Main's own reader returns, and the Project's turn is not; nothing is sent, retried or started."""
     from ouroboros.project_registry_recovery import registry_path, witness_path
     from ouroboros.projects_registry import create_project
     from ouroboros.tools.chronicle import _memory_read
     from ouroboros.tools.registry import ToolContext
-    from tests._dialogue import chat_rows, confirm_first_use
+    from tests._dialogue import chat_rows
 
     confirm_first_use(tmp_path)
     chat = create_project(tmp_path, "fixture-project", name="Fixture project")["chat_id"]
@@ -2526,6 +2571,22 @@ def test_a_transition_takes_the_position_of_the_row_that_announced_it_once(tmp_p
     assert "no chat row in this window" not in second.full_text()
     assert "- task kid Done" in _lines(second)[1]
     assert "On the reviewed version" not in second.full_text()
+
+
+def test_delayed_host_facts_cannot_announce_another_attempt(tmp_path):
+    # A delayed post-task callback still holds its own attempt after a crash retry settled.
+    for tid in ("older", "published"):
+        _write(tmp_path, tid, status="completed", updated_at=_iso(T0 - 9000), task_attempt=2)
+        ds.append(tmp_path, "chat", _summary(
+            tid, T0 - 60, summary_kind="host_task_facts", task_attempt=0, outcome="Working", outcome_final=False,
+            chat_id=777))
+    current = ds.append(tmp_path, "chat", _summary(
+        "published", T0 - 20, summary_kind="terminal_root_projection", terminal_time={"attempt": {"task_attempt": 2}},
+        outcome="Done", outcome_final=True))
+    seen = wake.observe_wake(tmp_path, boundary=None, since=T0 - 300, now=T0, safety_mask=str)
+    [(kind, offset, line)] = seen.events
+    assert (kind, offset) == ("task_terminal", current.seq) and "task published Done" in line
+    assert seen.safety_rows[0][1]["origin"] == {"room": 1}
 
 
 @pytest.mark.parametrize("announced", [True, False], ids=["chat-row", "task-result"])
@@ -2961,7 +3022,7 @@ def test_partial_old_inventory_upgrades_with_explicit_coverage_gap(tmp_path):
 
 def test_wake_scan_reads_each_result_and_project_registry_once(tmp_path, monkeypatch):
     from collections import Counter
-    from ouroboros import projects_registry as projects, store, task_store
+    from ouroboros import project_admission, store, task_store
 
     total = 240
     for index in range(total):
@@ -2981,10 +3042,13 @@ def test_wake_scan_reads_each_result_and_project_registry_once(tmp_path, monkeyp
 
     monkeypatch.setattr(task_store, "_decode", decode)
     monkeypatch.setattr(store.Txn, "body_text", body_text)
-    monkeypatch.setattr(projects, "list_reserved_projects", lambda _root: project_reads.append(True) or [
-        {"id": "p1", "name": "Project", "chat_id": 42, "lifecycle": "active"}])
+    (tmp_path / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "p1", "name": "Project", "chat_id": 42, "lifecycle": "active"}]}), encoding="utf-8")
+    read = project_admission.read_document
+    monkeypatch.setattr(project_admission, "read_document", lambda source: project_reads.append(True) or read(source))
     observed = _wake(tmp_path, None, T0)
     assert len(observed.events) == total
+    assert all("in project Project" in line for _, _, line in observed.events)
     assert len(reads) == total and set(reads.values()) == {1}
     assert project_reads == [True]
 

@@ -7,6 +7,7 @@ import re
 from collections import Counter
 
 from ouroboros.chat_chain import context_address
+from ouroboros.projects_registry import RoomResolver
 from ouroboros.task_carrier import ADMITTED_OPENING_REF
 
 INTERRUPTED_PROJECT_TURN = "interrupted_project_turn"
@@ -221,7 +222,31 @@ def _notice_words(row):
     return phrase(notice["code"], notice["template"], **{**values, "title": "Task"})[0]
 
 
-def safety_event(kind, row, result, *, fact, now, accounts):
+def announcement_status(row, result, *, standalone=False):
+    """Qualify a worker's preliminary report or a disagreement with the stored lifecycle."""
+    announced, stored = row.get("status"), result.get("status")
+    outcome = f", outcome {row['outcome']}" if row.get("outcome") else ""
+    if standalone or (not result and row.get("outcome_final") is False):
+        provisional = "provisional " if row.get("outcome_final") is False else ""
+        return f"{provisional}announcement ({announced or 'status unknown'}{outcome})"
+    if not announced or not stored or announced == stored:
+        return ""
+    return f"result {stored} (announcement {announced}{outcome})"
+
+
+def separate_attempts(row, result):
+    """A late announcement and a still-running attempt share only the task id."""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    old, current = recorded_attempt(row), recorded_attempt(result)
+    if old is None or current is None or old == current:
+        return None
+    room = f" in room {row['chat_id']}" if type(row.get("chat_id")) is int else ""
+    return (f"attempt {old} {announcement_status(row, {}, standalone=True)}{room}",
+            f"current attempt {current} result {result.get('status') or 'unknown'}")
+
+
+def safety_event(kind, row, result, *, fact, now, accounts, project=None):
     """Capture the inputs to the visible lines, *before* any preview, whitespace fold or embedded quote."""
     from ouroboros.consciousness_standing import _answered_card_line, _card_line, _closed_card_line, safety_project_label
     from ouroboros.owner_source import recognized_speech
@@ -255,15 +280,33 @@ def safety_event(kind, row, result, *, fact, now, accounts):
         return _dialogue_event(kind, row, accounts, speech)
     if kind in {"task_error", "host_notice"}:
         return {"text": _notice_words(row), "task": task, "room": row.get("chat_id")}
-    if kind == "presence_observation" or meta.get("presence_unknown_outcome"):
+    interrupted = kind in (INTERRUPTED_MAIN_TURN, INTERRUPTED_PROJECT_TURN)
+    if interrupted:
+        result = _observed_turn(result)
+    parts = separate_attempts(row, result) if not fact and kind in {"task_terminal", "direct_turn_summary"} else None
+    if parts:
+        row = {}  # Only the current attempt owns the summary, parent and route below.
+    project_room = None
+    hint = fact.get("project_announcement") if fact else row.get("project_id")
+    if (project and (project.project_id or project.error)) or hint:
+        project_room = safety_project_label((project.reservation or {}).get("chat_id") if project else None)
+    if kind == "presence_observation" or isinstance(meta.get("presence_unknown_outcome"), dict):
         retained = kind == "presence_observation"
         event = _record(row.get("source_event") if retained else presence.get("event"))
         recovery = _record(row.get("presence_recovery")) if retained else retained_turn_facts(result, task)
         out = _arrival(row, event, (row.get("source_text") if retained else presence.get("observed_text")) or "", {})
-        out["facts"]["interrupted_presence"] = _fields(recovery,
+        turn = _fields(recovery,
             "code turn_ref recorded_status reason_code source_event_id work_ref status_reconciled_from")
         if event.get("source_event_id"):
-            out["facts"]["interrupted_presence"].setdefault("source_event_id", event["source_event_id"])
+            turn.setdefault("source_event_id", event["source_event_id"])
+        if not retained:
+            # The announcement may be in a different room, or absent. The turn owns the event.
+            out["room"] = result.get("chat_id")
+            if project_room:
+                turn["project"] = project_room
+        out["facts"]["interrupted_presence"] = turn
+        if parts:
+            turn["attempts"] = "; ".join(parts)
         if unknown := recovery.get("uncertainty"):
             out["facts"]["uncertainty"] = (_fields(unknown, "source error_kind operation_id")
                                            if isinstance(unknown, dict) else str(unknown))
@@ -271,7 +314,6 @@ def safety_event(kind, row, result, *, fact, now, accounts):
         if result.get("wake_summary"):
             out["facts"]["own_summary"] = result["wake_summary"]
         return out
-    project = row.get("project_id") or result.get("project_id")
     from ouroboros.consciousness_authority import FOCUS_ROUTE_FIELDS, FOCUS_TRANSPORT_KEY
     from ouroboros.dialogue_provenance import presence_provenance_from_task
 
@@ -280,19 +322,26 @@ def safety_event(kind, row, result, *, fact, now, accounts):
     origin.update(_fields(_record(meta.get(FOCUS_TRANSPORT_KEY) or focus.get("transport")), route))
     origin.update(_fields(presence_provenance_from_task(result) or _record(row.get("presence_provenance")),
                           route + " place_id source_event_id"))
-    room = result.get("chat_id", row.get("chat_id"))
+    room = result.get("chat_id", None if interrupted else row.get("chat_id"))
     if room is not None:
         origin["room"] = room
-    if project:
-        origin["project"] = safety_project_label(project)
+    if project_room:
+        origin["project"] = project_room
     if parent := result.get("parent_task_id") or row.get("parent_task_id"):
         origin["parent"] = parent
     origin.update(_fields(meta, "presence_outcome presence_work_ref"))
-    if kind in (INTERRUPTED_MAIN_TURN, INTERRUPTED_PROJECT_TURN):
-        origin["interruption"] = {"kind": kind, "cause": _technical_cause(_observed_turn(result))}
+    if interrupted:
+        origin["interruption"] = {"kind": kind, "cause": _technical_cause(result)}
     # Keep the work tuple's title slot empty. Even an explicit title or a Continue
     # can be clipped before masking. Its opening is not the author's report.
-    return {"task": task, "title": "", "status": row.get("outcome") or result.get("status") or row.get("status"),
+    if fact:
+        # A worker can already record "completed" while its synthesis still reads "Working".
+        status = fact.get("announced_outcome") or result["status"]
+    elif parts:
+        status = "; ".join(parts)
+    else:
+        status = announcement_status(row, result) or row.get("outcome") or result.get("status") or row.get("status")
+    return {"task": task, "title": "", "status": status,
             "origin": origin, "text": result.get("wake_summary") or ""}
 
 
@@ -408,7 +457,7 @@ def link_wake_events(rows, events, chat_rows, heard, results):
 
 
 class TransitionUnreadable(Exception):
-    """A conversation root ended technically, but a fact deciding its line cannot be read now (``fact``: its project
+    """A task ended, but a fact deciding its line cannot be read now (``fact``: its project
     binding, whether a move took it; its opening row or the reservations deciding that row's rooms): unknown, never
     absent, so the accepting wake asks that one transition again (``consciousness_wake.observe_wake``); no task is
     retried."""
@@ -491,11 +540,11 @@ def _registered_end(root, task_id, result, registry=None):
     return bool(answer.get("ended_by"))
 
 
-def _binding(root, task_id):
+def _binding(root, task_id, snapshot=None):
     from ouroboros.projects_registry import project_binding_for_task
 
     try:
-        return project_binding_for_task(root, task_id, strict=True) or {}
+        return project_binding_for_task(root, task_id, strict=True, bindings_snapshot=snapshot) or {}
     except Exception as exc:  # unreadable is not evidence either way: the caller names the gap and asks again
         raise TransitionUnreadable("project binding", type(exc).__name__) from exc
 
@@ -514,7 +563,7 @@ def _turn_facts(result, task_id):
     return title, continuing, authored
 
 
-def interrupted_turn(root, task_id, result, projects, when, room_rule=None, registry=None):
+def interrupted_turn(root, task_id, result, project, when, room_rule=None, registry=None):
     """``(kind, line)`` for a conversation root's technical end, ``("", "")`` for anything else: its cause, judged once
     on the observed turn (``_observed_turn`` only adds a direct turn's own facts), and its project binding, read once,
     decide for both moved Project work (``interrupted_project_turn``) and my human's unmoved Main turn
@@ -523,15 +572,16 @@ def interrupted_turn(root, task_id, result, projects, when, room_rule=None, regi
     line cannot be read now."""
     if not (cause := _ended_root(_observed_turn(result), task_id)) or _registered_end(root, task_id, result, registry):
         return "", ""
-    binding = _binding(root, task_id)
-    if line := interrupted_project_turn(root, task_id, result, projects, when, binding, cause):
+    binding = project.binding if project else _binding(root, task_id)
+    name = project.name if project else binding.get("project_id")
+    if line := interrupted_project_turn(root, task_id, result, name, when, binding, cause):
         return INTERRUPTED_PROJECT_TURN, line
     if line := interrupted_main_turn(root, task_id, result, when, binding, cause, room_rule):
         return INTERRUPTED_MAIN_TURN, line
     return "", ""
 
 
-def interrupted_project_turn(root, task_id, result, projects, when, binding, cause):
+def interrupted_project_turn(root, task_id, result, name, when, binding, cause):
     """The technical end (``cause``) of a conversation's root that a recorded move took into a project: its
     ``binding``'s ``placement_admission`` for that same project (``project_placement``), which a room's own admission
     bind never writes. The placement decides, whatever carried the attempt; never an unmoved turn."""
@@ -541,7 +591,7 @@ def interrupted_project_turn(root, task_id, result, projects, when, binding, cau
 
     title, continuing, authored = _turn_facts(result, task_id)
     place = _place_reply(root, result, task_id)
-    name = json.dumps(str(projects.get(project, project)), ensure_ascii=False)
+    name = json.dumps(name, ensure_ascii=False)
     destination = binding.get("project_chat_id")
     admitted = _record(placement.get("project")).get("chat_id")
     # Never the task's original chat for a missing or damaged project address: only a project room is this answer's.
@@ -624,16 +674,36 @@ class _WakeRead:
 
 
 class RoomRuleRead(_WakeRead):
-    """What the room rule decides opening rows by (``_opening_row``): the reservations
-    (``project_admission.reserved_rooms``) and one strict resolver over them."""
+    """Check every identity once against the wake's original document, never a display subset."""
+
+    def __init__(self, root, projects=None):
+        super().__init__(root)
+        self.projects = projects
 
     def _load(self):
-        from ouroboros.project_admission import reserved_rooms
-        from ouroboros.projects_registry import RoomResolver
+        from ouroboros.consciousness_standing import WakeProjects
+        from ouroboros.room_membership import HistoryReservations
 
-        reserved = reserved_rooms(self.root)
-        return ({room["chat_id"] for room in reserved},
-                RoomResolver(self.root, strict=True, reserved={room["id"]: room for room in reserved}))
+        rows = (self.projects or WakeProjects(self.root, set())).reservations()
+        return HistoryReservations(rows)
+
+    def for_row(self, row):
+        from ouroboros.room_membership import reply_keys
+
+        index = self()
+        chats = index.by_chat.keys()
+        rooms = _OpeningRooms.for_tasks(self.root, reply_keys(self.root, row), reserved=index.by_id, history_chats=chats)
+        # Setting RoomResolver.index would also switch off the strict check of a binding's own task id.
+        rooms.reservations = index
+        return chats, rooms
+
+
+class _OpeningRooms(RoomResolver):
+    """Borrow both history indexes. Keep strict binding keys even for rooms whose launch route is broken."""
+
+    def home_reservations(self, chat_id):
+        home = self.reservations.room(chat_id)
+        return [home] if home else []
 
 
 class RegistryRead(_WakeRead):
@@ -659,7 +729,7 @@ def _opening_row(root, ref, room_rule):
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.project_dialogue import resolve_owner_message_source
-    from ouroboros.room_membership import row_rooms
+    from ouroboros.room_membership import OpeningUnavailable, row_rooms
 
     try:
         row = resolve_owner_message_source(root, ref)
@@ -668,8 +738,11 @@ def _opening_row(root, ref, room_rule):
         address, room = row_address(row), _record(row.get("reply_to")).get("telegram_room_chat_id")
         if type(room) is int and room > 0:
             return format_address(address), False
-        projects, rooms = room_rule()
-        return format_address(address), WEB_UI_CHAT_ID in row_rooms(address["chat_id"], row, projects, rooms)
+        projects, rooms = room_rule.for_row(row)
+        shown = WEB_UI_CHAT_ID in row_rooms(address["chat_id"], row, projects, rooms)
+        if not shown and WEB_UI_CHAT_ID in rooms.reply_gaps:
+            raise OpeningUnavailable("Main membership depends on an unreadable Reply")
+        return format_address(address), shown
     except Exception as exc:
         raise TransitionUnreadable("opening row", type(exc).__name__) from exc
 
