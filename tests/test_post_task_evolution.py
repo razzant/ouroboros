@@ -221,6 +221,42 @@ def test_evolution_owner_stopped_blocks_post_task_rearm(tmp_path, monkeypatch):
     assert not (tmp_path / "state" / "post_task_evolution_request.json").exists()
 
 
+def test_evolution_owner_stopped_does_not_pay_for_the_promotion_question(tmp_path, monkeypatch):
+    """#6668 defect 2, the worker side of the owner-stop fix tested above: with the
+    envelope on, ``maybe_promote`` looks at the durable ``evolution_owner_stopped``
+    sentinel and the drive's saved stop BEFORE ``_decide_promotion`` — an owner-
+    stopped evolution never pays for the chooser's model call."""
+    monkeypatch.setenv("OUROBOROS_POST_TASK_EVOLUTION", "true")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    monkeypatch.setattr(config, "get_post_task_evolution_cadence", lambda: "llm")
+    asked = []
+    monkeypatch.setattr(pte, "_decide_promotion", lambda *a, **k: asked.append(a) or {
+        "promote": False, "objective": "", "requires_plan_review": True, "backlog_id": ""})
+    env = types.SimpleNamespace(drive_root=tmp_path)
+    task = {"type": "task", "id": "t1"}
+
+    # The durable owner-stop sentinel: the chooser is never asked.
+    import supervisor.state as st
+    monkeypatch.setattr(st, "load_state",
+                        lambda: {"owner_chat_id": 7, "evolution_owner_stopped": True,
+                                 "evolution_mode_enabled": False})
+    assert pte.maybe_promote(env, task, None) is None
+    assert asked == [], "an owner-stopped evolution does not pay for the promotion question"
+
+    # The sentinel off but a stop saved on the drive (the campaign's stop_intent):
+    # likewise — the saved stop is looked at too.
+    monkeypatch.setattr(st, "load_state",
+                        lambda: {"owner_chat_id": 7, "evolution_owner_stopped": False,
+                                 "evolution_mode_enabled": False})
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "evolution_campaign.json").write_text(json.dumps({
+        "status": "stopped",
+        "stop_intent": {"at": "2026-12-31T00:00:00Z", "source": "owner", "reason": "owner stop"},
+    }), encoding="utf-8")
+    assert pte.maybe_promote(env, task, None) is None
+    assert asked == [], "a stop saved on the drive spares the chooser too"
+
+
 def test_post_task_apply_still_defers_when_already_enabled(tmp_path, monkeypatch):
     """The pre-existing 'already enabled' guard is NOT stolen by the new owner-stop guard:
     with evolution running (enabled True, NO owner-stop flag) apply DEFERS (returns False)
