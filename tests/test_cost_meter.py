@@ -68,6 +68,66 @@ def test_the_meter_counts_one_lock_acquisition_however_contended(tmp_path, conte
     assert counts.get("lock_acquired") == 1 and (counts.get("os_open:lock", 0) > 1) is contended, counts
 
 
+def test_registry_io_counts_payload_and_successful_publication_only(tmp_path, monkeypatch):
+    from ouroboros import artifact_storage, project_registry_recovery as recovery, utils
+    from ouroboros.temp_sweep import atomic_temp_path
+
+    primary, witness = recovery.registry_path(tmp_path), recovery.witness_path(tmp_path)
+    stage, refused = atomic_temp_path(primary), atomic_temp_path(witness)
+    body = b'{"projects":[{"pinned":false}]}'
+    edited = body.replace(b"false", b"true ")
+    write = os.write
+
+    def short_write(fd, data):
+        return write(fd, data[:4] if data == body else data)
+
+    def clone(source, destination):
+        if destination == refused:
+            return False
+        assert source == witness
+        destination.write_bytes(body)  # stand in for a successful clone even without APFS
+        return True
+
+    def publish():
+        utils.write_bytes_atomic(witness, body, fsync=True)
+        assert witness.read_bytes() == body
+        assert artifact_storage.clone_file(witness, stage)
+        assert not artifact_storage.clone_file(witness, refused)
+        assert stage.read_bytes() == body
+        with stage.open("r+b", buffering=0) as stream:
+            stream.seek(body.index(b"false"))
+            assert os.write(stream.fileno(), b"true ") == 5
+            stream.seek(0)
+            assert stream.read() == edited
+        with pytest.raises(FileNotFoundError):
+            os.replace(refused, primary)
+        os.replace(stage, primary)
+        assert primary.read_bytes() == edited
+        lock = os.open(primary.with_name("projects.json.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            assert os.write(lock, b"cert") == 4
+            os.lseek(lock, 0, os.SEEK_SET)
+            assert os.read(lock, 4) == b"cert"
+        finally:
+            os.close(lock)
+
+    monkeypatch.setattr(os, "write", short_write)
+    monkeypatch.setattr(artifact_storage, "clone_file", clone)
+    with CostMeter(tmp_path, registry_io=True) as meter:
+        tagged("save", publish)
+    counts = meter.snapshot("save")["counts"]
+    assert {k: v for k, v in counts.items() if k.startswith("registry_")} == {
+        "registry_read_bytes": 4 * len(body), "registry_update_reads": len(body),
+        "registry_write_bytes": len(body) + 5, "registry_replaces": 1,
+        "registry_clone_attempts": 2, "registry_clones": 1, "registry_clone_bytes": len(body),
+    }
+    with CostMeter(tmp_path) as ordinary:
+        tagged("save", publish)
+    counts = ordinary.snapshot("save")["counts"]
+    assert counts["read_bytes:root"] == 3 * len(body)
+    assert not any(k.startswith("registry_") for k in counts)
+
+
 def test_the_meter_counts_stored_dialogue_rows_decoded_and_no_other_json(tmp_path):
     """``rows_decoded`` is the stored dialogue row bodies a boundary decodes; any other JSON is not a row."""
     from ouroboros import dialogue_store
