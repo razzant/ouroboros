@@ -674,10 +674,10 @@ def test_a_move_beside_a_granted_warm_return_leaves_its_folder_until_this_execut
                          running=env.workers.RUNNING, pending=env.workers.PENDING)
     assert project_binding_for_task(tmp_path, "sleeper")["project_id"] == "new-room"
     ungranted = {key: value for key, value in task.items() if key != "_budget_pause_resume"}
-    assert execution_placement(tmp_path, ungranted) and queued_lane_folders(tmp_path, ungranted) != wait_folders(task)
+    assert execution_placement(tmp_path, ungranted) and queued_lane_folders(tmp_path, ungranted)[0] != wait_folders(task)
 
     assert refresh_pending_placement(tmp_path, task) and task["project_id"] == "new-room"
-    assert queued_lane_folders(tmp_path, task) == wait_folders(task) and sc.accepted_owner_ids(env.q) == {"sleeper"}
+    assert queued_lane_folders(tmp_path, task) == (wait_folders(task), "") and sc.accepted_owner_ids(env.q) == {"sleeper"}
     inbox = []
     _idle_worker(env.workers, inbox)
     env.workers.assign_tasks()

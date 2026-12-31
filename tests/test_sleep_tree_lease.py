@@ -17,10 +17,9 @@ from types import SimpleNamespace
 import pytest
 
 from tests._budget_pause_exact_helpers import (
-    _fast_hold, _idle_worker, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx, cold_park,
+    IN_PLACE, _delegated, _fast_hold, _idle_worker, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx, cold_park,
 )
 
-IN_PLACE = {"workspace_kind": "git", "strategy": "in_place"}
 DIRECT = {"workspace_kind": "directory", "strategy": "direct"}
 
 
@@ -69,16 +68,6 @@ def _eligible(queue, workers, task):
 def _writing(root, workers, task_id, tree):
     """A running native child in the middle of a write: its tool call is handed off and unreturned."""
     return _run(workers, _task(root, task_id, tree=tree, launch_handoffs={"op-1": {"tool": "write_file"}}))
-
-
-def _delegated(root, task_id, folder, ref, *, tree="", run_id="run-1", **engine):
-    """An engine run of ``task_id`` open in custody and working in ``folder`` as ``ref`` says. Call it to prove its end."""
-    from ouroboros import delegate_custody as custody
-
-    assert custody.record_started(root, custody.RunCustody(
-        run_id=run_id, task_id=task_id, root_task_id=tree or task_id, route_id="fake", invocation_id=f"{run_id}-start",
-        execution_root=str(folder), target_root=str(folder), resource_ref=ref, **engine))
-    return lambda: custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": task_id, "state": "succeeded"})
 
 
 def _admission(rows):
@@ -381,7 +370,7 @@ def test_a_payers_custody_is_read_wherever_a_row_names_it_and_its_damage_holds_o
 
 def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_custody_once(tmp_path, monkeypatch):
     """#6932: with no worker free nothing is chosen, yet the queue says whom a work waits for, with that tree's Project.
-    Custody that stands as read costs no parsing and no look at its folders; its change shows at the next tick."""
+    Custody that stands as read costs no parsing or spelling lookup. File IDs can change independently."""
     from ouroboros import delegate_custody_current, project_lease
     from supervisor import dispatch_choice
 
@@ -390,7 +379,15 @@ def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_cu
     shared, desk = _folder(tmp_path), tmp_path / "desk"
     desk.mkdir()
     _run(workers, {**_task(tmp_path, "author", project="writers"), "workspace_root": str(desk)})
-    prove_its_end = _delegated(tmp_path, "author", shared, IN_PLACE)
+    alias = str(tmp_path / "alias")
+    ids = {shared: (1, 2), alias: (1, 2)}
+
+    def read_id(path):
+        assert not queue._queue_lock._is_owned()
+        return ids.get(str(path))
+
+    monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", read_id)
+    prove_its_end = _delegated(tmp_path, "author", alias, IN_PLACE)
     workers.PENDING.append(_task(tmp_path, "foreign", status="scheduled"))
     _idle_worker(workers, [])
     workers.WORKERS[0].busy_task_id = "author"
@@ -409,6 +406,10 @@ def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_cu
     counted(project_lease, "spell_folders")
     said = {"foreign": {"lane": "folder", "task_id": "author", "project_id": "writers", "folder": shared}}
     assert [waits() for _tick in range(4)] == [said] * 4
+    ids[alias] = (1, 3)
+    assert not waits()
+    ids[shared] = (1, 3)
+    assert waits() == said
     assert calls == ["_decode_all", "spell_folders"]
     assert prove_its_end()
     calls.clear()
@@ -450,7 +451,7 @@ def test_only_a_run_or_start_that_may_write_the_folder_itself_holds_it(tmp_path,
 
 
 def test_unreadable_custody_holds_only_the_work_that_wants_a_folder(tmp_path, monkeypatch):
-    from ouroboros import delegate_custody_current
+    from ouroboros import delegate_custody_current, project_lease
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
@@ -469,5 +470,6 @@ def test_unreadable_custody_holds_only_the_work_that_wants_a_folder(tmp_path, mo
         workers.WORKERS[0].busy_task_id = None
         workers.assign_tasks()
         assert len(sent) == 1, "nothing proves the folder free yet"
+        assert project_lease._WRITERS[""]["error"] is True  # a traceback would keep all preceding failures alive
     workers.assign_tasks()
     assert [task["id"] for task in sent] == ["folderless", "writer"], "one good reading is enough"

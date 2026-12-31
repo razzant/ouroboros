@@ -16,6 +16,9 @@ from ouroboros.projects_registry import (
     bind_task_to_project, create_project, get_project, project_binding_for_task, update_project,
 )
 
+from tests._project_conversion_shared import admit_main
+from tests.worker_pool_support import worker
+
 ORIGIN = {"absent": "mid_task_no_origin"}
 from tests.test_swarm_host_admission import host  # noqa: E402, F401
 
@@ -391,8 +394,6 @@ def test_live_memory_reads_follow_binding_without_reloading_or_rescoping(runtime
 
 
 def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_path, monkeypatch):  # noqa: F811
-    from tests.test_main_project_consistency import admit_main
-    from tests.test_project_hold_recovery import worker
     from supervisor import workers
 
     task = admit_main(host, tid="one")
@@ -422,9 +423,7 @@ def test_moved_work_never_starts_in_a_folder_a_delegated_run_writes(host, tmp_pa
     unsent and unmarked, until that run's proven end; then it starts there."""
     from ouroboros import project_placement
     from supervisor import dispatch_choice, workers
-    from tests.test_main_project_consistency import admit_main
-    from tests.test_project_hold_recovery import worker
-    from tests.test_sleep_tree_lease import IN_PLACE, _delegated
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
 
     task, folder, ends = admit_main(host, tid="one"), tmp_path / "destination", []
     folder.mkdir()
@@ -482,8 +481,7 @@ def test_real_admission_never_adopts_shared_origin(host):  # noqa: F811
 
 
 def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, monkeypatch):  # noqa: F811
-    from tests.test_main_project_consistency import admit_main
-    from tests.test_project_hold_recovery import resume_after_app_stop, worker
+    from tests.test_project_hold_recovery import resume_after_app_stop
     from ouroboros import subagent_worktrees as sw
     from supervisor import queue, workers
 

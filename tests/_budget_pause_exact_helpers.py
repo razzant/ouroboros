@@ -126,6 +126,19 @@ def _save_warm_sleep(root, task_id, *, attempt=1):
     return owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
 
 
+IN_PLACE = {"workspace_kind": "git", "strategy": "in_place"}
+
+
+def _delegated(root, task_id, folder, ref, *, tree="", run_id="run-1", **engine):
+    """An engine run of ``task_id`` open in custody and working in ``folder`` as ``ref`` says. Call it to prove its end."""
+    from ouroboros import delegate_custody as custody
+
+    assert custody.record_started(root, custody.RunCustody(
+        run_id=run_id, task_id=task_id, root_task_id=tree or task_id, route_id="fake", invocation_id=f"{run_id}-start",
+        execution_root=str(folder), target_root=str(folder), resource_ref=ref, **engine))
+    return lambda: custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": task_id, "state": "succeeded"})
+
+
 def _own_start(root, task):
     """The binding ``delegate_start`` records of a task's own run: leaf, order and the task as its worker's context
     states it, never as its queue row does."""

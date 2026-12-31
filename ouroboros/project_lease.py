@@ -215,7 +215,7 @@ def read_spellings(task: Any) -> Dict[str, str]:
         return {}
     folders = list(wait_folders(task))
     if _is_lane_occupant(task):
-        folders += [recorded_folder(task), _admitted_room(task)]
+        folders += [recorded_folder(task), _admitted_room(task), moved_turn_room(task)]
     return folder_spellings(dict.fromkeys(folders))
 
 
@@ -298,7 +298,7 @@ def read_writers(queue: Any, *, keep: bool = False) -> Dict[str, Dict[str, Any]]
     """Who may write a folder through a delegated run (``writer_rows``): a reading ``{stamp, rows, error}`` of the
     custody on the pool's own drive (``""``), on every other a listed row pays from (``_payer``) and on any that last
     named a writer, whether or not a row still names it. Q is taken only to copy or keep. The reading waits for no
-    lock, and custody that stands as last read is neither parsed nor its folders looked up again. A drive that cannot
+    lock. Unchanged custody reuses the rows, but a mount can change without a custody write. A drive that cannot
     answer keeps its last rows beside its ``error`` (``candidate_is_leasable``); another install's is never read.
     ``keep`` is the chooser's, on its one thread: every look at the lanes counts what it kept (``lane_holders``).
     A launch reads for itself alone."""
@@ -318,6 +318,13 @@ def read_writers(queue: Any, *, keep: bool = False) -> Dict[str, Dict[str, Any]]
             rows = last["rows"] if runs is None else writer_rows(runs, starts)
             if rows and runs is not None:
                 spell_folders(rows)
+            elif rows and not queue._queue_lock._is_owned():
+                # Don't mutate the chooser's rows from a launch. A synchronous inline launch
+                # already holds Q and uses the IDs just read by its chooser.
+                rows = [dict(row) for row in rows]
+                ids = folder_file_ids(row["workspace_root"] for row in rows)
+                for row in rows:
+                    keep_file_ids(row, (row["workspace_root"],), ids)
             readings[drive] = {"stamp": stamp, "rows": rows, "error": None}
         except StoreForeign:
             continue
@@ -326,7 +333,9 @@ def read_writers(queue: Any, *, keep: bool = False) -> Dict[str, Dict[str, Any]]
     if keep:
         with queue._queue_lock:
             _WRITERS.clear()
-            _WRITERS.update(readings)
+            # A traceback here would retain this frame and every preceding failed reading.
+            _WRITERS.update({drive: {**read, "error": True if read["error"] is not None else None}
+                             for drive, read in readings.items()})
     return readings
 
 
@@ -408,10 +417,11 @@ def _pooled(item: Any) -> bool:
 
 
 def moved_turn_room(task: Any) -> str:
-    """The folder of a chat turn the mind took to the background (``continue_in_background``): its room's
-    (``workspace_admission.room_lens_applies``), which only its admission names; ``""`` for any other row."""
+    """The room folder a detached turn will use. If the first bind failed, its worker
+    retries with the opening choice. A bound choice, even No folder, takes priority."""
     from ouroboros.project_admission import admitted_folder
     from ouroboros.workspace_admission import room_lens_applies
+    from supervisor.conversation_lane import PREPARE_KEY
 
     task = _as_task(task)
     if not _is_lane_occupant(task):
@@ -419,7 +429,11 @@ def moved_turn_room(task: Any) -> str:
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if not (task.get("detached_at") or metadata.get("detached_at")) or not room_lens_applies(task):
         return ""
-    return admitted_folder(task.get("_project_admission"), _task_project_id(task)) or ""
+    pid = _task_project_id(task)
+    folder = admitted_folder(task.get("_project_admission"), pid)
+    if folder is None and isinstance(seed := task.get(PREPARE_KEY), dict):
+        folder = admitted_folder(seed.get("project"), pid)
+    return folder or ""
 
 
 def _at_work(item: Any) -> bool:

@@ -568,13 +568,9 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int,
 def _observe_lanes(queue: Any, remaining: float, invalid_ids: set, *, place: bool = True) -> None:
     """Off Q, before the chooser considers folders and only while a pooled row could start: re-observe live folder IDs
     and, when such a row may want a folder, who may still write one through a delegated run (``read_writers``).
-    Without a ``place`` for one nothing is chosen, and only those writers are read."""
+    Without a ``place``, refresh the first waiting folder's aliases for display without walking the rest."""
     from ouroboros.project_lease import (
-        folder_file_ids,
-        folders_to_refresh,
-        keep_file_ids,
-        may_want_folder,
-        read_writers,
+        folder_file_ids, folders_to_refresh, keep_file_ids, may_want_folder, moved_turn_room, read_writers, wait_folders,
     )
     from supervisor.conversation_lane import resumes_on_lane
     from supervisor.schedule_occurrence import contention
@@ -585,12 +581,14 @@ def _observe_lanes(queue: Any, remaining: float, invalid_ids: set, *, place: boo
         started = wa._started_projection()
         observed = list(folders_to_refresh(started, pending)) if place else []
         ancestry, children = {}, _Children(started)
-        ready = (may_want_folder(row) for row in pending
+        ready = (row for row in pending
                  if (observed or may_want_folder(row)) and not resumes_on_lane(row)
                  and not wa._candidate_ineligible(queue, row, remaining, children.of(row), holders={}, stat=False,
                                                   ancestry=ancestry, unresolved_invalid_id_set=invalid_ids))
         first = next(ready, None)  # None: no pooled row here could start
-        wanted = first or any(ready)  # the walk ends at the first that wants a folder
+        wanted = first is not None and (may_want_folder(first) or any(map(may_want_folder, ready)))
+        if wanted and not place:
+            observed.append((first, wait_folders(first) or (moved_turn_room(first),)))
     if first is None:
         return
     for reading in read_writers(queue, keep=True).values() if wanted else ():

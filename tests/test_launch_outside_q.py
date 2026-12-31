@@ -613,12 +613,44 @@ def test_a_launch_reads_the_delegated_writers_again_once_it_has_its_claim(env, m
     assert delivered_ids(delivered) == [row["id"]]
 
 
+@pytest.mark.parametrize("initial", [None, (1, 1)], ids=["unreadable", "replaced"])
+def test_launch_checks_writer_alias_after_claim_even_with_unchanged_custody(env, monkeypatch, initial):
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    worker, delivered = install_worker(env, monkeypatch)
+    row, alias = accepted_root(env), env.source.parent / "alias"
+    row.update(workspace_root=str(env.source), workspace_mode="external")
+    ids = {alias: initial, env.source: (1, 2)}
+
+    def read_id(path):
+        assert not queue._queue_lock._is_owned()
+        return ids.get(path)
+
+    monkeypatch.setattr("ouroboros.workspace_admission.directory_file_id", read_id)
+    end = _delegated(env.data, "author", alias, IN_PLACE)
+    release = occupy_lane(env.gen)
+    try:
+        workers.assign_tasks()
+        assert row.get("_launch_claim")
+        ids[alias] = ids[env.source]
+    finally:
+        release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert not delivered_ids(delivered) and worker.busy_task_id is None
+    assert env.row(row["id"]).get("admitted_dispatch") != "possible"
+    assert end()
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [row["id"]]
+
+
 @pytest.mark.parametrize("meanwhile", ["a writer", "the room's folder"])
 def test_a_moved_row_gets_its_new_folder_only_from_a_launch_that_read_it_free(env, monkeypatch, meanwhile):
     """#6932: a row moved to a Project claims its new folder; only its launch binds it, after reading who writes there
     since the choice. A run started there meanwhile, or a room given another folder, leaves the row as it was, its move
     pending, unmarked and unsent; a later pass starts it in the folder its room has then. No store opens under Q."""
     from ouroboros import delegate_custody as custody
+    from ouroboros import project_admission
     from ouroboros.project_placement import move_task_to_project, placement_basis
     from ouroboros.projects_registry import create_project, update_project
 
@@ -630,6 +662,14 @@ def test_a_moved_row_gets_its_new_folder_only_from_a_launch_that_read_it_free(en
                          basis=placement_basis(env.data, row["id"], "room"),
                          running=queue.RUNNING, pending=queue.PENDING)
     under_q = store_opens_under_q(monkeypatch)
+    reads, original = [], project_admission._strict_admission_snapshot
+
+    def snapshot(*args, **kwargs):
+        if queue._queue_lock._is_owned():
+            reads.append(row.get("_launch_claim") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(project_admission, "_strict_admission_snapshot", snapshot)
 
     def unmoved():
         return not row.get("workspace_root") and not row.get("placement_applied_at")
@@ -649,6 +689,7 @@ def test_a_moved_row_gets_its_new_folder_only_from_a_launch_that_read_it_free(en
     assert env.gen.wait_idle(_WAIT_SEC)
     assert delivered_ids(delivered) == [] and worker.busy_task_id is None and env.pending_ids() == [row["id"]]
     assert unmoved() and worker_assignment._unsent(row) is None
+    assert reads == [False, True], "one chooser read and one launch check, no registry read to reserve"
     assert env.row(row["id"]).get("admitted_dispatch") != "possible"
     if meanwhile == "a writer":
         assert custody.emit(env.data, custody.SETTLED, {**late, "state": "succeeded"})

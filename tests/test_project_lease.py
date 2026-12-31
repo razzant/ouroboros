@@ -428,7 +428,8 @@ def test_a_chat_turn_taken_to_the_background_keeps_its_rooms_folder_from_the_nex
     assert candidate_is_leasable(work, lane_holders([], [asleep, {**helper, "_budget_pause": {"reason": "sleep"}}, work]))
     assert not candidate_is_leasable(work, lane_holders([_meta(helper)], [asleep, work]))
     folderless = {**moved, "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": ""}}}
-    assert lane_holders([_meta(folderless)], [work]) == {}
+    folderless["_conversation_prepare"] = {"project": turn["_project_admission"]}
+    assert lane_holders([_meta(folderless)], [work]) == {}, "No folder supersedes the opening folder"
 
 
 def test_two_chat_turns_taken_to_the_background_write_in_their_room_one_after_the_other():

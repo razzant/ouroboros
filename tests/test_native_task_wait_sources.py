@@ -513,7 +513,7 @@ def test_work_never_sleeps_on_a_task_queued_behind_its_own_delegated_writer(tmp_
     before I wait for another work queued there. A wait for work elsewhere, or for that run too, begins at once, and so
     does any once the run ended."""
     from ouroboros.tools.control_task_results import _await_messages
-    from tests.test_sleep_tree_lease import IN_PLACE, _delegated
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
 
     shared, other = str(tmp_path / "shared"), str(tmp_path / "other")
     _child(tmp_path, "sleeper", parent="")
@@ -530,6 +530,32 @@ def test_work_never_sleeps_on_a_task_queued_behind_its_own_delegated_writer(tmp_
     assert json.loads(wait(tasks=["neighbor"], runs=["run-1"]))["reason"] == "sleep_armed"
     assert prove_its_end()
     assert json.loads(wait(tasks=["neighbor"]))["reason"] == "sleep_armed"
+
+
+def test_detached_room_only_blocks_sleep_for_a_direct_writer_in_that_room(tmp_path, monkeypatch):
+    from ouroboros import model_sleep, workspace_admission
+    from tests._budget_pause_exact_helpers import IN_PLACE, _delegated
+
+    shared, alias, other = (str(tmp_path / name) for name in ("shared", "alias", "elsewhere"))
+    monkeypatch.setattr(workspace_admission, "directory_file_id",
+                        lambda path: (1, 2) if str(path) in (alias, shared) else (1, 3))
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "chat", "scheduled", parent="")
+    basis = {"project_id": "room-b", "project": {"working_dir": alias}}
+    _queue(tmp_path, _queued_root("chat", "", _is_direct_chat=True, detached_at=1,
+                                  _conversation_prepare={"project": basis}))
+
+    def wait():
+        ctx = _folder_sleeper(tmp_path, "sleeper", shared)
+        return model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["chat"]), model_sleep.MODE_WARM)
+
+    _delegated(tmp_path, "sleeper", other, IN_PLACE, run_id="other")
+    assert wait()["reason"] == "sleep_armed", "a chat can start beside an ordinary holder"
+    end = _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+    with pytest.raises(ValueError, match="a delegated run of yours still writes"):
+        wait()
+    assert end()
+    assert wait()["reason"] == "sleep_armed"
 
 
 @pytest.mark.parametrize("root_asleep", [False, True])

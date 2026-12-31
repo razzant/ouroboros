@@ -2,12 +2,9 @@
 
 The host retains complete immutable artifact bytes and ordinary run custody. It
 does not make a second execution copy, invent a Git baseline, or apply files itself.
-An in-place Git writer (``workspace="in_place"``, or no ``workspace`` in the starter's own
-private copy: ``placed_workspace``), which works in its starter's folder and so has nothing
-to capture, is recognized and projected here too (with a run that worked in a declared
-remote workspace: ``worked_in_place_block``), as is whether a task's direct writers of a
-folder may still be live. Applying or discarding a copy's
-captured result is ``delegate_folder_delivery``'s.
+It tracks live direct writers and reports in-place Git and remote edits without
+capture (``placed_workspace``, ``worked_in_place_block``). For copies,
+``delegate_folder_delivery`` owns apply and discard.
 """
 from __future__ import annotations
 
@@ -67,17 +64,15 @@ def direct_writer_ended(entry) -> bool:
 
 
 def writes_directly(record) -> bool:
-    """Whether the run of a custody entry, its facts or a start's request writes a folder itself: an ``in_place`` Git
-    writer or a ``direct`` folder run."""
+    """Whether these custody facts or this pending start describe a direct writer."""
     ref = record.get("resource_ref") if isinstance(record, dict) else getattr(record, "resource_ref", None)
-    shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
-    return shape in (("git", IN_PLACE), ("directory", "direct"))
+    return is_in_place_run(record) or (isinstance(ref, dict) and ref.get("workspace_kind") == "directory"
+                                       and ref.get("strategy") == "direct")
 
 
 def direct_writers(runs, starts):
-    """``(name, record, folder)`` of each of these runs and pending starts, whoever asked for it, that writes a folder
-    itself (``writes_directly``) and whose end is not proven (``direct_writer_ended``); ``folder`` is "" where its
-    record names none. A reader, a review's seat among them, and a writer of a private copy are none."""
+    """Yield (name, facts, folder) for direct writers without a proven end, including pending starts.
+    A missing folder is "". Readers and private copies hold nothing."""
     going = ((f"run {rid}", vars(entry)) for rid, entry in runs.items() if not direct_writer_ended(entry))
     for name, record in (*going, *((f"start {row.get('invocation_id') or 'unknown'}", row) for row in starts)):
         if writes_directly(record):
@@ -85,10 +80,8 @@ def direct_writers(runs, starts):
 
 
 def live_direct_writers(root, task_id, target, *, anyone=False) -> list:
-    """Why TASK_ID, or ``anyone``, may still be writing TARGET, read once from current custody: each of its own runs
-    and pending starts that writes a folder itself with no proven end (``direct_writers``) at TARGET, or for TASK_ID at
-    no recorded target. An unreadable read is itself the answer; a run an earlier kill left unreconciled counts only
-    while custody still shows it so."""
+    """Current writers of TARGET for this task or anyone. Include this task's writers
+    whose target is unknown. Unreadable custody itself blocks the start."""
     from ouroboros.delegate_custody_current import open_held_and_pending, task_snapshot
     from ouroboros.workspace_copies import same_directory
 
@@ -621,12 +614,6 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
         temporary.unlink(missing_ok=True)
 
 
-def _settled(path: object) -> Path:
-    from ouroboros import work_domain  # a work folder by its spelling, any other resolved as before
-
-    return work_domain.settle(path)
-
-
 def _files_manifest_ref(product, *, require_source=True):
     files, meta = product.get("files"), product.get("meta")
     source = files.get("manifest") if isinstance(files, dict) else None
@@ -874,6 +861,8 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
     if not entry.settled and entry.terminal_state not in custody.TERMINAL_STATES:
         raise ValueError("the directory run has not completed")
     from ouroboros import delegate_folder_results as results
+    from ouroboros.work_domain import settle  # preserve the spelling of work folders
+
     cap_dir = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id)
     manifest_path = cap_dir / "workspace_patch.json"
     if entry.patch_captured and manifest_path.is_file():
@@ -945,7 +934,7 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
     source_root = entry.resource_ref.get("source_root") or entry.target_root  # a staged folderless input copy
     if (original.get("version") != 1 or not original.get("executionRoot")
             or (normpath(str(original.get("sourceRoot") or "")) != way.source if way
-                else _settled(original.get("sourceRoot") or "") != _settled(source_root))
+                else settle(original.get("sourceRoot") or "") != settle(source_root))
             or not isinstance(original.get("entries"), list)):
         raise ValueError("engine directory manifest has an invalid source or execution binding")
     if way and not all(isinstance(row, dict) and _manifest_relative(row.get("path")) for row in original["entries"]):

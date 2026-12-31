@@ -238,7 +238,7 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any,
     held = [*writes, *(_published_held_folders(snapshot, tree_id) if own is None else [own] if own else ())]
     if not held:
         return "", {}
-    bindings, waits = None, {}
+    bindings, waits, rooms = None, {}, {}
     for task_id in map(str, task_ids):
         status, task = _queue_task_status(snapshot, task_id)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:
@@ -249,12 +249,20 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any,
             waits[task_id] = ()  # already started or returning outside the folder queue, even after a move
         else:
             bindings = projection(root) if bindings is None else bindings
-            waits[task_id] = queued_lane_folders(root, row, bindings_snapshot=bindings)
-    selected = tuple(dict.fromkeys(folder for folders in waits.values() for folder in folders))
-    spelled = folder_spellings(dict.fromkeys([*held, *selected]))
+            waits[task_id], room = queued_lane_folders(root, row, bindings_snapshot=bindings)
+            if writes and room:
+                rooms[task_id] = room
+    selected = {folder for folders in waits.values() for folder in folders}
+    spelled = folder_spellings(dict.fromkeys([*held, *selected, *rooms.values()]))
     observed = {}
     keep_spellings(observed, spelled)
     keep_file_ids(observed, spelled, folder_file_ids(spelled))
+    # A detached chat waits for direct writers, but can start beside an ordinary
+    # native holder. Match only the writer's folders, even if we hold both kinds.
+    for task_id, room in rooms.items():
+        if any(same_folder(observed, room, folder) for folder in writes):
+            waits[task_id] += (room,)
+            selected.add(room)
     relevant = next((folder for folder in held if any(same_folder(observed, name, folder) for name in selected)), held[0])
     same = {folder for folder in selected if same_folder(observed, folder, relevant)}
     return relevant, {task_id: tuple(dict.fromkeys(relevant if folder in same else folder for folder in folders))
