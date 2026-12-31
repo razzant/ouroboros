@@ -53,8 +53,12 @@ def _prepare_admitted_process(root: pathlib.Path) -> str:
             if result.get("error") or any(row["unconfirmed"] or row.get("publication_cleanup")
                                           for row in result.get("tunnels", {}).values()):
                 log.warning("Local remote-engine cleanup after Panic is not confirmed: %s", result)
+        elif sys.platform == "win32":
+            from ouroboros.custody_recovery import recover_at_start
+
+            recover_at_start(root)
     except Exception:
-        log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
+        log.warning("Startup process recovery or pending Panic cleanup not confirmed", exc_info=True)
     return restart_proof_refusal(root)
 
 

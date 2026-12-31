@@ -2,24 +2,13 @@
 
 ``spawn_supervised`` records a child in ``state/process_ledger.jsonl`` after Popen.
 Pool workers record themselves under the ledger lock before taking work.
-The reaper (server startup + periodic tick) then
-kills ledger entries whose owning generation is gone, and only the process a
-row proves by its birth (``_recorded_identity``) — never by command-line
-class, so a dev instance can never reap a packaged instance's processes (or
-vice versa).
+The startup and periodic sweeps signal orphans by birth (``_recorded_identity``), never by command class.
 
 Scopes:
   - ``task``:    dies with its owning task; reapable as soon as the task is no
                  longer running (and always across server generations).
   - ``session``: dies with the server generation (session_id mismatch → reap).
-  - ``daemon``:  installation-owned processes (e.g. the shared Claudexor daemon)
-                 outlive generations — never killed. Skill COMPANIONS also record
-                 daemon scope but are the exception: ``reap_orphaned_processes``
-                 ends those of an earlier generation.
-
-This module deliberately lives OUTSIDE platform_layer (primitives-only) and
-adds no policy to the panic layers it complements (``_active_subprocesses``,
-Windows Job Objects).
+  - ``daemon``:  survives its server, except skill companions of an earlier generation.
 """
 
 from __future__ import annotations
@@ -30,6 +19,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import time
@@ -63,6 +53,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 LEDGER_FILENAME = "process_ledger.jsonl"
+WINDOWS_GAP = re.compile(rb'\A\{"windows_custody_gap":"([a-f0-9]{64}):([0-9]{1,10}):([a-f0-9]{32})"\}\n')
 LIMITED_LEDGER_CAP = 8 * 1024 * 1024  # the most of the ledger the launcher's limited close reads (#5015)
 # One ledger generation per server process; recorded into every entry so the
 # reaper can tell "mine" from "previous generation" without guessing.
@@ -478,7 +469,7 @@ def _ledger_bytes(drive_root: pathlib.Path, cap: int = -1) -> bytes:
 
 
 def _read_ledger_records(
-    drive_root: pathlib.Path, *, strict: bool, cap: int = -1, snapshot: bytes | None = None
+    drive_root: pathlib.Path, *, strict: bool, cap: int = -1, snapshot: bytes | None = None, known_only: bool = False
 ) -> tuple[bool, List[Dict[str, Any]], bytes]:
     """Latest row per custody key and its exact bytes, optionally already read from a confined descriptor."""
     try:
@@ -491,7 +482,9 @@ def _read_ledger_records(
     try:
         # Match the compactor's physical JSONL boundaries. Unicode separators
         # inside JSON strings are payload bytes, not new ledger records.
-        for raw_line in snapshot.splitlines():
+        # A recovered file names known targets but cannot prove absence. Old readers also refuse the non-PID header.
+        gap = WINDOWS_GAP.match(snapshot) if IS_WINDOWS and known_only else None
+        for raw_line in snapshot[gap.end() if gap else 0:].splitlines():
             line = raw_line.decode("utf-8", errors="strict" if strict else "replace").strip()
             if not line:
                 continue
@@ -820,7 +813,7 @@ def _ledger_kept_pids(drive_root: pathlib.Path) -> "set[int]":
 
 def live_daemon_root_pids(
     drive_root: pathlib.Path, *, retained_purposes: Optional[set[str]] = None,
-    purposes: Optional[set[str]] = None, strict: bool = False, cap: int = -1,
+    purposes: Optional[set[str]] = None, strict: bool = False, cap: int = -1, known_only: bool = False,
 ) -> "set[int]":
     """PIDs of still-alive installation-owned (``daemon``-scope) ledger roots.
 
@@ -838,7 +831,7 @@ def live_daemon_root_pids(
     pids: set[int] = set()
     try:
         if strict:
-            readable, entries = _read_ledger_records(pathlib.Path(drive_root), strict=True, cap=cap)[:2]
+            readable, entries, _ = _read_ledger_records(pathlib.Path(drive_root), strict=True, cap=cap, known_only=known_only)
             if not readable:
                 raise OSError("process custody ledger is unreadable or corrupt")
         else:
@@ -1236,7 +1229,7 @@ def pending_process_stops(drive_root: pathlib.Path, purposes: "set[str]") -> Lis
 def process_stop_snapshot(drive_root: pathlib.Path, purposes: "set[str]") -> List[Dict[str, Any]]:
     """Capture this stop's ledger rows before an asynchronous shutdown request, one whose root has exited beside a
     Windows tree this process still owes included."""
-    readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
+    readable, entries, _ = _read_ledger_records(pathlib.Path(drive_root), strict=True, known_only=True)
     if not readable:
         raise OSError("process custody ledger is unreadable or corrupt")
     return [entry for entry in entries if entry.get("purpose") in purposes

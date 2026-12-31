@@ -474,3 +474,264 @@ def test_worker_teardown_retains_a_legacy_session_daemon(tmp_path, worker_with_d
     assert _echoes(child["port"])
     assert claudexor_daemon.OwnedClaudexorDaemon().stop() is True
     assert _wait_gone(child["pid"])
+
+
+# Publish the echo fixture's port under the home the manager actually passed to the child.
+_PUBLISH = '''
+import os, pathlib, threading
+threading.Timer(60, lambda: os._exit(88)).start()
+folder = pathlib.Path(os.environ['CLAUDEXOR_CONFIG_DIR']) / 'daemon'
+folder.mkdir(parents=True, exist_ok=True)
+token = folder / 'token'
+token.write_text('fixture-token')
+(folder / 'control-api.json').write_text(json.dumps({
+    'host': '127.0.0.1', 'port': server.server_port, 'tokenPath': str(token)}))
+'''
+
+
+@pytest.fixture
+def windows_manager(tmp_path, monkeypatch):
+    from tests._shared import base_interpreter
+    from ouroboros import claudexor_runtime, config, install_identity
+
+    if sys.platform != "win32":
+        pytest.skip("Windows stop handles")
+    root = tmp_path.resolve()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    assert config.resolve_data_dir().resolve() == install_identity.canonical_root() == root
+    install_identity.initialize_install()
+    engine = _DAEMON.replace('print(server.server_port, flush=True)', _PUBLISH)
+    # The base executable, not the Windows venv redirector: the recorded process must itself own the socket.
+    runtime = SimpleNamespace(ensure=lambda: [base_interpreter(), "-I", "-c", engine],
+                              pin=SimpleNamespace(version="3.9.8", build_sha="a" * 40))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: runtime)
+    first = claudexor_daemon.OwnedClaudexorDaemon()
+    try:
+        yield first
+    finally:
+        child = first._proc
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+def _lose_ledger():
+    from ouroboros.custody_recovery import recover_at_start
+
+    from ouroboros import config
+    root = config.DATA_DIR
+    ledger = process_custody.ledger_path(root)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_bytes(b"\0" * 312)
+    with pytest.raises(OSError):
+        process_custody.process_stop_snapshot(root, {claudexor_daemon.CUSTODY_PURPOSE})
+    recover_at_start(root)
+
+
+@pytest.mark.parametrize('listener', ['ready', 'absent', 'foreign', 'timeout-after-attach'])
+def test_panic_reaches_a_surviving_engine_after_its_ledger_row_is_lost(windows_manager, monkeypatch, listener):
+    from ouroboros import claudexor_runtime, config, owned_shutdown
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    manager = windows_manager
+    endpoint = manager.ensure_running(startup_wait_sec=10)
+    child = manager._proc
+    record, = owned_shutdown.owned_records(config.DATA_DIR, strict=True)
+    assert record["host_pid"] == child.pid and record["birth"]
+    monkeypatch.setattr(process_custody, "_SESSION_ID", "next-server")
+    _lose_ledger()
+    row, = process_custody.process_stop_snapshot(config.DATA_DIR, {claudexor_daemon.CUSTODY_PURPOSE})
+    assert row["pid"] == child.pid and process_custody.process_fingerprint_matches(row, require_measured=True)
+
+    monkeypatch.setattr(claudexor_runtime.get_runtime_manager(), "ensure", lambda: pytest.fail("second launch"))
+    replacement = claudexor_daemon.OwnedClaudexorDaemon()
+    if listener in ('ready', 'timeout-after-attach'):
+        assert replacement.ensure_running(startup_wait_sec=10) == endpoint
+        if listener == 'timeout-after-attach':
+            monkeypatch.setattr(replacement, '_classify_liveness', lambda **kw: (
+                None, claudexor_daemon._TRANSPORT_TIMED_OUT, 'no reply'))
+            monkeypatch.setattr(process_custody, '_fingerprint_matches', lambda entry, *, require_measured=False: not require_measured)
+            with pytest.raises(ClaudexorUnavailable):
+                replacement.ensure_running(startup_wait_sec=0)
+            assert replacement._panic_endpoint == endpoint
+    else:
+        descriptor = claudexor_daemon.owned_descriptor_path()
+        if listener == 'absent':
+            descriptor.unlink()
+            from ouroboros import claudexor_restart
+            preview = claudexor_restart.restart_preview()
+            assert preview['engine']['state'] == 'not_answering' and preview['runs']['total'] is None
+        else:
+            (descriptor.parent / 'token').write_text('different-fixture-token')
+        with pytest.raises(ClaudexorUnavailable) as waiting:
+            replacement.ensure_running(startup_wait_sec=0)
+        assert waiting.value.code == 'daemon_starting'
+    assert replacement._proc is None and child.poll() is None
+    request, = replacement.panic_stop(request_only=True)
+    if listener == 'foreign':
+        assert not request['requested'] and child.poll() is None
+        return
+    assert request["pid"] == child.pid and request["requested"], request
+    assert child.wait(timeout=5) == 1  # TerminateProcess, before any settlement or fixture cleanup
+
+
+def test_no_survivor_allows_a_cold_start(windows_manager):
+    from ouroboros import config
+    manager = windows_manager
+    _lose_ledger()
+    endpoint = manager.ensure_running(startup_wait_sec=10)
+    assert endpoint.port and manager._proc.poll() is None
+    assert process_custody.live_daemon_root_pids(config.DATA_DIR, strict=True, known_only=True) == {manager._proc.pid}
+
+
+def test_panic_during_join_of_peer_that_started_during_preparation(windows_manager, monkeypatch):
+    joiner = claudexor_daemon.OwnedClaudexorDaemon()
+    select = claudexor_daemon.served_runtime.select_daemon_runtime
+    _lose_ledger()
+
+    def prepare(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(claudexor_daemon.served_runtime, 'select_daemon_runtime', select)
+            windows_manager.ensure_running(startup_wait_sec=10)
+        claudexor_daemon.owned_descriptor_path().unlink()
+        return object()  # peer already owns startup, so the joiner must never spawn
+
+    def while_waiting(*args, **kwargs):
+        child = windows_manager._proc
+        assert child.poll() is None and joiner._proc is None
+        request, = joiner.panic_stop(request_only=True)
+        assert request['pid'] == child.pid and request['requested']
+        assert child.wait(timeout=5) == 1
+        return 'stopped'
+
+    monkeypatch.setattr(claudexor_daemon.served_runtime, 'select_daemon_runtime', prepare)
+    monkeypatch.setattr(joiner, '_alive_endpoint', while_waiting)
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    with pytest.raises(ClaudexorUnavailable) as interrupted:
+        joiner.ensure_running(startup_wait_sec=10)
+    assert interrupted.value.code == 'daemon_start_cancelled'
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_exit_of_election_loser_does_not_hide_unready_peer_from_panic(windows_manager, monkeypatch, retry):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    loser = claudexor_daemon.OwnedClaudexorDaemon()
+    loser._proc = SimpleNamespace(pid=0, poll=lambda: 1)  # exited, no handle or signal authority
+    assert loser._startup_pids() == {peer.pid}
+
+    def interrupt(_delay):
+        requests = loser.panic_stop(request_only=True)
+        assert any(row['pid'] == peer.pid and row['requested'] for row in requests)
+        assert peer.wait(timeout=5) == 1
+
+    monkeypatch.setattr(claudexor_daemon, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=interrupt))
+    with pytest.raises(ClaudexorUnavailable) as stopped:
+        if retry:
+            loser.ensure_running(startup_wait_sec=10)
+        else:
+            loser._wait_for_start(loser._generation, 10)
+    assert stopped.value.code == 'daemon_start_cancelled'
+
+
+@pytest.mark.parametrize('uncertain_loser', [False, True])
+def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manager, monkeypatch, uncertain_loser):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    loser = claudexor_daemon.OwnedClaudexorDaemon()
+    clock = SimpleNamespace(now=0.0)
+    loser._proc = SimpleNamespace(pid=0, poll=lambda: 1 if clock.now else None)
+    if uncertain_loser:
+        # A conservative ledger probe can return the dead launcher's number too.
+        monkeypatch.setattr(loser, '_startup_pids', lambda: {0, peer.pid})
+    monkeypatch.setattr(claudexor_daemon, 'time', SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda _: setattr(clock, 'now', 2.0)))
+    with pytest.raises(ClaudexorUnavailable) as waiting:
+        loser._wait_for_start(loser._generation, 1)
+    assert waiting.value.code == 'daemon_starting'
+    requests = loser.panic_stop(request_only=True)
+    assert any(row['pid'] == peer.pid and row['requested'] for row in requests)
+    assert peer.wait(timeout=5) == 1
+
+
+def test_zero_wait_cannot_reuse_a_probe_and_one_missed_handle_does_not_hide_another(windows_manager, monkeypatch):
+    from ouroboros import platform_layer as platform
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    manager = claudexor_daemon.OwnedClaudexorDaemon()
+    manager._attach.probe_state = 'not_provisioned'
+    with pytest.raises(ClaudexorUnavailable):
+        manager._wait_for_start(manager._generation, 0)
+    assert not manager._panic_targets
+    snapshot = process_custody.process_stop_snapshot
+    capture = platform.capture_process_stop_target
+
+    def competing(*args):
+        winner, = snapshot(*args)
+        return [{'pid': 0}, winner, {'pid': 0}]
+
+    def pin(pid):
+        if pid == 0:
+            raise ProcessLookupError('contender exited')
+        return capture(pid)
+
+    monkeypatch.setattr(process_custody, 'process_stop_snapshot', competing)
+    match = process_custody._fingerprint_matches
+    monkeypatch.setattr(process_custody, '_fingerprint_matches', lambda row, **kw: not row['pid'] or match(row, **kw))
+    monkeypatch.setattr(platform, 'capture_process_stop_target', pin)
+    assert manager._join_startup('not_provisioned') == {peer.pid}
+    assert 'ProcessLookupError' in manager._panic_capture_error
+    request, = manager.panic_stop(request_only=True)
+    assert request['pid'] == peer.pid and request['requested']
+    assert peer.wait(timeout=5) == 1
+
+
+def test_same_endpoint_retries_incomplete_winner_capture(windows_manager, monkeypatch):
+    from ouroboros import platform_layer as platform
+
+    endpoint = windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    manager = claudexor_daemon.OwnedClaudexorDaemon()
+    snapshot = process_custody.process_stop_snapshot
+    match = process_custody._fingerprint_matches
+    with monkeypatch.context() as first:
+        def contenders(*args):
+            return [{'pid': 0}, *snapshot(*args)]
+
+        def miss_winner(pid):
+            if pid == peer.pid:
+                raise PermissionError('temporary measurement failure')
+            return {'pid': 0}  # synthetic loser, never signalled
+
+        first.setattr(process_custody, 'process_stop_snapshot', contenders)
+        first.setattr(process_custody, '_fingerprint_matches', lambda row, **kw: not row['pid'] or match(row, **kw))
+        first.setattr(platform, 'capture_process_stop_target', miss_winner)
+        assert manager.ensure_running(startup_wait_sec=10) == endpoint
+        assert [row['pid'] for row in manager._panic_targets] == [0]
+        assert 'PermissionError' in manager._panic_capture_error
+        # An earlier, successful provisional census can publish after the partial authenticated one.
+        # Its snapshot knew only the loser; a cleared error cannot prove a complete attachment.
+        first.setattr(process_custody, 'process_stop_snapshot', lambda *args: [{'pid': 0}])
+        manager._remember_stop_targets(None)
+        assert not manager._panic_capture_error and manager._panic_endpoint == endpoint
+    gone = platform.pid_provably_gone
+    monkeypatch.setattr(platform, 'pid_provably_gone', lambda pid: pid == 0 or gone(pid))
+    assert manager.ensure_running(startup_wait_sec=10) == endpoint
+    assert [row['pid'] for row in manager._panic_targets] == [peer.pid]
+    assert not manager._panic_capture_error
+    request, = manager.panic_stop(request_only=True)
+    assert request['pid'] == peer.pid and request['requested']
+    assert peer.wait(timeout=5) == 1

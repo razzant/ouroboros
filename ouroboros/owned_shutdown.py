@@ -184,7 +184,7 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
 
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
                    strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
-                   pid_versions: Optional[list] = None) -> Dict[str, Any]:
+                   pid_versions: Optional[list] = None, before_fold: Optional[list] = None) -> Dict[str, Any]:
     """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
     waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
     and take it along when the removal applies. A missing file, or one with nothing in it (``_holds_nothing``), reads
@@ -212,6 +212,12 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
         if strict and not missing:
             raise ValueError(f"invalid owned-process set: {path}")
         document = {"schema_version": _SCHEMA_VERSION, "records": {}}
+    if before_fold is not None:
+        # A pending publication can overwrite another copy. To rule OUT an owner of a damaged
+        # command, tool_custody needs every registration with its physical key, from this read.
+        before_fold.extend(document["records"].items())
+        before_fold.extend((path.name.split(".", 1)[0], entry) for path, entry in pending.items()
+                           if path.suffix == ".json")
     records: Dict[str, Any] = {}
     aliases = []
     for record_id, entry in document["records"].items():
@@ -464,6 +470,73 @@ def _executor_entry(path: Any, record: Dict[str, Any]) -> Dict[str, Any]:
     entry.update({key: str(record[key]) for key in ("container_name", "backend_pid", "backend_pidfile")
                   if record.get(key)})
     return entry
+
+
+def _registration(entry):
+    # A stop may have stamped the same launch while it waited for the index lock.
+    return {k: v for k, v in entry.items() if k not in ('stop_requested_at', 'unconfirmed_since')}
+
+
+def foreground_index(folder, names, task_ids):
+    """All copies of the commands in this directory, before an index fold can hide a conflict.
+
+    The index is not required for a new file to exist. Only a legacy file needs a positive,
+    unretired local registration, and then only to exclude *other* tasks from the hold.
+    """
+    from pathlib import Path
+
+    if not names:
+        return {}, set()
+    drive = folder.parents[1]
+    home = installation_root(drive)
+    copies, damaged, index = [], set(), {}
+    document = _read_document(home, strict=True, only=set(), damaged=damaged, before_fold=copies)
+    foreign = set()
+    for key, entry in copies:
+        if not entry:
+            damaged.add(key)  # a zero-filled pending copy cannot corroborate a legacy file
+            continue
+        path = Path(entry.get("record_path") or "")
+        if key not in names and entry.get("record_id") not in names and path.stem not in names:
+            continue
+        other = Path(entry.get("drive_root") or "")
+        if (key != entry.get("record_id") or entry.get("kind") != "foreground"
+                or path != other / "state" / folder.name / f"{key}.json"):
+            raise ValueError("workspace_executor_custody_invalid")
+        facts = _registration(entry)
+        if facts != index.setdefault(key, facts):
+            raise ValueError("workspace_executor_custody_invalid")
+        if other != drive:
+            # Never open an original install's record. A copied registration cannot prove
+            # exit or attribute a legacy zero, though a checked name still rules out other tasks.
+            from ouroboros.install_identity import _read
+
+            origins = (_read(home) or {}).get("copied_from", ())
+            if (not any(other == Path(origin) / drive.relative_to(home) for origin in origins)
+                    or not task_ids.isdisjoint((entry.get("task_id"), entry.get("root_task_id")))):
+                raise ValueError("workspace_executor_custody_invalid")
+            foreign.add(key)
+    for key in foreign:
+        index[key].update(drive_root=str(drive), record_path=str(folder / f"{key}.json"))
+    confirmed = index.keys() & document["records"].keys() if document.get("schema_version") == 1 else set()
+    return index, confirmed - damaged - foreign
+
+
+def foreground_matches(path, record, entry):
+    expected = _registration(_executor_entry(path, record))
+    if 'root_task_id' not in entry and not path.name.startswith('foreground-t'):
+        expected.pop('root_task_id')  # older UUID entries did not record the root
+    return entry == expected
+
+
+def unrelated_local_command(entry, task_ids):
+    """A complete, local registration names the task and tree; it cannot establish exit."""
+    if (entry.get('executor_type') != 'local' or type(entry.get('host_pid')) is not int or not 0 < entry['host_pid'] < 2**32
+            or any(entry.get(k) for k in ('container_name', 'backend_pid', 'backend_pidfile'))
+            or not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ('task_id', 'root_task_id', 'birth'))
+            or not task_ids.isdisjoint((entry['task_id'], entry['root_task_id']))):
+        return False
+    return True
 
 
 def _write_pending(root: Any, entry: Dict[str, Any]) -> bool:

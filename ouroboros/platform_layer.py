@@ -23,6 +23,9 @@ from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
     app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
 )
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
+from ouroboros.platform_win32_abi import (  # noqa: F401 — platform facade
+    windows_recovery_fixed_drive, windows_recovery_host, windows_replace_unchanged,
+)
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
@@ -569,8 +572,6 @@ def _broadcast_windows_environment_change() -> None:
     if not IS_WINDOWS:
         return
     try:
-        import ctypes
-
         result = ctypes.c_ulong()
         # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
         ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
@@ -719,7 +720,6 @@ _WIN32_LOCK_LENGTH = 1
 
 def _win32_lock(fd: int, *, exclusive: bool = True, blocking: bool = True) -> None:
     """Lock the fixed out-of-stamp byte range with LockFileEx (including empty files)."""
-    import ctypes
     import msvcrt as _msvcrt
 
     _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
@@ -750,7 +750,6 @@ def _win32_unlock(fd: int) -> None:
     """Release the fixed range best-effort before closing the handle.
 
     Rebuild OVERLAPPED; no recycled-fd map. ERROR_NOT_LOCKED needs no recovery."""
-    import ctypes
     import msvcrt as _msvcrt
 
     ov = _OVERLAPPED()

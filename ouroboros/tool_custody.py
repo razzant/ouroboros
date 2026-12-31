@@ -13,8 +13,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
+import base64
+import hashlib
+from functools import lru_cache
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -601,40 +605,137 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
         raise refused[0]
     return retired
 
+
+def _token(value: str, length: int = 4) -> str:
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+    return base64.b32encode(digest)[:length].decode('ascii').lower()
+
+
+def executor_record_id(binding: dict, payload: dict) -> str:
+    """Publish the invocation's coordinates WITH the file, before the separate ownership write.
+
+    Keep the flat directory, kind prefix and opaque id of schema 1. No task text goes into a path.
+    The root can hold a helper's claim when the helper has no task row (``retain_invocation``).
+    """
+    kind = payload.get("record_type") or "process"
+    task, root = binding.get("task_id"), binding.get("root_task_id")
+    if (kind == "foreground" and task and root and task == payload.get("task_id")
+            and root == payload.get("root_task_id")):
+        # Same length as UUID hex, including on case-insensitive Windows volumes. 't' is outside hex.
+        # 80 random bits per pair, plus a check on the whole address. Not a credential.
+        nonce = base64.b32encode(os.urandom(10)).decode('ascii').lower()
+        stem = f"foreground-t{_token(task)}{_token(root)}{nonce}"
+        return stem + _token(stem, 7)
+    nonce = uuid.uuid4().hex
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in f"{kind}-{nonce}")
+
+
+def foreground_task_tokens(record_id: str) -> tuple[str, str] | None:
+    """Checked negative selector only. A collision holds extra work. No proof of backend, exit or signal rights."""
+    stem, check = record_id[:-7], record_id[-7:]
+    match = re.fullmatch(r"foreground-t([a-z2-7]{4})([a-z2-7]{4})[a-z2-7]{16}", stem)
+    if match and check == _token(stem, 7):
+        return match[1], match[2]
+    return None
+
+
+def consistent_executor_name(path, record: dict) -> bool:
+    """Check a stamped file against a readable body (or the matching ownership copy)."""
+    if not path.name.startswith('foreground-t'):
+        return True
+    task, root = record.get('task_id'), record.get('root_task_id')
+    return (path.suffix == '.json' and record.get('record_type') == 'foreground' and record.get('id') == path.stem
+            and isinstance(task, str) and isinstance(root, str) and bool(task and root)
+            and foreground_task_tokens(path.stem) == (_token(task), _token(root)))
+
+
+@lru_cache(maxsize=64)
+def _report_damaged_command(name: str) -> None:
+    # The same hold may be polled repeatedly; log the basename, never the command or its folder.
+    log.warning("Unreadable command record %r in workspace_executor_processes; outcome unknown", name)
+
+
+def _unrelated_legacy_zero(path, entry, task_ids):
+    """Only a complete local registration can attribute an old zero-filled UUID file; never infer exit."""
+    import stat
+    from ouroboros.process_custody import LIMITED_LEDGER_CAP
+
+    if not entry or not re.fullmatch('foreground-[a-f0-9]{32}', path.stem):
+        return False
+    from ouroboros.owned_shutdown import unrelated_local_command
+
+    if not unrelated_local_command(entry, task_ids):
+        return False
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > LIMITED_LEDGER_CAP
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        with path.open('rb') as stream:
+            raw = stream.read(info.st_size + 1)
+    except OSError:
+        return False
+    return len(raw) == info.st_size and not raw.strip(b'\0')
+
+
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
-    Kill identity (the recorded birth) is not a completion predicate: a failed
-    probe or a denied access must not hide a still-live process.
-    Legacy unattributed records cannot prove a specific task's custody.
+    A failed identity probe or denied access must not hide a still-live process.
+    A damaged foreground file can exclude other tasks only by a checked name
+    or an independently attributed legacy zero. Neither proves completion.
     """
     import pathlib
+    from ouroboros.owned_shutdown import foreground_index, foreground_matches
     from ouroboros.platform_layer import pid_provably_gone
     from ouroboros.process_containment import pid_is_zombie
     from ouroboros.workspace_executor import _PROCESS_STATE_DIR, _load_process_record, _valid_process_record
 
-    folder = pathlib.Path(drive_root) / "state" / _PROCESS_STATE_DIR
+    # Match the registrar's physical drive even when the caller uses a directory junction.
+    folder = pathlib.Path(drive_root).resolve() / "state" / _PROCESS_STATE_DIR
     try:
         paths = list(folder.iterdir())
     except FileNotFoundError:
         return []
     except OSError as exc:
         raise ValueError("workspace_executor_custody_unreadable") from exc
+    names = {path.stem for path in paths if path.name.startswith("foreground-") and path.suffix == ".json"}
+    index, confirmed = foreground_index(folder, names, task_ids)
     blockers = []
+    selected = None
     for path in paths:
         if path.suffix != ".json":
+            if not consistent_executor_name(path, {}):
+                raise ValueError("workspace_executor_custody_invalid")
             continue
+        entry = index.get(path.stem)
+        if entry and not consistent_executor_name(path, {**entry, 'record_type': 'foreground', 'id': path.stem}):
+            raise ValueError('workspace_executor_custody_invalid')
         record = _load_process_record(path)
         if record is None:
+            if os.path.lexists(path):  # a finished command can disappear between listing and open
+                _report_damaged_command(path.name)
+            if tokens := foreground_task_tokens(path.stem):
+                if selected is None:
+                    selected = {_token(owner) for owner in task_ids}
+                if selected.isdisjoint(tokens):
+                    continue
+            elif path.stem in confirmed and _unrelated_legacy_zero(path, entry, task_ids):
+                continue
             raise ValueError("workspace_executor_custody_unreadable")
         task_id = str(record.get("task_id") or "")
-        if task_id not in task_ids:
+        if entry and not foreground_matches(path, record, entry):
+            raise ValueError('workspace_executor_custody_invalid')
+        if path.stem not in names and task_id not in task_ids:
             continue
-        if not _valid_process_record(path, record, check_identity=False):
+        if not consistent_executor_name(path, record) or not _valid_process_record(path, record, check_identity=False):
             raise ValueError("workspace_executor_custody_invalid")
+        if task_id not in task_ids:  # an intact record names the exact task (cold sleep can exclude live helpers)
+            continue
         pid = int(record.get("host_pid") or 0)
         if record.get("executor_type") == "local":
-            if pid <= 0:
+            if pid <= 0 or (record.get('record_type') == 'foreground' and any(
+                    record.get(k) for k in ('container_name', 'backend_pid', 'backend_pidfile'))):
                 raise ValueError("workspace_executor_custody_invalid")
             if pid_provably_gone(pid) or pid_is_zombie(pid):
                 # A WNOWAIT leader (a command's or a service's) has returned. This receipt

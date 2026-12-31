@@ -570,6 +570,7 @@ class OwnedClaudexorDaemon:
     def _alive_endpoint(self, *, timeout_sec: Optional[float] = None) -> Optional[Any]:
         """Endpoint of a LIVE daemon on our home, or None. Never spawns."""
         endpoint, state, detail = self._classify_liveness(timeout_sec=timeout_sec)
+        self._attach.probe_state = state  # only this caller's probe can authorize a pre-listener join
         if detail:
             self._last_error = detail
         return endpoint
@@ -634,13 +635,27 @@ class OwnedClaudexorDaemon:
         try:
             return live_daemon_root_pids(
                 pathlib.Path(DATA_DIR), retained_purposes={CUSTODY_PURPOSE},
-                purposes={CUSTODY_PURPOSE}, strict=True,
+                # After startup quarantined a lost row, join every known survivor. The engine's own
+                # writer election, never this list, decides whether another daemon may serve this home.
+                purposes={CUSTODY_PURPOSE}, strict=True, known_only=True,
             )
         except (OSError, ValueError, TypeError) as exc:
             raise ClaudexorUnavailable(
                 "daemon_startup_unknown", "owned daemon custody is unreadable; no replacement was spawned",
                 status_code=503,
             ) from exc
+
+    def _join_startup(self, state: str) -> set[int]:
+        """Every startup census, including the last one at timeout, can discover the winner."""
+        from ouroboros.platform_layer import IS_WINDOWS
+
+        pids = self._startup_pids()
+        own = self._proc
+        if IS_WINDOWS and pids and (own is None or pids != {own.pid}) and (
+                state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
+                or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
+            self._remember_stop_targets(None)
+        return pids
 
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
         self._check_start_generation(generation)
@@ -762,7 +777,7 @@ class OwnedClaudexorDaemon:
             serving = (self._engine_version, self._engine_build_sha)
             if pin is not None and (serving == (pin.version, pin.build_sha) or release_below(pin.version, serving[0])):
                 return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
-        elif self._startup_pids():
+        elif self._join_startup(state):
             return self._wait_for_start(generation, startup_wait_sec)
         else:
             self._refuse_latched_spawn()  # before preparation: the refusal is immediate
@@ -785,11 +800,13 @@ class OwnedClaudexorDaemon:
         problem = verify_owned_home()
         if problem:
             raise ClaudexorUnavailable("foreign_daemon_home", problem)
-        endpoint = self._alive_endpoint(timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        endpoint, state, detail = self._classify_liveness(timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        if detail:
+            self._last_error = detail
         self._check_start_generation(generation)
         if endpoint is not None:
             return self._accept_endpoint(endpoint, generation)
-        if not self._startup_pids():
+        if not self._join_startup(state):
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
             self._spawn(selected, generation)
         return self._wait_for_start(generation, startup_wait_sec)
@@ -864,6 +881,7 @@ class OwnedClaudexorDaemon:
         if caller is not None and caller < deadline:
             deadline = caller
         census_at, absent = started, 0
+        self._attach.probe_state = ''  # zero allowance: no evidence from an earlier wait
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
@@ -875,7 +893,7 @@ class OwnedClaudexorDaemon:
             now, own = time.monotonic(), self._proc
             if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
                 try:
-                    alive = bool(self._startup_pids())
+                    alive = self._join_startup(self._attach.probe_state)
                 except ClaudexorUnavailable:  # a ledger that cannot be read names no dead start
                     alive = True
                 if alive:  # a peer's start: the ledger is read once a window
@@ -886,7 +904,7 @@ class OwnedClaudexorDaemon:
                 time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)
         wait = time.monotonic() - started
-        pids = self._startup_pids()
+        pids = self._join_startup(self._attach.probe_state)
         detail = self._startup_diagnostic(pids)
         if pids:  # a live listener that accepted and stayed silent is not answering, not starting
             code, said = (("daemon_not_answering", f"process is alive but did not answer in this {wait:.1f}s wait "
@@ -1122,32 +1140,51 @@ class OwnedClaudexorDaemon:
     def _remember_stop_targets(self, endpoint) -> None:
         """Prepare attachment identity during normal admission, never during Panic.
 
-        The authenticated endpoint and owned-home marker authorize only measured
-        custody rows. Pin OS references between two full fingerprint checks;
+        Authenticated attachment or a marked Windows startup eligible for Stop
+        authorizes only measured custody rows. Pin references between two full fingerprint checks;
         later requests use those references, never a descriptor PID or port.
         """
-        if (endpoint == self._panic_endpoint and self._panic_targets) or self._panic_requested:
+        from ouroboros.platform_layer import IS_WINDOWS, capture_process_stop_target, pid_provably_gone
+
+        # A concurrent provisional Windows census can predate the winner's registration.
+        # Successful handles remain useful; they never certify that this endpoint's set is complete.
+        if self._panic_requested or (not IS_WINDOWS and endpoint == self._panic_endpoint and self._panic_targets):
             return
         from ouroboros.config import DATA_DIR
-        from ouroboros.platform_layer import capture_process_stop_target
         from ouroboros.process_custody import _fingerprint_matches, process_stop_snapshot
 
         targets = []
         try:
             if problem := verify_owned_home(require_marker=True):
                 raise OSError(problem)
+            missed = []
             for entry in process_stop_snapshot(pathlib.Path(DATA_DIR), {CUSTODY_PURPOSE}):
                 if not _fingerprint_matches(entry, require_measured=True):
                     continue
-                target = capture_process_stop_target(int(entry["pid"]))
+                try:
+                    target = capture_process_stop_target(int(entry["pid"]))
+                except (OSError, ValueError) as exc:  # an election loser can exit during this snapshot
+                    if not IS_WINDOWS:
+                        raise
+                    missed.append(f"pid {entry['pid']}: {type(exc).__name__}")
+                    continue
                 if _fingerprint_matches(entry, require_measured=True):
                     target["custody"] = entry
                     targets.append(target)
-            self._panic_targets = tuple(targets)
-            self._panic_capture_error = "" if targets else "no measured attached process identity"
-            self._panic_endpoint = endpoint
+            with self._lock:  # merge concurrent normal captures; Panic itself never takes this lock
+                if IS_WINDOWS:
+                    # A lost probe cannot revoke a pinned OS handle. A handle keeps its number reserved.
+                    seen = {target['pid'] for target in targets}
+                    targets.extend(old for old in self._panic_targets
+                                   if old['pid'] not in seen and not pid_provably_gone(old['pid']))
+                self._panic_targets = tuple(targets)
+                self._panic_capture_error = '; '.join(missed) or ("" if targets else "no measured attached process identity")
+                if endpoint is not None:
+                    self._panic_endpoint = endpoint
             if self._panic_requested:  # publication raced the immediate request
                 self.panic_stop(request_only=True)
+            if missed:
+                log.warning('Could not pin all daemon contenders: %s', '; '.join(missed))
         except Exception as exc:
             self._panic_capture_error = f"attachment capture failed: {type(exc).__name__}"
 

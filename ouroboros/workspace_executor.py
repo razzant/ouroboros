@@ -492,10 +492,6 @@ def _state_dir(drive_root: pathlib.Path | None) -> pathlib.Path | None:
     except Exception:
         return None
 
-def _safe_record_id(prefix: str) -> str:
-    text = f"{prefix}-{uuid.uuid4().hex}"
-    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in text)
-
 
 def _services_snapshot() -> list[_ExecutorService]:
     with _STATE_LOCK:
@@ -507,7 +503,7 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
     ``already_started=False`` is a gated command whose argv is still held: a failure leaves no unindexed record,
     latches no ``host_unconfirmed`` itself and returns None; the gate then latches the ordinary ``host_unconfirmed``
     fact and releases the placed command (it may run), so ``rm`` and ``du`` still work on a full disk."""
-    from ouroboros.tool_custody import retain_unconfirmed_host_operation
+    from ouroboros.tool_custody import executor_record_id, retain_unconfirmed_host_operation
 
     def failed(reason: str, path: pathlib.Path | None = None) -> pathlib.Path | None:
         if already_started:
@@ -522,7 +518,7 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
     state_dir = _state_dir(drive_root)
     if state_dir is None:
         return failed("executor_custody_unavailable") if binding.get("task_id") else None
-    record_id = _safe_record_id(str(payload.get("record_type") or "process"))
+    record_id = executor_record_id(binding, payload)
     if (pid := _host_process(payload)["pid"]) > 0:
         # An older release, after a rollback, signals whoever bears the PID of a record without a command hash; this one
         # fits no command.
@@ -536,7 +532,9 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
         **payload,
     }
     try:
-        atomic_write_json(path, record, trailing_newline=True)
+        # Flush only this Windows command's private stage, before taking the shared ownership lock.
+        local = IS_WINDOWS and record.get("record_type") == "foreground" and record.get("executor_type") == "local"
+        atomic_write_json(path, record, trailing_newline=True, fsync=local)
     except Exception:
         return failed("executor_custody_write_failed")
     from ouroboros.owned_shutdown import record_executor_process

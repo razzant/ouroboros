@@ -708,6 +708,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
     from supervisor import conversation_lane, restart_retention as returns, workers as worker_state
     from supervisor.worker_health import observe_stopping_calls
 
+    if sys.platform == "win32":
+        from ouroboros.custody_recovery import update_hold
+        if hold := update_hold(DRIVE_ROOT):
+            return hold
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
     undo_gate = worker_state.begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
@@ -829,34 +833,10 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
     held = repo_writer_gate_held()
     restart_required = held or returned is False
     writers = getattr(blockers, "writers", {})
-    files = "" if stash_note else " The repository was not changed."
-    handoff = all(item.startswith("conversation_handoff:") for item in blockers)
-    if returned is None and blockers and (handoff or all(item.startswith("active:") for item in blockers)):
-        # Only the lane row's own folder fact: a placement retry alone can have other causes.
-        folder = handoff and any(RUNNING.get(item.partition(":")[2], {}).get("_placement_folder_wait") for item in blockers)
-        turns = {row["kind"] for row in writers.values() if row.get("executor") != "inline_call"}
-        advice = ("New work is held. Restart Ouroboros to continue." if held
-                  else "A conversation is waiting for its Project folder. Restore the folder or choose a usable one, then try again." if folder
-                  else "A conversation was waiting to start. Please try again shortly." if handoff
-                  else "Answer any open question, then try again when the work finishes." if turns
-                  else "Try again when it finishes.")
-        if not held and "direct_chat" in turns:
-            advice = "If you paused the chat, resume it. " + advice
-        error = f"No work was stopped by this request.{files} {advice}"
-    elif restart_required:
-        left = ("Work is held: it could not be proven stopped or brought back." if held
-                else "Work was interrupted and the workers did not start again.")
-        error = f"Nothing was applied.{files} {left} Restart Ouroboros to continue. The blockers name what did not settle."
-    elif returned:
-        error = (f"Nothing was applied.{files} Work goes on: saved tasks are back in the queue or wait for Resume. A "
-                 "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
-                 "name what may still be running.")
-    else:
-        error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
-                 f"no work.{files} Try again later.")
-    summary = " " + update_progress.writer_summary(writers) if writers else ""
+    error = update_progress.writer_refusal(blockers, writers, held=held, returned=returned, running=RUNNING,
+                                           restart_required=restart_required, stash_note=stash_note)
     return JSONResponse({
-        "error": error + summary, "reason": "update_writer_fence_blocked", "blockers": blockers,
+        "error": error, "reason": "update_writer_fence_blocked", "blockers": blockers,
         **({"active_writers": writers} if writers else {}),
         "restart_required": restart_required, **({"stash_note": stash_note} if stash_note else {}),
     }, status_code=409)
