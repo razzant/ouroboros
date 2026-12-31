@@ -474,3 +474,102 @@ def test_worker_teardown_retains_a_legacy_session_daemon(tmp_path, worker_with_d
     assert _echoes(child["port"])
     assert claudexor_daemon.OwnedClaudexorDaemon().stop() is True
     assert _wait_gone(child["pid"])
+
+
+# Publish the echo fixture's port under the home the manager actually passed to the child.
+_PUBLISH = '''
+import os, pathlib, threading
+threading.Timer(60, lambda: os._exit(88)).start()
+folder = pathlib.Path(os.environ['CLAUDEXOR_CONFIG_DIR']) / 'daemon'
+folder.mkdir(parents=True, exist_ok=True)
+token = folder / 'token'
+token.write_text('fixture-token')
+(folder / 'control-api.json').write_text(json.dumps({
+    'host': '127.0.0.1', 'port': server.server_port, 'tokenPath': str(token)}))
+'''
+
+
+@pytest.fixture
+def windows_manager(tmp_path, monkeypatch):
+    from tests._shared import base_interpreter
+    from ouroboros import claudexor_runtime, config, install_identity
+
+    if sys.platform != "win32":
+        pytest.skip("Windows stop handles")
+    root = tmp_path.resolve()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    assert config.resolve_data_dir().resolve() == install_identity.canonical_root() == root
+    install_identity.initialize_install()
+    engine = _DAEMON.replace('print(server.server_port, flush=True)', _PUBLISH)
+    # The base executable, not the Windows venv redirector: the recorded process must itself own the socket.
+    runtime = SimpleNamespace(ensure=lambda: [base_interpreter(), "-I", "-c", engine],
+                              pin=SimpleNamespace(version="3.9.8", build_sha="a" * 40))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: runtime)
+    first = claudexor_daemon.OwnedClaudexorDaemon()
+    try:
+        yield first
+    finally:
+        child = first._proc
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+def _lose_ledger():
+    from ouroboros.custody_recovery import recover_at_start
+
+    from ouroboros import config
+    root = config.DATA_DIR
+    ledger = process_custody.ledger_path(root)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_bytes(b"\0" * 312)
+    with pytest.raises(OSError):
+        process_custody.process_stop_snapshot(root, {claudexor_daemon.CUSTODY_PURPOSE})
+    recover_at_start(root)
+
+
+@pytest.mark.parametrize('listener', ['ready', 'absent', 'foreign'])
+def test_panic_reaches_a_surviving_engine_after_its_ledger_row_is_lost(windows_manager, monkeypatch, listener):
+    from ouroboros import claudexor_runtime, config, owned_shutdown
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    manager = windows_manager
+    endpoint = manager.ensure_running(startup_wait_sec=10)
+    child = manager._proc
+    record, = owned_shutdown.owned_records(config.DATA_DIR, strict=True)
+    assert record["host_pid"] == child.pid and record["birth"]
+    monkeypatch.setattr(process_custody, "_SESSION_ID", "next-server")
+    _lose_ledger()
+    row, = process_custody.process_stop_snapshot(config.DATA_DIR, {claudexor_daemon.CUSTODY_PURPOSE})
+    assert row["pid"] == child.pid and process_custody.process_fingerprint_matches(row, require_measured=True)
+
+    monkeypatch.setattr(claudexor_runtime.get_runtime_manager(), "ensure", lambda: pytest.fail("second launch"))
+    replacement = claudexor_daemon.OwnedClaudexorDaemon()
+    if listener == 'ready':
+        assert replacement.ensure_running(startup_wait_sec=10) == endpoint
+    else:
+        descriptor = claudexor_daemon.owned_descriptor_path()
+        if listener == 'absent':
+            descriptor.unlink()
+        else:
+            (descriptor.parent / 'token').write_text('different-fixture-token')
+        with pytest.raises(ClaudexorUnavailable) as waiting:
+            replacement.ensure_running(startup_wait_sec=0)
+        assert waiting.value.code == 'daemon_starting'
+    assert replacement._proc is None and child.poll() is None
+    request, = replacement.panic_stop(request_only=True)
+    if listener == 'foreign':
+        assert not request['requested'] and child.poll() is None
+        return
+    assert request["pid"] == child.pid and request["requested"], request
+    assert child.wait(timeout=5) == 1  # TerminateProcess, before any settlement or fixture cleanup
+
+
+def test_no_survivor_allows_a_cold_start(windows_manager):
+    from ouroboros import config
+    manager = windows_manager
+    _lose_ledger()
+    endpoint = manager.ensure_running(startup_wait_sec=10)
+    assert endpoint.port and manager._proc.poll() is None
+    assert process_custody.live_daemon_root_pids(config.DATA_DIR, strict=True, known_only=True) == {manager._proc.pid}

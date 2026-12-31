@@ -708,6 +708,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
     from supervisor.worker_health import observe_stopping_calls
     from supervisor.workers import begin_repo_writer_drain, drain_repo_writers
 
+    if sys.platform == "win32":
+        from ouroboros.custody_recovery import update_hold
+        if hold := update_hold(DRIVE_ROOT):
+            return hold
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
     undo_gate = begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
@@ -783,14 +787,9 @@ def _stop_repo_writers(reason: str) -> list[str]:
         stopped = kill_all_services(DRIVE_ROOT, wait=True, include_keep_alive=True)
     except Exception as exc:
         return [f"services:{type(exc).__name__}: {exc}"]
-    failed = [
-        str(item.get("service_id") or item.get("name") or "unknown")
-        for item in stopped
-        if isinstance(item, dict)
-        and (item.get("stop_failed") or item.get("cleanup_dispatched") is False
-             or item.get("state") in {"running", "cleanup_pending"}
-             or item.get("lifecycle") in {"running", "cleanup_pending"})
-    ]
+    failed = [str(item.get("service_id") or item.get("name") or "unknown") for item in stopped
+              if isinstance(item, dict) and (item.get("stop_failed") or item.get("cleanup_dispatched") is False
+                  or any(item.get(k) in {"running", "cleanup_pending"} for k in ("state", "lifecycle")))]
     try:
         from ouroboros.process_custody import quiesce_custodied_services
 

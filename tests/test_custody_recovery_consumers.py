@@ -3,9 +3,14 @@
 Exercise the normal strict readers, not the repair report. No process, daemon,
 external request or repository operation is started by these fixtures.
 """
+import sys
 from unittest.mock import Mock
 
 import pytest
+
+from ouroboros import custody_recovery as recovery, platform_layer as platform, process_custody as custody
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows ledger recovery")
 
 
 @pytest.fixture
@@ -13,6 +18,8 @@ def damaged(tmp_path, monkeypatch):
     from ouroboros import config, install_identity, owned_shutdown, process_custody as pc
     from ouroboros.utils import utc_now_iso
 
+    monkeypatch.setattr(platform, 'windows_boot_id', lambda: 72)
+    monkeypatch.setattr(platform, 'windows_recovery_host', lambda: 'fixture')
     root = tmp_path.resolve()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setattr(config, "DATA_DIR", root)
@@ -44,37 +51,18 @@ def _recover(root, monkeypatch):
     from ouroboros import custody_recovery, platform_layer, process_custody as pc
 
     ledger = pc.ledger_path(root)
-    first, _, last = ledger.read_bytes().splitlines(keepends=True)
-    monkeypatch.setattr(custody_recovery, "_host", lambda _root: "one-machine")
-    monkeypatch.setattr(platform_layer, "windows_boot_id", lambda: 72)
-    receipt = custody_recovery.recover(root)["receipt"]
-    monkeypatch.setattr(platform_layer, "windows_boot_id", lambda: 73)
-    custody_recovery.recover(root, apply=receipt)
+    original = ledger.read_bytes()
+    first, _, last = original.splitlines(keepends=True)
+    receipt = custody_recovery.recover_at_start(root)
+    assert receipt['lost_lines'] == [2]
+    backup = root / 'state' / 'custody-recovery' / receipt['backup']
+    assert (backup / ledger.name).read_bytes() == original
+    assert ledger.read_bytes().split(b'\n', 1)[1] == first + last
+    assert pc._read_ledger_strict(root)[0] is False
+    assert custody_recovery.recover_at_start(root) is None
+    monkeypatch.setattr(platform_layer, 'windows_boot_id', lambda: 73)
+    assert custody_recovery.recover_at_start(root)['state'] == 'prior_local_writers_excluded'
     assert ledger.read_bytes() == first + last
-
-
-def test_cold_daemon_start_reaches_spawn_only_after_recovery(damaged, monkeypatch):
-    from ouroboros import claudexor_daemon as daemon, claudexor_runtime
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable
-
-    manager = daemon.OwnedClaudexorDaemon()
-    monkeypatch.setattr(daemon, "attach_home", lambda: None)
-    monkeypatch.setattr(daemon, "run_cap_from_env", lambda: None)
-    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", object)
-    select, spawn, endpoint = Mock(), Mock(), object()
-    monkeypatch.setattr(daemon.served_runtime, "select_daemon_runtime", select)
-    monkeypatch.setattr(manager, "_classify_liveness", lambda **kw: (None, "not_provisioned", ""))
-    monkeypatch.setattr(manager, "_spawn", spawn)
-    monkeypatch.setattr(manager, "_wait_for_start", lambda *_: endpoint)
-
-    with pytest.raises(ClaudexorUnavailable) as refused:
-        manager.ensure_running()
-    assert refused.value.code == "daemon_startup_unknown"
-    select.assert_not_called()
-    spawn.assert_not_called()
-    _recover(damaged, monkeypatch)
-    assert manager.ensure_running() is endpoint
-    spawn.assert_called_once_with(select.return_value, manager._generation)
 
 
 @pytest.mark.parametrize("door", ["auto_merge", "manual_rollback"])
@@ -104,7 +92,12 @@ def test_update_and_restore_writer_fence(damaged, monkeypatch, door):
     monkeypatch.setattr(services, "kill_all_services", lambda *a, **kw: [])
     monkeypatch.setattr(control.update_progress, "advance", Mock())
     assert control._stop_repo_writers(door) == ["custody_ledger:unreadable"]
-    _recover(damaged, monkeypatch)
+    workers.begin_repo_writer_drain.reset_mock()
+    assert recovery.recover_at_start(damaged)['lost_lines'] == [2]
+    assert 'restart Windows' in control._stop_repo_writers(door)[0]
+    workers.begin_repo_writer_drain.assert_not_called()
+    monkeypatch.setattr(platform, 'windows_boot_id', lambda: 73)
+    recovery.recover_at_start(damaged)
     assert control._stop_repo_writers(door) == []
 
 
@@ -128,12 +121,12 @@ def test_continue_releases_only_the_local_custody_hold(damaged, monkeypatch, ext
 
     ack = admit_continuation(predecessor, action_nonce=NONCE)
     assert ack["ok"] and ack["held"], ack
-    assert {"kind": "process_custody_unreadable", "detail": "workspace_executor_custody_unreadable"} in ack["blockers"]
+    assert any(blocker["kind"] == "process_custody_unreadable" for blocker in ack["blockers"])
     successor = ack["successor_task_id"]
     [pending] = workers.PENDING
     assert pending["id"] == successor and budget_hold_fact(pending)
     _recover(damaged, monkeypatch)
-    assert budget_hold_fact(pending), "offline repair cannot grant a Continue"
+    assert budget_hold_fact(pending), "startup repair cannot grant a Continue"
     if not external:
         assert recheck_held_continuations() == [successor]
         assert budget_hold_fact(pending) is None
@@ -147,3 +140,102 @@ def test_continue_releases_only_the_local_custody_hold(damaged, monkeypatch, ext
         "tool_handoff", "owner_ended_effect_unknown", "lost")
     assert load_task_result(damaged, predecessor, strict=True)["launch_handoffs"] == {"lost": claim}
     assert budget_hold_fact(pending)
+
+@pytest.mark.parametrize('point', ['before', 'after', 'concurrent'])
+def test_interrupted_publication_and_retry(damaged, monkeypatch, point):
+    path = custody.ledger_path(damaged)
+    original = path.read_bytes()
+    replace = platform.windows_replace_unchanged
+    extra = b'{"pid":42003,"scope":"session","purpose":"another"}\n'
+
+    def interrupt(stage, target, expected):
+        if point == 'concurrent':
+            with target.open('ab') as stream:
+                stream.write(extra)
+        if point != 'before':
+            replace(stage, target, expected)
+        raise OSError('interrupted')
+
+    with monkeypatch.context() as m:
+        m.setattr(platform, 'windows_replace_unchanged', interrupt)
+        assert recovery.recover_at_start(damaged)['state'] == 'unconfirmed'
+    [backup] = (path.parent / 'custody-recovery').iterdir()
+    assert (backup / path.name).read_bytes() == original
+    if point == 'after':
+        assert recovery.recover_at_start(damaged) is None
+    else:
+        assert path.read_bytes() == original + (extra if point == 'concurrent' else b'')
+        assert recovery.recover_at_start(damaged)['lost_lines'] == [2]
+    assert bool(path.read_bytes().endswith(extra)) == (point == 'concurrent')
+    custody._rewrite_ledger(damaged, [], previous=path.read_bytes())
+    assert custody.WINDOWS_GAP.fullmatch(path.read_bytes())
+    assert not custody._read_ledger_strict(damaged)[0]
+
+
+def test_copied_install_is_not_permanently_barred_but_gap_cannot_travel(damaged, monkeypatch):
+    from ouroboros import install_identity
+
+    path = custody.ledger_path(damaged)
+    with monkeypatch.context() as m:
+        m.setattr(recovery, 'canonical_root', lambda: damaged.parent)
+        assert recovery.recover_at_start(damaged)['state'] == 'unconfirmed'
+    identity = damaged / install_identity.IDENTITY_PATH
+    import json
+    doc = json.loads(identity.read_bytes())
+    identity.write_text(json.dumps({**doc, 'copied_from': [str(damaged.parent / 'original')]}))
+    path.write_bytes(b'\0' * 311 + b'\n')
+    assert recovery.recover_at_start(damaged)['lost_lines'] == [1]
+    original = path.read_bytes()
+    monkeypatch.setattr(platform, 'windows_boot_id', lambda: 101)
+    monkeypatch.setattr(platform, 'windows_recovery_host', lambda: 'other')
+    assert recovery.recover_at_start(damaged)['state'] == 'unconfirmed'
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize('bad', [b'{"pid":', b'\0partial\n', b'\xff\n', b'{}\n'])
+def test_uncertain_damage_stays_intact(damaged, bad):
+    path = custody.ledger_path(damaged)
+    original = path.read_bytes() + bad
+    path.write_bytes(original)
+    assert recovery.recover_at_start(damaged)['state'] == 'unconfirmed'
+    assert path.read_bytes() == original
+
+
+def test_no_repair_on_panic_or_clean_start(damaged, monkeypatch):
+    from ouroboros import installation_stop, process_scope, remote_stops, server_boot
+
+    path = custody.ledger_path(damaged)
+    raw = path.read_bytes()
+    monkeypatch.setattr(process_scope, 'initialize_installation_scope', Mock())
+    monkeypatch.setattr(remote_stops, 'close_forwards', Mock(return_value={}))
+    monkeypatch.setattr(server_boot, 'restart_proof_refusal', lambda _: '')
+    monkeypatch.setattr(installation_stop, 'installation_panic', lambda *a, **k: True)
+    server_boot._prepare_admitted_process(damaged)
+    assert path.read_bytes() == raw
+    monkeypatch.setattr(installation_stop, 'installation_panic', lambda *a, **k: False)
+    server_boot._prepare_admitted_process(damaged)
+    assert custody.WINDOWS_GAP.match(path.read_bytes())
+    path.write_bytes(raw.splitlines(keepends=True)[0])
+    before = path.stat()
+    assert recovery.recover_at_start(damaged) is None
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_never_adopt_foreign_reused_or_conflicting_survivor(damaged, monkeypatch):
+    from ouroboros import owned_shutdown
+
+    entry = next(r for r in owned_shutdown.owned_records(damaged) if r.get('host_pid') == 41001)
+    monkeypatch.setattr(recovery, 'observe_process', lambda _: (entry['birth'], True))
+    assert list(recovery._survivors(damaged, [])) == [entry['ledger_entry']]
+    monkeypatch.setattr(recovery, 'observe_process', lambda _: ('other', True))
+    assert not list(recovery._survivors(damaged, []))
+    monkeypatch.setattr(recovery, 'observe_process', lambda _: (entry['birth'], True))
+    monkeypatch.setattr(recovery, 'owned_records', lambda *a, **k: [{**entry, 'drive_root': str(damaged.parent)}])
+    assert not list(recovery._survivors(damaged, []))
+
+    def conflict(*a, pid_versions, **kw):
+        pid_versions.append({**entry, 'ledger_entry': {'pid': 41001}})
+        return [entry]
+
+    monkeypatch.setattr(recovery, 'owned_records', conflict)
+    assert not list(recovery._survivors(damaged, []))

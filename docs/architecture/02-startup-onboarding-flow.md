@@ -6,6 +6,8 @@ I read my boot path before I change launch, onboarding or first settings, becaus
 
 ### Boot order
 
+On Windows the admitted server checks the bounded local process ledger once before serving, outside the active Panic path. An incomplete inventory still defers recovery of earlier task files. See [Windows process recovery](../WINDOWS_CUSTODY_RECOVERY.md).
+
 1. **The launcher**, the desktop app around the server, prepares Git, Python and my checkout, may hand over to newer code of itself and starts the server.
 2. **The server** answers first and does the rest in the background.
 3. **The supervisor**, a thread in the server, starts once a model provider is configured. It brings the checkout into order, which as a rule resets the tree ("Rescue and dependency sync"), reads the saved queue, starts the workers, resumes what may be resumed and starts Consciousness if it was on.

@@ -1,6 +1,7 @@
 """Offline recovery: no real installation identifiers or restarts needed."""
 
 import contextlib
+import os
 import pathlib
 import re
 import sys
@@ -42,6 +43,8 @@ def test_other_platform_is_unknown(monkeypatch, tmp_path):
     monkeypatch.setattr(abi, "sys", SimpleNamespace(platform="linux"))
     assert platform.windows_recovery_host() == ""
     assert not platform.windows_recovery_fixed_drive(tmp_path)
+    with pytest.raises(OSError):
+        platform.windows_replace_unchanged(tmp_path / "stage", tmp_path / "ledger", b"")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows volume API")
@@ -73,3 +76,68 @@ def test_containing_mount_must_be_observed_and_fixed(monkeypatch, tmp_path):
     kernel.GetDriveTypeW.return_value = 3
     kernel.GetVolumePathNameW = Mock(return_value=False)
     assert not platform.windows_recovery_fixed_drive(root)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing and POSIX rename")
+def test_publish_excludes_append_through_native_rename(tmp_path, monkeypatch):
+    target, stage = tmp_path / "ledger-\U0001f40d.jsonl", tmp_path / "stage"
+    original = b"\x00" * (1024 * 1024) + b"\r\n"
+    target.write_bytes(original)
+    stage.write_bytes(b"new\n")
+    rename = abi._kernel32.SetFileInformationByHandle
+
+    def contend(*args):
+        # Both opening paths in utils._open_jsonl_append, after the last byte check.
+        with pytest.raises(PermissionError):
+            os.close(os.open(target, os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_BINARY))
+        with pytest.raises(PermissionError):
+            target.open("ab", buffering=0).close()
+        return rename(*args)
+
+    witness = Mock(side_effect=contend)
+    monkeypatch.setattr(abi._kernel32, "SetFileInformationByHandle", witness)
+    platform.windows_replace_unchanged(stage, target, original)
+    witness.assert_called_once()
+    assert not stage.exists()
+    with target.open("ab") as stream:
+        stream.write(b"late\n")
+    assert target.read_bytes() == b"new\nlate\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing and POSIX rename")
+def test_publish_refuses_open_writer_changed_bytes_and_rename_conflict(tmp_path):
+    target, stage = tmp_path / "ledger", tmp_path / "stage"
+    target.write_bytes(b"old")
+    stage.write_bytes(b"new")
+    with target.open("ab") as writer:
+        with pytest.raises(PermissionError):
+            platform.windows_replace_unchanged(stage, target, b"old")
+        writer.write(b"!")
+    for expected in (b"old", b"old!!", b"old?"):
+        with pytest.raises(ValueError):
+            platform.windows_replace_unchanged(stage, target, expected)
+    with target.open("rb"):  # CPython reader permits the comparison but denies DELETE.
+        with pytest.raises(PermissionError):
+            platform.windows_replace_unchanged(stage, target, b"old!")
+    assert target.read_bytes() == b"old!" and stage.read_bytes() == b"new"
+    platform.windows_replace_unchanged(stage, target, b"old!")
+    assert target.read_bytes() == b"new" and not stage.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing and POSIX rename")
+def test_unsupported_rename_never_retries_without_hold(tmp_path, monkeypatch):
+    import ctypes
+
+    target, stage = tmp_path / "ledger", tmp_path / "stage"
+    target.write_bytes(b"old")
+    stage.write_bytes(b"new")
+
+    def unsupported(*args):
+        ctypes.set_last_error(87)  # ERROR_INVALID_PARAMETER: no FileRenameInfoEx here
+        return False
+
+    monkeypatch.setattr(abi._kernel32, "SetFileInformationByHandle", unsupported)
+    with pytest.raises(OSError) as exc:
+        platform.windows_replace_unchanged(stage, target, b"old")
+    assert exc.value.winerror == 87
+    assert target.read_bytes() == b"old" and stage.read_bytes() == b"new"

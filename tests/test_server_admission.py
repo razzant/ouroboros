@@ -228,6 +228,14 @@ def test_two_real_servers_on_one_data_root_admit_one_and_a_launcher_exit_ends_it
     from ouroboros.process_containment import ProcessContainer
 
     root, alias = data_root
+    if sys.platform == 'win32':
+        from ouroboros import install_identity, process_custody
+
+        with install_identity.acting_as(root):
+            install_identity.initialize_install()
+        ledger = process_custody.ledger_path(root)
+        damage = b'\0' * 311 + b'\n'
+        ledger.write_bytes(damage)
     port_a, port_b = _free_port(), _free_port()
     env_a = {**_server_env(tmp_path, root, port_a, pid_file=tmp_path / "a.pid"),
              "OUROBOROS_MANAGED_BY_LAUNCHER": "1", "OUROBOROS_LAUNCHER_STOP_STDIN": "1"}
@@ -247,6 +255,10 @@ def test_two_real_servers_on_one_data_root_admit_one_and_a_launcher_exit_ends_it
         assert server_b.returncode == 2, out
         assert "Server not started" in out and "another Ouroboros server" in out, out
         assert not _healthy(port_b) and _healthy(port_a)
+        if sys.platform == 'win32':
+            assert process_custody.WINDOWS_GAP.match(ledger.read_bytes())
+            [backup] = (root / 'state' / 'custody-recovery').iterdir()
+            assert (backup / ledger.name).read_bytes() == damage
 
         started = time.monotonic()
         server_a.stdin.close()  # the launcher is gone: EOF on its private pipe
@@ -261,6 +273,9 @@ def test_two_real_servers_on_one_data_root_admit_one_and_a_launcher_exit_ends_it
         while not _healthy(port_b):
             assert server_b2.poll() is None and time.monotonic() < deadline, "server B was not admitted after A exited"
             time.sleep(0.5)
+        if sys.platform == 'win32':
+            assert process_custody.WINDOWS_GAP.match(ledger.read_bytes())
+            assert list(backup.parent.iterdir()) == [backup]
     finally:
         try:
             error = container.reap()

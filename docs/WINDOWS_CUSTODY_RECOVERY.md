@@ -1,49 +1,34 @@
-# When a power cut blocks startup, updates or Continue on Windows
+# Windows: after an interrupted write
 
-Use this only for an original, local, unshared desktop data folder on its original Windows installation. **Do not use it on a copy, a restored snapshot, a shared disk or a VM clone.** The machine comparison cannot distinguish a cloned system. Use the same Windows account throughout. This procedure needs no model, working server, Git or updater.
+Start Ouroboros normally. This applies to builds containing the recovery code. A build which cannot apply its own update needs a newer build from the usual distribution channel. Keep the data folder; do not delete the ledger, command files or engine locks to get past a refusal.
 
-## Before starting
+## What the server does
 
-* Disable automatic launch at sign-in. Quit Ouroboros from the tray, including any other instance using this folder. Stop other writers, CLI jobs and installers. Leave them off through both steps. The server and ledger locks guard normal operation, but cannot exclude every independent writer.
-* Back up the entire data folder privately outside the installation. Keep both that copy and the repair report. Never post either. **Reset removes the internal repair backups.**
-* Extract a trusted complete Windows ZIP containing this command into a fresh folder. Do not start the app. Do not run this from the managed checkout (even importing the package can finish a pending code switch), or paste individual files into an old bundle with compiled Python files.
+Once it holds the data folder lock, before new workers or engine discovery, the server checks `state/process_ledger.jsonl` (up to 8 MiB). A pending Panic takes priority: on that manual return, recovery may need another ordinary application start. A healthy ledger is not rewritten. A record consisting entirely of NUL bytes, even the whole file, can be separated automatically if the remaining records pass the strict reader. A partial JSON object, mixed damage, unreadable ownership set, unavailable local Windows witness or sharing failure can leave the file for inspection instead. This is for a private installation on a fixed local volume, not shared storage or cloned running machines.
 
-## Prepare
+Before replacing the ledger the server saves the original and a plan privately, flushes and checks the copies and compares the live file under the append lock while Windows denies writing. There is no unlocked replacement fallback. A simultaneous append can cause a refusal; try the next ordinary start. A stop before publication leaves the old ledger; a stop afterwards leaves a header and the surviving rows together. An abandoned plan is not a receipt. A flush cannot guarantee the filesystem or hardware survived another power cut.
 
-In PowerShell, adjust both paths. Use the exact absolute `root` from `state\install.json`, including case. Never select a task drive.
+**A repaired file is not proof of exit.** The server can reconnect to its authenticated Claudexor or start through normal engine election. If the daemon row was lost, an independent matching registration in `state/owned_processes.json` or its pending records can restore it only after a live birth check. No automatic kill on a timeout. No takeover of a foreign home. A legacy engine can still refuse startup on its own stale lock. Neither a port nor a file name authorizes signalling a PID. If both copies are gone, attachment can work without a verified stop handle; stopping remains unconfirmed.
 
-```powershell
-$bundle = 'C:\Recovery\Ouroboros\_internal'
-$data = Join-Path $env:USERPROFILE 'Ouroboros\data'
-Set-Location -LiteralPath $bundle -ErrorAction Stop
-if ((Test-Path .git) -or !(Test-Path .\ouroboros\custody_recovery.py)) { throw 'Wrong bundle' }
-& .\python-standalone\python.exe -E -s -B -m ouroboros.custody_recovery --data-root "$data"
-$LASTEXITCODE
-```
+The `windows_custody_gap` line keeps full-inventory decisions conservative. Apply and Restore can refuse before interrupting work. Continue, Reset, file cleanup and recovery of old task files can also remain held. **Restart Windows, then open the same installation again** to exclude old local writers. This may require a further restart even after a power cut: the first observation of lost records is not a timestamp of the damage. Sleep or restarting just the app is insufficient. A change of Windows start count only retires this hold on the matching Windows installation, data path and installation ID. Earlier moves recorded in `copied_from` alone do not forbid repair. Moving a profile with an outstanding gap does not discharge it.
 
-This opens the locks (clearing the old server stamp) and, for proposed repairs and ambiguous zeroed foreground files, creates private backups. It changes no process record. Inspect the JSON:
+## A separate command hold
 
-* `files` are the proposed changes. `lost_lines` numbers physical lines from one. The tool removes only entirely NUL lines or UTF-8 object lines beginning with `{` where the JSON decoder expected more at the very end. A later startup may already have added a newline and more records. All surviving bytes must pass the normal strict reader and stay in order, even duplicate rows. Other ledger corruption needs separate investigation.
-* A zero-length or entirely NUL foreground file is eligible only with corroborating **local** ownership for that exact ID and path. `held` names unresolved damage, not proof of running jobs. If `files` is empty there is nothing to apply, even if a backup was made.
-* Save the full `receipt` outside the folder and copy `backup` privately. Its directory uses only the first 20 characters. Verify the originals there before continuing. The receipt binds the entire plan and a Windows boot, not permission to repeat a command.
+A damaged `state/workspace_executor_processes/foreground-*.json` stays in place. A new bound command's name carries short task and root selectors with a checksum. A nonmatch can exclude unrelated work even if the command never reached the ownership set. A collision can hold extra work. For a legacy UUID name only a fully zeroed file with a consistent, still registered local ownership copy can exclude another task. Ambiguous cases can hold everyone. These checks do not prove completion, clear other holds, authorize retries, or establish that a remote command stopped. A local Windows foreground registration flushes its private file before publication. Panic does not wait for that flush.
 
-Each preparation with damage to preserve keeps a new copy until manually removed. Budget for the entire affected ledger, the selected foreground files and a manifest with the matching ownership entries. For example, a 32 KiB ledger and two 512-byte records cost 33 KiB plus the manifest per preparation, before filesystem overhead.
+## Inspect offline
 
-## Apply
-
-Only if you agree with the proposed changes, choose **Windows → Restart**. Sleep, closing the app or signing out is insufficient. Leave the app closed. Repeat the path setup and bundle check above, **not** Prepare, then:
+Quit Ouroboros. Keep a private copy of the affected data. In PowerShell, from that **copy** of the data directory, these read-only commands show the latest reports and compare a backup to its plan:
 
 ```powershell
-$receipt = Read-Host 'Receipt from Prepare'
-if ($receipt -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid receipt' }
-& .\python-standalone\python.exe -E -s -B -m ouroboros.custody_recovery --data-root "$data" --apply "$receipt"
-$LASTEXITCODE
+Select-String -Path .\logs\supervisor.jsonl -Pattern 'process_ledger_recovery' | Select-Object -Last 3
+Get-ChildItem .\state\custody-recovery -Directory
+# Replace NAME with the backup directory from the report.
+$p = '.\state\custody-recovery\NAME'
+$plan = Get-Content -Raw "$p\plan.json" | ConvertFrom-Json
+(Get-FileHash "$p\process_ledger.jsonl" -Algorithm SHA256).Hash -eq $plan.original_sha256
+$plan.lost_lines
+Get-ChildItem .\state\workspace_executor_processes -Filter 'foreground-*.json' | Select-Object Name, Length
 ```
 
-The command checks the installation, Windows machine and changed boot, file identities, plan and backup bytes again. It publishes the ledger in one replacement and retires eligible foreground files individually. `applied.json` records completion. Exit 0 with a report means no held records in this scan; 1 with a report means holds remain, even if some repairs succeeded. Exit 2, a missing report or an interruption means **inspect before doing anything else**. Changes can be partial. Keep all backups; prepare a new plan for remaining damage rather than restoring old files over new work.
-
-## What remains uncertain
-
-An old opaque foreground file may have no ownership copy. An administrator must independently establish what ran, for example from an intact pre-loss registration with the same unique ID, root and path. A filename, a PID, the current executor settings or absence from the index cannot establish locality. If locality cannot be proved, account for **every** possible backend, including remote Docker, and independently confirm termination. If any doubt remains, keep the file and hold. Only after that verification and a full Windows restart, still offline, may the operator isolate that one verified stale file outside the active directory, retaining its exact bytes and a record of the evidence. Never clear a directory, ownership index, Stop or Panic record to release a hold.
-
-Open the app normally when safe. Previously requested continuations may now proceed. Check engine startup, update eligibility and each affected task separately. A stopped local process says nothing about whether it submitted a remote job or delivered a message. Reconcile those effects at the destination before any retry. The command does not start work, lift a stop, replace an owner's words or repair damaged mail, call history or logs. Preserve those originals too; a missing entry is not an empty history. An unreadable owner mailbox still refuses Continue.
+A successful comparison verifies only that saved copy. New workers can have appended since publication. Do not copy the backup over the running ledger. If recovery is unconfirmed or a command is still held, reconcile the named operation with the actual backend and its task history before deciding what can be repeated. Bring the version, failure code and redacted counts to support, not private files. This procedure does not reconstruct missing snapshots, source edits, messages or command results.

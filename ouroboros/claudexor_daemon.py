@@ -634,7 +634,9 @@ class OwnedClaudexorDaemon:
         try:
             return live_daemon_root_pids(
                 pathlib.Path(DATA_DIR), retained_purposes={CUSTODY_PURPOSE},
-                purposes={CUSTODY_PURPOSE}, strict=True,
+                # After startup quarantined a lost row, join every known survivor. The engine's own
+                # writer election, never this list, decides whether another daemon may serve this home.
+                purposes={CUSTODY_PURPOSE}, strict=True, known_only=True,
             )
         except (OSError, ValueError, TypeError) as exc:
             raise ClaudexorUnavailable(
@@ -763,6 +765,13 @@ class OwnedClaudexorDaemon:
             if pin is not None and (serving == (pin.version, pin.build_sha) or release_below(pin.version, serving[0])):
                 return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
         elif self._startup_pids():
+            from ouroboros.platform_layer import IS_WINDOWS
+
+            # A recovering daemon can outlive the server and not yet have a usable listener.
+            # Pin the same measured targets Stop could take now, not a PID obtained from the port.
+            if IS_WINDOWS and self._proc is None and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
+                    or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
+                self._remember_stop_targets(None)
             return self._wait_for_start(generation, startup_wait_sec)
         else:
             self._refuse_latched_spawn()  # before preparation: the refusal is immediate
@@ -1122,11 +1131,11 @@ class OwnedClaudexorDaemon:
     def _remember_stop_targets(self, endpoint) -> None:
         """Prepare attachment identity during normal admission, never during Panic.
 
-        The authenticated endpoint and owned-home marker authorize only measured
-        custody rows. Pin OS references between two full fingerprint checks;
+        Authenticated attachment or a marked Windows startup eligible for Stop
+        authorizes only measured custody rows. Pin references between two full fingerprint checks;
         later requests use those references, never a descriptor PID or port.
         """
-        if (endpoint == self._panic_endpoint and self._panic_targets) or self._panic_requested:
+        if (endpoint is not None and endpoint == self._panic_endpoint and self._panic_targets) or self._panic_requested:
             return
         from ouroboros.config import DATA_DIR
         from ouroboros.platform_layer import capture_process_stop_target

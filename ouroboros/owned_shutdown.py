@@ -184,7 +184,7 @@ def _pending_files(root: Any, *, strict: bool = False, only: Optional[set] = Non
 
 def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, Any]]] = None,
                    strict: bool = False, only: Optional[set] = None, damaged: Optional[set] = None,
-                   pid_versions: Optional[list] = None) -> Dict[str, Any]:
+                   pid_versions: Optional[list] = None, before_fold: Optional[list] = None) -> Dict[str, Any]:
     """The stored set with the contended registrations and removals not folded yet. A waiting registration that a
     waiting removal names is never put: no file name then lets an old copy stand over a newer registration of its id
     and take it along when the removal applies. A missing file, or one with nothing in it (``_holds_nothing``), reads
@@ -212,6 +212,12 @@ def _read_document(root: Any, *, pending: Optional[Dict[pathlib.Path, Dict[str, 
         if strict and not missing:
             raise ValueError(f"invalid owned-process set: {path}")
         document = {"schema_version": _SCHEMA_VERSION, "records": {}}
+    if before_fold is not None:
+        # A pending publication can overwrite another copy. To rule OUT an owner of a damaged
+        # command, tool_custody needs every registration with its physical key, from this read.
+        before_fold.extend(document["records"].items())
+        before_fold.extend((path.name.split(".", 1)[0], entry) for path, entry in pending.items()
+                           if path.suffix == ".json")
     records: Dict[str, Any] = {}
     aliases = []
     for record_id, entry in document["records"].items():

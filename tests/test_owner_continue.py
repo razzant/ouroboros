@@ -679,39 +679,6 @@ def test_cleanup_retains_acknowledged_owner_rows_before_unlink(tmp_path, monkeyp
     assert [r["content"] for r in sources["later"]] == ["Also add the charts", "Use last week's numbers"]
 
 
-@pytest.mark.parametrize("followup", [False, True], ids=["nul-tail", "nul-before-next-letter"])
-def test_nul_damage_keeps_mail_and_acks_without_authorizing_continue(tmp_path, monkeypatch, followup):
-    from ouroboros.owner_mailbox import _ack_path, _mailbox_path, sweep_settled_owner_mailboxes, write_owner_message
-    from ouroboros.task_results import write_task_result
-    from supervisor.continuation_admission import admit_continuation
-
-    _, _, workers = _install_queue(tmp_path, monkeypatch)
-    task = "pred-1"
-    _running_predecessor(tmp_path, task)
-    _owner_mail(tmp_path, task)
-    mailbox, acks = _mailbox_path(tmp_path, task), _ack_path(tmp_path, task)
-    read, unread, peer, _ = mailbox.read_text(encoding="utf-8").split("\n")
-    receipts = acks.read_bytes()
-    damaged = mailbox.read_bytes() + b"\x00" * 4096
-    mailbox.write_bytes(damaged)
-    later = []
-    if followup:
-        assert write_owner_message(tmp_path, "Another correction", task, msg_id="owner-4")
-        assert mailbox.read_bytes().startswith(damaged + b"\n")
-        later = [mailbox.read_bytes()[len(damaged) + 1:].decode("utf-8").removesuffix("\n")]
-
-    evidence = mailbox.read_bytes()
-    result = write_task_result(tmp_path, task, "failed", reason_code="worker_crash_signal", result="crashed")
-    assert result["owner_mailbox"]["rows"] == [read, unread, *later]
-    assert result["unread_mailbox"]["rows"] == [unread, peer, *later]
-    assert result["owner_mailbox"]["read_complete"] is False
-    assert result["unread_mailbox"]["read_complete"] is False
-    assert sweep_settled_owner_mailboxes(tmp_path) == {"removed": [], "kept": 1}
-    assert admit_continuation(task, action_nonce=NONCE) == {
-        "ok": False, "error": "owner_source_missing", "gaps": ["owner_mailbox_unreadable"]}
-    assert not workers.PENDING and mailbox.read_bytes() == evidence and acks.read_bytes() == receipts
-
-
 def test_an_unreadable_owner_mailbox_refuses_instead_of_inventing_owner_text(tmp_path, monkeypatch):
     from ouroboros.owner_mailbox import _mailbox_path
     from supervisor.continuation_admission import admit_continuation

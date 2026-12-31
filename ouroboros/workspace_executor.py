@@ -492,6 +492,7 @@ def _state_dir(drive_root: pathlib.Path | None) -> pathlib.Path | None:
     except Exception:
         return None
 
+
 def _services_snapshot() -> list[_ExecutorService]:
     with _STATE_LOCK:
         return list(_SERVICES.values())
@@ -508,7 +509,8 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
         if already_started:
             retain_unconfirmed_host_operation(reason)
             return path
-        _forget_process(path)
+        if path is not None:
+            _forget_process(path)
         return None
 
     binding = invocation_binding()
@@ -530,12 +532,13 @@ def _register_process(drive_root: pathlib.Path | None, payload: dict[str, Any], 
         **payload,
     }
     try:
-        # Flush the private stage, never the common Stop/ledger lock. No new wait for service or backend custody.
+        # Flush only this Windows command's private stage, before taking the shared ownership lock.
         local = IS_WINDOWS and record.get("record_type") == "foreground" and record.get("executor_type") == "local"
         atomic_write_json(path, record, trailing_newline=True, fsync=local)
     except Exception:
         return failed("executor_custody_write_failed")
     from ouroboros.owned_shutdown import record_executor_process
+
     if not record_executor_process(path, record):  # the exit reads the ownership set, never a walk
         return failed("executor_custody_write_failed", path)
     return path

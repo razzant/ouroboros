@@ -1,10 +1,10 @@
-"""Private Win32 ABI declarations for platform_layer's process, lock and file-ACL primitives.
+"""Private Win32 ABI declarations for platform_layer's process, lock and file primitives.
 
 Signatures and ctypes layouts share one identity; operations remain in the public
 platform layer, which re-exports the calls that live beside their declarations here
 (``restrict_to_owner``; ``hold_idle_sleep`` and ``on_mains`` for ``stay_awake.py``;
-the Windows installation and volume checks for offline recovery), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP table, a
-socket's base handle).
+offline recovery), and in ``platform_tcp_owner`` (owner SID and DACL, kernel TCP
+table, a socket's base handle).
 No other module builds its own DLL handle: an undeclared call passes a 64-bit pointer
 as a C int. Importing this module on another platform loads no native DLL.
 """
@@ -60,6 +60,50 @@ def windows_recovery_fixed_drive(path: pathlib.Path) -> bool:
         return False
 
 
+def windows_replace_unchanged(staged: pathlib.Path, target: pathlib.Path, expected: bytes) -> None:
+    """Replace a local file only while its bytes still match, excluding even unlocked appends.
+
+    The caller owns both names (no concurrent renames), validates independent files
+    and flushes the private stage. Share delete to permit our own rename, not write:
+    a writer already open refuses the hold, a later one cannot open the old file.
+    No close-and-retry on systems without POSIX rename over an open destination.
+    """
+    if sys.platform != "win32":
+        raise OSError("Windows rename required")
+    import _winapi
+
+    name = str(target.absolute())
+    size = len(name.encode("utf-16-le"))  # bytes, not Python characters
+
+    class FileRenameInfo(ctypes.Structure):
+        _fields_ = [("Flags", ctypes.wintypes.DWORD), ("RootDirectory", ctypes.wintypes.HANDLE),
+                    ("FileNameLength", ctypes.wintypes.DWORD), ("FileName", ctypes.wintypes.WCHAR * (size // 2 + 1))]
+
+    info = FileRenameInfo(3, None, size, name)  # FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+    old = _winapi.CreateFile(name, _winapi.GENERIC_READ, 1 | 4, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        offset = 0
+        while True:
+            block, error = _winapi.ReadFile(old, 1024 * 1024)
+            if error:
+                raise ctypes.WinError(error)
+            if not block:
+                break
+            if not expected.startswith(block, offset):
+                raise ValueError("file changed during recovery")
+            offset += len(block)
+        if offset != len(expected):
+            raise ValueError("file changed during recovery")
+        source = _winapi.CreateFile(str(staged), 0x10000, 0, 0, _winapi.OPEN_EXISTING, 0, 0)  # DELETE
+        try:
+            if not _kernel32.SetFileInformationByHandle(source, 22, ctypes.byref(info), ctypes.sizeof(info)):
+                raise ctypes.WinError(ctypes.get_last_error())  # FileRenameInfoEx refused
+        finally:
+            _winapi.CloseHandle(source)
+    finally:
+        _winapi.CloseHandle(old)
+
+
 if sys.platform == "win32":
     import ctypes
     import ctypes.wintypes
@@ -107,6 +151,8 @@ if sys.platform == "win32":
         ("GetVolumePathNameW", ctypes.wintypes.BOOL,
          (ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPWSTR, ctypes.wintypes.DWORD)),
         ("GetDriveTypeW", ctypes.wintypes.UINT, (ctypes.wintypes.LPCWSTR,)),
+        ("SetFileInformationByHandle", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.wintypes.LPVOID, ctypes.wintypes.DWORD)),
     ):
         _api = getattr(_kernel32, _api_name)
         _api.restype, _api.argtypes = _result_type, _argument_types

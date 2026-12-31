@@ -59,7 +59,7 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
     ledgers = {here: (readable, {pc.custody_key(row): row for row in rows})}
     copies: Dict[int, List[Dict[str, Any]]] = {}
     unknown: set = set()
-    blind = ""
+    blind = "Windows process records lost; restart Windows to exclude prior writers" if pc.WINDOWS_GAP.match(previous) else ""
     records: List[Dict[str, Any]] = []
     damaged: set = set()
     try:
