@@ -808,7 +808,9 @@ def load_skill(
     manifest_text, manifest_path = manifest_read
 
     try:
-        manifest = parse_skill_manifest_text(manifest_text)
+        # The file's name travels with its text: a skill.json is read as JSON
+        # whatever its first character is (issue #6668, defect 12).
+        manifest = parse_skill_manifest_text(manifest_text, source_name=manifest_path.name)
     except SkillManifestError as exc:
         return _broken_skill(skill_dir, f"manifest parse error: {exc}")
 
