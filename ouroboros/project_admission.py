@@ -17,8 +17,8 @@ from ouroboros.project_facts import (
     project_name_key, same_project_name, sanitize_project_id,
 )
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, read_document, registry_path,
-    routing_row as _routing_row, validated_registry,
+    PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_TOMBSTONED, could_be_first_registry, read_document,
+    registry_path, routing_row as _routing_row, validated_registry,
 )
 
 
@@ -647,17 +647,49 @@ def _folder_owners(rows: Any, canonical: str) -> list:
             and _normalized_workspace(row["working_dir"]) == canonical]
 
 
+def _folder_scope_id(rows: list, canonical: str) -> str:
+    """The id new work in a folder takes (#6787): the folder's own hash, unless a deleted
+    Project's tombstone stands under it.
+
+    Ids are reserved for good and a bare folder's hash never changes, so a Project
+    deleted under the folder's id — a stray made before #6743, or one made under it on
+    purpose — keeps its tombstone there. That tombstone fences the deleted Project's own
+    work and a start naming its id; work that never belonged to it starts in the folder
+    instead. Such work takes a fresh id derived for the folder, as a new Project of a
+    deleted name gets one (#6787), and keeps its notes on a fresh shelf — never the
+    deleted Project's memory. A reservation that is not a tombstone (a live room, or a
+    deletion still in flight) under the folder's id stays the scope, as the final read
+    admits or refuses it."""
+    import hashlib
+    from itertools import count
+
+    base = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    rooms = {row["id"] for row in rows}
+    reserved = {row["chat_id"] for row in rows}
+    standing = next((row for row in rows if row["id"] == base), None)
+    if standing is None:
+        if project_chat_id(base) not in reserved:
+            return base
+    elif standing["lifecycle"] != PROJECT_TOMBSTONED:
+        return base
+    for generation in count(1):
+        candidate = f"proj_{hashlib.sha256(f'{base}:{generation}'.encode()).hexdigest()[:12]}"
+        if candidate not in rooms and project_chat_id(candidate) not in reserved:
+            return candidate
+
+
 def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_root: str = "") -> dict:
     """Select API/derived scope and its basis in ONE read, before drive preparation.
 
     Path matching uses normcase(realpath). For a derived scope, the ordered
     ownership claims are fenced at the final read, which resolves the folders
-    again; activity and presentation fields never participate in that comparison.
+    again; activity and presentation fields never participate in that comparison. A
+    folder whose id a deleted Project reserved takes a fresh derived id for its new
+    work, never the deleted Project's shelf or refusal (#6787).
     """
     if not project_id and not workspace_root:
         return project_admission_basis("", None, frozen=True)
     from ouroboros.project_facts import _normalized_workspace
-    import hashlib
 
     derived = not project_id  # its folder census reads every row's routing strictly
     data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=not derived)
@@ -667,7 +699,7 @@ def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_
         owners = _folder_owners(rows, canonical)
         project_id = owners[0][0] if owners else ""
         if not project_id:
-            project_id = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+            project_id = _folder_scope_id(rows, canonical)
         census = {"workspace": canonical, "owners": owners}
     else:
         census = None

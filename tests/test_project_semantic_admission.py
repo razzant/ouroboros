@@ -421,6 +421,44 @@ def test_derived_scope_retains_realpath_matching_and_refuses_new_folder_claim(ro
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
 
 
+def test_a_deleted_project_under_a_folders_id_never_closes_the_folder_to_new_work(room, tmp_path):
+    """#6787: ids are reserved for good and a bare folder's id is always the same hash, so a Project deleted
+    under the folder's id — a stray made before #6743, or one made under it on purpose — left its tombstone
+    there, and every new start in the folder was refused as that Project's work. New work in a folder no
+    Project has takes a fresh id derived for it, as a new Project of a deleted name gets one, and keeps its
+    notes on a fresh shelf — never the deleted Project's memory. The deleted Project's own work, and a
+    start naming its id, stay refused."""
+    import hashlib
+
+    from ouroboros.project_folders import _normalized_workspace
+
+    garden, shed = tmp_path / "garden", tmp_path / "shed"
+    garden.mkdir()
+    shed.mkdir()
+    stray = "proj_" + hashlib.sha256(_normalized_workspace(str(garden)).encode("utf-8")).hexdigest()[:12]
+    registry.create_project(room.root, stray, working_dir=str(shed))  # the stray: its id garden's, its folder shed's
+    registry.begin_project_deletion(room.root, stray)
+    registry.complete_project_deletion(room.root, stray)
+
+    basis = registry.project_scope_admission(room.root, workspace_root=str(garden))
+    assert basis["project_id"] != stray and basis["project_id"].startswith("proj_")
+    assert basis["project"] is None and basis["workspace_claims"]["owners"] == []
+    accepted = room.queue.enqueue_task(
+        {"id": "garden-work", "type": "task", "text": "New work in garden", "chat_id": 1,
+         "root_task_id": "garden-work", "project_id": basis["project_id"],
+         "workspace_root": str(garden), "_project_admission": basis})
+    assert not accepted.get("_admission_blocked")
+    # The same folder keeps deriving the same fresh id: the next start shares this work's shelf, not the tombstone's.
+    assert registry.project_scope_admission(room.root, workspace_root=str(garden))["project_id"] == basis["project_id"]
+
+    named = registry.project_scope_admission(room.root, project_id=stray)
+    refusal = room.queue.enqueue_task(
+        {"id": "names-the-id", "type": "task", "text": "Work of the deleted Project", "chat_id": 1,
+         "root_task_id": "names-the-id", "project_id": stray, "_project_admission": named})
+    assert (refusal["_admission_blocked"], refusal["_admission_detail"]) == (
+        "project_routing_fence", "The Project no longer accepts new work: it was deleted.")
+
+
 def test_exact_folder_claims_include_closed_rooms_and_guard_their_registry_order(room, tmp_path):
     (tmp_path / "shared").mkdir()
     folder = str(tmp_path / "shared")

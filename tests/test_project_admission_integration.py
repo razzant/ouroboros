@@ -77,6 +77,41 @@ def test_bare_promotion_checks_scope_before_drive_effects(host, tmp_path, monkey
         assert queued["workspace_root"] == str(folder)
 
 
+def test_a_start_in_a_folder_whose_id_a_deleted_project_reserved_is_not_that_projects_work(host, tmp_path):  # noqa: F811
+    """#6787: a stray Project made before #6743 held a folder's id with another folder; deleting it left its
+    tombstone under the id the bare folder always derives, and the start in that folder was refused as the
+    deleted Project's work. The new start takes a fresh id derived for the folder and is admitted; no Project
+    is registered for it, and the deleted id's own work stays refused."""
+    import hashlib
+
+    from ouroboros.project_folders import _normalized_workspace
+    from supervisor.events_project_routing import _handle_promote_chat_to_task
+
+    garden, shed = tmp_path / "garden", tmp_path / "shed"
+    garden.mkdir()
+    shed.mkdir()
+    stray = "proj_" + hashlib.sha256(_normalized_workspace(str(garden)).encode("utf-8")).hexdigest()[:12]
+    registry.create_project(host.root, stray, working_dir=str(shed))
+    registry.begin_project_deletion(host.root, stray)
+    registry.complete_project_deletion(host.root, stray)
+    before = {row["id"] for row in registry.list_projects(host.root)}
+
+    result = _handle_promote_chat_to_task({"task_id": "garden-work", "routing_token": "ours",
+        "objective": "Use this folder", "workspace_root": str(garden), "chat_id": 1}, host.ctx)
+    assert result["status"] == "scheduled", result
+    [queued] = host.pending
+    assert queued["project_id"].startswith("proj_") and queued["project_id"] != stray
+    assert queued["_project_admission"]["project"] is None
+    assert queued["workspace_root"] == str(garden)
+    assert {row["id"] for row in registry.list_projects(host.root)} == before  # nothing registered for the new work
+
+    named = registry.project_scope_admission(host.root, project_id=stray)
+    refused = _handle_promote_chat_to_task({"task_id": "names-the-id", "routing_token": "ours",
+        "objective": "Work of the deleted Project", "project_id": stray, "chat_id": 1}, host.ctx)
+    assert (refused["status"], refused.get("reason")) == ("needs_manual_target", "project_routing_fence"), refused
+    assert not host.pending[1:] and named["project"]["lifecycle"] == "tombstoned"
+
+
 @pytest.mark.parametrize("opened_by", ["its own start", "a person", "the host"])
 def test_sleeping_work_outlives_a_restart_after_its_id_became_a_project(host, tmp_path, monkeypatch, opened_by):  # noqa: F811
     """Work admitted under an id that no Project had: taken from its folder, or named through the task API. One is
