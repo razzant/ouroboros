@@ -1012,16 +1012,10 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
             return {"ok": False, "error": row.get("rail") or "control_authority_unreadable", "cause": row["cause"]}
     if sleep_wake and (row.get("state") != STATE_PAUSED or row.get("pause_id") != pause_id):
         return {"ok": False, "error": "sleep_wake_vetoed"}
-    if (row and row.get("state") in LIVE_PAUSE_STATES and row.get("source_ref")
-            and str(row.get("pause_id") or "") and str(row.get("pause_id") or "") != pause_id):
-        if (external or {}).get("app_stop_basis") is not None:
-            return {"ok": False, "error": "selection_authority_changed"}
-        pause = _refresh_exact_pause_marker(q, task, pause, row, task_id, pause_id)
-        checkpoint = pause["checkpoint"]
-        pause_id = str(row.get("pause_id") or "")
-    if (not row or row.get("pause_id") != pause_id or row.get("state") not in LIVE_PAUSE_STATES
-            or not row.get("source_ref")):
+    if not row.get("pause_id") or row.get("state") not in LIVE_PAUSE_STATES or not row.get("source_ref"):
         return {"ok": False, "error": "pause_record_missing", "action": "cancel_or_new_run"}
+    if row["pause_id"] != pause_id and (external or {}).get("app_stop_basis") is not None:
+        return {"ok": False, "error": "selection_authority_changed"}
     from ouroboros.owner_pause import fence_closed, pause_identity
 
     owner_fence_id = ""
@@ -1044,13 +1038,20 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         # Another attempt than the checkpoint's: the loop would refuse the grant on arrival.
         return {"ok": False, "error": "pause_attempt_mismatch", "action": "cancel_or_new_run",
                 "row_attempt": int(row.get("task_attempt") or 0), "queue_attempt": int(task.get("_attempt") or 1)}
-    hold = continuation_refusal(task)
     if sleep_wake and not _sleep_policy_allows(task, row, result_root):
         return {"ok": False, "error": "sleep_wake_vetoed"}
     from supervisor.exact_resume_publication import recover_unpublished_hold, report_resume
-    if not previous and recover_unpublished_hold(task, row, result_root):
+    changed = not previous and recover_unpublished_hold(task, row, result_root)
+    if changed is None:
+        return {"ok": False, "error": "selection_authority_unavailable"}
+    if changed:
         return release_refusal(observed_control_stop(result_root, task), resume_author()) or {
             "ok": False, "error": "selection_authority_changed"}
+    if row["pause_id"] != pause_id:
+        pause = _refresh_exact_pause_marker(q, task, pause, row, task_id, pause_id)
+        checkpoint = pause["checkpoint"]
+        pause_id = row["pause_id"]
+    hold = continuation_refusal(task)
     row, refusal = _retire_orphaned_grant(q, task_id, result_root, row, hold, defer_revoke=names_start())
     if refusal:
         return refusal

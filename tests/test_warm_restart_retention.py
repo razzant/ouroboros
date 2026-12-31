@@ -250,6 +250,77 @@ def _sleep_again_before_snapshot(root, workers, ctx, limit, monkeypatch):
     return "sleep-" + wait["wait_id"]
 
 
+@pytest.mark.parametrize("door", ["saved_sleep_recovery", "owner_restart_hold", "panic_hold"])
+def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path, monkeypatch, door):
+    """A source read can fail after Resume discovers the newer pause. Retry must still answer its own stop."""
+    from ouroboros import artifacts
+    from ouroboros.control_actor import owner_door
+    from ouroboros.work_stop import panic_hold_id
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    ctx, limit, _, task = _park(tmp_path, workers, "sleep")
+    tid = task["id"]
+    assert restart_retention.park_saved_running_rows(
+        workers.RUNNING, workers.PENDING, (), tmp_path, sleep_hold_reason="panic_hold") == [tid]
+    spent = panic_hold_id(workers.PENDING[0])
+    with owner_door("api_task_resume"):
+        assert spent and queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)["ok"]
+    pause_id = _sleep_again_before_snapshot(tmp_path, workers, ctx, limit, monkeypatch)
+    second = budget_pause.budget_pause_row(tmp_path, tid)
+    assert second["pause_id"] == pause_id and "grant" not in second
+
+    def unreadable(*_args):
+        raise OSError("withdrawal read failed")
+
+    workers.PENDING.clear()
+    with monkeypatch.context() as failure:
+        failure.setattr(budget_pause, "budget_pause_row", unreadable)
+        assert queue.restore_pending_from_snapshot() == 1
+    [held] = workers.PENDING
+    assert panic_hold_id(held) == spent
+    assert restart_retention.retained_pending(held, sleep_hold_reason=door)
+    fresh = panic_hold_id(held) if door == "panic_hold" else ""
+    assert fresh != spent
+
+    read = artifacts.read_actor_source_bytes
+    reads = []
+
+    def busy(root, task_id, ref, *args, **kwargs):
+        if ref == second["source_ref"]:
+            reads.append(queue._queue_lock._is_owned())
+            raise OSError("checkpoint busy")
+        return read(root, task_id, ref, *args, **kwargs)
+
+    with owner_door("api_task_resume"):
+        if door == "saved_sleep_recovery":
+            for unknown in (None, {}, {**second, "grant": None}, {**second, "pause_generation": 1}):
+                with monkeypatch.context() as failure:
+                    failure.setattr(budget_pause, "budget_pause_row", lambda *_: unknown)
+                    refused = queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)
+                assert refused["error"] == "selection_authority_unavailable"
+                assert panic_hold_id(held) == spent and held["_budget_pause"]["checkpoint"]["pause_id"] != pause_id
+        with monkeypatch.context() as failure:
+            failure.setattr(artifacts, "read_actor_source_bytes", busy)
+            if not fresh:
+                assert queue.resume_budget_paused_task(tid)["error"] == "selection_authority_changed"
+            answer = queue.resume_budget_paused_task(tid)
+            assert (answer["error"], answer["action"]) == ("pause_source_unreadable", "retry_or_cancel")
+        assert reads == [False] and held["_budget_pause"]["checkpoint"]["pause_id"] == pause_id
+        assert "provisional_hold_id" not in held["_budget_pause"]
+        stale = queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)
+        assert stale.get("error") == "panic_selection_changed", stale
+        with monkeypatch.context() as failure:
+            failure.setattr(queue, "publish_queue_snapshot", lambda **_kw: False)
+            refused = queue.resume_budget_paused_task(tid, expected_panic_hold_id=fresh)
+            assert refused["error"] == "snapshot_not_persisted"
+        assert "grant" not in budget_pause.budget_pause_row(tmp_path, tid)
+        assert panic_hold_id(held) == fresh and "_budget_pause_resume" not in held
+        answer = queue.resume_budget_paused_task(tid, expected_panic_hold_id=fresh)
+        assert answer["ok"] and answer["released_hold"] == door
+        assert held["_budget_pause_resume"]["pause_id"] == pause_id
+
+
 @pytest.mark.parametrize(("first_stop", "failed_read"), [
     ("saved_sleep_recovery", "none"), ("saved_sleep_recovery", "before_revocation"),
     ("saved_sleep_recovery", "another_boot"), ("saved_sleep_recovery", "new_panic"),
