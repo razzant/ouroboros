@@ -29,6 +29,7 @@ from ouroboros.task_results import (
     write_task_result,
 )
 from ouroboros.store import StoreError, acquisition_budget
+from supervisor import restore_refusal
 
 log = logging.getLogger(__name__)
 
@@ -255,13 +256,15 @@ def terminalize_invalid_depth_restore(
 def restore_invalid_depth_admission(
     task: Dict[str, Any], admitted: Dict[str, Any], *, drive_root: pathlib.Path,
     pending: list[Dict[str, Any]], blocked: list[str], terminalized: list[str],
-    queue_seq_counter_ref: Optional[Dict[str, Any]] = None,
+    queue_seq_counter_ref: Optional[Dict[str, Any]] = None, ended: Optional[list] = None,
 ) -> None:
     """Handle one blocked snapshot admission and retain invalid rows on failure.
 
     The queue caller must hold its queue lock while passing the live ``pending``
     list.  A failed terminal write remains retryable in memory and in the
     unchanged snapshot, but must not race queue assignment while it is restored.
+    ``ended`` collects a Project refusal's row for the caller's off-Q folder
+    sweep (#6742); the refusal's terminal itself is written here, under Q.
     """
     task_id = str(task.get("id") or "")
     blocked.append(task_id)
@@ -276,31 +279,26 @@ def restore_invalid_depth_admission(
                 "reason": "project_routing_fence_lookup_failed", "detail": str(admitted.get("_admission_detail") or reason),
             }})
         return
-    if reason in {"project_routing_fence", "project_routing_fence_changed"}:
+    if reason in restore_refusal.RESTORAL_REFUSAL_CAUSES:
         # An accepted snapshot row never disappears merely because a sibling Main
         # row restored. A semantic refusal owns a durable terminal or the existing
         # non-dispatchable terminalization retry. Unknown authority stays held.
+        # The terminal carries the Project's cause and axes (#6742); the folder
+        # look it owes is swept off Q by the restore caller, never here.
         detail = str(admitted.get("_admission_detail") or "The Project no longer accepts this task.")
         try:
             stored = write_task_result(
                 pathlib.Path(task.get("budget_drive_root") or drive_root), task_id,
-                STATUS_FAILED, strict_existing_dict=True, reason_code=reason, result=detail,
+                STATUS_FAILED, strict_existing_dict=True,
+                **restore_refusal.refusal_end_fields(reason, detail),
                 **{key: task.get(key) for key in ("project_id", "chat_id", "root_task_id",
-                                                 "parent_task_id", "delegation_role", "metadata")})
+                                                  "parent_task_id", "delegation_role", "metadata")})
             if isinstance(stored, dict) and stored.get("status") == STATUS_FAILED:
+                restore_refusal.finish_refusal_terminal(ended, task, task_id, reason)
                 return
         except Exception:
             log.warning("Project restore terminalization deferred for %s", task_id, exc_info=True)
-        retained = {**task, "_terminalization_retry": {
-            "status": STATUS_FAILED, "reason": detail, "trigger": reason,
-            "reconcile_delegate_custody": False,
-        }}
-        from supervisor import queue
-
-        restore_terminalization_retry(
-            retained, pending=pending, running=queue.RUNNING,
-            queue_seq_counter_ref=queue_seq_counter_ref or queue.QUEUE_SEQ_COUNTER_REF,
-            sort_pending=queue.sort_pending)
+        restore_refusal.retain_refusal_retry(task, reason, detail, pending, queue_seq_counter_ref)
         return
     if str(admitted.get("_admission_blocked") or "") != "invalid_task_depth":
         return

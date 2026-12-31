@@ -1154,6 +1154,9 @@ def assign_tasks() -> None:
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
     passed = _assign_before_capacity()
+    from supervisor.restore_refusal import settle_refusal_file_ends, take_owed_refusal_file_ends
+
+    settle_refusal_file_ends(take_owed_refusal_file_ends())  # off Q: the folder looks restore refusals owe (#6742)
     if passed is None or not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
         return
     try:

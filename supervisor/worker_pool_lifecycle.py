@@ -219,6 +219,7 @@ def _write_failure_result(
     status: str = "",
     stop_source: str = "",
     task: Optional[Dict[str, Any]] = None,
+    reason_code: str = "",
 ) -> str:
     """Write failure result for a crashed/orphaned task.
 
@@ -235,22 +236,20 @@ def _write_failure_result(
     unreadable intent store records none. A cancelled result without a door source still retains its
     recorded intent (including Panic). ``task``, the admitted task its caller holds, lets my human's direct
     turn its worker never placed keep its admitting row's ref (``task_carrier.admitted_opening``).
+    ``reason_code`` replaces the generic ``worker_terminal_failure`` when the caller knows the cause (#6742).
     """
     if not task_id:
         return ""
     try:
-        from ouroboros.task_results import (
-            STATUS_FAILED, STATUS_COMPLETED, STATUS_REJECTED_DUPLICATE,
-            STATUS_CANCELLED, load_task_result, observed_cancel_axes, write_task_result,
-        )
+        from ouroboros.task_results import (STATUS_FAILED, STATUS_COMPLETED, STATUS_REJECTED_DUPLICATE,
+                                            STATUS_CANCELLED, load_task_result, observed_cancel_axes, write_task_result)
         # STATUS_INTERRUPTED is not final; it is written before requeue.
         _FINAL_STATUSES = {STATUS_COMPLETED, STATUS_FAILED, STATUS_REJECTED_DUPLICATE, STATUS_CANCELLED}
         existing = load_task_result(_pool().DRIVE_ROOT, task_id, strict=True)
         if existing and existing.get("status") in _FINAL_STATUSES:
             return str(existing.get("status") or "")
         final_status = status or STATUS_FAILED
-        # Reconstruct from durable llm_usage so an abnormally-finalized task does
-        # not record zero cost/rounds (understating per-task + campaign metrics).
+        # Reconstruct from durable llm_usage so an abnormally-finalized task does not record zero cost/rounds.
         f_cost_fields = _pool().reconstruct_task_cost(str(task_id), fields=True)
         cause = (_recorded_cancel_fields(task_id, stop_source=stop_source, reason=reason)
                  if stop_source or final_status == STATUS_CANCELLED else {})
@@ -282,11 +281,11 @@ def _write_failure_result(
             strict_existing_dict=True,
             _field_projector=keep_settled_row,
             result=reason,
-            reason_code="worker_terminal_failure" if final_status == STATUS_FAILED else str(final_status or ""),
+            reason_code=reason_code or ("worker_terminal_failure" if final_status == STATUS_FAILED else str(final_status or "")),
             outcome_axes=terminal_outcome_axes(
                 lifecycle=final_status,
                 execution=EXECUTION_INFRA_FAILED if final_status == STATUS_FAILED else str(final_status or ""),
-                reason_code="worker_terminal_failure" if final_status == STATUS_FAILED else str(final_status or ""),
+                reason_code=reason_code or ("worker_terminal_failure" if final_status == STATUS_FAILED else str(final_status or "")),
                 review_trigger="worker_terminal",
             ),
             **f_cost_fields,
