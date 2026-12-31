@@ -704,7 +704,7 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     context proves the session against the queue's own row, so one Resume lets the author read the question it has not
     seen, and its next sessions keep that authority. A reviewer's question beside it stays with its controller, and
     the engine is asked nothing."""
-    from ouroboros import sleep_custody
+    from ouroboros import server_maintenance, sleep_custody
     from ouroboros.agent import Env, OuroborosAgent
     from ouroboros.contracts.task_contract import attach_task_contract
     from ouroboros.delegate_collection import BodyRuntime
@@ -755,6 +755,15 @@ def test_explicit_resume_returns_a_saved_sleep_to_its_own_sessions_question_once
     monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: body)
     monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *_a, **_k: pytest.fail("a return asks no engine"))
     assert not any(woken["ok"] for woken in wake_ready_sleepers(queue)) and not body.requested
+    if opening in {"continued_on_its_own_drive", "helper"}:
+        # Queue restore precedes boot's check for an ending on the old worker's own drive.
+        refused = queue.resume_budget_paused_task("saved-warm")
+        assert refused["ok"] is False and refused["error"] == "saved_work_unverified", refused
+        returns = server_maintenance._hold_split_returns(tmp_path)
+        report = {"recovered": [], "unresolved": [], "errors": []}
+        server_maintenance._check_split_returns(
+            tmp_path, returns, report, live=server_maintenance._startup_live_task_ids(tmp_path))
+        assert not any(report.values()) and not body.requested, report
     returned = queue.resume_budget_paused_task("saved-warm")
     assert returned["ok"] and body.requested == {"own-session"}, returned
     if opening == "continued_on_its_own_drive":  # what its first start read there is not read anew
