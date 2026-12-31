@@ -1476,6 +1476,9 @@ def process_tool_results(
     for index, (exec_result, view, observation) in enumerate(zip(results, views, image_observations)):
         fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
         truncated_result = str(view["result"])
+        # A tool that repeats its input may repeat half a surrogate pair with it (a query, a name), and the row
+        # and its record must encode: the text keeps the escape it came with, as every other stored text does.
+        truncated_result = truncated_result.encode("utf-8", "backslashreplace").decode("utf-8")
         result_partial = bool(view.get("result_partial"))
         result_source_ref = view.get("result_source_ref") if isinstance(view.get("result_source_ref"), dict) else {}
         typed = exec_result.get("tool_result")

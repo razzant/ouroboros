@@ -607,3 +607,23 @@ def test_busy_container_does_not_mask_hard_exact_pack_read_refusal(tmp_path, mon
     with pytest.raises(store.StoreBusy) as refused, complete_reads():
         read_review_input(packs.handle_bytes, tmp_path, 'synthetic', path)
     assert refused.value is hard and pack_wait == [0, 0]
+
+
+def test_a_rejected_notes_words_stay_the_escape_they_came_with_in_the_fold_receipt(harness):
+    """#6699: A model may escape half a surrogate pair in a review note's remark or reason, and the fold rejects
+    the note (its decision is stale). The receipt copies the note's words as the fold prints them: a receipt
+    that could not be encoded ended the work at the round boundary that writes it."""
+    ctx = first_plan(harness)
+    note = notes_for(ctx)[-1]
+    stale = deepcopy(note)
+    stale["bound_decision"]["content_sha256"] = "0" * 64  # a decision no longer current
+    stale["remark"] = "Half \ud83d a pair."
+    after, receipt, _ = _apply(ctx, _capture(ctx), review_notes=[stale])
+    assert receipt["status"] == "applied", receipt
+    gap = next(gap for gap in receipt["review_notes"]["unshortened"]
+               if gap["reason"] == "stale_or_unknown_decision")
+    assert gap["selection"]["remark"] == r"Half \ud83d a pair."  # the escape it came with, not the half
+    # The fold's own write of the receipt: it must encode.
+    written = json.dumps({"stage": "candidate_materialization", "published": False, "receipt": receipt},
+                         ensure_ascii=False, sort_keys=True).encode("utf-8")
+    assert json.loads(written)["receipt"]["status"] == "applied"
