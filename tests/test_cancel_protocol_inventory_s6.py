@@ -198,7 +198,8 @@ TERMINAL_WRITERS = {
     ('supervisor/queue_timeouts.py::_settle_pending_deadline', '"failed"'): 'terminal',
     # Positive never-admitted refusal; exact receipt readback precedes resource cleanup.
     ('supervisor/task_admission.py::persist_never_admitted_refusal', 'STATUS_FAILED'): 'terminal',
-    # Accepted pending restore refusal; retain custody for retry until its terminal is durable.
+    # Accepted pending restore refusal; the durable terminal carries the Project's cause and
+    # axes (#6742); retain custody for retry until its terminal is durable.
     ('supervisor/task_admission.py::restore_invalid_depth_admission', 'STATUS_FAILED'): 'terminal',
     ('supervisor/task_admission.py::terminalize_invalid_depth_restore', 'STATUS_FAILED'): 'terminal',
     ('supervisor/task_lifecycle.py::_finish_captured_pending', 'STATUS_CANCELLED'): 'terminal',

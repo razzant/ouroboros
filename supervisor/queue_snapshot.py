@@ -1403,6 +1403,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
     from supervisor.program_turn import recover_note_binding
     from supervisor.restart_retention import conserve_unreadable_pending
+    from supervisor.restore_refusal import settle_refusal_file_ends
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
         load_task_result, task_result_ended, write_task_result,
@@ -1419,7 +1420,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     skipped_terminal, invalid_depth_restore = 0, []
     cancel_authority_holds: list[str] = []
     skipped_fenced, blocked_restore, orphan_children, lineage_unknown = [], [], [], set()
-    acceptance_held: list[str] = []
+    acceptance_held: list[str] = []; owed_refusal_ends: list = []  # the last: the folder looks restore refusals owe, swept off Q below (#6742)
     interrupted = _interrupted_ancestors(fenced_running, snapshot_pending, unknown=lineage_unknown)
     returned = returned_ids(saved_return_basis(_queue().DRIVE_ROOT))
     def retain_retry(task):
@@ -1568,7 +1569,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
             _guard_split_return(task)
             admitted = _queue().enqueue_task(task, restoring_snapshot=True)
             if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
-                _queue().restore_invalid_depth_admission(task, admitted, drive_root=_queue().DRIVE_ROOT, pending=_queue().PENDING, blocked=blocked_restore, terminalized=invalid_depth_restore, queue_seq_counter_ref=_queue().QUEUE_SEQ_COUNTER_REF)
+                _queue().restore_invalid_depth_admission(task, admitted, drive_root=_queue().DRIVE_ROOT, pending=_queue().PENDING, blocked=blocked_restore, terminalized=invalid_depth_restore, queue_seq_counter_ref=_queue().QUEUE_SEQ_COUNTER_REF, ended=owed_refusal_ends)
                 try:
                     _queue().sort_pending()
                 except (TypeError, ValueError, OverflowError):
@@ -1577,6 +1578,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
             if cancel_authority_unreadable:
                 cancel_authority_holds.append(task_id)
         restored += 1
+    settle_refusal_file_ends(owed_refusal_ends)  # off Q: a refused row's folder is collected or its absence recorded
     if skipped_fenced or acceptance_held:
         _queue().append_jsonl(
             _queue().DRIVE_ROOT / "logs" / "supervisor.jsonl",

@@ -1186,6 +1186,10 @@ def _settle_terminalization_task(
         _queue_pending_deadline(task)
         return False
     requested_status = str(status or "failed").strip() or "failed"
+    from supervisor import restore_refusal
+
+    # A restore refusal's marker names the Project's own cause; the settle keeps it (#6742).
+    cause = restore_refusal.refusal_cause(trigger) if requested_status == "failed" else ""
     try:
         _audit_delegate_terminal_custody(
             task_id, trigger, enabled=reconcile_delegate_custody,
@@ -1193,6 +1197,7 @@ def _settle_terminalization_task(
         persisted = _write_failure_result(  # the call shape without a stop door or a direct turn is unchanged
             task_id, reason=reason, status=requested_status, **({"stop_source": stop_source} if stop_source else {}),
             **({"task": task} if task.get("_is_direct_chat") is True else {}),  # its opening ref, if never placed
+            **({"reason_code": cause} if cause else {}),
         )
     except Exception:
         log.warning(
@@ -1209,10 +1214,12 @@ def _settle_terminalization_task(
             persisted,
         )
         return False
+    if cause:
+        restore_refusal.stash_owed_refusal_file_end(task)  # the folder look runs off Q, on the assignment pass
     if event_already_published:
         return True
     try:
-        if _emit_task_done_terminal(task, task_id, str(persisted).strip()):
+        if _emit_task_done_terminal(task, task_id, str(persisted).strip(), **({"reason_code": cause} if cause else {})):
             return True
         log.warning("Failed to emit terminal task_done for %s", task_id)
     except Exception:
