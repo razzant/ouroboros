@@ -19,9 +19,10 @@ from ouroboros.owner_mailbox import (
 )
 from ouroboros.owner_quiz import mark_wait_ended, quiz_states, record_answered, record_asked
 from ouroboros.owner_wait import (
-    _fresh_wake, announce_wait_ended, append_wake_notice, classify_wake, owner_wait_ended_notice,
+    _fresh_wake, append_wake_notice, classify_wake, owner_wait_ended_notice,
     wait_after_tools, worker_owner_wait,
 )
+from ouroboros.owner_wait_store import announce_wait_ended
 from ouroboros.task_results import load_task_result
 from tests._owner_wait_helpers import context, native_context, take_grant
 

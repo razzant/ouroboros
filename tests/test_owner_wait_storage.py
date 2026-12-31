@@ -10,17 +10,20 @@ from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import budget_pause, model_sleep, owner_wait, owner_wait_store, store
+from ouroboros import budget_pause, model_sleep, owner_wait, owner_wait_store, peer_letters, store
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.model_wait import (
     ModelWaitInterrupted, TaskModelWait, execution_elapsed_seconds, operation_wait_scope,
 )
 from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.tools.core_artifacts import _escalate
 from supervisor import events_budget, worker_owner_wait
 from supervisor.restart_retention import retain_sleep_checkpoint
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx
 from tests._owner_wait_helpers import _spent_bound, context, native_context, park, take_grant
 from tests._owner_wait_helpers import isolated_wait_writes as isolated_wait_writes
+from tests._published_results import published_result
+from tests._store_journal_shared import write_hold
 from tests.test_admission_contention import database_reader
 from tests.test_execution_clock_resume_handover import clock  # noqa: F401
 from tests.test_owner_wait_pool import pool as pool
@@ -364,7 +367,6 @@ def test_return_under_a_real_sqlite_writer_does_not_repeat_the_grant(pool, monke
     """The command itself closes the wait. A later answer changes only its explanation."""
     from ouroboros import owner_mailbox, owner_wait_store
     from supervisor import workers
-    from tests._store_journal_shared import write_hold
 
     ctx = SimpleNamespace(task_id="owner", task_attempt=3, drive_root=pool.root, budget_drive_root=pool.root,
                           pending_events=[], _loop_mailbox_seen_ids=set())
@@ -415,7 +417,6 @@ def test_return_under_a_real_sqlite_writer_does_not_repeat_the_grant(pool, monke
 @pytest.mark.parametrize("wake", ["timeout", "answer", "question_closed", "withdraw_last"])
 def test_one_grant_ends_only_the_open_questions_of_its_batch(pool, monkeypatch, wake):
     from ouroboros import owner_mailbox, owner_quiz, project_dialogue
-    from ouroboros.tools.core_artifacts import _escalate
     from supervisor import message_bus, workers
 
     ctx, _ = _loop_ctx(pool.root, "owner", attempt=3)
@@ -476,8 +477,6 @@ def test_one_grant_ends_only_the_open_questions_of_its_batch(pool, monkeypatch, 
 
 @pytest.mark.parametrize("peer_first", [True, False])
 def test_sender_and_owner_cannot_replace_each_others_wait(tmp_path, monkeypatch, peer_first):
-    from ouroboros import peer_letters
-    from ouroboros.tools.core_artifacts import _escalate
     from ouroboros.tools.peer_letter import _ask_sender
 
     task = peer_letters.letter_task_id("other", "letter")
@@ -492,7 +491,12 @@ def test_sender_and_owner_cannot_replace_each_others_wait(tmp_path, monkeypatch,
     first, second = asks if peer_first else reversed(asks)
     assert first().startswith("OK:")
     prior = ctx._owner_wait_requested
-    assert "already armed" in second()
+    if peer_first:
+        assert "already armed" in second()
+    else:
+        result = published_result(ctx, "ask_sender", second, owner_delta="ASK_SENDER_NOT_SENT")
+        assert (result.status, result.code) == ("blocked", "OWNER_OPERATION_REFUSED")
+        assert result.text.startswith("⚠️ ASK_SENDER_NOT_SENT:") and "already armed" in result.text
     assert ctx._owner_wait_requested == prior
     row = load_task_result(tmp_path, task)
     assert bool(row.get("peer_questions")) == peer_first and bool(row.get("owner_quiz")) != peer_first
@@ -916,7 +920,6 @@ def test_receipt_belongs_to_the_stack_that_took_the_grant(pool, monkeypatch, ope
     from ouroboros import owner_quiz, working_checkpoint
     from ouroboros.gateway.task_list_projection import compact_queue_snapshot
     from supervisor import message_bus, queue, workers
-    from tests._store_journal_shared import write_hold
 
     owner_quiz.record_asked(pool.root, "owner", quiz_id="quiz", question="Proceed?", options=[],
                             wait_for_answer=True, assumption="Keep the draft")
@@ -1065,7 +1068,6 @@ def test_worker_returns_before_the_server_retries_its_write(pool, monkeypatch, k
     from ouroboros.subagent_metrics import set_name
     from supervisor import workers
     from tests._owner_wait_helpers import run_parked_worker
-    from tests._store_journal_shared import write_hold
 
     def receive():
         assert server.poll(20)
@@ -1577,8 +1579,6 @@ def test_only_a_returning_presence_author_confirms_its_shared_questions(pool, mo
 
 @pytest.mark.parametrize("at_resume", [False, True])
 def test_direct_stop_ends_only_the_blocked_transition(tmp_path, monkeypatch, at_resume):
-    from tests._store_journal_shared import write_hold
-
     ctx = native_context(tmp_path)
     stopped = []
     monkeypatch.setattr(ctx.model_wait_context, "control_reason", lambda: "cancelled" if stopped else None)

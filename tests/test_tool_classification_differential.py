@@ -695,14 +695,14 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # CAPABILITY_UNAVAILABLE, as RELAY_RETURN_NOT_OWED above. The bare `_UNKNOWN` warning is the retired chain's ok.
     "RELAY_RETURN_UNKNOWN": (False, "ok"),
     "native:CAPABILITY_UNAVAILABLE:RELAY_RETURN_UNKNOWN": (True, "unavailable"),
-    # #4261 linked installations. tools/peer_letter.py `_ask_sender` records no question and does not wait on any of its
-    # refusals: outside a letter's root, or when peer_letters `_speech_check` holds the words (PEER_WORDS_HELD leads
-    # the text: the place's own state keeps them, nothing was sent), native ACCESS_BLOCKED; a terminal letter, a reserved
-    # answer and another open question, native OWNER_OPERATION_REFUSED. Work a letter began starts no separately billed
-    # work (peer_letters.separate_work_refusal, for start_task, schedule_followup, deep review and evolution) and changes
-    # only its own schedules (followup.py `_manage_schedules`): native ACCESS_BLOCKED before any effect. The bare
-    # `_UNAVAILABLE` already reads unavailable; the other bare markers name no suffix the retired chain keyed on, so
-    # they read its generic ok and only the typed result carries each refusal.
+    # #4261 linked installations. On refusal tools/peer_letter.py `_ask_sender` records no new question or wait.
+    # Outside a letter's root or when the place holds the words (PEER_WORDS_HELD leads the text), it publishes
+    # ACCESS_BLOCKED. A terminal letter, a reserved answer or another open question gives OWNER_OPERATION_REFUSED.
+    # So does a leading ASK_SENDER_NOT_SENT when another wait is already armed. That wait stays in place.
+    # A letter's task cannot start separately billed work (peer_letters.separate_work_refusal, for start_task,
+    # schedule_followup, deep review and evolution) or change another task's schedules (followup.py `_manage_schedules`).
+    # Both publish native ACCESS_BLOCKED before any effect. The retired text classifier reads `_UNAVAILABLE`
+    # as unavailable and the other bare markers as generic ok. Only the typed results carry these refusals.
     "ASK_SENDER_UNAVAILABLE": (True, "unavailable"),
     "native:ACCESS_BLOCKED:ASK_SENDER_UNAVAILABLE": (True, "blocked"),
     "PEER_WORDS_HELD": (False, "ok"),
@@ -713,6 +713,8 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "native:OWNER_OPERATION_REFUSED:ASK_SENDER_ANSWER_RESERVED": (True, "blocked"),
     "ASK_SENDER_QUESTION_OPEN": (False, "ok"),
     "native:OWNER_OPERATION_REFUSED:ASK_SENDER_QUESTION_OPEN": (True, "blocked"),
+    "ASK_SENDER_NOT_SENT": (False, "ok"),
+    "native:OWNER_OPERATION_REFUSED:ASK_SENDER_NOT_SENT": (True, "blocked"),
     "LETTER_WORK_STARTS_NO_SEPARATE_WORK": (False, "ok"),
     "native:ACCESS_BLOCKED:LETTER_WORK_STARTS_NO_SEPARATE_WORK": (True, "blocked"),
     "LETTER_WORK_CHANGES_ONLY_ITS_SCHEDULES": (False, "ok"),
