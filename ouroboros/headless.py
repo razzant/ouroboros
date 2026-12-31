@@ -541,6 +541,7 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
     task_id = str(task.get("id") or task.get("task_id") or "")
     report: Dict[str, Any] = {"task_id": task_id, "result": None, "error": "", "terminal_source_present": None}
     own_source, observed = False, {}  # whether the settled source read is this row's own attempt's, and the row read beside it
+    from ouroboros import store
     from ouroboros.confined_files import physical_path
     from ouroboros.task_custody import CustodyBusy, child_layout_owner, task_custody_lock
     from ouroboros.install_identity import StoreForeign, require_owned_root
@@ -672,6 +673,15 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
         # completes the same work; nothing failed and no failure is stamped.
         report["error"] = f"CustodyBusy: {exc}"
         log.warning("Terminal file preparation for %s waits: %s", task_id, exc)
+    except store.StoreBusy as exc:
+        # A transient result-store lock during terminal capture (#6782): the capture is not
+        # failed. The failing call is a store write/read (``write_task_result`` through
+        # ``task_store.patch_document``/``store.update_task`` into ``store.open_store``); the
+        # row keeps its recoverable artifact state and the next preparation attempt completes
+        # the same capture on the same retained copy. No failure is stamped.
+        report["error"] = f"StoreBusy: {exc}"
+        report["reason_code"] = "store_busy"
+        log.warning("Terminal file preparation for %s waits on the busy result store: %s", task_id, exc)
     except Exception as exc:
         from ouroboros.observability import redact_projection
 
@@ -1078,6 +1088,12 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                 artifact_status = ARTIFACT_STATUS_FAILED
                 artifact_error = "; ".join(str(err.get("message") or err) for err in manifest.get("errors") or [])[:1000]
         except Exception as exc:
+            from ouroboros import store
+
+            if isinstance(exc, store.StoreBusy):
+                # A transient result-store lock is not a capture failure (#6782): the row keeps
+                # its recoverable state and the next preparation completes the same capture.
+                raise
             artifact_status = ARTIFACT_STATUS_FAILED
             artifact_error = f"{type(exc).__name__}: {exc}"
             manifest_path = artifact_dir / "workspace_patch.json"
