@@ -16,10 +16,10 @@ from functools import cached_property
 from itertools import accumulate
 from typing import Any, Iterator, Mapping
 
+from ouroboros import store
 from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
 from ouroboros.projects_registry import reserved_rooms, RoomResolver
-from ouroboros.store import StoreError
 from ouroboros.store_bindings import one_read
 from ouroboros.task_results import load_plan_review_state
 from ouroboros.tool_access import canonical_data_root
@@ -48,7 +48,7 @@ def _project_maps(root: pathlib.Path) -> tuple[dict, dict]:
     return index.by_chat, index.by_id
 
 
-_RELATED_READ_ERRORS = (StoreError, OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error)
+_RELATED_READ_ERRORS = (store.StoreError, OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error)
 
 
 def _related_snapshot(root, task_id, tree_id, relatives, gaps):
@@ -56,7 +56,6 @@ def _related_snapshot(root, task_id, tree_id, relatives, gaps):
     Only a proved miss needs a task link. Independent paths and candidates survive
     a failed read while the transaction holds."""
     from ouroboros import store_bindings, task_store
-    from ouroboros.store import open_store
     from ouroboros.store_binding_rows import ParentPaths
 
     def capture(kind, read, *args):
@@ -77,7 +76,7 @@ def _related_snapshot(root, task_id, tree_id, relatives, gaps):
     paths = ParentPaths(pinned, relatives)
     selected = None
     try:
-        with open_store(root, write=False) as txn:
+        with store.open_store(root, write=False) as txn:
             # A broken parent path must not hide a readable root, or vice versa.
             for tid in relatives - paths.ready:
                 capture("task_record", paths.walk, tid, select)
