@@ -2429,8 +2429,10 @@ def test_direct_root_steering_uses_live_human_identity_for_receipt_and_notice(
     assert notices == []  # the receipt carries the identity; no staging row in the chat
 
 
-def test_direct_project_followup_carries_same_live_human_identity(tmp_path):
+def test_direct_project_followup_carries_same_live_human_identity(tmp_path, monkeypatch):
     import server
+    from ouroboros import project_dialogue
+    from ouroboros.owner_relay import owner_row_source
     from ouroboros.projects_registry import create_project
 
     project = create_project(tmp_path, "tower-project", name="Tower Defence")
@@ -2456,29 +2458,25 @@ def test_direct_project_followup_carries_same_live_human_identity(tmp_path):
     )
     notices = []
     ctx = types.SimpleNamespace(
-        DRIVE_ROOT=tmp_path,
-        RUNNING={},
-        PENDING=[],
-        get_chat_agent=lambda: direct_agent,
+        DRIVE_ROOT=tmp_path, RUNNING={}, PENDING=[],
         send_with_budget=lambda _chat_id, text, *args, **kwargs: notices.append(text),
     )
-    metadata = {
-        "project_id": project["id"],
-        "chat_attachment_uploads": [{"path": str(attachment), "label": "map"}],
-    }
+    metadata = {"chat_attachment_uploads": [{"path": str(attachment), "label": "map"}]}
 
-    routed = server._route_project_chat_to_running_task(
-        ctx,
-        project["chat_id"],
-        "Use the attached map",
-        "cm-project-direct-title",
-        task_metadata=metadata,
-    )
-
-    assert routed == "direct-live-opaque-id"
-    assert metadata["_routing_target_label"] == "Tower Defence › Fix nested delegation"
-    assert [row["status"] for row in metadata["_attachment_manifest"]] == ["staged"]
-    assert notices == []  # the receipt recorded from this stash is the whole record
+    row = dialogue_store.append(tmp_path, "chat", {
+        "chat_id": project["chat_id"], "direction": "in", "text": "Use the attached map",
+        "ts": "2026-12-01T10:15:00Z", "source": "web", "client_message_id": "cm-project-direct-title"}).row
+    frames = []
+    bridge = types.SimpleNamespace(broadcast=frames.append)
+    monkeypatch.setattr(project_dialogue, "routing_target_label",
+                        lambda *_a, **_kw: pytest.fail("the actual receipt already resolves the label"))
+    server._route_owner_message(bridge, ctx, {**row, "task_metadata": metadata,
+                                "origin_message_ref": owner_row_source(row)[0], "accepted_source_row": row})
+    [receipt] = [frame for frame in frames if frame.get("annotation_type") == "routing_ack"]
+    assert receipt["status"] == "delivered" and receipt["target"] == "direct-live-opaque-id"
+    assert receipt["target_label"] == "Tower Defence › Fix nested delegation"
+    assert [item["status"] for item in receipt["attachment_manifest"]] == ["staged"]
+    assert notices == []  # the receipt carries the identity; no staging row in the chat
 
 
 def test_handle_steer_task_stale_target_notifies_visibly(tmp_path, monkeypatch):

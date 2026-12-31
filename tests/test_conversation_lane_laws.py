@@ -1011,6 +1011,7 @@ class _InlineOwner:
             self._busy, self._accepting_owner_messages = True, True
             self._current_task_id, self._current_chat_id = task["id"], task["chat_id"]
             self._current_task_metadata, self._current_task_text = dict(task.get("metadata") or {}), task["text"]
+        self.thread = threading.current_thread()
         self.bound.set()
         assert self.close.wait(30)
         tools_ctx = SimpleNamespace(task_metadata=dict(task.get("metadata") or {}), task_id=task["id"],
@@ -1040,6 +1041,7 @@ def test_the_degraded_executors_turn_takes_follow_ups_under_its_own_lock_until_i
     refuses the next ones whichever route they take."""
     from ouroboros.server_routing_context import addressable_roots
     from supervisor import inline_carrier
+    from supervisor.active_activity import direct_turns, get_direct_activity_registry
 
     actor = _InlineOwner(forced=close == "forced")
     monkeypatch.setattr(workers, "_get_chat_agent", lambda: actor)
@@ -1051,6 +1053,16 @@ def test_the_degraded_executors_turn_takes_follow_ups_under_its_own_lock_until_i
         turn = actor._current_task_id
         slot = next(w for w in list(workers.WORKERS.values()) if w.busy_task_id == turn)
         assert workers.RUNNING[turn]["executor"] == "inline_degraded"
+        registry = get_direct_activity_registry()
+        execution = registry.get(turn).execution
+
+        def receipts():
+            return [row for row in direct_turns() if row.get("task_id") == turn]
+
+        # Admission has returned, but this thread is still reading and has made no model call.
+        assert execution.owner_turn and execution in registry.executions()
+        assert execution.thread == (actor.thread.ident, actor.thread.name)
+        assert execution.ended_at is None and not receipts()
         assert _intake(main.root, turn)["pid"] == os.getpid()  # its carrier is this process: the fact is its own
         assert [(row["task_id"], bool(row.get("direct_chat"))) for row in addressable_roots(main.ctx).rows(1)] == [
             (turn, True)]  # its actor's own row stands for its queue row
@@ -1062,9 +1074,16 @@ def test_the_degraded_executors_turn_takes_follow_ups_under_its_own_lock_until_i
         assert (workers.direct_chat_turn(turn) is not None) is actor.forced  # a forced rail's Stop door stays
         _say(main.bridge, main.ctx, "Thanks!", "cm-thanks")
         assert not _delivered(main.bridge, "cm-thanks") and len(_turns("Thanks!")) == 1
+        assert registry.get(turn).execution is execution  # closing intake did not end the body
+        assert execution.ended_at is None and not receipts()
         actor.release.set()
         slot.proc.join(30)
         assert not slot.proc.is_alive() and _intake(main.root, turn) is None
+        assert registry.get(turn) is None and execution not in registry.executions()
+        assert execution.ended_at is not None
+        (receipt,) = receipts()
+        assert (receipt["execution_id"], receipt["thread"], receipt["dispatch"]) == (
+            execution.execution_id, actor.thread.name, "not_observed")
     finally:  # never leave the inline thread waiting on a failed assertion
         actor.close.set()
         actor.release.set()

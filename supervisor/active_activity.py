@@ -351,6 +351,9 @@ class WriterDrain(list[str]):
             }
 
 
+_THREAD_BEGUN: Any = object()
+
+
 class DirectActivityRegistry:
     """Thread-safe registry for active direct-chat turns."""
 
@@ -370,7 +373,11 @@ class DirectActivityRegistry:
         return execution
 
     def end_execution(self, execution: Optional[TurnExecution]) -> None:
+        """End admission's execution unless a registered activity took it over."""
         with self._lock:
+            entry = self._activities.get(execution.task_id) if execution is not None else None
+            if entry is not None and entry.execution is execution:
+                return  # The inline body can outlive admission. Its unregister owns the drop.
             ended = self._drop(execution)
         _undispatched_receipt(ended)
 
@@ -392,50 +399,67 @@ class DirectActivityRegistry:
         activity_id: str,
         chat_id: int,
         *,
-        client_message_id: str = "",
+        client_message_id: Optional[str] = None,
         project_id: str = "",
         kind: str = "direct_chat",
         phase: str = "preparing",
         origin_message_ref: Optional[Dict[str, Any]] = None,
         actor: Any = None,
         reply_expected: bool = False,
+        execution: Any = _THREAD_BEGUN,
     ) -> DirectActivityEntry:
-        """Register one turn. It adopts the execution the calling thread began and has not
-        registered yet (``begin_execution``), else one begins here; the entry's unregister ends it."""
+        """Register one turn. By default it adopts the matching execution the calling thread began
+        (``begin_execution``); an explicit ``execution`` (or ``None``) selects that object or a fresh one."""
         aid = str(activity_id or "").strip()
         if not aid:
             raise ValueError("activity_id cannot be empty")
-        ident = threading.get_ident()
+        cid = int(chat_id or 0)
+        entry_kind = str(kind or "direct_chat")
+        entry_msg_id = str(client_message_id or "")
+        started_at = time.time()
+        origin_ref = dict(origin_message_ref or {})
+        accepted_at = str(origin_ref.get("ts") or "")
+
+        def matches(row: TurnExecution) -> bool:
+            return (not row.task_id and row.chat_id == cid
+                    and (client_message_id is None or row.client_message_id == entry_msg_id))
+
         with self._lock:
-            begun = next((row for row in self._executions.values()
-                          if row.thread[0] == ident and not row.task_id), None)
-        execution = begun or TurnExecution(int(chat_id or 0))
-        execution.task_id = aid
-        execution.owner_turn = bool(reply_expected)
-        execution.client_message_id = execution.client_message_id or str(client_message_id or "")
-        execution.accepted_at = str((origin_message_ref or {}).get("ts") or "")
-        execution.advance("admitted")
-        entry = DirectActivityEntry(
-            activity_id=aid,
-            chat_id=int(chat_id or 0),
-            project_id=str(project_id or ""),
-            client_message_id=str(client_message_id or ""),
-            kind=str(kind or "direct_chat"),
-            phase=str(phase or "preparing"),
-            started_at=time.time(),
-            origin_message_ref=dict(origin_message_ref or {}),
-            actor=actor,
-            reply_expected=bool(reply_expected),
-            execution=execution,
-        )
-        with self._lock:
+            begun = None
+            if entry_kind == "direct_chat":
+                if execution is _THREAD_BEGUN:
+                    ident = threading.get_ident()
+                    begun = next((row for row in reversed(self._executions.values())
+                                  if row.thread[0] == ident and matches(row)), None)
+                elif (isinstance(execution, TurnExecution) and matches(execution)
+                      and self._executions.get(execution.execution_id) is execution):
+                    begun = execution
+            chosen = begun or TurnExecution(cid, entry_msg_id)
+            chosen.task_id = aid
+            chosen.owner_turn = bool(reply_expected)
+            chosen.client_message_id = chosen.client_message_id or entry_msg_id
+            chosen.accepted_at = accepted_at
+            chosen.advance("admitted")
+            entry = DirectActivityEntry(
+                activity_id=aid,
+                chat_id=cid,
+                project_id=str(project_id or ""),
+                client_message_id=entry_msg_id,
+                kind=entry_kind,
+                phase=str(phase or "preparing"),
+                started_at=started_at,
+                origin_message_ref=origin_ref,
+                actor=actor,
+                reply_expected=bool(reply_expected),
+                execution=chosen,
+            )
             replaced = self._activities.get(aid)
             ended = self._drop(replaced.execution) if replaced is not None else None
             if begun is None:
-                execution.census = {"direct_turns_at_entry": len(self._executions)}
+                chosen.census = {"direct_turns_at_entry": len(self._executions)}
             self.begun += 1
             self._activities[aid] = entry
-            self._executions[execution.execution_id] = execution
+            self._executions[chosen.execution_id] = chosen
         _undispatched_receipt(ended)
         log.debug("Registered direct activity: %s (chat_id=%s, kind=%s)", aid, chat_id, kind)
         return entry

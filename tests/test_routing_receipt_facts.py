@@ -98,6 +98,82 @@ def _annotation_frames(frames):
     return [frame for frame in frames if frame.get("type") == "message_annotation"]
 
 
+@pytest.mark.parametrize("private", [True, False], ids=["telegram-number-collision", "project-by-retry-root"])
+@pytest.mark.parametrize("case", ["ordinary", "annotation-refused", "mail-unconfirmed", "room-changed"])
+def test_ordinary_receipt_keeps_the_room_that_admitted_the_message(tmp_path, monkeypatch, private, case):
+    from ouroboros import dialogue_store, owner_mailbox, project_dialogue
+    from ouroboros.chat_annotations import addressed_chat_annotations
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.conversation_lease import open_author_intake
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import begin_project_deletion, bind_task_to_project, create_project
+    from ouroboros.server_owner_routing import _route_owner_message
+
+    chat = create_project(tmp_path, "blog", name="Blog", settings={})["chat_id"]
+    if private:
+        # The private conversation and the registered Project share only a number.
+        source, mid, tid = "skill:telegram", f"tg:9:{chat}:12", "phone"
+        task = {"id": tid, "chat_id": chat, "_is_direct_chat": True, "_project_scope_none": True,
+                "metadata": {"origin_suppressed": True, "source": source, "client_message_id": f"tg:9:{chat}:11"}}
+        assert open_author_intake(tmp_path, tid, f"owner:{chat}", attempt=1)
+        live = {"task": task, "lane": "conversation"}
+    else:
+        # The retry still carries its opening in Main. Only the logical root moved.
+        source, mid, tid = "web", "follow-up", "retry"
+        bind_task_to_project(tmp_path, "original", "blog", chat, origin={"absent": "system"})
+        task = {"id": tid, "chat_id": 1, "root_task_id": "original", "timeout_retry_from": "original"}
+        live = {"task": task}
+    task["title"] = TITLE
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={tid: live}, PENDING=[],
+                          handle_chat_direct=lambda *a, **kw: pytest.fail("a second reader started"))
+    bridge, frames = _bridge(tmp_path, monkeypatch)
+    row = dialogue_store.append(tmp_path, "chat", {
+        "chat_id": chat, "direction": "in", "text": "Keep the old address.", "ts": "2026-12-01T10:15:00Z",
+        "source": source, "client_message_id": mid}).row
+    if case == "annotation-refused":
+        monkeypatch.setattr(project_dialogue, "append_chat_annotation", lambda *a, **kw: False)
+    elif case == "mail-unconfirmed":
+        append = owner_mailbox.append_jsonl
+
+        def lost_confirmation(*args, **kwargs):
+            assert append(*args, **kwargs)
+            return False
+
+        monkeypatch.setattr(owner_mailbox, "append_jsonl", lost_confirmation)
+    elif case == "room-changed":
+        write = owner_mailbox.write_owner_message
+
+        def change_after_delivery(*args, **kwargs):
+            assert write(*args, **kwargs)
+            if private:
+                bind_task_to_project(tmp_path, tid, "blog", chat, origin={"absent": "system"})
+            else:
+                begin_project_deletion(tmp_path, "blog")
+            return True
+
+        monkeypatch.setattr(owner_mailbox, "write_owner_message", change_after_delivery)
+
+    _route_owner_message(bridge, ctx, {**row, "origin_message_ref": owner_row_source(row)[0], "accepted_source_row": row})
+    [entry] = owner_mailbox.mail_records(owner_mailbox._mailbox_path(tmp_path, tid))
+    assert (entry["kind"], entry["client_message_id"]) == (owner_mailbox.KIND_OWNER_TEXT, mid)
+    [frame] = _annotation_frames(frames)
+    address = format_address(row_address(row))
+    status = "unconfirmed" if case == "mail-unconfirmed" else "delivered"
+    assert (frame["chat_id"], frame["client_message_id"], frame["source_row_address"]) == (chat, mid, address)
+    assert (frame["action"], frame["target"], frame["status"]) == ("mailbox_delivery", tid, status)
+    assert (frame["target_task_ids"], frame["target_titles"]) == ([tid], [TITLE])
+    assert (frame["project_name"], frame["target_label"]) == (("Main", TITLE) if private else ("Blog", "Blog › " + TITLE))
+    if private or status == "unconfirmed" or case == "room-changed":
+        assert {"project_id", "project_chat_id"}.isdisjoint(frame)
+    else:
+        assert (frame["project_id"], frame["project_chat_id"]) == ("blog", chat)
+    saved = addressed_chat_annotations(tmp_path, message_ids={mid})
+    if case == "annotation-refused":
+        assert not saved
+    else:
+        assert _shown(saved[chat, mid, address]) == _shown(frame)
+
+
 def assignment(chars=6417, lines=39):
     """A work order shaped like the reported one (msg-1793137452751-1 → 8a5774f9): a heading, then the whole
     assignment, `chars` characters on `lines` lines. Synthetic words; only the heading is the real one."""

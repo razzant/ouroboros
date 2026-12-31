@@ -1028,7 +1028,7 @@ def _dispatch(chain, row, monkeypatch, *, during=None, also=()):
 
     monkeypatch.setattr(routing, "_route_project_chat_to_running_task", elsewhere)
     monkeypatch.setattr(routing, "_route_main_followup", elsewhere)
-    monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: SimpleNamespace(rows=lambda *_a: [], gap=None))
+    monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: routing.RootSnapshot())
     monkeypatch.setattr(routing, "_decision_turn_metadata", lambda _ctx, _room, _cmid, meta, _roots, **_kw: meta)
     sources = []
     ctx = SimpleNamespace(DRIVE_ROOT=chain.data, handle_chat_direct=lambda *args, **kwargs: started.append((args, kwargs)))
