@@ -16,7 +16,7 @@ Code: `supervisor/git_ops_reset.py` (recovery point), `repo_remotes.py`.
 
 Stable is the highest release with a plain tag like `v7.14.0` that both `main` and `ouroboros-stable` contain. QA is the tip of `ouroboros-stable`, Development the tip of `ouroboros`. They are read from the repository this installation was set up with, the official one or a fork.
 
-An update, a restart, a promotion and a Restore first prove which checkout they are in, because Git also answers from inside somebody else's repository.
+Update, Restart, promotion, Restore and offline rollback verification (§2) check the checkout first: Git can answer for a parent repository.
 
 **An Update** my human asks for fetches, checks, saves unsaved edits and applies, and goes back if something fails; the official version must have a `BIBLE.md` with content. **Restore** keeps the old HEAD on a branch (`rollback-keep-…`), saves a copy of unsaved edits and never pushes. The personal copy therefore stays newer and refuses the next ordinary push. That protects its commits, so nobody should force it.
 
