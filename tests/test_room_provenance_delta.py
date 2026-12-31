@@ -159,7 +159,7 @@ def test_project_room_and_explicit_history_keep_the_row_author_and_its_body(tmp_
     from ouroboros.chat_chain import format_address, row_address
     main, project, sibling = (format_address(row_address(row)) for row in dialogue_test.chat_rows(root)[:3])
     # Main shows a chat no Project owns; with two claims on one room the reservations are unread, and the page says so.
-    unread = (" Note: rooms_unreadable (ValueError): project reservations could not be read; only confirmed"
+    unread = (" Note: rooms_unreadable (InvalidProjectRegistry): project reservations could not be read; only confirmed"
               " memberships are shown.") if ambiguous else ""
     expected_history = (
         "Showing 3 of 3 messages; 0 older remain. Continue with offset=3, snapshot=fixture."

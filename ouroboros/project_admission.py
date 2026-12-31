@@ -350,7 +350,7 @@ def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> t
 
 
 class InvalidRoomRoute(ValueError):
-    """A prepared reservation names the room but fails its routing check."""
+    """The prepared registry lacks the bound Project or its reservation fails the routing check."""
 
 
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:

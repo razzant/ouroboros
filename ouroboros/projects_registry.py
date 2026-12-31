@@ -64,8 +64,8 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 
 # Keep the registry facade stable; execution reads have their own strict contract.
 from ouroboros.project_admission import (  # noqa: E402, F401
-    ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot, require_project_name,
-    project_admission_basis, project_admission_guard, project_admission_view,
+    InvalidRoomRoute, ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot,
+    project_admission_basis, project_admission_guard, project_admission_view, require_project_name,
     project_scope_admission, read_mark_rooms, reserved_rooms, routed_reservation, task_project_membership,
     validate_project_admission,
 )
@@ -629,7 +629,7 @@ class RoomResolver:
                 project = routed_reservation(self.root, project["chat_id"], rows=[project])
             registered = store_bindings.room_address(project.get("chat_id") if project else None)
             if not registered:
-                raise (InvalidBinding if self._selected is not None else ValueError)("project_source_unknown")
+                raise (InvalidRoomRoute if self._selected is not None else ValueError)("project_source_unknown")
             return registered
         return chat
 
