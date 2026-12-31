@@ -538,6 +538,42 @@ def _persist_promote_rejection(
                                    guard=task_settlement_interlock, admission_rollback=True)
 
 
+def _task_in_live_queue(ctx: Any, task_id: str) -> bool:
+    """#6795: Whether this admission's work is in the in-memory queue. That is memory, never the busy store:
+    work that reached ``enqueue_task`` is queued (or already running) whatever its confirmation row became."""
+    from supervisor import queue as supervisor_queue
+
+    if not task_id:
+        return False
+    with supervisor_queue._queue_lock:
+        if task_id in getattr(ctx, "RUNNING", supervisor_queue.RUNNING):
+            return True
+        pending = getattr(ctx, "PENDING", supervisor_queue.PENDING)
+        return any(isinstance(row, dict) and str(row.get("id") or "") == task_id for row in pending)
+
+
+def _owe_scheduled_receipt_retry(ctx: Any, task_id: str, routing_token: str, fields: Dict[str, Any]) -> None:
+    """#6795: The work is already queued (its snapshot persisted); a failing store lost only this confirmation
+    row. Owe the row to local custody so an ordinary driver writes it again when the store allows; the
+    projector never touches a row another act owns now — a worker's running row or a later receipt."""
+    from ouroboros import custody_owed
+    from ouroboros.task_results import write_task_result
+
+    def owed_write() -> None:
+        def only_this_admission(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            admission = current.get("promotion_admission") or {}
+            if (str(current.get("status") or "") != "requested"
+                    or str(admission.get("status") or "") != "emitted"
+                    or str(admission.get("routing_token") or "") != routing_token):
+                return None
+            return incoming
+
+        write_task_result(ctx.DRIVE_ROOT, task_id, STATUS_SCHEDULED, _field_projector=only_this_admission,
+                          strict_existing_dict=True, **fields)
+
+    custody_owed.owe(("scheduled_promotion_receipt", str(ctx.DRIVE_ROOT), task_id), owed_write, label=task_id)
+
+
 def _left_standing(evt: Dict[str, Any], detail: Any) -> str:
     """The ``detail`` of a start that did not land, with what its chosen note's preparation left: the room, its claim."""
     prepared = (evt.get("_source_error") or evt.get("_source_note")) if evt.get("claim_note") else ""
@@ -719,26 +755,23 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
                 else "unconfirmed"
             )
             carrier = presence_root_carrier(evt, task_contract=evt.get("task_contract"))
-            stored = write_task_result(
-                ctx.DRIVE_ROOT,
-                str(outcome.get("task_id") or task_id),
-                STATUS_SCHEDULED,
-                root_task_id=str(outcome.get("task_id") or task_id),
-                delegation_role="root",
-                task_contract=admitted_task_contract,
+            scheduled_receipt = {  # the confirmation row's fields; owed again to local custody when a store loses it (#6795)
+                "root_task_id": str(outcome.get("task_id") or task_id),
+                "delegation_role": "root",
+                "task_contract": admitted_task_contract,
                 **({} if carrier else admitted_record),  # room, folder, drive and title as admitted; Presence keeps its own
                 **({"origin_message_ref": evt["source_ref"],
                     "origin_message_text": "" if (evt.get("origin_message_snapshot") or {}).get("placeholder_text")
                     else evt.get("source_text")} if evt.get("source_ref") else {}),
                 **{k: v for k, v in outcome.items() if k == "_project_admission"},
-                project_id=str(outcome.get("project_id") or ""),
-                description=str(evt.get("objective") or ""),
-                expected_output=str(evt.get("expected_output") or ""),
-                suggested_name=suggested_name,
+                "project_id": str(outcome.get("project_id") or ""),
+                "description": str(evt.get("objective") or ""),
+                "expected_output": str(evt.get("expected_output") or ""),
+                "suggested_name": suggested_name,
                 # The explicit starting effort is admission authority: a root interrupted
                 # before its worker's first write is Continued from THIS row.
                 **({"reasoning_effort": evt["reasoning_effort"]} if evt.get("reasoning_effort") else {}),
-                promotion_admission={
+                "promotion_admission": {
                     "status": admission_status,
                     "routing_token": str(evt.get("routing_token") or ""),
                     "reason": str(receipt.get("reason") or ""),
@@ -750,16 +783,26 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
                     # The room it was bound to: its folder's scope, which its worker writes on this row later, is none.
                     **({"project_id": str(outcome.get("project_id") or "")} if "_project_admission" in outcome else {}),
                 },
-                result=(
+                "result": (
                     "Task accepted and durably scheduled."
                     if admission_status == "scheduled"
                     else "Task is scheduled, but its owner-facing routing receipt was not confirmed."
                 ),
-                attachment_manifest=list(outcome.get("attachment_manifest") or []),
+                "attachment_manifest": list(outcome.get("attachment_manifest") or []),
                 # Preserve start sources and Presence provenance even if this root never runs.
                 **({"metadata": {**admitted_metadata, **carrier}} if admitted_metadata or carrier else {}),
                 **({"source": "presence_promote"} if carrier else {}),
-            )
+            }
+            try:
+                stored = write_task_result(
+                    ctx.DRIVE_ROOT, str(outcome.get("task_id") or task_id), STATUS_SCHEDULED, **scheduled_receipt)
+            except Exception:
+                # #6795: the work is already queued; only this confirmation row was lost. Owe it again so the
+                # record catches up to what the queue holds, then let the exit below tell queued from refused.
+                _owe_scheduled_receipt_retry(
+                    ctx, str(outcome.get("task_id") or task_id), str(evt.get("routing_token") or ""),
+                    scheduled_receipt)
+                raise
             admission = stored.get("promotion_admission") if isinstance(stored, dict) else {}
             if (
                 str((admission or {}).get("status") or "") != admission_status
@@ -850,18 +893,51 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
                         **{key: admission.get(key) for key in ("reason", "detail", "worker_pool_disabled_reason")}}
         except Exception:
             log.warning("Promotion receipt readback unavailable for %s", task_id, exc_info=True)
-        failed_outcome = {"status": "unconfirmed", "reason": "promotion_persistence_failed", "task_id": task_id,
-                          "detail": _left_standing(evt, f"{type(exc).__name__}: {exc}")}
-        failed_outcome["_routing_notice_carrier"] = _emit_start_receipt(
-            ctx, evt, "unconfirmed", room=(outcome or {}).get("project_id"), reason="promotion_persistence_failed",
-            detail=failed_outcome["detail"])["routing_notice_carrier"]
+        # #6795: The failed store sits on one side of the queue put or the other, and the live queue — memory,
+        # never the busy store — says which. One letter must no longer tell queued work and refused work alike.
+        error = f"{type(exc).__name__}: {exc}"
+        snapshot_failed = isinstance(outcome, dict) and bool(outcome.get("admission_started"))
+        if _task_in_live_queue(ctx, task_id) and not snapshot_failed:
+            # The work reached the queue: it is waiting to run, and only its confirmation was unsaved. Its
+            # sender is owed no "did not start" letter (``steering.owe_start`` skips ``queued``); the receipt
+            # write is owed again beside the queue (``_owe_scheduled_receipt_retry``), so the record catches
+            # up to what the queue already holds. An ``admission_started`` outcome is the one exception: its
+            # snapshot persist failed, so the work is not durably queued and stays an uncertain start.
+            admission_state = "queued"
+            failed_outcome = {"status": "unconfirmed", "reason": "promotion_persistence_failed",
+                              "queued": True, "task_id": task_id, "detail": _left_standing(evt, error)}
+        elif (isinstance(outcome, dict) and not snapshot_failed
+                and str(outcome.get("status") or "") in {"needs_manual_target", "rejected"}):
+            # The refusal was decided before the queue put — the work never started — and only its record was
+            # lost. Its sender is owed the first cause, not the failed save: the record settles as
+            # ``not_started`` with retry when the store allows (``steering._pay``), and the letter says the
+            # work did not start.
+            admission_state = "refused"
+            failed_outcome = dict(outcome)
+            try:
+                failed_outcome["_routing_notice_carrier"] = _emit_start_receipt(
+                    ctx, evt, "needs_manual_target", room=failed_outcome.get("project_id"),
+                    reason=str(failed_outcome.get("reason") or "admission_rejected"),
+                    detail=str(failed_outcome.get("detail") or ""),
+                    attachment_manifest=_events()._routing_attachments(failed_outcome.get("attachment_manifest")),
+                )["routing_notice_carrier"]
+            except Exception:
+                log.warning("promote: the unsaved refusal's receipt failed for %s", task_id, exc_info=True)
+        else:
+            admission_state = "unknown"
+            failed_outcome = {"status": "unconfirmed", "reason": "promotion_persistence_failed", "task_id": task_id,
+                              "detail": _left_standing(evt, error)}
+            failed_outcome["_routing_notice_carrier"] = _emit_start_receipt(
+                ctx, evt, "unconfirmed", room=(outcome or {}).get("project_id"),
+                reason="promotion_persistence_failed", detail=failed_outcome["detail"])["routing_notice_carrier"]
         ctx.append_jsonl(
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
                 "ts": utc_now_iso(),
                 "type": "promote_chat_to_task_failed",
                 "task_id": task_id,
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": error,
+                "admission_state": admission_state,
             },
         )
         return failed_outcome

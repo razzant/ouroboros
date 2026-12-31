@@ -287,6 +287,7 @@ def _admit_project_scope(
             return _pool()._reject_promoted_after_attachment_stage({
                 "status": "needs_manual_target",
                 "reason": "project_binding_failed",
+                "detail": f"{type(exc).__name__}: {exc}",  # #6795: the first cause rides the refusal, not the log alone
                 "task_id": tid, **_bound_promoted_room(tid),  # the bind may have failed after committing
             }, attachment_manifest)
         # The promoted task runs in the PROJECT thread: route its live card +

@@ -1086,6 +1086,73 @@ def test_a_start_its_handler_gave_up_is_settled_as_soon_as_the_store_allows(desk
     assert wake_reason(ctx, {"tasks": [tid]}, seen={letter["msg_id"]}), "a second wait on it ends at once"
 
 
+def test_a_refused_start_whose_record_was_lost_is_told_did_not_start_and_retryable(desk, monkeypatch):
+    """#6795 case 1: the bind refuses on a busy store and the refusal's own record cannot be saved either.
+    The work never started: the sender is told the first cause — never the unsaved record's error — and the
+    record settles as not_started with retry as soon as the letter is paid."""
+    from ouroboros import projects_registry
+    from ouroboros.tools.control_task_results import _get_task_result
+
+    desk.work(TELLER)
+    ctx = desk.teller()
+    _start_task(ctx, "Draw the east case.", title="East case", project_name="Moth Hall")
+    event = desk.lane.pop(0)
+    tid = event["task_id"]
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("another writer", reason="contention")
+
+    with monkeypatch.context() as contended:
+        contended.setattr(projects_registry, "bind_task_to_project", busy)
+        contended.setattr("supervisor.task_admission.write_task_result", busy)
+        outcome = EVENT_HANDLERS[event["type"]](event, desk.ctx)
+
+    assert (outcome["status"], outcome["reason"]) == ("needs_manual_target", "project_binding_failed")
+    assert outcome["detail"] == "StoreBusy: another writer" and outcome.get("never_admitted") is True
+    assert desk.pending == [], "a refused start never reaches the queue"
+    [letter] = letters(desk.mail(TELLER))
+    assert "did not start: the project could not be set up: StoreBusy: another writer" in letter["text"], letter["text"]
+    assert "cannot tell" not in letter["text"] and "promotion_persistence_failed" not in letter["text"]
+    stored = load_task_result(desk.root, tid)
+    assert stored["status"] == "failed" and stored["reason_code"] == "promotion_not_started"
+    assert stored["promotion_admission"]["status"] == "not_started"
+    assert stored["promotion_admission"]["retry_available"] is True
+    read = _get_task_result(ctx, tid)
+    assert "not_started" in read and "An explicit retry is available" in read, read
+    assert desk.owed() == {}, "the letter is told once and nothing stays owed"
+
+
+def test_a_queued_start_whose_confirmation_was_lost_is_not_told_it_did_not_start(desk, monkeypatch):
+    """#6795 case 2: the work is queued and its snapshot persisted; only the scheduled confirmation row was
+    lost to the busy store. The sender is owed no "did not start" letter, the work stays queued, and the
+    confirmation row is owed again beside the queue so the record catches up to what runs."""
+    desk.work(TELLER)
+    _start_task(desk.teller(), "Draw the east case.", title="East case")
+    event = desk.lane.pop(0)
+    tid = event["task_id"]
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("another writer", reason="contention")
+
+    with monkeypatch.context() as contended:
+        contended.setattr("supervisor.events_project_routing.write_task_result", busy)
+        outcome = EVENT_HANDLERS[event["type"]](event, desk.ctx)
+
+    assert (outcome["status"], outcome["reason"], outcome.get("queued")) == (
+        "unconfirmed", "promotion_persistence_failed", True)
+    assert [row["id"] for row in desk.pending] == [tid], "the work is queued and waiting to run"
+    desk.tick()
+    assert letters(desk.mail(TELLER)) == [] and desk.owed() == {}, "no did-not-start letter for queued work"
+    assert load_task_result(desk.root, tid)["status"] == "requested", "the lost row is not forged back yet"
+    custody_owed.drain()
+    stored = load_task_result(desk.root, tid, strict=True)
+    assert stored["status"] == "scheduled" and stored["promotion_admission"]["status"] == "scheduled"
+    assert stored["promotion_admission"]["routing_token"] == event["routing_token"]
+    assert [row["id"] for row in desk.pending] == [tid], "the catch-up writes the record, never the queue"
+    desk.tick()
+    assert letters(desk.mail(TELLER)) == [] and desk.owed() == {}
+
+
 def test_the_mark_that_an_unknown_start_was_told_is_saved_with_its_letter(desk):
     """The process may end right after that mark, before the letter's own turn: the next one hands over what is saved."""
     desk.work(TELLER)

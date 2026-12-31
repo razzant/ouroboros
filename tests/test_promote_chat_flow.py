@@ -1372,6 +1372,7 @@ def test_promote_route_persists_source_ref_and_fails_closed_on_binding_error(tmp
     assert failed == {
         "status": "needs_manual_target",
         "reason": "project_binding_failed",
+        "detail": "OSError: disk failure",  # #6795: the first cause rides the refusal itself
         "task_id": "route-fail",
         "never_admitted": True,
         "_admission_cleanup_manifest": [],
@@ -3047,10 +3048,12 @@ def test_a_certain_refusal_is_recorded_while_the_bindings_cannot_be_read(swarm_h
     assert receipt["target_label"] == ("Garden › " if room else "") + "Audit the GitHub tool"
 
 
-@pytest.mark.parametrize("bound", [False, True], ids=["never_bound", "bound"])
-def test_a_refusal_that_cannot_be_written_stays_unconfirmed(swarm_host, monkeypatch, bound):
-    """A busy writer is no optional read: the refusal is not on record, so nothing says it was and its file stays. A room
-    this start was bound to is still named."""
+@pytest.mark.parametrize("bound,reason", [(False, "project_routing_fence"), (True, "workspace_unusable")],
+                         ids=["never_bound", "bound"])
+def test_a_refusal_that_cannot_be_written_is_told_as_the_refusal_it_decided(swarm_host, monkeypatch, bound, reason):
+    """#6795: A busy writer loses the refusal's record, not its decision: the sender is told the work never
+    started and why — never the unsaved record's own error — while the file stays and a room this start was
+    bound to is still named."""
     from ouroboros import projects_registry as registry
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.store import StoreBusy
@@ -3071,13 +3074,14 @@ def test_a_refusal_that_cannot_be_written_stays_unconfirmed(swarm_host, monkeypa
         monkeypatch.setattr(f"{writer}.write_task_result", busy)
     evt, outcome = _host_promote(host, monkeypatch, project_id="garden", attachment_uploads=[
         {"path": str(host.root / "notes.txt"), "label": "notes.txt"}], **folder)
-    assert (outcome["status"], outcome["reason"]) == ("unconfirmed", "promotion_persistence_failed")
+    assert (outcome["status"], outcome["reason"]) == ("needs_manual_target", reason)
+    assert outcome.get("never_admitted") is True
     assert not load_task_result(host.root, evt["task_id"], strict=True) and not host.pending
     assert registry.project_id_for_task(host.root, evt["task_id"], strict=True) == ("garden" if bound else "")
     assert [f.name for f in (task_artifact_dir_path(host.root, evt["task_id"]) / "attachments").iterdir()] == ["notes.txt"]
     [receipt] = rows(host.root / "logs/chat_annotations.jsonl")
-    assert (receipt["status"], receipt["target_label"]) == (
-        "unconfirmed", ("Garden › " if bound else "") + "Audit the GitHub tool")
+    assert (receipt["status"], receipt["reason"], receipt["target_label"]) == (
+        "needs_manual_target", reason, ("Garden › " if bound else "") + "Audit the GitHub tool")
 
 
 @pytest.mark.parametrize("readable", [True, False], ids=["readable", "busy"])
