@@ -422,14 +422,14 @@ def recover_pending_root_post_task_synthesis(
             env = SimpleNamespace(repo_dir=pathlib.Path(repo_dir or task.get("repo_dir") or root.parent),
                                   drive_root=root, drive_path=lambda rel, _root=root: _root / rel)
             governing_root = _root_checkpoint_roots(env, task)[0]
-            authority = (load_task_result(governing_root, task_id, strict=True) or {}
-                         if governing_root != root else stored)
+            authority = (load_task_result(governing_root, task_id, strict=True) or {}) if governing_root != root else stored
             here = rest if governing_root == root else None  # a rest keys on this root's row
             if post_task_synthesis_in_flight(governing_root, task_id):
                 continue
             checkpoint = (authority or stored).get("root_phase_checkpoint") or {}
             phase = str(checkpoint.get("post_task_synthesis") or "")
-            if not _post_task_synthesis_is_open(phase):
+            missed = phase == "refresh" and checkpoint.get("project_result", False) is None  # an ending marked by #6997's version
+            if not missed and not _post_task_synthesis_is_open(phase):
                 waits = {} if task_id in rest.letters or terminal_projection_owed(task_id, authority) else {"on": "nothing_owed"}
                 if not waits:
                     _settle_terminal_projection(governing_root, task_id, task=task, event_queue=event_queue, waits=waits)
@@ -1232,7 +1232,7 @@ def _owns_ending(task, first, current, text, fields, *, legacy_finish=False):
     from ouroboros.budget_pause import LIVE_PAUSE_STATES
     from ouroboros.terminal_time import terminal_time_fact
 
-    phase = current.get("root_phase_checkpoint") or {}
+    phase = {k: v for k, v in (current.get("root_phase_checkpoint") or {}).items() if v != "refresh"}  # no phase (#6997)
     if (first is False or not _attempt_matches(task, current, legacy_finish=legacy_finish)
             or (task.get("_skip_post_task_synthesis") and phase)
             or (current.get("budget_pause") or {}).get("state") in LIVE_PAUSE_STATES):
