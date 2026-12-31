@@ -347,15 +347,14 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
     parked.update(detached_fields(parked, pause))  # a detach a lane carrier saved rides the durable pause row
     from ouroboros.work_stop import reason_policy
     # A technical pause, like a cold sleep, keeps the owner's Restart or a Panic: the stop table says which doors replace.
-    if retention == RETAIN_SLEEP or (pause.get("reason") == "authority" and reason_policy(sleep_hold_reason).get("replaces_door", True)):
+    if pause.get("reason") == "authority" and reason_policy(sleep_hold_reason).get("replaces_door", True):
         hold_after_stop(parked, result_root, sleep_hold_reason)
     if held_reason:
         hold_budget_row(parked, reason=held_reason, result_root=result_root,
                         detail="a stop found an unconsumed Resume grant whose revocation could not be written",
                         extra={"pause_id": pause_id, "grant_id": str(grant.get("grant_id") or ""),
                                "root_task_id": str(task.get("root_task_id") or task_id)})
-    else:  # an unused Resume, taken back here, returns to the stop it lifted
-        restore_released_hold(parked, handoff, grant, result_root, sleep_hold_reason)
+    restore_released_hold(parked, handoff, grant, result_root, sleep_hold_reason)
     return parked
 
 
@@ -826,10 +825,11 @@ def park_saved_running_rows(running: Dict[str, Any], pending: List[Dict[str, Any
 
 
 def retained_pending(task: Dict[str, Any], *, sleep_hold_reason: str = "", revoked=None) -> bool:
-    """A queued saved pause (an unused grant is first returned to it) or an
-    earlier owner-Restart hold: kept as the same queued task on every door.
-    A stop cause also holds cold sleeps and marker-less failed conversions;
-    their own readiness must not wake what the owner just stopped."""
+    """Keep pauses and earlier holds, revoking unused grants. A saved warm sleep always waits for Resume.
+    Panic and owner Restart also hold cold sleeps and marker-less failed conversions."""
+    from supervisor import queue as q
+    from supervisor.exact_resume_publication import restore_released_hold
+
     if isinstance(task.get("_budget_pause_resume"), dict):
         from supervisor.budget_resume import revoke_exact_budget_resume
 
@@ -846,15 +846,14 @@ def retained_pending(task: Dict[str, Any], *, sleep_hold_reason: str = "", revok
     if sleep_hold_reason and ((saved and pause.get("reason") in {"sleep", "authority"}
                                and reason_policy(sleep_hold_reason).get("replaces_door", True))
                               or record_policy(hold).get("door_replaceable")):
-        from supervisor import queue as q
-
         hold_after_stop(task, q.DRIVE_ROOT, sleep_hold_reason)
+    elif saved and sleep_hold_reason and not hold:
+        restore_released_hold(task, {}, {}, q.DRIVE_ROOT, sleep_hold_reason)
     if saved or isinstance(pause, dict) or hold is not None:
         return True
     if task.get("_working_recovery") or task.get("_owner_wait_resume"):
         return False  # this stop's return transaction still decides saved work/waits
     from supervisor.budget_resume import newer_continuation_basis
-    from supervisor import queue as q
 
     try:
         return newer_continuation_basis(task, q.DRIVE_ROOT)

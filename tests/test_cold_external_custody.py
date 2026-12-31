@@ -136,14 +136,14 @@ def _adopted_first_session(root, *, by):
         "holders": [{"run_id": "run-one", "pending_invocation_id": "", "status": "adopted"}]})
 
 
-def _sweep_cannot_read(root):
-    """The fault ``run-one`` keeps once the real sweep asked for it and its engine did not answer."""
+def _sweep_cannot_read(root, error=None):
+    """The fault ``run-one`` keeps after the real sweep cannot read it."""
     from ouroboros.delegate_custody_current import run
     from ouroboros.delegate_custody_reconcile import _reconcile_one
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     def unanswered(_run_id):
-        raise ClaudexorUnavailable("daemon_not_answering", "the engine did not answer this read")
+        raise error or ClaudexorUnavailable("daemon_not_answering", "the engine did not answer this read")
 
     assert _reconcile_one(root, SimpleNamespace(get_run=unanswered), run(root, "run-one"))["action"] == "unreadable"
     return run(root, "run-one").containment_fault
@@ -591,7 +591,7 @@ def test_explicit_resume_returns_a_saved_warm_sleep_to_every_own_open_run(tmp_pa
 
 @pytest.mark.parametrize("case", ["other_authority", "part_of_a_binding", "unknown_start", "accepted_unknown_start",
                                   "writing_panel", "earlier_attempt", "unconfirmed_stop", "stop_owed_by_panic",
-                                  "unread_by_an_older_build", "another_wait", "owner_restart", "panic",
+                                  "unread_by_an_older_build", "unproved_absence", "another_wait", "owner_restart", "panic",
                                   "panic_not_received", "owner_pause"])
 def test_a_saved_warm_sleep_gets_no_live_run_without_proof_or_over_a_stop(tmp_path, monkeypatch, case):
     """One open run without the proof returns none, the task's own included: an earlier attempt's, or one whose stop
@@ -620,6 +620,12 @@ def test_a_saved_warm_sleep_gets_no_live_run_without_proof_or_over_a_stop(tmp_pa
         _pending(tmp_path, "sleeper", "invoke-lost", tree="sleeper")
     elif case == "earlier_attempt":
         _adopted_first_session(tmp_path, by=2)  # the retry before this one had it
+    elif case == "unproved_absence":
+        from tests._shared import run_absent_in
+
+        custody.bind_daemon_store(tmp_path, SimpleNamespace(store_identity="home"), run(tmp_path, "run-one"))
+        assert _sweep_cannot_read(tmp_path)["reason"] == "reconcile_unreadable"
+        assert _sweep_cannot_read(tmp_path, run_absent_in("other"))["reason"] == "run_absence_identity_unproven"
     elif case in standing:
         assert custody.record_containment_fault(tmp_path, run(tmp_path, "run-one"), standing[case])
         assert _sweep_cannot_read(tmp_path)["reason"] == standing[case]
@@ -685,6 +691,7 @@ def test_a_move_beside_a_granted_warm_return_leaves_its_folder_until_this_execut
     ("saved_sleep_recovery", "before_dispatch"), ("owner_restart_hold", "before_dispatch"),
     ("panic_hold", "before_dispatch"), ("owner_restart_hold", "with_its_worker"),
     ("owner_restart_hold", "with_the_server"), ("owner_restart_hold", "beside_a_newer_grant"),
+    ("panic_hold", "revocation_unwritten"),
     ("saved_sleep_recovery", "granted_by_an_older_build"), ("saved_sleep_recovery", "without_its_handoff")])
 def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tmp_path, monkeypatch, door, lost):
     """The Resume was taken back before the work ran, so a message that would wake a free sleeper must not wake this
@@ -735,6 +742,16 @@ def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tm
         resume()
         env.workers.PENDING[:] = [first]
         assert not revoke_exact_budget_resume(first, "restart_before_dispatch"), "its own grant was already revoked"
+    elif lost == "revocation_unwritten":
+        from ouroboros.work_stop import continuation_refusal
+
+        def unavailable(*args, **kwargs):
+            raise OSError("revocation could not be saved")
+
+        with monkeypatch.context() as failure:
+            failure.setattr("ouroboros.budget_pause.set_budget_pause", unavailable)
+            assert not revoke_exact_budget_resume(task, "restart_before_dispatch")
+        assert continuation_refusal(task)["reason"] == "restart_revocation_unwritten"
     else:
         if lost == "granted_by_an_older_build":  # its grant names no stop
             del task["_budget_pause_resume"]["released_hold"]
@@ -746,6 +763,9 @@ def test_an_unused_resume_of_a_saved_warm_sleep_returns_to_the_stop_it_lifted(tm
         assert budget_hold_fact(parked) == stop and load_task_result(tmp_path, "sleeper")["resource_limit"] == card
     assert write_owner_message(tmp_path, "come back", "sleeper", msg_id="owner-wake")
     assert not any(woken["ok"] for woken in wake_ready_sleepers(env.q)) and "_budget_pause_resume" not in parked
+    if lost == "revocation_unwritten":
+        assert env.q.resume_budget_paused_task("sleeper")["error"] == "panic_requires_owner_resume"
+        resume()
 
 
 @pytest.mark.parametrize(("lifted", "found"), [

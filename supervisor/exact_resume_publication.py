@@ -87,22 +87,26 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
 
 
 def restore_released_hold(task, handoff, grant, result_root, door=""):
-    """An unused Resume of a saved warm sleep, taken back, returns to the exact stop it lifted: nothing wakes it alone.
+    """A saved warm sleep needs Resume even if its conversion landed before the queue saved the hold.
 
-    The saved ``grant`` says which Resume that was, the queue's ``handoff`` only the stop. A Panic (``door``, or one
-    already pressed) lands its own newer hold instead, which the older stop would refuse."""
+    Only the same pause's explicit grant can restore a particular stop. A new Panic takes precedence, including
+    when a failed update returns work in this process without a boot pass."""
+    from ouroboros.store import acquisition_budget
     from supervisor import queue as q
     from supervisor.events_budget import HOLD_PANIC, project_hold_result
     from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop, panic_recorded, pause_ids
 
-    if (grant.get("authority") != "explicit_resume" or not saved_warm_sleep(task.get("_budget_pause") or {})
-            or door == HOLD_PANIC or panic_recorded(q.DRIVE_ROOT)):
+    if not saved_warm_sleep(task.get("_budget_pause") or {}):
         return
-    stop = handoff.get("released_hold") if handoff.get("pause_id") == pause_ids(task)[0] else None
-    if not isinstance(stop, dict):  # an older build's grant names none, nor does one of another pause
-        hold_after_stop(task, result_root, HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
-    elif declare_stop(task, stop) is stop:
-        project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)
+    if panic_recorded(q.DRIVE_ROOT):
+        door = HOLD_PANIC
+    stop = handoff.get("released_hold") if (grant.get("authority") == "explicit_resume"
+                                           and handoff.get("pause_id") == pause_ids(task)[0]) else None
+    with acquisition_budget(0):  # the queue owns the stop even when the card cannot be updated now
+        if door == HOLD_PANIC or not isinstance(stop, dict):
+            hold_after_stop(task, result_root, door or HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
+        elif declare_stop(task, stop) is stop:
+            project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)
 
 
 def report_resume(q, root, task, prior_owner, handoff, grant, automatic, after, event):

@@ -20,7 +20,7 @@ from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.usage_origin import payer_root
 from ouroboros.work_stop import (
     SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, hold_fact, release_refusal,
-    retain_consumed_selection, retained_warm_sleep,
+    retain_consumed_selection, retained_warm_sleep, saved_warm_sleep,
 )
 from ouroboros.utils import utc_now_iso
 
@@ -230,7 +230,7 @@ def _sleep_policy_allows(task, row, result_root):
     from supervisor import queue as q
     from supervisor.sleep_wake import _vetoed, authority_readable
     from ouroboros.installation_stop import installation_panic
-    if _vetoed(q, task) or installation_panic(result_root):
+    if saved_warm_sleep(row) or _vetoed(q, task) or installation_panic(result_root):
         return False
     if row.get("reason") == "authority":
         return authority_readable(task, row, result_root)
@@ -1415,8 +1415,7 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
                         "grant_id": str(grant.get("grant_id") or ""), "pause_id": current_pause_id,
                         "consumed_at": grant.get("consumed_at")})
         return False
-    superseded = not same_pause or not same_grant
-    if superseded:
+    if not same_pause or not same_grant:
         log.warning("Stale exact-resume handoff for %s (grant %s, pause %s) is NOT written over the "
                     "current pause %s", task_id, handoff_grant_id, expected_pause_id,
                     current_pause_id or "<none>")
@@ -1447,6 +1446,7 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
                                  detail=str(reason or ""),
                                  extra={"pause_id": current_pause_id, "grant_id": str(grant.get("grant_id") or "")},
                                  result_root=result_root)
+                restore_released_hold(task, handoff, grant, result_root, door)
                 return False
         if row_state in LIVE_PAUSE_STATES and row.get("source_ref"):
             task["_budget_pause"] = exact_pause_marker(row, default_root=str(task.get("root_task_id") or task_id))
@@ -1483,6 +1483,7 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
                          detail=str(reason or ""),
                          extra={"pause_id": current_pause_id, "grant_id": grant.get("grant_id")},
                          result_root=result_root)
+        restore_released_hold(task, handoff, grant, result_root, door)
         return False
     task["_budget_pause"] = prior_pause
     task.pop("_budget_pause_resume", None)

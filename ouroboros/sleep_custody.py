@@ -379,11 +379,7 @@ def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -
     bound = {(run.run_id, run.invocation_id): run for run in open_runs}
     for item in held:
         run = bound.get((item["run_id"], item["invocation_id"]))
-        # A sweep that could not read its engine once says nothing about the run, and no later read clears that note.
-        # It yields to a standing fault. An older build's note has no such mark: it may have replaced one.
-        fault = {} if run is None else run.containment_fault
-        if (run is None or run.review_owned or item["state"] == EXTERNAL_STOP_UNKNOWN
-                or fault and (fault.get("reason"), fault.get("yields")) != ("reconcile_unreadable", True)
+        if (run is None or run.review_owned or run.standing_incident or item["state"] == EXTERNAL_STOP_UNKNOWN
                 or run.authority_fingerprint != authority
                 or not (run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
                 or (int(run.request_event.get("task_attempt") or 1) != attempt

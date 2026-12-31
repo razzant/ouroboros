@@ -120,6 +120,60 @@ def test_current_and_legacy_handoffs_keep_source_and_applicable_hold(tmp_path, m
     assert json.loads(read_actor_source_bytes(tmp_path, "saved-warm", source))["messages"] == limit.messages
 
 
+@pytest.mark.parametrize("snapshot", ["running", "older_grant", "holdless_pause"])
+def test_retained_sleep_without_a_grant_still_needs_resume(tmp_path, monkeypatch, snapshot):
+    """The conversion committed before the queue saved its hold. Older builds could also save the bare marker."""
+    from ouroboros.owner_mailbox import write_owner_message
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    _, _, _, task = _park(tmp_path, workers, "sleep")
+    tid = task["id"]
+    row = restart_retention.retain_sleep_checkpoint(tmp_path, tid, 1)
+    assert not row.get("grant")
+    if snapshot != "running":
+        workers.RUNNING.clear()
+        workers.PENDING.append(task)
+        if snapshot == "older_grant":
+            task["_budget_pause_resume"] = {"pause_id": "earlier", "grant_id": "spent",
+                                             "pause": {"checkpoint": {"pause_id": "earlier"}}}
+        else:
+            task["_budget_pause"] = budget_pause.exact_pause_marker(row, default_root=tid)
+    assert queue.persist_queue_snapshot(reason="before_restore")
+    workers.RUNNING.clear()
+    workers.PENDING.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [saved] = workers.PENDING
+    assert budget_hold_fact(saved)["reason"] == "saved_sleep_recovery"
+    assert write_owner_message(tmp_path, "ready", tid, msg_id="wake")
+    if snapshot == "holdless_pause":  # the grant must check the durable row even without the queue's hold
+        saved.pop("_budget_pause_hold")
+    [wake] = wake_ready_sleepers(queue)
+    assert wake["error"] == "sleep_wake_vetoed" and "_budget_pause_resume" not in saved
+    assert budget_pause.budget_pause_row(tmp_path, tid)["sleep_ready"]["reason"] == "owner_text"
+    assert queue.resume_budget_paused_task(tid)["ok"]
+    assert saved["_budget_pause_resume"]["pause_id"] == row["pause_id"]
+
+
+def test_panic_at_update_abort_holds_an_already_retained_sleep(tmp_path, monkeypatch):
+    from tests._work_stop_helpers import live_panic
+
+    queue, _, workers = _install_queue(tmp_path, monkeypatch)
+    _, _, _, task = _park(tmp_path, workers, "sleep")
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    dead = SimpleNamespace(proc=SimpleNamespace(is_alive=lambda: False))
+    captured = restart_retention.capture_update_returns(tmp_path, workers.RUNNING, {0: dead}, return_ids=workers.RUNNING)
+    captured["quiesced"] = True
+    workers.RUNNING[task["id"]][restart_retention.RETAINED_FOR_BOOT] = True
+    restart_retention.retain_sleep_checkpoint(tmp_path, task["id"], 1)
+    live_panic(tmp_path, monkeypatch)
+    with queue._queue_lock:
+        assert restart_retention.recover_aborted_update(tmp_path, workers.RUNNING, workers.PENDING)
+    [saved] = workers.PENDING
+    assert budget_hold_fact(saved)["reason"] == "panic_hold"
+
+
 @pytest.mark.parametrize("project_hold", [False, True])
 def test_legacy_pause_under_project_hold_is_not_cancelled(tmp_path, monkeypatch, project_hold):
     from supervisor.task_admission import revalidate_project_holds

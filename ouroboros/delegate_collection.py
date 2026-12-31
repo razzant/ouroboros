@@ -56,6 +56,18 @@ def peer_link_loss(exc, *, lost: str = "Observation stopped") -> dict:
             "link_error": code, "remote_work_state": "unknown_may_still_be_running"}
 
 
+def record_observation_loss(root, entry, *, peer_error=None) -> None:
+    """A lost link or a 404 that failed the owning-store check leaves the run open."""
+    if entry.settled or entry.terminal_source:
+        return
+    if peer_error is not None:
+        if not entry.standing_incident:
+            c.record_containment_fault(root, entry, "peer_observation_lost", yields=True, **peer_link_loss(peer_error))
+    else:
+        c.record_containment_fault(root, entry, "run_absence_identity_unproven",
+            "The daemon returned 404, but ownership by this store is unproven; run outcome remains unknown.", yields=True)
+
+
 def observation_loss(run) -> dict:
     """The lost-observation episode standing on a held peer run, as a wake of that run names it (``observation_lost``):
     the recorded fault row's own ``event_id``, when it began and what it proves; ``{}`` when none stands."""
@@ -1082,12 +1094,10 @@ class BodyRuntime:
         return gap is not None and gap == self._observation_key(entry)
 
     def _record_peer_observation_lost(self, entry, exc) -> None:
-        """Stop polling a peer run whose link was revoked/unknown without equating lost observation to death. Its
-        fault is recorded once per episode and never over another one (an unverified Stop stays the run's incident),
-        whichever writer lands first: the row ``yields`` to a standing incident in the reducer."""
+        """Stop polling a peer whose link was lost. Record each episode once, yielding to any standing incident
+        even if another writer reports it after this read."""
         fresh = current.run(self.root, entry.run_id) or entry
-        if not fresh.settled and not fresh.containment_fault:
-            c.record_containment_fault(self.root, fresh, "peer_observation_lost", yields=True, **peer_link_loss(exc))
+        record_observation_loss(self.root, fresh, peer_error=exc)
         with self.lock:
             self.observation_gaps[fresh.run_id] = self._observation_key(fresh)
 
@@ -1174,9 +1184,7 @@ class BodyRuntime:
             c.close_absent_run(self.root, gateway, entry, "body_observation_absent", absence=exc)
             return True
         if c.daemon_says_absent(exc):
-            if not entry.settled:
-                c.record_containment_fault(self.root, entry, "run_absence_identity_unproven",
-                    "The daemon returned 404, but ownership by this store is unproven; run outcome remains unknown.", yields=True)
+            record_observation_loss(self.root, entry)
             with self.lock:
                 self.observation_gaps[entry.run_id] = self._observation_key(entry)
         self._drop_if_lost(gateway, exc)

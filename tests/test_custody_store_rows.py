@@ -131,6 +131,9 @@ def test_a_yielding_incident_never_replaces_a_standing_one_in_either_order():
     stop, lost = {"reason": "cancel_unreachable"}, {"reason": "peer_observation_lost", "yields": True}
     assert incident(stop, lost) == incident(lost, stop) == "cancel_unreachable"
     assert incident(lost) == incident(lost, lost) == "peer_observation_lost"
+    legacy = {"reason": "reconcile_unreadable"}
+    assert incident(legacy, lost) == legacy["reason"]
+    assert incident(lost, {**legacy, "yields": True}) == lost["reason"]
     assert incident(stop, {"reason": "cancel_unverified"}) == "cancel_unverified", "an ordinary row still replaces"
 
 
