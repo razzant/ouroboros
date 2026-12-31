@@ -1538,7 +1538,7 @@ def test_a_switch_export_writes_the_call_bodies_an_older_body_reads_on_their_own
         manifest = json.loads(pathlib.Path(calls[tid]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
         older_ref = {key: value for key, value in manifest["full_payload_ref"].items() if key != "task_id"}
         assert obs.read_blob_ref(drive, older_ref) == view, "the older body's loose reader finds the whole"
-    kept = {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in (root / "observability" / "blobs").iterdir()}
+    kept = {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in (root / "observability" / "blobs").glob("*.gz")}
     store_switch.export_sources_for_older_body(root, tse.BEFORE_CONTAINERS)
     assert {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in kept} == kept, "identical files are kept"
     assert tss.list_sources(root, "t-done", container_path=tss.call_container_path(root, "t-done")), "rows stay"

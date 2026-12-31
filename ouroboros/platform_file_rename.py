@@ -133,17 +133,17 @@ def publish_new(staged: pathlib.Path, target: pathlib.Path, *, link: bool = True
 
 @contextmanager
 def staged_beneath(target: pathlib.Path) -> Iterator[pathlib.Path]:
-    """A fresh name in ``.staged/`` of ``target``'s own folder, for writing the bytes ``place_content`` then names;
-    gone afterwards.
+    """A fresh short name in ``.staged/`` of ``target``'s own folder, for writing the bytes ``place_content`` then
+    names. Removed afterwards; ``temp_sweep`` reaps what a hard kill leaves.
 
     For a folder that can hold millions of names. While any program lists it (a search index, for seconds at a time),
     creating, linking, renaming or removing a name there waits, and every look-up of a new name waits behind that
-    writer. Written beneath, a body enters the big folder once; the subfolder is on the same volume wherever a link
-    leads the folder."""
+    writer. Written beneath, a body enters the big folder once, and stays on its volume even where that folder is a
+    symlink."""
     folder = target.parent / ".staged"
     if not folder.is_dir():
         folder.mkdir(mode=0o700, exist_ok=True)
-    staged = atomic_temp_path(folder / target.name)
+    staged = atomic_temp_path(folder / "body")
     try:
         yield staged
     finally:
@@ -154,12 +154,12 @@ def staged_beneath(target: pathlib.Path) -> Iterator[pathlib.Path]:
 def place_content(staged: pathlib.Path, target: pathlib.Path, held: Callable[[], bool]) -> bool:
     """Name the finished bytes of a content-addressed file; False when ``held()`` finds them under that name already.
 
-    A hard link, never first a rename: on APFS a rename that waits for the folder holds every other rename of the
-    volume meanwhile, a link holds nothing. Damaged bytes under the name, and a volume that takes no link, get the
-    replacement."""
+    A hard link first: on APFS a rename that waits for the folder stalls every rename of the volume meanwhile, a link
+    only itself. Where the link is refused (a volume without links, bytes under the name that do not verify) the
+    replacement still places them."""
     try:
-        if not publish_exclusive(staged, target):
-            return True
+        os.link(staged, target)
+        return True
     except OSError:
         if held():
             return False
