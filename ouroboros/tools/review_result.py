@@ -24,6 +24,7 @@ import pathlib
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.result_material import RESULT_WORDS_SOURCE, answer_text, produced_material
 from ouroboros.review_waiting import begin_review_wait
 from ouroboros.tools.review_subject import FrozenSubject
@@ -161,7 +162,7 @@ def _ask(ctx: Any) -> str:
     for key in ("goal", "objective", "requirements", "interface", "expected_output"):
         value = contract.get(key)
         if value not in (None, "", [], {}):
-            lines.append(f"{key}: {value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)}")
+            lines.append(f"{key}: {display_text(value) if isinstance(value, str) else recorded_json(value, default=str)}")
             if key == "objective":
                 lines.append(_ASK_WORDS["objective"].format(author=objective_author_text(ctx)))
     try:
@@ -179,7 +180,7 @@ def _ask(ctx: Any) -> str:
     if words.strip():
         lines.append(words.strip())
     lines += readings_lines(ctx, str(getattr(ctx, "task_id", "") or ""))
-    return "\n".join(lines) or _ASK_WORDS["none"]
+    return "\n".join(map(display_text, lines)) or _ASK_WORDS["none"]
 
 
 def _verification(ctx: Any) -> str:

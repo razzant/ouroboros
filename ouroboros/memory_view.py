@@ -54,10 +54,12 @@ from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _ma
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import beside_text, standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
-from ouroboros.memory_view_work import entry_reader_rank, sized, stored_row_extents as stored_row_extents, stored_row_fields
+from ouroboros.memory_view_work import (entry_reader_rank, present_view, sized, stored_row_extents as stored_row_extents,
+                                       stored_row_fields, task_lines)
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.store import StoreError
-from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
+from ouroboros.recorded_text import display_text, recorded_json, sha256_recorded
+from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -92,12 +94,8 @@ def room_labeler(root: pathlib.Path) -> Callable[..., str]:
     def label(room: Any, sample: Optional[Mapping[str, Any]] = None) -> str:
         if str(room) == LEGACY_ROOM_ID:
             return LEGACY_ROOM_LABEL
-        try:
-            chat = int(str(room))
-        except ValueError:
-            return f"Unresolved room [chat_id={room}]"
         facts = {key: value for key, value in _mapping(sample).items() if key in ("transport", "presence_provenance")}
-        return resolver.label({"chat_id": chat, **facts})
+        return resolver.label({"chat_id": str(room), **facts})
 
     label.warm = resolver.warm  # type: ignore[attr-defined]
     return label
@@ -325,7 +323,7 @@ def canonical_fields(value: Any) -> Dict[str, Any]:
 
 
 def canonical_json(value: Any) -> str:
-    return json.dumps(value, default=canonical_fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return recorded_json(value, default=canonical_fields, sort_keys=True, separators=(",", ":"))
 
 
 def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
@@ -629,7 +627,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     return {**facts, "owner_side": owner_side, "person": recorded_person(author),
             **({"mark": writer + ("; ".join(named) or chat_chain.format_address(entry[0]))} if owner_side else {}),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
-            "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
+            "text_sha256": sha256_recorded(str(row.get("text") or "")) if row else "",
             "line": line, "head": head, "kind": author.get("kind"),
             "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2], **row_facts(entry[0], room),
             **({"reader_rank": entry[1]["_reader_rank"]} if "_reader_rank" in entry[1] else {}),
@@ -690,7 +688,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     tally = Counter(str(entry[1].get("status") or "unknown") for entry, _cls in group
                     if entry[1].get("summary_kind") == "terminal_result_projection"
                     and str(entry[1].get("task_id") or "") in children)
-    parts = [status]
+    parts = []
     for entry, _cls in group:
         row = texts.get(entry[0]["row_sha256"]) or {}
         if entry != chosen and isinstance(row.get("presence_recovery"), Mapping):
@@ -705,11 +703,8 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     parts += [f"rows {len(group)}: {run_ids([reader], *reader['stored_bounds'], chat=away)}"]
     parts += [f"{name}: {chat_chain.short_address(entry[0])}" for entry, _cls in group
               if (name := _typed_fact(entry[1]))] + ([notes] if notes else [])
-    head = f"[{row_time(group[0][0][1].get('ts'), upto)}; host; task {root_id}] "
-    without = head + "; ".join(parts)
-    if gist := summaries.get(root_id):
-        parts[0] += f" — summary: «{gist['summary']}»"
-    return {"line": head + "; ".join(parts), "line_without_gist": without, **reader}
+    summary = f" — summary: «{gist['summary']}»" if (gist := summaries.get(root_id)) else ""
+    return {**task_lines(root_id, row_time(group[0][0][1].get("ts"), upto), status, parts, summary), **reader}
 
 
 def _loose_line(entry: Entry, cls: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]], room: Any, upto: str) -> str:
@@ -760,7 +755,7 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
         lines = (_task_line(task, rows, texts, summaries, notes.get(task, ""), room, upto) if task else
-                 {"line": _loose_line(*loose, texts, room, upto), **bound_numbers(loose[0][0], loose[0][0])})
+                 {"line": display_text(_loose_line(*loose, texts, room, upto)), **bound_numbers(loose[0][0], loose[0][0])})
         lane2.append({**lines, "task": task, "ts": rows[0][0][1].get("ts"), "pos": pos,
                       "first": chat_chain.format_address(rows[0][0][0]), "last_ts": rows[-1][0][1].get("ts"),
                       "last": chat_chain.format_address(rows[-1][0][0]), "last_pos": rows[-1][0][2],
@@ -1023,11 +1018,11 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
             room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
         mark_reply_protection(room["lane1"], task, room.get("replied", -1), room.get("project_words") or ())  # by identity
     status = {**status, **({"tail_facts": "filling"} if filling else {}), **lost}  # filling: read live, the stored tail lacks rows
-    return MemoryViewSnapshot(spec=spec, store_status=status,
+    return present_view(MemoryViewSnapshot(spec=spec, store_status=status,
                               frontier={"status": frontier.get("status"), "pos": frontier.get("pos")},
                               story=tuple(story), room=room or (bare if "held" in lost else None), conversations=tuple(groups), marks=tuple(marks), waiting=waiting,
                               legacy_blocks=story_status, fallback_refusals=tuple(refusals), owner_words=owner_words, owner_words_sources=word_sources,
-                              chronicle_sequence=sequence)
+                              chronicle_sequence=sequence))
 
 
 # --- rendering ------------------------------------------------------------------------------------
@@ -1123,7 +1118,7 @@ def _retold(item: Mapping[str, Any], short: bool = False) -> str:
     head = (f"#### {item['kind']} {item['id']} — {item['period']} — under part {item['part']}" if item.get("part")
             else f"#### {item['id']} — {item['period']}" + (f" — {item['of']}" if item.get("of") else ""))
     if short:
-        return f"{head} — {len(item['text'])} chars — memory_read(node_id='{item['id']}')"
+        return f"{head} — {item.get('original_chars', len(item['text']))} chars — memory_read(node_id='{item['id']}')"
     return "\n".join([f"{head}\n{_indented(item['text'])}", *(_page_lines(item)[3:] if "stamp" in item else ())])
 
 
@@ -1410,7 +1405,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room["origins"]:
         put(("origins",), lambda: ["", "### Words that started this work (retention-proof)"])
         for n, item in enumerate(room["origins"]):
-            put(("origins", n), lambda: [f"[{item['ts'] or 'time not recorded'}; owner; {item['ref']}] "
+            put(("origins", n), lambda: [f"[{item['ts'] or 'time not recorded'}; owner; {display_text(item['ref'])}] "
                                          + _indented(item["text"]).lstrip(), *item.get("host_lines", ())],
                 "origin", [item])  # the host's lines stand apart from the words
     if room.get("origin_gaps"):

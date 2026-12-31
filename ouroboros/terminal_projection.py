@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from ouroboros.recorded_text import display_text
 from ouroboros.task_results import (
     _TRULY_TERMINAL_STATUSES,
     is_reconciled_presence_placeholder, load_task_result, resolve_task_lineage, task_result_path, write_task_result,
@@ -1494,30 +1495,29 @@ def _source_address(address: Any) -> str | None:
 def _stamp_entry(task_id: str, row: dict, source: str, address: Any = None) -> dict:
     """One task's stamp: the keys every page carries, then optional facts copied from the same source.
 
-    Copied, never interpreted: ``outcome_final``, ``outcome_authority`` and ``reason_code``
-    as the source holds them, ``objective_status`` with its ``objective_source`` and
-    ``objective_reason`` from its ``outcome_axes`` (an author's acceptance is never a reviewer's
-    pass); the axes themselves stay with their source (one axis can be kilobytes of policy denials).
+    Copy finality, authority and reason from the record, escaping only the host's
+    words for display. Keep references exact and the objective's source and reason
+    beside its status (author acceptance is not reviewer approval). The full axes
+    can hold kilobytes of policy denials and stay at the source.
     """
-    entry = {"task_id": task_id, "status": str(row.get("status") or ""), "outcome": str(row.get("outcome") or ""),
-             "outcome_phase": str(row.get("outcome_phase") or ""), "source": source,
+    entry = {"task_id": task_id, **{key: display_text(str(row.get(key) or ""))
+                                   for key in ("status", "outcome", "outcome_phase")}, "source": source,
              "result_ref": row.get("result_ref") or {"kind": "task_result", "task_id": task_id,
                                                       "reader": "get_task_result"}}
     if row.get("reason_detail"):
-        entry["review_verdict"] = str(row["reason_detail"])
+        entry["review_verdict"] = display_text(str(row["reason_detail"]))
     if isinstance(row.get("outcome_final"), bool):
         entry["outcome_final"] = row["outcome_final"]
     if isinstance(row.get("outcome_authority"), str) and row["outcome_authority"].strip():
-        entry["outcome_authority"] = row["outcome_authority"].strip()
+        entry["outcome_authority"] = display_text(row["outcome_authority"].strip())
     if row.get("reason_code"):
-        entry["reason_code"] = str(row["reason_code"])
+        entry["reason_code"] = display_text(str(row["reason_code"]))
     axes = row.get("outcome_axes")
     objective = axes.get("objective") if isinstance(axes, dict) else None
     if isinstance(objective, dict) and objective.get("status"):
-        entry["objective_status"] = str(objective["status"])
-        entry.update({f"objective_{key}": str(objective[key]) for key in ("source", "reason") if objective.get(key)})
-    where = _source_address(address) if address is not None else None
-    if where:
+        entry.update({f"objective_{key}": display_text(str(objective[key]))
+                      for key in ("status", "source", "reason") if objective.get(key)})
+    if address is not None and (where := _source_address(address)):
         entry["source_address"] = where
     return entry
 

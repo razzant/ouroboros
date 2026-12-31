@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+from ouroboros.recorded_text import sha256_recorded
 from ouroboros.store import StoreError
 from ouroboros.utils import json_dumps_utf8
 
@@ -101,7 +102,7 @@ def _authority_identity(value: Any) -> str:
 
 def _shown_elsewhere(text: str, representation: str, rule: str) -> Dict[str, Any]:
     return {"representation": representation, "chars": len(text),
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "rule": rule}
+            "sha256": sha256_recorded(text), "rule": rule}
 
 
 def _assignment_form(value: Any) -> str:

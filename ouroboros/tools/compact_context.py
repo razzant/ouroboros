@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import copy
 import hashlib
-import json
 import math
 import threading
 from collections import Counter
@@ -14,6 +13,7 @@ from itertools import accumulate
 from pathlib import Path
 from typing import List
 
+from ouroboros.recorded_text import recorded_json
 from ouroboros.store_connections import StoreBusy
 from ouroboros.tools.registry import ToolEntry
 
@@ -30,7 +30,7 @@ RECEIPT_ROW_PREFIX = "[Context view receipt]"
 def receipt_row(notice: dict) -> dict:
     """The host's receipt row: ``RECEIPT_ROW_PREFIX``, a newline, the notice JSON: ``status`` first, then ``note``
     (the unit id of the note this request wrote) when it wrote one (``receipt_note`` reads it back)."""
-    return {"role": "user", "content": RECEIPT_ROW_PREFIX + "\n" + json.dumps(notice, ensure_ascii=False)}
+    return {"role": "user", "content": RECEIPT_ROW_PREFIX + "\n" + recorded_json(notice)}
 
 
 def receipt_head(receipt: dict, observed, candidate: list) -> dict:
@@ -611,7 +611,7 @@ def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
 
 def _ordinary_frame(observed):
     facts = observed.get("memory_facts") or {}
-    room = json.dumps(facts.get("max_room"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    room = recorded_json(facts.get("max_room"), sort_keys=True, separators=(",", ":"))
     return {"core_sha256": observed.get("memory_core_sha256"), "forms_version": (facts.get("floor") or {}).get("forms_version"),
             "max_room_sha256": hashlib.sha256(room.encode("utf-8")).hexdigest()}
 
@@ -713,8 +713,8 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
         rooms = (gate_ledger(plan.core, snapshot) or ((), (), None))[2]  # None: not measured, never an empty table
         document = {"rooms_basis": ROOMS_BASIS, "schema_version": identity["map_version"], "identity": identity,
                     "captured_max_room": max_room, "max_room_comparison": comparison, **composition}
-        table, rest = ([json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rooms or ()],
-                       json.dumps(document, ensure_ascii=False, separators=(",", ":")))
+        table, rest = ([recorded_json(row, separators=(",", ":")) for row in rooms or ()],
+                       recorded_json(document, separators=(",", ":")))
         data = (('{"rooms":[\n' + ",\n".join(table) + "\n]," + rest[1:] if table else rest) + "\n").encode("utf-8")
         roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                Path(ctx.drive_root).resolve()))
@@ -965,9 +965,9 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         try:
             roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                    Path(ctx.drive_root).resolve()))
-            raw = json.dumps({"messages": messages,
+            raw = recorded_json({"messages": messages,
                 "observed_view_revision": observed["revision"], "selection_fingerprint": observed["revision"],
-                "selected_unit_ids": [unit.unit_id for unit in units]}, ensure_ascii=False).encode("utf-8")
+                "selected_unit_ids": [unit.unit_id for unit in units]}).encode("utf-8")
             for root in roots:
                 checkpoint = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
                     source_id="view", data=raw, extension="json")
@@ -1107,11 +1107,11 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     def render(page: list, next_offset, over="") -> str:
         sources = [item for item in page if item["kind"] == "native_visible_source"]
         units = [item for item in page if item["kind"] != "native_visible_source"]
-        return json.dumps({**({"limitation": over} if over else {}), **told, **body, "offset": start,
-                           "total": len(rows), "units": units,
-                           **({"native_visible_sources": sources} if sources else {}),
-                           **({"next_offset": next_offset} if next_offset is not None else {})},
-                          ensure_ascii=False, separators=(",", ":"))
+        return recorded_json({**({"limitation": over} if over else {}), **told, **body, "offset": start,
+                              "total": len(rows), "units": units,
+                              **({"native_visible_sources": sources} if sources else {}),
+                              **({"next_offset": next_offset} if next_offset is not None else {})},
+                             separators=(",", ":"))
 
     page = []
     for index in range(start, len(rows)):
@@ -1127,7 +1127,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     # A page over the limit holds one unit (none past the end): the fields every page carries and that unit, and on
     # page one the fields only it carries, each named with its size, largest first, until they cover the overflow.
     why = "the fields every page carries and its one unit" if page else "the fields every page carries"
-    once = {key: len(json.dumps({key: value}, ensure_ascii=False, separators=(",", ":"))) - 2
+    once = {key: len(recorded_json({key: value}, separators=(",", ":"))) - 2
             for key, value in body.items() if key not in _LATER_PAGE_FIELDS}
     if once:
         named, covered = [], 0

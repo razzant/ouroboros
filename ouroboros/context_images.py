@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import copy
 
+from ouroboros.recorded_text import display_text
+
 PAST_LIMIT = 'past_limit'  # ``_evicted_image`` of a picture its message never showed; ``True``: one that was in view
 
 
@@ -19,8 +21,8 @@ def image_placeholder(block, *, reader_available=True):
                   else ('image evicted', 're-view'))
     return {'type': 'text', '_evicted_image': why, '_caption': caption, '_source_path': source,
             **({'_admitted_path': block['_admitted_path']} if block.get('_admitted_path') else {}),
-            'text': (f'[{head}' + (f': {caption}' if caption else '')
-            + ((f'; {view}: view_image path={source}' if reader_available else f'; path={source}')
+            'text': (f'[{head}' + (f': {display_text(caption)}' if caption else '')
+            + ((f'; {view}: view_image path={display_text(source)}' if reader_available else f'; path={display_text(source)}')
                if source else '') + ']')}
 
 

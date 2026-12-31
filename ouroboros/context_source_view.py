@@ -18,6 +18,7 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from ouroboros import context_compaction as compaction
+from ouroboros.recorded_text import recorded_json
 from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, NATIVE_TOOL_FOLD_HOLD_KEY, ContextReclaimRequest,
                                       ContextReclaimReceipt, _AtomicUnit, _Selection, bound_host_row, host_row_intact)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, logical_tool_result_text, read_tool_result_record
@@ -145,7 +146,7 @@ def retire_host_rows(messages: list, positions: Sequence[int], *, start: int, ca
     from ouroboros.utils import estimate_tokens
 
     rows = [messages[i] for i in positions]
-    data = json.dumps({"departure": start, "cause": cause, "positions": list(positions), "rows": rows},
+    data = recorded_json({"departure": start, "cause": cause, "positions": list(positions), "rows": rows},
                       ensure_ascii=False, sort_keys=True).encode("utf-8")
     try:
         from ouroboros.artifacts import store_actor_source_bytes
@@ -989,7 +990,7 @@ def emergency_address_view(
 def fresh_room_rows(messages, *, drive_root, task_id, persist=False):
     """Price a fixed-width reader; retain exact bytes only for the published selection."""
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
-    data = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8') if persist else b''
+    data = recorded_json(messages, sort_keys=True, default=str).encode('utf-8') if persist else b''
     args = dict(category='context_checkpoints', source_id='room-' + hashlib.sha256(data).hexdigest()[:16],
                 data=data, extension='json')
     try:

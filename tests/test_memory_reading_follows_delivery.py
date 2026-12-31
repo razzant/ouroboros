@@ -257,7 +257,7 @@ def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_pa
 
     _install(tmp_path)
     room, said, _delivered = _thread()
-    long_row = said(20, "L" * 3000)
+    long_row = said(20, ("L" * 29 + "\udce9") * 100)
     _append(tmp_path, long_row)
     _snapshot, pos = _own(tmp_path, room)
     monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 1200)
@@ -267,6 +267,8 @@ def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_pa
         n += 1
         text = read(ctx, call_id=f"w{n}", room_id=room, rows=True, start=start, fingerprint=fingerprint,
                     **{"from": _addr(long_row), "to": _addr(long_row)})
+        assert len(text) <= 1200 and "of 3000)" in text
+        text.encode()
         continuation = text.split("\n", 2)[1]
         if continuation.startswith("complete:"):
             break
@@ -375,6 +377,36 @@ def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_page
     gone = {"F5a": ["story"], "F5": ["counted"], "F5l": ["lead"]}
     assert reading._drawn_records(snapshot, gone) == ["account", "whole"]
     assert reading._drawn_records(snapshot, {}) == ["account", "whole", "counted", "lead"]
+
+
+def test_an_escaped_read_needs_its_own_delivered_address_and_an_escaped_gist_its_own_line(tmp_path):
+    from ouroboros import memory_view as mv
+    from ouroboros.memory_view_work import model_room
+
+    rooms, _ = _install(tmp_path)
+    raw, literal = "caf\udce9", r'[JSON literal] "caf\udce9"'
+    row = shared.msg(_ts(20), raw, source="web", client_message_id="byte")
+    other = rooms["alpha"]
+    _append(tmp_path, row, _finish(21, 1, "done1", wake_summary=raw),
+            _finish(22, other, "paste", wake_summary=literal),
+            _finish(23, other, "short", wake_summary=raw + ".\nUnshown second sentence."))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="test")
+    result = read(ctx, room_id="1", rows=True, **{"from": _addr(row), "to": _addr(row)})
+    pos = chat_chain.stream_position_of(tmp_path, _addr(row))
+    assert literal in result and _addr(row) in result and _room_shown(ctx, 1)["read"] == [[pos, pos]]
+    snapshot, _ = _view(tmp_path, MAIN_TASK)
+    shown, _ = model_room(snapshot, mv.FULL_VIEW)
+    assert shown.count("«" + literal + "»") == 2
+    assert r'«[JSON literal] "caf\udce9."»' in shown and "Unshown second sentence." not in shown
+    group = next(g for g in snapshot.conversations if any(r["room_id"] == str(other) for r in g["rooms"]))
+    held = (("F6a", (group["key"],)),)
+    folded, _ = model_room(snapshot, mv.FloorLevel(held))
+    assert folded.count("«" + literal + "»") == 1
+    for forms, system, expected in (((), shown, {"done1", "paste"}), (held, folded, {"done1"}), ((), "", set())):
+        projected = _ctx(snapshot, forms)
+        reading.note_view(projected, messages=[{"role": "system", "content": [{"type": "text", "text": system}]},
+                                               {"role": "user", "content": shown}])
+        assert set(reading.record_of(projected)["gists"]) == expected
 
 
 def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(tmp_path):

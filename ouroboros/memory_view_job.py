@@ -39,6 +39,7 @@ import time
 from typing import Any, Iterable, Iterator, Optional, Tuple
 
 from ouroboros import memory_view as mv
+from ouroboros.recorded_text import recorded_json
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def core_fingerprint(payload: dict, snapshot: Optional[mv.MemoryViewSnapshot]) -
     """sha256 of a context core's payload with its view named by the view's own fingerprint ("" without a view), which
     was taken as the view was parsed: writing a long history out once more is the largest memory of a start."""
     named = {**payload, "memory_view_sha256": "" if snapshot is None else view_sha256(snapshot)}
-    return hashlib.sha256(json.dumps(named, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(recorded_json(named, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 # --- the job ---------------------------------------------------------------------------------------
@@ -395,7 +396,7 @@ def main() -> None:
     root = sys.argv[2]
 
     def line(kind: bytes, facts: dict) -> None:
-        out.write(b"\t" + kind + b"\t" + json.dumps(facts, ensure_ascii=False).encode("utf-8") + b"\n")
+        out.write(b"\t" + kind + b"\t" + recorded_json(facts).encode("utf-8") + b"\n")
 
     try:  # a display falls back to the bindings map its own process last read: a new process reads one, waiting
         store_bindings.projection(root)

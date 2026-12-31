@@ -105,6 +105,11 @@ def _row_provenance(producer):
     """Rows as their producers write row-only provenance: a selected Reply's source binding (``append_reply_source``),
     my human's rendered words stamped with their full source row and standing (the drain's ``stamp_input``), or a timely
     return's row bound to the start it completes (``start_lease.return_changes``)."""
+    if producer == "escaped_reply":
+        key = context_budget.HOST_DISPLAY_SHA_KEY
+        row = context_budget.bound_host_row(context_budget.REPLY_CITATION_KIND, "File caf\udce9")
+        assert row["content"] == r'[JSON literal] "File caf\udce9"' and key in row
+        return key, [row]
     if producer == "owner_reply_citation":
         from ouroboros.context_budget import OWNER_REPLY_CITATION_KEY, append_reply_citation
 
@@ -149,7 +154,7 @@ def _row_provenance(producer):
     return key, rows
 
 
-@pytest.mark.parametrize("producer", ["reply_source", "owner_reply_citation", "owner_input", "return_start"])
+@pytest.mark.parametrize("producer", ["reply_source", "owner_reply_citation", "owner_input", "return_start", "escaped_reply"])
 @pytest.mark.parametrize("projection", ["physical", "wire", "wire-delivery", "claudexor", "estimate", "compact"])
 def test_row_only_host_provenance_stays_canonical_and_never_enters_send_copies(monkeypatch, projection, producer):
     """Row-only provenance leaves every send copy, estimate and compact view of its outer row, and only there."""

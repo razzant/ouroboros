@@ -46,6 +46,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from ouroboros.recorded_text import recorded_json
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_ROW_KINDS, REQUIRED_BOOK_UNFIT_KEY, bound_host_row
 
 RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
@@ -517,7 +518,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False
         return _Admission(size, fits, False, capacity, False, fits is False and guessed_alone(size, reserve))
 
     def admission(rows, with_book=False) -> _Admission:
-        key = (with_book, hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()
+        key = (with_book, hashlib.sha256(recorded_json(rows, sort_keys=True, default=str).encode()
                                          ).digest())
         if key not in judged:
             judged[key] = (plan is not None and _next_round_admission(
@@ -673,7 +674,7 @@ def _prepare_renewal_view(messages, *, observation, measure, usable_input=None, 
     if not (any(left[key] for key in ("tool_rows", "covered_replies", "restored_sources", "projected_replies"))
             or len(candidate) > len(messages)):
         return messages, None, None
-    raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    raw = recorded_json(messages, sort_keys=True, default=str).encode("utf-8")
     args = dict(category="context_checkpoints", source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension="json")
     source = actor_source_reference(**args)
     index = units_since_note(messages, observation, usable_input=usable_input, density=density)
@@ -1217,7 +1218,7 @@ def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None,
     groups, prior, listable, work = _cut_units(messages, usable_input=usable, density=density, standing=standing)
     if not groups:
         return messages, None, None
-    raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
+    raw = recorded_json(messages, sort_keys=True, default=str).encode('utf-8')
     args = dict(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension='json')
     source = actor_source_reference(**args)
 

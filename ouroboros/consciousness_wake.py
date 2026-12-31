@@ -26,6 +26,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.consciousness_authority import (CONSCIOUSNESS_CATEGORY, CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK,
                                                WORK_KIND_CONSCIOUSNESS, disabled_tools_for, is_consciousness_origin,
                                                normalize_level, runtime_mode_cap_for)
@@ -700,7 +701,7 @@ class WakeObservation:
             f"Composition: {self.composition()}. Window: {self._coverage()}, captured {self.captured_at}.")
         read = source.get("read") if isinstance(source.get("read"), dict) else {}
         lines.append(
-            f"Source: {json.dumps(read, ensure_ascii=False, sort_keys=True)} — "
+            f"Source: {recorded_json(read, sort_keys=True)} — "
             f"{source.get('lines')} JSON lines (a header, then one event per line: chat-positioned in append "
             f"order, then transitions no chat row announced, then memory "
             f"{'and knowledge ' if self.counts().get('knowledge_change') else ''}changes; then outstanding cards"
@@ -733,7 +734,7 @@ class WakeObservation:
         ]
         rows += [{"kind": "outstanding_card", "line": line} for line in self.outstanding]
         rows += [{"kind": section.kind, "line": line} for section in self.standing for line in section.lines]
-        return ("\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows) + "\n").encode("utf-8")
+        return ("\n".join(recorded_json(row, sort_keys=True) for row in rows) + "\n").encode("utf-8")
 
 
 # The question read as two indexed arms: ``tasks_has_owner_questions`` holds the 1s, the boot derivation's
@@ -1103,4 +1104,4 @@ def render_wake_message(repo_dir: Any, *, drive_root: Any, reason: str, last_wak
     # One pass: a fact (a task title inside {events}) that happens to contain "{daily_usd}"
     # is never substituted again.
     parts = re.split(r"\{(\w+)\}", template)
-    return "".join([facts.get(part, "{" + part + "}") if i % 2 else part for i, part in enumerate(parts)])
+    return "".join([display_text(facts.get(part, "{" + part + "}")) if i % 2 else part for i, part in enumerate(parts)])

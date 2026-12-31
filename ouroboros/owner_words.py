@@ -29,6 +29,7 @@ from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, PEER_BODY_POINTER, REPLY_ADDRESS, REPLY_FACTS,
                                                   SPOKEN, WORK_CARD_REPLY, answered_in_brief, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
                                                   same_passage, unconfirmed_words, _carried_selection, _reply_bodies, _reply_body_key)
+from ouroboros.recorded_text import display_text
 from ouroboros.store import StoreError
 from ouroboros.store_bindings import one_read
 from ouroboros.owner_source import (
@@ -1498,16 +1499,15 @@ def render_owner_words(rows: Any, absent: str = "", *, audience: str, root_task_
     if audience not in _HEADINGS:
         raise ValueError(f"unknown owner-words audience {audience!r}; expected one of {sorted(_HEADINGS)}")
     rows = named_parts([row for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping) and _kept(row)])
-    gaps = [str(line) for line in gaps or () if str(line).strip()]
+    gaps = [display_text(str(line)) for line in gaps or () if str(line).strip()]
     if not rows:
-        none = f"No words of my human are recorded for this work (host marker: {absent})." if absent and not gaps else ""
-        return "\n".join([*([none] if none else []), *gaps])
+        return "\n".join(gaps) or (f"No words of my human are recorded for this work (host marker: {absent})." if absent else "")
     origin = _ORIGIN.format(root=root_task_id) if root_task_id else ""
     heading, frame = launched or (_HEADINGS[audience], _FRAMES[audience])
     return f"{heading}\n{frame.format(origin=origin)}\n" + "\n\n".join([*(words_block(row, indent, typed_stamps=typed_stamps, form_text=form_text) for row in rows), *gaps])
 
 
-def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool = True, form_text=None) -> str:
+def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool = True, form_text=None, raw=False) -> str:
     """One row as every section prints it: its stamp, its words (a reply target's unread fact) and its files line."""
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.peer_letter_reply import is_key
@@ -1521,7 +1521,7 @@ def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool 
                                       excerpt_citation(_mapping(row.get("reply_citation"))), row.get("reply_beside"),
                                       answer_limits_text(row)) if part)
     stamp = words_stamp({**row, "source": source}, typed_stamps=typed_stamps)
-    return stamp + "\n" + "\n".join(indent + line if line else line for line in text.split("\n"))
+    return stamp + "\n" + "\n".join(indent + line if line else line for line in (text if raw else display_text(text)).split("\n"))
 
 
 def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "", reported_gap=None) -> List[Dict[str, Any]]:
@@ -1559,7 +1559,7 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
     if source == REPLY_TARGET:
         from ouroboros import peer_letter_reply
         if peer_letter_reply.is_key(ref):
-            return peer_letter_reply.source_header(row)
+            return display_text(peer_letter_reply.source_header(row))
         stamp = [f"{row.get('author') or 'author not recorded'}: the message my human replied to, "
                  "not my human's words", ref]
     elif source == SCHEDULE_TEXT:  # the work's assignment under its recorded supplier: never my human's words
@@ -1575,7 +1575,7 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
                  SPEECH.get(spoken) or (stamp_voice(row) if typed_stamps else "owner"),
                  f"{source} of {about}" if about else source, carrier if carrier.startswith("went to ") else "",
                  f"answer accepted {row[ANSWER_ACCEPTED_AT]}" if ANSWER_ACCEPTED_AT in accepted_answer_stamp(row, retained=True) else "", ref]
-    return "[" + " · ".join(part for part in stamp if part) + "]"
+    return "[" + " · ".join(display_text(part) for part in stamp if part) + "]"
 
 
 def work_words_text(ctx: Any, *, audience: str = "reviewer", room=None) -> str:

@@ -33,7 +33,8 @@ from ouroboros.context_measurement import (
 )
 
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
-from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _governance_blocks as _section_governance, _system_blocks,
+from ouroboros.recorded_text import display_content, recorded_json
+from ouroboros.section_floor import (HostSection, RequiredBookPlacement, capture_sections, _governance_blocks as _section_governance, _system_blocks,
     capture_system_projection, kept_view, predicted_section, projection_fields, redrawn, render_governance, rendered_texts,
     lowered_maps, replay_book_maps, retained_once, section_views, with_program_history, yield_for_book)
 from ouroboros.reference_books import ReferenceBook
@@ -444,6 +445,21 @@ class ContextCore:
     bible_source: Optional[Tuple[str, str, int, str]] = None
     initial_attachment_facts: Mapping[str, Any] = field(default_factory=dict, compare=False)
     held_note_resume: Optional[Mapping[str, Any]] = None
+    raw_opening: Any = field(default=None, compare=False)  # original beside escaped prose for the owner corpus
+
+    @classmethod
+    def captured(cls, *, stable, head, dynamic, opening, supplements, **facts):
+        """Freeze each displayed section once, before fitting or fingerprinting any form."""
+        stable = capture_sections(stable, prefix="stable")
+        head = capture_sections(head, prefix="head")
+        dynamic = capture_sections(dynamic, prefix="dynamic")
+        shown = display_content(opening)
+        rows = [{**row, "content": display_content(row["content"])} for row in supplements]
+        return cls(**facts, semi_stable_sections=stable, dynamic_head_sections=head, dynamic_sections=dynamic,
+                   semi_stable_text="\n\n".join(stable), dynamic_head_text="\n\n".join(head), dynamic_text="\n\n".join(dynamic),
+                   user_content_json=recorded_json(shown, sort_keys=True),
+                   supplementary_messages_json=recorded_json(rows, sort_keys=True),
+                   raw_opening=opening if shown != opening else None)
 
     def required_book_tokens(self) -> int:
         """What the directly required handbook adds to the ordinary view, the same in every mode.
@@ -1397,7 +1413,7 @@ def _fitted_start(
         forms.observe_exact_view = bool(local and (getattr(state.window_record.total, "instance_id", "")
             or getattr(state.evidence, "server_window", {}).get("instance_id")))
         try:
-            return fit_start_input(env, task, core.user_content_json, preferred, fit, local=local,
+            return fit_start_input(env, task, core, preferred, fit, local=local,
                                    probe_prices=None if state.tool_frames else whole_prices, accepted_prices=index_priced)
         except MinimumViewUnfit as unfit:
             if final and ordinary_start and whole_refusal is not None and not core.development_required:
@@ -1514,9 +1530,9 @@ def _fitted_start(
         "dynamic_head_text": core.dynamic_head_text,
         "dynamic_text": core.dynamic_text,
         **({"connections": list(core.connections)} if any(core.connections) else {}),
-        **({"supplementary_messages": json.loads(core.supplementary_messages_json)}
-           if json.loads(core.supplementary_messages_json) else {}),
+        **({"supplementary_messages": supplements} if (supplements := json.loads(core.supplementary_messages_json)) else {}),
         "user_content": user_content,
+        **({"raw_opening": core.raw_opening} if core.raw_opening is not None else {}),
         **({"development_required": True} if core.development_required else {}),
         "delegated_focus": core.delegated_focus,
         "reference_book_errors": core.reference_book_errors,

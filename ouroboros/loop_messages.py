@@ -22,6 +22,7 @@ from ouroboros.llm import LLMClient
 from ouroboros.context_timing import timed_section
 from ouroboros.llm_observability import emit_main_live_log
 from ouroboros.utils import sanitize_tool_result_for_log
+from ouroboros.recorded_text import display_content, display_text, has_surrogate, recorded_json
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -129,6 +130,8 @@ def _append_or_merge_user_content(
     from ouroboros.context_compaction import _capsule_metadata
     from ouroboros.context_renewal import _image_attachment
 
+    if not bound:  # bound_host_row keeps the original identity beside its visible text
+        content = display_content(content)
     tail = messages[-1] if messages and not (  # a capsule is one block
         _capsule_metadata(messages[-1])[0] or _image_attachment(messages[-1])) else {}
     plain = set(tail) <= {"role", "content"}
@@ -173,10 +176,10 @@ def _owner_marked_content(content: Any) -> Any:
         blocks = [dict(block) if isinstance(block, dict) else block for block in content]
         for block in blocks:
             if isinstance(block, dict) and str(block.get("type") or "") in {"text", "input_text"}:
-                block["text"] = prefix + str(block.get("text") or "")
+                block["text"] = prefix + display_text(str(block.get("text") or ""))
                 return blocks
         return [{"type": "text", "text": prefix.rstrip()}] + blocks
-    return prefix + str(content or "")
+    return prefix + display_text(str(content or ""))
 
 
 def mail_model_text(entry: Dict[str, Any], held: Any, chats: Any) -> Tuple[str, bool]:
@@ -492,8 +495,14 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 break
             if snapshot.get("placeholder_text"):
                 content = ""
-            elif (snapshot.get("attachments") or snapshot.get("message_facts")) and isinstance(metadata.get("origin_message_text"), str):
-                content = metadata["origin_message_text"]
+            elif stamped:
+                original = metadata.get("origin_message_text")
+                core = getattr(getattr(ctx, "context_fit_plan", None), "core", None)
+                if isinstance(original, str) and (snapshot.get("attachments") or snapshot.get("message_facts")
+                                                  or has_surrogate(original) or getattr(core, "raw_opening", None) is not None):
+                    content = original
+                elif getattr(core, "raw_opening", None) is not None:
+                    content = core.raw_opening
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
                                             if stamped and door.get("row_sha256") else {FOCUS_OPENING: metadata.get(
@@ -512,7 +521,7 @@ def owner_source_sha256(ctx: Any) -> str:
     rows = getattr(ctx, "_owner_directives", [])
     rows = [{k: v for k, v in row.items() if k not in (COPY_EVENT, COPY_WORDS)} if isinstance(row, dict) else row
             for row in (rows if isinstance(rows, list) else [])]
-    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True,
+    return hashlib.sha256(recorded_json(rows, sort_keys=True,
                                      separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
@@ -535,7 +544,7 @@ def owner_reply_scope(ctx: Any, *, prefix_size: int | None = None) -> dict | Non
     size = len(rows) if prefix_size is None else prefix_size
     if type(size) is not int or not 0 <= size <= len(rows):
         return None
-    body = json.dumps(rows[:size], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    body = recorded_json(rows[:size], sort_keys=True, separators=(",", ":"), default=str)
     return {"size": size, "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
 
 

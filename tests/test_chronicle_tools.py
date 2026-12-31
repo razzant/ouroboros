@@ -1314,6 +1314,43 @@ def _github_row(conversation, thread, minute, text, **extra):
             "transport": transport, **extra}
 
 
+def test_page_and_telling_keep_place_keys_raw_and_price_the_displayed_words(tmp_path):
+    from ouroboros.memory_floor import view_tokens
+    from ouroboros.projects_registry import create_project
+    from ouroboros.recorded_text import display_text
+
+    project = create_project(tmp_path, "desk", name="Desk\udce9")
+    # A stored chat id is already known even when the recorded route cannot derive one now.
+    first = _github_row("repo", "i1", 1, "First.")
+    last = _github_row("repo", "i1", 2, "Second\udcff.")
+    for row in (first, last):
+        row["transport"]["conversation_id"] = "repo\udcff"
+    chat(tmp_path, [first, last])
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path)
+    room = str(first["chat_id"])
+    page = write(ctx, kind="page", text="Started.", room_id=room, covers={"to": addr(first), "conversation": True})
+    quote = {"address": addr(last), "speaker": "human", "text": last["text"]}
+    telling = write(ctx, kind="telling", text="Finished.", room_id=project["chat_id"], quotes=[quote],
+                    over=[{"room_id": room, "to": addr(last)}])
+    assert page["ok"] and telling["ok"]
+    store.index_path.unlink()
+    folded = store.get(telling["node_id"])
+    key = "github:me:repo\udcff"
+    covers = store.get(page["node_id"])["covers"]
+    assert covers["conversation"] == key
+    assert folded["over"]["scope"]["conversations"] == [key]
+    assert folded["quotes"] == [quote]
+    assert folded["metadata"]["coverage_facts"]["over_tokens"] == view_tokens(display_text(last["text"]))
+    label = mv.room_labeler(tmp_path)(project["chat_id"])
+    assert r"Desk\udce9" in label and folded["metadata"]["room_label"] == label
+    assert store.sealed_row_refs(room) == {sha(first), sha(last)}
+    with pytest.raises(UnicodeEncodeError):  # a generic publication attests no host expansion
+        store.publish([{"kind": "page", "room_id": room, "author": folded["author"], "text": "New.", "covers": covers}])
+    with pytest.raises(UnicodeEncodeError):
+        store.publish_telling(room_id=room, author=folded["author"], text="New.", rooms={room: ["extra"]},
+                              scope={"conversations": [key], "other": key})
+
+
 def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_own_room(tmp_path):
     """S3: ``covers={'to': row, 'conversation': true}`` takes the open rows up to that row of every room of its
     conversation (three issue threads of one repository), each sealed in its own room, and its reader names each room

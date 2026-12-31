@@ -282,11 +282,18 @@ def test_no_address_and_other_modes_are_argument_errors(tmp_path):
 
 
 def test_the_answer_pages_by_the_tools_own_bound(tmp_path, monkeypatch):
-    ctx, _rows, _page, _note = install(tmp_path)
+    ctx, rows, _page, _note = install(tmp_path)
     for n in range(12):
         write(ctx, kind="note", text=f"Note number {n} keeps one fact. More.")
+    # Two distinct labels print alike. The escaped name alone spans a page.
+    literal = r'[JSON literal] "Pat' + r"\udce9" * 150 + '"'
+    for name in ("Pat" + "\udce9" * 150, literal):
+        rows.append(shared.msg(ts(len(rows)), "Hello.", sender_label=name))
+        dialogue_store.append(tmp_path, "chat", rows[-1])
     whole = members(ctx, room_id="1")
     document = "\n".join(whole.split("\n")[2:])
+    assert f"{literal} 1, {literal} 1" in document.encode().decode()
+    assert _follow(ctx, listed(whole)[-1]) == [addr(row) for row in rows[3:]]
     monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 900)
     seen, start = "", 0
     while True:
@@ -301,6 +308,7 @@ def test_the_answer_pages_by_the_tools_own_bound(tmp_path, monkeypatch):
             break
         assert found.group(1) == found.group(2)
         start = int(found.group(1))
+        assert start == len(seen)
     # Paged, the level-1 list does not fit one page, so no context level joins it: the same document page by page.
     assert seen == document.split("\ncontext, level")[0]
 

@@ -10,11 +10,11 @@ import copy
 import functools
 import re
 from collections.abc import Callable
-from hashlib import sha256
 from typing import Any, Dict, Mapping
 
 from ouroboros import chat_chain
 from ouroboros import peer_letter_reply as peer_reply
+from ouroboros.recorded_text import sha256_recorded
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
 from ouroboros.chat_chain import resolve_history_row as resolve_history_row
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
@@ -191,7 +191,7 @@ def _author(root: Any, row: Dict[str, Any], seq: Any) -> str:
 
 
 def _proof(digest: str, text: str, chars: int) -> dict:
-    return {AUTHORED_SOURCE: {"row_sha256": digest, "chars": chars, "sha256": sha256(text[:chars].encode("utf-8")).hexdigest()}}
+    return {AUTHORED_SOURCE: {"row_sha256": digest, "chars": chars, "sha256": sha256_recorded(text[:chars])}}
 
 
 def authored_source(root, row: dict, text: str) -> dict:

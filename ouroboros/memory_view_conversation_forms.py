@@ -75,7 +75,7 @@ def _gist_records(group):
 
 def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
     """Each telling at its replies here, else at its own address: with that room's reader when no room here holds it."""
-    from ouroboros.memory_view_work import first_sentence, gist_address
+    from ouroboros.memory_view_work import gist_address, gist_opening
     rooms = [room["room_id"] for room in group["rooms"]]
     members = {}
     if part:
@@ -88,7 +88,7 @@ def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
     for key, gist in (_gist_records(group) if gists is None else gists):
         if key in excluded:
             continue
-        line = f"[{(replies or {}).get(key) or gist_address(gist, rooms)}] «{first_sentence(gist['summary'])}»"
+        line = f"[{(replies or {}).get(key) or gist_address(gist, rooms)}] «{gist_opening(gist)}»"
         # ``key`` may be a relay identity or the gist's row address, not a task ID.
         sources = [{"work_id": key, "gist": gist}, *members.get(key, ())] if part else ()
         lines += part([line], "conversation_gist", sources, "gist") if part else [line]

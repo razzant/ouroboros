@@ -35,10 +35,10 @@ from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
 from ouroboros.outcomes import reviewable_effect_projection
+from ouroboros.recorded_text import recorded_json
 from ouroboros.task_finalization import schedule_report_ctx, set_terminal_host_notice, set_terminal_plan_review_open
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.service_stop import finalization_evidence
-from ouroboros.utils import json_dumps_utf8
 
 
 from typing import TYPE_CHECKING
@@ -210,15 +210,19 @@ def delivery_subject_projection(
     }
 
 
+def _delivery_digest(facts: Dict[str, Any]) -> str:
+    """Both the subject and its evidence bind the original directives, including their provenance."""
+    body = recorded_json(facts, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 def delivery_subject_hash(
     tool_ctx: Any, llm_trace: Dict[str, Any], full_answer: Optional[str] = None, *, expected_fingerprint: str = "",
 ) -> str:
     projection = delivery_subject_projection(tool_ctx, llm_trace, full_answer)
     if expected_fingerprint and expected_fingerprint != projection["material_evidence_fingerprint"]:
         return ""  # the strict sample did not describe the candidate's evidence
-    return hashlib.sha256(json.dumps(
-        projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
-    ).encode("utf-8")).hexdigest()
+    return _delivery_digest(projection)
 
 
 def delivery_evidence_fingerprint(
@@ -270,13 +274,7 @@ def delivery_evidence_fingerprint(
         # so result review cannot judge the pre-teardown state.
         "service_finalization": finalization_evidence(llm_trace),
     }
-    return (_PARTIAL_EVIDENCE_PREFIX if partial else "") + hashlib.sha256(json_dumps_utf8(
-        evidence,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")).hexdigest()
+    return (_PARTIAL_EVIDENCE_PREFIX if partial else "") + _delivery_digest(evidence)
 
 def observed_delivery_evidence(tool_ctx: Any, llm_trace: Dict[str, Any], **bounds: Any) -> str:
     """Compare available facts without raising after retention; a gap grants no currency, total failure is ``""``."""

@@ -43,7 +43,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from ouroboros import store_timing
 from ouroboros.chronicle_pages import (_FACT_HEAD, _SEQ, _TERMINAL_GROUP, FactPage, _constant, _frames, _load,
                                        _stored_tasks, _task_values)
+from ouroboros.chronicle_rules import index_json as _dumps
 from ouroboros.platform_layer import kernel_file_locks_enforced
+from ouroboros.recorded_text import has_surrogate
 from ouroboros.store import busy
 
 HEAD_FORMAT = 2  # bumped with ``_FIELDS`` or the frame: a head of another format matches no row, which reads whole
@@ -143,7 +145,7 @@ def _token(value) -> Optional[str]:
     """A value as the typed lane holds it exactly, or None for one only JSON holds."""
     kind = type(value)
     if kind is str:
-        return None if "\x1f" in value or "\x1e" in value or "\x00" in value else "s" + value
+        return None if "\x1f" in value or "\x1e" in value or "\x00" in value or has_surrogate(value) else "s" + value
     if kind is bool:
         return "t" if value else "f"
     if kind is int and -(1 << 63) <= value < (1 << 63):
@@ -275,10 +277,6 @@ def _task(token):
 
 
 # --- the heads' storage and their state ------------------------------------------------------------
-
-def _dumps(value):  # ``chronicle_store._json``: the text the tail's own facts are stored as
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
 
 def _state(db, key):
     row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ouroboros.child_result_handoff import whole_child_id
 from ouroboros.model_sleep import HOLD_NOTE, IN_SLOT_HOLD_NOTE, hold_notice, in_slot_wait, unshown_holds
 from ouroboros.outcomes import normalize_outcome_axes, verification_ledger_view
+from ouroboros.recorded_text import recorded_json
 from ouroboros.runtime_limits import IDLE_LEASE_MAX_SEC, NESTED_SETTLEMENT_MARGIN_SEC
 from ouroboros.start_lease import COLD_WAKE_WORDS
 from ouroboros.task_results import (
@@ -398,7 +399,7 @@ def _get_task_result(
 
         source = reentry_source_projection(status_drive_root, str(task_id), presence_reentry_sha256,
                                             source_start_char, source_end_char, presence_reentry_offset)
-        text = json_dumps_utf8({"presence_reentry_source": source}, ensure_ascii=False, sort_keys=True)
+        text = recorded_json({"presence_reentry_source": source}, sort_keys=True)
         if source.get("reason") == "source_range_invalid":
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
         return text
