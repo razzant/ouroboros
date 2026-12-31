@@ -45,7 +45,9 @@ def grep_names(tree: str, output: str) -> list[str] | None:
 def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkpoint=lambda rows: None) -> list[dict]:
     """The first commit of `chain` at which each id fails; chain[0] is the base, chain[-1] the head.
 
-    Every id fails at the head. The base is probed first: an id failing there is pre-existing.
+    Every id fails at the head in the retry that handed it here, which ran all the failed tests
+    together; a probe runs only the ids still in question, so an id need not fail there on its own.
+    The base is probed first: an id failing there is pre-existing.
     The others share bisection intervals, and a probe at a midpoint runs every unresolved id whose
     interval contains it, so ids broken by one merge cost one bisection. `probe(sha, ids)` answers
     {id: "fail" | "pass" | "error"}, or {id: ("error", why)} where the probe knows why that id could
@@ -95,6 +97,8 @@ def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkp
                 break  # no probe left to confirm the candidate merge: those ids stay unattributed
             checkpoint(rows("the attribution did not finish"))
             for bad, nodeids in sorted(suspects.items()):
+                if used >= max_probes:
+                    break  # no probe left for the remaining suspect merges: rows() leaves them unattributed
                 used += 1
                 answers = probe(chain[bad], nodeids)
                 for nodeid in nodeids:

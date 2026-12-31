@@ -2639,6 +2639,19 @@ def test_a_test_that_passes_every_probe_is_not_named_the_last_merge_s_culprit():
     assert asked == ["base", "a", "b", "head"]  # named only after the probe at the candidate confirmed it
 
 
+def test_the_confirmation_probe_counts_against_the_probe_budget():
+    """#6859: the probe at the candidate merge is one more probe, and `max_probes` stays a hard bound."""
+    asked = []
+
+    def probe(sha, ids):
+        asked.append(sha)
+        return dict.fromkeys(ids, "pass")
+
+    verdicts = pmc.bisect(["base", "a", "b", "head"], ["t"], probe, max_probes=3)
+    assert asked == ["base", "a", "b"]  # the budget ran out at the candidate merge: no confirmation probe ran
+    assert verdicts[0]["verdict"] == "unattributed" and "probe budget (3)" in verdicts[0]["why"]
+
+
 def _git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
