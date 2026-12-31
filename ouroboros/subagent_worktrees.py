@@ -706,7 +706,9 @@ def provision_execution_snapshot(
 def _check_out(target: Path, wt_path: Path, commit: str, *, branch: str = "") -> None:
     """A linked worktree at ``commit`` (or ``branch``), populated by ``reset --hard``:
     the checkout git's own ``worktree add`` performs, without the target's hooks
-    and without submodule recursion."""
+    and without submodule recursion. The work tree is named, not left to the
+    repository: a common ``core.worktree`` shared by linked checkouts would
+    otherwise pull the write into the folder named THERE (#6808)."""
     work_domain.make_dirs(wt_path.parent)
     _forget_checkout(target, wt_path)  # a crashed earlier attempt's registration of this path
     if branch:
@@ -714,7 +716,7 @@ def _check_out(target: Path, wt_path: Path, commit: str, *, branch: str = "") ->
     else:
         _git(target, "worktree", "add", "--detach", "--no-checkout", str(wt_path), commit)
     ready_copy.start_from_ready(wt_path)  # macOS: then nearly nothing is left to write
-    _git(wt_path, "reset", "--hard", "--quiet", "--no-recurse-submodules")
+    _git(wt_path, f"--work-tree={wt_path}", "reset", "--hard", "--quiet", "--no-recurse-submodules")
 
 
 def _provision_git_copy(

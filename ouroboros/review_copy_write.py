@@ -175,7 +175,8 @@ def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watc
     """Fill the copy ``git(args, env=, timeout=, stop=)`` works in with ``tree``, index and files. Submodules are
     never entered: their folders belong to the author's repository. ``checkout``: the copy's new folder, which macOS
     first fills from a ready copy; ``read-tree`` then writes what that left. ``parallel``: macOS may write it with
-    several processes."""
+    several processes. The write names the copy's own folder as its work tree, so a repository common
+    ``core.worktree`` shared by linked checkouts cannot pull it into the folder named THERE (#6808)."""
     if parallel:
         env, watch.workers = _parallel(git, env, watch)
     listed = _looked_up(git, ["ls-tree", "-r", "-z", "--name-only", tree], env, watch)
@@ -184,7 +185,8 @@ def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watc
     began = watch._began = time.monotonic()
     try:
         watch.cloned = checkout is not None and start_from_ready(checkout, git, env, tree=tree, stop=watch)
-        return git(["read-tree", "--reset", "-u", "--no-recurse-submodules", "--no-sparse-checkout", tree],
+        here = f"--work-tree={checkout}" if checkout is not None else "--work-tree=."
+        return git([here, "read-tree", "--reset", "-u", "--no-recurse-submodules", "--no-sparse-checkout", tree],
                    env=env, timeout=None, stop=watch)
     except BaseException as exc:
         if getattr(exc, "process_not_started", None) is True and not watch.cloned:

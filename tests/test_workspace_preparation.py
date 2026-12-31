@@ -522,7 +522,7 @@ def _crash_child(data, system, event, stop_at, log_path):
                 return landed
 
             def git_step(repo_dir, *args, **kwargs):
-                if stop_at == "during_copy" and args[:1] == ("reset",):
+                if stop_at == "during_copy" and "reset" in args:
                     os._exit(17)  # the copy is registered and checked out, not yet populated
                 return real_git(repo_dir, *args, **kwargs)
 

@@ -385,7 +385,9 @@ def _populate(row: Dict[str, Any], data_dir: Optional[Any] = None) -> Dict[str, 
     if row.get("ready"):
         return row
     ready_copy.start_from_ready(row["path"])
-    _git(row["path"], "reset", "--hard", "--quiet", "--no-recurse-submodules")
+    # The work tree is named, not left to the repository: a common ``core.worktree`` shared by linked
+    # checkouts would otherwise pull the write into the folder named THERE (#6808).
+    _git(row["path"], f"--work-tree={row['path']}", "reset", "--hard", "--quiet", "--no-recurse-submodules")
     return _update_row(row, lambda entry: entry.__setitem__("ready", True), data_dir)
 
 
